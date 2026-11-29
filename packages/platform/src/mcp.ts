@@ -10,10 +10,9 @@
  * The protocol itself is documented in ../README.md.
  */
 import { Query } from "triple-sdk/query";
-import type { EntityDef } from "triple-sdk/schema";
+import { eachField, entityName, FieldBuilder, refTarget, type EntityDef } from "triple-sdk/schema";
 import type { Platform } from "./platform.ts";
 import { RULE_LANGUAGE } from "./rules.ts";
-import { entityName, refTarget } from "triple-sdk/schema";
 
 const entityNameOf = (builder: { target?: unknown }): string => entityName(refTarget(builder as never)!);
 
@@ -328,7 +327,7 @@ function runQueryTool(
   let query = Query.from(entity);
   for (const [field, raw] of Object.entries(args.where ?? {})) {
     const builder = entity[field];
-    if (!builder) return `error: "${args.entity}" has no field "${field}"`;
+    if (!(builder instanceof FieldBuilder)) return `error: "${args.entity}" has no field "${field}"`;
     // Refs travel as {id} — accept the bare id string agents naturally send.
     const asValue = (value: unknown): unknown =>
       builder.field.type === "ref" && typeof value === "string" ? { id: value } : value;
@@ -351,7 +350,7 @@ const FIXED_RULES: Record<string, string> = {
 function describeWorkspace(platform: Platform, appBase: string): string {
   const { schema, declaration } = platform;
   const describe = (name: string, fields: EntityDef): string => {
-    const lines = Object.entries(fields).map(([field, builder]) => {
+    const lines = eachField(fields).map(([field, builder]) => {
       const f = builder.field;
       const type =
         f.type === "ref"

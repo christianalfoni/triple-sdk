@@ -757,9 +757,13 @@ constraints only — no windows, ids or subqueries inside.
 | `transact`    | C → S | `{ schema, mutationId, operations }` — intent, not deltas (§9.1) | built |
 | `ack`         | S → C | `{ mutationId, version, delta }` | built |
 | `reject`      | S → C | `{ mutationId, reason }` | built |
-| `subscribe`   | C → S | `GET /api/subscribe?since=N` (SSE) | built |
-| `delta`       | S → C | `{ version, actor, delta }` | built |
+| `subscribe`   | C → S | `GET /api/subscribe?since=N`, or `?pieces=` (§7.8) | built |
+| `delta`       | S → C | `{ version, actor, delta }`, plus `piece` on the definition path | built |
 | `hello`       | S → C | `{ epoch, version, schema, compatible }`, first on every stream | built |
+| `snapshot`    | S → C | `{ piece, version, triples }` — one piece instance (§7.8) | built |
+| `synced`      | S → C | catch-up for this definition stream is done | built |
+| `piece-gone`  | S → C | drop one piece instance | built |
+| `pin`         | C → S | `{ schema, subject }` — one entity, even if stale (§7.9) | built |
 | `resync`      | S → C | cursor predates the retained log — rebuild from state | built |
 
 `subscribe` is not a JSON message: it is the act of opening the Server-Sent Events
@@ -955,6 +959,176 @@ Server-side `commit()` — seeds, migrations — fans out through the same path.
 The ack is the actor's own filtered view too, visibility diffs included (§10.6):
 give an entity away and the ack carries the removes that clean it out of your own
 cache entirely.
+
+---
+
+### 7.8 Sync schema
+
+When a server is constructed with `sync: Sync.build(...)`, the stream fills
+the client's store. `read` and `watch` run against that store. `POST /api/query`
+stays, as a one-shot read: the server applies the model access rules, and the
+result is not merged into the store, not subscribed, and not writable. `pin`
+remains the one-entity fetch for a stale row.
+
+The schema is written like the data schema and the query. `Sync.from(Entity)`
+starts one snapshot. `.where(field, literal)` filters. `.include(Entity, ref)`
+pulls followers. `.snapshotBy(field)` ends the chain and names the partition.
+`Sync.build({ teamIssues, myDrafts })` stamps each name from the key, the same
+rule as `Schema.build`.
+
+```ts
+export const Issue = Schema.from({
+  title: Schema.string(),
+  owner: Schema.ref(User),
+  team: Schema.ref(Team).optional(),
+  status: Schema.string(),
+}).access((r) => [
+  r.me("owner").when("status", "draft"),
+  r.via("team", Member, "user").whenNot("status", "draft"),
+]);
+
+const teamIssues = Sync.from(Issue)
+  .include(Comment, "issue")
+  .snapshotBy("team");
+
+const myDrafts = Sync.from(Issue)
+  .where("status", "draft")
+  .snapshotBy("owner");
+```
+
+Access is chained on the model with `Schema.from(...).access((r) => ...)`.
+The callback types `r` to that model's fields: a misspelled field, a `via`
+whose ref target does not match, a `.when` value of the wrong type, and a
+`.snapshotBy` of a list or object are compile errors. `Sync.build`'s result
+carries the entities it delivers, and `new TripleClient({ sync })` checks
+`read` and `watch` against them. Several
+rules are OR. Each rule is one derivable key plus conditions that must all
+hold: `.when(field, value)` and `.whenNot(field, value)`. The team rule above
+does not apply to a draft, so a draft that also has a team stays out of the
+team snapshot. The owner rule does not apply once it is opened, so opening it
+moves it. The sync chain does not repeat the rule.
+
+The rules are declarative data on the entity object (a non-enumerable symbol).
+The schema module is imported by the client, and that is fine: the data names
+who may read a row, it does not decide it, and it is not part of the schema
+hash. Enforcement — keys, the route, writes, pin, and one-shot queries — is server-side.
+
+`.snapshotBy("team")` reads the `team` field. A ref contributes its id, so
+this is one cached snapshot per team id. The keys a user receives are the
+`r.via("team", Member, "user")` rule inverted: every `Member` whose `user`
+is the actor, keyed by that row's `team`. `r.me("owner")` inverts to one
+key, the actor's id, which is what `.snapshotBy("owner")` uses. The matched
+rule's conditions are part of the route. Creating or deleting the member
+streams the snapshot or drops it. `.snapshot()` with no key is one snapshot
+and every connection receives it; rows are still filtered by the rules,
+conditions included. A string, number, or boolean field contributes itself.
+Several fields — `.snapshotBy("team", "status")` — are rejected: one rule
+inverts to one field. `.where("status", "draft")` is not part of the key. A
+`snapshotBy` field with no matching rule is an error at `Sync.build`. Two
+rules on the same field are an error too.
+
+The stored shape does not change (§5). Facts and the append-only log are the
+database. Snapshot instances, their cursors, and their blobs are a cache the
+engine rebuilds by replaying that log. A restarted process that can still read
+the log reproduces the same instance versions. A log already compacted below
+its start folds the current facts once and clients take a fresh snapshot.
+
+Constraints, so a write is routed by reading the `snapshotBy` fields and not
+by re-checking `.access()` per subscriber:
+
+1. `by` is a pure projection of the row. It does not query, and it does not
+   close over a user.
+2. Key values are strings, numbers, or booleans, in `by` order. The instance
+   key is `name:` + canonical JSON of those values.
+3. One root entity per snapshot. `.include` lists followers that hold a
+   *single* ref to that root. A follower is placed by one lookup of the root.
+   A list field can be a key only when it is the only field in `by`; each
+   value is then its own instance.
+4. Failing a `.where`, or changing a `by` field, is a move: every fact of the
+   entity is removed from the old instance and added to the new one. Followers
+   move with the root.
+5. Names come from the keys of `Sync.build`. Register the entity with
+   `Schema.build` first, so it has a name.
+6. Access rules are `r.me(field)` (the field equals the actor) or
+   `r.via(field, Link, userField)` (the field matches `Link[field]`, and
+   `Link[userField]` is a ref to the actor), each optionally narrowed by
+   `.when` / `.whenNot`. Those are the forms one index lookup can invert. A snapshot
+   key is that inversion, and the rule's conditions filter the rows. Writes
+   and pin use the same rules.
+
+**Cursors.** `GET /api/subscribe?pieces=` is a JSON map of instance key to
+version or `null`.
+
+| Client cursor | Server sends |
+|---|---|
+| `null`, or below the floor, or below the newest snapshot | snapshot at the newest cached version, then log entries after it |
+| at or above the snapshot, and at or above the floor | the tail only |
+| an instance `.access()` / the self key does not grant | `piece-gone`, and no facts |
+
+The instance version is the global log version of the last commit that touched
+it. The tail is the subsequence of the log that routed there. Empty of visible
+triples, a commit still advances that cursor.
+
+**Snapshots.** Canonical JSON `{ encoding: "json", piece, version, triples }`,
+triple order normalized. The newest `SNAPSHOTS_KEPT` (2) blobs are retained.
+`.every(n)` writes one every n commits of that instance (default 50),
+and `.tail(n)` folds one when a join would replay at least n entries (default
+100; `0` disables that trigger). The compaction floor never moves past the newest
+snapshot: snapshot + the log after it is the whole instance. The blob is the
+unfiltered instance, stale facts included.
+
+**Writes.** `transact` is rejected unless every subject it touches already
+sits in an instance the actor syncs, and every instance the write *newly*
+places a subject in is one they sync. `commit()` skips that check. When a
+`policy` is also set, it still runs (§10): the sync schema is the set of
+instances, the policy is an optional per-fact filter inside them. The blob
+stays shared; policy is applied when the bytes are sent. Omit policy when the
+schema is the whole rule.
+
+**Wire**, added to §7.1 when a sync schema is installed:
+
+| Message | Meaning |
+|---|---|
+| `hello.pieces` | the instances access grants, each with its version |
+| `snapshot` | replace this instance's facts at `version` |
+| `delta` | one commit, with `piece` set |
+| `synced` | catch-up for this connection is done |
+| `piece-gone` | drop this instance |
+| `retention` | subjects that left or rejoined the active set (§7.9) |
+
+A client built for this path sets `sync: true`. It sends the cursor map,
+applies snapshots and deltas, and does not post queries. `client.version` is
+the sum of the cursors; reconnect sends the map.
+
+### 7.9 Retention
+
+Retention decides which entities are *on the stream*. It is not a snapshot
+key. A `by` field has to be a pure projection of one row, and a time-based
+answer changes with no write, so it cannot be an instance key and must not be
+baked into an immutable snapshot. Pieces choose membership. Retention is one
+rule per entity name, applied when a snapshot or a delta is sent, and shared
+by every piece.
+
+A rule returns true when the entity is active. No rule means always active.
+`ctx.isRetained(ref)` reads another entity (a comment follows its issue).
+`ctx.daysAgo(n)` reads the clock and marks that entity type as time-based.
+`sweepRetention(now)` sets the clock. The first call classifies which rules
+read it; later calls walk those types, then dependents of anything that
+flipped, found from the ref index. The sweep is not a log entry. Stale triples
+stay stored. Live subscribers get a `retention` message (`evict` ids,
+`restore` triples). A client that missed it heals from the next filtered
+snapshot.
+
+Becoming stale is a removal of the facts the client held. Becoming active is
+an addition of the current facts. A write that leaves an entity stale is not
+broadcast. Retention never grants visibility: the instance and, if set, the
+read policy still apply.
+
+`POST /api/pin` and `client.pin(subject)` / `client.load(subjectId)` fetch one
+entity the actor's definition already covers, even when it is stale, and hold
+it until `unpin`. The stream will not evict a pin. A write that makes the
+entity active puts it back on the normal path, and `unpin` then leaves it in
+the local store. A write that leaves it stale is echoed only to the author.
 
 ---
 

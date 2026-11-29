@@ -7,6 +7,9 @@ import {
   SchemaMismatchError,
   type AckMessage,
   type BroadcastMessage,
+  type PieceCursors,
+  type PinMessage,
+  type PinResult,
   type QueryMessage,
   type QueryResultMessage,
   type RejectMessage,
@@ -20,15 +23,19 @@ export interface Transport {
   query(message: QueryMessage): Promise<QueryResultMessage>;
   transact(message: TransactMessage): Promise<AckMessage | RejectMessage>;
   broadcast(message: BroadcastMessage): Promise<void>;
+  /** Fetch one entity the sync definition already covers, even if it is stale (§7.9). */
+  pin?(message: PinMessage): Promise<PinResult>;
   /**
    * Open a live delta stream (SPEC §7.7). `getSince` is consulted on every
    * (re)connect so a reconnect resumes from the client's current version (§7.3);
    * a client at version 0 subscribes live-only — state comes from queries, not
-   * history. Returns a disconnect function.
+   * history. `getPieces`, when it returns a map, resumes a sync-definition
+   * stream instead (§7.8). Returns a disconnect function.
    */
   deltas(
     getSince: () => number,
     onMessage: (message: StreamMessage) => void,
+    getPieces?: () => PieceCursors | null,
   ): () => void;
 }
 
@@ -59,6 +66,17 @@ export class HttpTransport implements Transport {
     });
   }
 
+  async pin(message: PinMessage): Promise<PinResult> {
+    const res = await fetch(`${this.baseUrl}/pin`, {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
+    if (res.status === 409) throw new SchemaMismatchError();
+    if (!res.ok) throw new Error(`pin failed: ${res.status}`);
+    return (await res.json()) as PinResult;
+  }
+
   async transact(message: TransactMessage): Promise<AckMessage | RejectMessage> {
     const res = await fetch(`${this.baseUrl}/transact`, {
       method: "POST",
@@ -73,6 +91,7 @@ export class HttpTransport implements Transport {
   deltas(
     getSince: () => number,
     onMessage: (message: StreamMessage) => void,
+    getPieces?: () => PieceCursors | null,
   ): () => void {
     let stopped = false;
     let controller = new AbortController();
@@ -81,8 +100,13 @@ export class HttpTransport implements Transport {
       while (!stopped) {
         controller = new AbortController();
         try {
+          const pieces = getPieces?.() ?? null;
           const since = getSince();
-          const query = since > 0 ? `?since=${since}` : "";
+          const query = pieces
+            ? `?pieces=${encodeURIComponent(JSON.stringify(pieces))}`
+            : since > 0
+              ? `?since=${since}`
+              : "";
           const res = await fetch(`${this.baseUrl}/subscribe${query}`, {
             headers: { ...this.headers, accept: "text/event-stream" },
             signal: controller.signal,

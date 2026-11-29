@@ -22,14 +22,15 @@
  */
 
 import {
+  eachField,
   entityName,
+  FieldBuilder,
   fieldOf,
   predicateOf,
   refTarget,
   subjectEntityName,
   type AnyFieldBuilder,
   type EntityDef,
-  type FieldBuilder,
   type FieldType,
   type Schema,
 } from "./schema.ts";
@@ -92,7 +93,7 @@ type OrderableKeys<F> = {
  * contexts (§10.2) alike.
  */
 export type EntitySelection<E extends EntityDef> = {
-  [K in keyof E]?: E[K] extends FieldBuilder<
+  [K in keyof E as E[K] extends AnyFieldBuilder ? K : never]?: E[K] extends FieldBuilder<
     "ref",
     boolean,
     boolean,
@@ -394,9 +395,9 @@ function processSelection(
       continue;
     }
     // A nested object or callback: only legal on a ref, into its target.
-    const builder = (entity as Record<string, AnyFieldBuilder>)[key];
-    const target = builder === undefined ? undefined : refTarget(builder);
-    if (!builder || builder.field.type !== "ref" || !target) {
+    const builder = entity[key];
+    const target = builder instanceof FieldBuilder ? refTarget(builder) : undefined;
+    if (!(builder instanceof FieldBuilder) || builder.field.type !== "ref" || !target) {
       throw new Error(
         `Cannot select into "${entityName(entity)}.${key}": it is not a ref.`,
       );
@@ -712,7 +713,7 @@ export function toPayload(query: AnySubquery): QueryPayload {
  * of its fields, since an instance is whichever of them it holds.
  */
 function instancePredicates(entity: EntityDef): string[] {
-  const fields = Object.entries(entity) as [string, AnyFieldBuilder][];
+  const fields = eachField(entity);
   const required = fields.filter(([, builder]) => !builder.field.multiple && !builder.field.optional);
   return (required.length > 0 ? [required[0]!] : fields).map(([field]) => predicateOf(entity, field));
 }
@@ -785,8 +786,8 @@ function namespaceSelection(
   for (const [field, sub] of Object.entries(selection)) {
     // Every row carries `id`; asking for it is harmless (untyped callers do).
     if (field === "id" && sub === true) continue;
-    const builder = entity[field] as AnyFieldBuilder | undefined;
-    if (!builder) {
+    const builder = entity[field];
+    if (!(builder instanceof FieldBuilder)) {
       throw new Error(`Entity "${entityName(entity)}" has no field "${field}".`);
     }
     if (sub === true) {

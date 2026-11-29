@@ -16,7 +16,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type { BroadcastMessage, PieceCursors, PinMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
 import type { TripleServer } from "./server.ts";
 
@@ -44,10 +44,20 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
       });
       res.write(":connected\n\n");
 
-      // `since` present → replay the backlog after that version first (§7.3).
-      // Absent → live only: a fresh client gets state from its queries, not history.
-      const sinceParam = url.searchParams.get("since");
-      const since = sinceParam === null ? undefined : Number(sinceParam);
+      // `pieces` resumes a sync schema (§7.8). `since` replays the one log
+      // (§7.3). Absent → live only: a fresh client gets state from its queries.
+      const piecesParam = url.searchParams.get("pieces");
+      let since: number | PieceCursors | undefined;
+      if (piecesParam !== null) {
+        try {
+          since = JSON.parse(piecesParam) as PieceCursors;
+        } catch {
+          return json(res, 400, { error: "Malformed pieces cursor" });
+        }
+      } else {
+        const sinceParam = url.searchParams.get("since");
+        since = sinceParam === null ? undefined : Number(sinceParam);
+      }
 
       const unsubscribe = server.subscribe(
         actor,
@@ -95,6 +105,22 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
       } catch {
         return json(res, 400, { error: "Malformed JSON body" });
       }
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/pin") {
+      const actor = resolveActor(req);
+      if (actor === null) return json(res, 401, { error: "Not authenticated" });
+      let message: PinMessage;
+      try {
+        message = JSON.parse(await readBody(req)) as PinMessage;
+      } catch {
+        return json(res, 400, { error: "Malformed JSON body" });
+      }
+      if (!server.acceptedSchemas.has(message.schema)) {
+        const reason = new SchemaMismatchError().message;
+        return json(res, 409, { error: reason, code: "schema-mismatch" });
+      }
+      return json(res, 200, server.pin(actor, message.subject));
     }
 
     if (req.method === "POST" && url.pathname === "/api/query") {

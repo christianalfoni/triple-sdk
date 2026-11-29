@@ -43,6 +43,11 @@ export type TransactMessage = {
   schema: string;
   mutationId: string;
   operations: Operation[];
+  /**
+   * Subjects this client has pinned (§7.9). A write that leaves them stale is
+   * still echoed in the ack, so the pin can show it. The stream does not.
+   */
+  pinned?: Id[];
 };
 
 // --- Server -> Client --------------------------------------------------------
@@ -91,9 +96,71 @@ export type RejectMessage = {
 export type DeltaMessage = {
   kind: "delta";
   version: number;
+  /**
+   * Which piece instance this version belongs to (§7.8). Absent on the
+   * query-sync path, where `version` is the cell's one log.
+   */
+  piece?: string;
   /** Absent when nothing in `delta` was visible to you. */
   actor?: Id;
   delta: Delta;
+};
+
+/**
+ * Full current facts of one piece instance, at `version` (§7.8). Sent when
+ * the client has no cursor, or when its cursor fell below the instance floor
+ * or the newest snapshot. The client replaces its copy of that instance,
+ * then applies any later deltas.
+ */
+export type SnapshotMessage = {
+  kind: "snapshot";
+  piece: string;
+  version: number;
+  triples: Triple[];
+};
+
+/** Catch-up for the pieces on this stream is done; live deltas follow. */
+export type SyncedMessage = {
+  kind: "synced";
+};
+
+/**
+ * The sync schema no longer grants this instance (they left a team). Drop
+ * the instance's facts.
+ */
+export type PieceGoneMessage = {
+  kind: "piece-gone";
+  piece: string;
+};
+
+/** Cursor map for `GET /api/subscribe?pieces=`. `null` asks for a snapshot. */
+export type PieceCursors = Record<string, number | null>;
+
+/** Fetch one entity even if retention has made it stale (§7.9). */
+export type PinMessage = {
+  kind: "pin";
+  schema: string;
+  subject: Id;
+};
+
+export type PinResult = {
+  triples: Triple[];
+  /** An instance the actor syncs that contains the subject, or null. */
+  piece: string | null;
+  /** False when retention currently keeps this entity off the sync stream. */
+  retained: boolean;
+};
+
+/**
+ * A retention sweep told live subscribers which subjects left or rejoined the
+ * active set. Not a log entry: the server still holds the stale facts.
+ * Reconnect re-derives the same answer by filtering the snapshot.
+ */
+export type RetentionMessage = {
+  kind: "retention";
+  piece: string;
+  evict: Id[];
+  restore: Triple[];
 };
 
 /**
@@ -110,6 +177,10 @@ export type HelloMessage = {
   schema: string;
   /** …unless its generation is in this accepted list (§7.3, migrations). */
   compatible?: string[];
+  /** Set when a sync definition is driving this stream (§7.8). */
+  actor?: Id;
+  /** The snapshot instances access currently grants, with each one's version. */
+  pieces?: { id: string; version: number }[];
 };
 
 /**
@@ -159,7 +230,11 @@ export type BroadcastMessage = {
 /** Everything the server can push down a stream. */
 export type StreamMessage =
   | HelloMessage
+  | SnapshotMessage
   | DeltaMessage
+  | SyncedMessage
+  | PieceGoneMessage
+  | RetentionMessage
   | ResyncMessage
   | RepairMessage
   | EphemeralMessage
