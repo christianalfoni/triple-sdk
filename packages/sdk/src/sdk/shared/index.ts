@@ -10,3 +10,5 @@ export * from "./schema.ts";
 export * from "./storage.ts";
 export * from "./transaction.ts";
 export * from "./protocol.ts";
+export * from "./groups.ts";
+export * from "./snapshot.ts";

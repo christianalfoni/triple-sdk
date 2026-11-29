@@ -107,7 +107,10 @@ export interface Readable {
  * `at` is for display; never order by it (clock skew).
  */
 export type LogEntry = {
+  /** Monotonic within `group`, not across groups (§7.8). */
   version: number;
+  /** The sync group this entry was appended to. */
+  group: Id;
   delta: Delta;
   actor: Id;
   at: number;

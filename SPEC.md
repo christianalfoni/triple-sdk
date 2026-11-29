@@ -956,6 +956,102 @@ The ack is the actor's own filtered view too, visibility diffs included (§10.6)
 give an entity away and the ack carries the removes that clean it out of your own
 cache entirely.
 
+### 7.8 Sync groups
+
+The unit of replication is a **group**, not the whole cell. Each group has its
+own append-only log and its own monotonic version. A client tracks a cursor per
+group. Queries are unchanged: they run over the facts of the groups that client
+has loaded.
+
+| | |
+|---|---|
+| Private group | `private:<actor>`, created on first contact. Exactly one member: that actor. |
+| Workspace group | `group:workspace`. Connecting joins it. This is the cell's shared log — the edge already decided the actor may enter — and per-fact policy (§10) still filters inside it. |
+| Other groups | `createGroup` / `addMember` / `removeMember`. Server only. |
+
+Every subject has exactly one owning group. A move is a removal appended to the
+old group's log and an addition appended to the new one. Clients in only one of
+those groups see only that half.
+
+Membership is server state. The server mirrors it into the actor's private group
+as a `sync/member` fact so the client can learn which groups exist. A client
+transact that writes `sync/*`, or deletes a `mem:` subject, is rejected. Being
+a member is not permission to edit the member list.
+
+**Join.** `GET /api/subscribe` with no `groups` parameter bootstraps every group
+the actor belongs to. Otherwise the parameter is `{ [groupId]: lastVersion | null }`.
+
+- `null`, or a cursor below the newest cached snapshot — that snapshot, then the log since its version.
+- a number at or above the cached snapshot, still inside the log — the log since that cursor only.
+- no usable cache (nothing stored, or the log above it was lost) — fold the live triples once, store that blob, send it.
+
+Snapshots are immutable blobs keyed by `(group, version)`, kept two per group, JSON today so a later object store can serve the same bytes at `groups/{group}/{version}.json`. They are written every `snapshotEvery` commits and when a join would otherwise replay at least `snapshotTail` entries (default 100). The blob is the **whole group**, not one reader's view. At send time it is filtered by per-fact policy, so two members can share the cache and still see different facts. A group with no policy sends the blob unchanged — that is the image a CDN could cache. The raw blob is not safe to publish while policy hides facts inside the group.
+
+Compaction (`retainLog`) never moves a group's floor above its newest snapshot, so snapshot + the log after it always covers history. With no snapshot yet, `retainLog` still drops replay as before and a stale cursor heals by folding triples.
+
+The stream then sends `synced` and, after that, live deltas **only for groups
+this stream joined**. A non-member who names a group receives `group-gone` and
+no facts. Inside a group, a commit the actor's policy hides is still delivered
+as an empty delta so that member's cursor advances (§7.7). Non-members receive
+nothing — there is no cell-wide cursor anymore.
+
+`client.leave(group)` drops that group's facts and live queries re-run. It does
+not change server membership; `client.join(group)` hydrates again. The private
+group cannot be left.
+
+**Writes.** Still optimistic. The server resolves one target group: existing
+subjects stay where they are (a transaction that would span two groups is
+rejected); new subjects use `message.group` or, if omitted, the workspace group.
+The actor must be a member. Policy, when set, is a finer filter on top — not a
+second way to share across groups.
+
+Deferred: lazy loading inside a large group, and placeholders for a ref whose
+target lives in a group the client has not joined.
+
+### 7.9 Retention — active on the client, stale on the server
+
+A sync at the top (`connect`, join groups) is the whole replication. Queries
+run on that local set and do not know about retention. History the app does not
+want on every client stays in the cell.
+
+```ts
+defineRetention({
+  issue: (issue, ctx) =>
+    issue.status !== "closed" || Number(issue.closedAt) > ctx.daysAgo(90),
+  comment: (comment, ctx) => ctx.isRetained(comment.issue),
+})
+```
+
+Keys are the schema's entity names. No rule means always retained. A rule
+returns true when the entity is **active**. `ctx.isRetained` reads another
+entity, so a comment follows its issue. `ctx.daysAgo` reads the clock.
+
+The server applies the current answer when it builds a snapshot, replays a
+tail, and fans out a live delta. An entity that becomes stale is a removal of
+the facts the client held. One that becomes active again is an addition of its
+current facts. Dependents are found from the ref index (who points at the
+subject that flipped), not by scanning every entity.
+
+`server.sweepRetention(now)` sets the clock and re-evaluates. The first call
+classifies which rules consult `daysAgo`. Later calls walk only those entity
+types — one pass over the store, filtered to those prefixes — then the
+dependents of anything that flipped. It is not a commit: stale triples stay in
+the store and the log, and subscribers get a `retention` message. A client that
+missed it heals on the next snapshot, which is filtered with the same clock.
+Given `now`, the result does not depend on the wall clock.
+
+Cached snapshot blobs store **every** fact in the group, stale included. The
+filter runs at send time, because a time-based answer changes without a new
+version. A CDN of the raw blob would include stale history; do not publish it
+as the client image. Retention never grants visibility: group membership and
+per-fact policy still drop what this actor may not read.
+
+`client.pin(subject)` (also `client.load(subjectId)`) fetches one entity even
+when it is stale, if the actor may read it, and holds it until `unpin`. A
+retention removal does not drop a pin. A write to a pinned stale entity is
+stored and echoed to that client; other members do not see it. If the write
+makes the entity active, it rejoins normal sync, and `unpin` leaves it in place.
+
 ---
 
 ## 8. Optimistic client

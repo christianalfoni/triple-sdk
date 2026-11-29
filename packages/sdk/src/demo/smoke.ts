@@ -334,7 +334,7 @@ const peek = client.watch(Query.from(User).whereId(OTHER_USER).select({ name: tr
 await peek.ready;
 const beforeEvict = client.size;
 peek.close();
-log("evict on close", `cache ${beforeEvict} → ${client.size} triples — Ada's name dropped with its last query`);
+log("evict on close", `cache ${beforeEvict} → ${client.size} triples — joined groups stay when a query closes`);
 win.close();
 
 // a second client converges on the same result

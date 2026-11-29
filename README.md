@@ -39,6 +39,8 @@ the rule inside that decides. One dataset runs through every section.
 | [15](#15-presence-and-ephemeral--live-but-never-history) | Presence & ephemeral | what is live but never history | `server/server.ts` |
 | [16](#16-migration--the-schema-generation-freeze) | Migration | what an old client may still do | `server/server.ts` |
 | [17](#17-cells--one-workspace-one-process-one-sqlite) | Cells | where a workspace runs | `server/cells.ts` · `server/durable.ts` |
+| [18](#18-sync-groups--one-log-per-group) | Sync groups | which log a fact belongs to, and who receives it | `shared/groups.ts` · `server/server.ts` · `client/client.ts` |
+| [19](#19-retention--active-on-the-client-stale-on-the-server) | Retention | which entities in a group are synced, and which stay on the server | `server/retention.ts` |
 
 ## The running example
 
@@ -423,8 +425,9 @@ component consumes one. Its lifetime:
 
 1. **Constructor** — `rematerialize(true)`: run the query against the local
    store *now*. A hydrated client paints before, or without, the network.
-2. **`refresh`** — `client.load(query)` fetches (§3–§4), applies the triples,
-   status becomes `ready`. `await live.ready` if you need to know.
+2. **`refresh`** — `client.load(query)` waits until joined groups have caught
+   up (§18), then the query runs on the local store. Status becomes `ready`.
+   `await live.ready` if you need to know.
 3. **Every delta** — `#notify` computes the predicates the delta touched and
    asks each live query `affectedBy(touched)`: a set intersection against the
    predicates it was built from. Only those re-run — locally, against the store.
@@ -705,28 +708,20 @@ its natural upgrade (async is fine here, and the 5MB localStorage cap is not).
 
 ### 14. Eviction — the cache holds what the live queries need
 
-`LiveQuery.close()` → `client.release(live)` → `#evict`:
+With sync groups (§18) the cache is the groups you have joined. Closing a query
+does not drop those facts — `client.leave(group)` does, and live queries re-run.
+`#evict` only sweeps triples that belong to no group.
 
-1. For every **surviving** live query, run `collectPayloadTriples` — the
-   server's own collector — against the local store, and union the keys into a
-   `needed` set.
-2. Everything in the confirmed store not in `needed` is removed through the
-   ordinary `apply({ removed })`, so both maps prune structurally (§7).
-3. The persisted snapshot is rewritten.
+`LiveQuery.close()` → `client.release(live)` → `#evict`, which drops only
+untagged triples. Joined-group facts stay until `leave`. Persistence follows
+the same rule: the saved cache is the groups you had loaded, plus each cursor.
 
 ```
-smoke:  evict on close   cache 14 → 12 triples — Ada's name dropped with its last query
+smoke:  evict on close   cache 17 → 17 triples — joined groups stay when a query closes
 ```
 
-**How it is evaluated:** set difference over survivors, not reference counts. A
-triple two queries share survives when one closes with nothing to count; a
-stray that arrived by push for a query since closed stays until the next close
-sweeps it (`client.evict()` forces a sweep). The cache after eviction is
-precisely what the remaining queries would fetch fresh — computed by the same
-code that fetches them.
-
-> ✓ the one unbounded growth on the client is closed; persistence size tracks open queries, not session length · ✗ strays accumulate between closes, bounded by the writes you may read
-> SPEC §7.6 · §11.1
+> ✓ the replica is exactly the groups you joined, and leaving one updates every live query · ✗ a large group is loaded whole (partial loading inside a group is deferred, §18)
+> SPEC §7.6 · §7.8
 
 ---
 
@@ -840,6 +835,130 @@ at every step: two sources of truth for the same fact.
 
 ---
 
+### 18. Sync groups — one log per group
+
+The cell used to have one log and one cursor. A commit was filtered per reader
+and pushed to every subscriber, so "behind" was a single number and the server
+paid a policy check per distinct actor on every write. A **group** is the
+smaller unit: one append-only log, one monotonic version, one set of members.
+The server appends to that log and fans the entry out only to members who have
+joined it.
+
+Three kinds of group:
+
+| group | who is in it | what goes there |
+|---|---|---|
+| `private:<actor>` | that actor, created on first contact | membership facts, and anything you explicitly place there |
+| `group:workspace` | every actor the cell has seen | the default target of a write that does not name a group — the cell's shared history |
+| any other id | whoever the server adds | a team, a project, a document |
+
+The workspace group is the one deviation from "shared groups are joined
+explicitly": the edge already decided this actor may enter the cell, so
+connecting joins `group:workspace` and per-fact policy still filters inside it.
+Every other shared group is `createGroup` + `addMember`. Membership rows are
+server state. The server copies them into the actor's private group as
+`sync/member` facts; a client transact that writes `sync/*` is rejected, so
+nobody can add themselves.
+
+Every subject has exactly one owning group. Moving it appends a removal to the
+old log and an addition to the new one — clients in only one of those groups
+see only that half. A transaction that touches two groups is rejected.
+
+A client remembers a cursor per group and sends them when it subscribes:
+
+```
+GET /api/subscribe?groups={"group:room":12,"private:user_ada":null}
+```
+
+`null` means "I have never seen this group". The server keeps an immutable
+snapshot of each group at a version — a JSON blob, two per group, rewritten
+every `snapshotEvery` commits and when a join would replay at least
+`snapshotTail` entries (default 100). The same bytes could later live in
+object storage at `groups/{group}/{version}.json`. A join below that version
+(or with a null cursor) is sent the blob plus the log after it, and does not
+scan `triples`. A cursor at or above the blob gets only the tail. If nothing
+is cached, the server folds the live triples once and stores the blob.
+
+The blob is the whole group. Per-fact policy is applied when it is sent, so
+members who may not see every fact still share one cache and receive different
+triples. With no policy the blob is sent as stored, which is the CDN-safe
+case. Compaction never drops log entries above the newest snapshot, so the
+blob plus the remaining log is the whole history; a cursor below the floor
+still heals from that snapshot. After catch-up the stream sends `synced`,
+then live deltas for the joined groups only.
+
+```ts
+client.connect();                 // bootstrap: private group + every membership
+client.join("group:room");        // snapshot, then that log
+client.leave("group:room");       // its facts drop; live queries re-run
+client.transact((tx) => { … }, { group: "group:room" });
+```
+
+`watch` / `useQuery` do not change. They run over the facts of the groups that
+are loaded; they no longer each fetch a slice from the server. Leaving a group
+is what drops facts. Closing a query does not.
+
+Writes stay optimistic, including the offline outbox. The server checks the
+actor is a member of the target group, then (when a policy is set) the per-fact
+rules. The ack and the echo carry the group's id and that group's version.
+
+Not built yet: loading part of a large group instead of its snapshot, serving
+the snapshot blob from a CDN (the bytes are ready; a group with per-fact
+policy must not publish the raw blob), and placeholders when a ref points at
+an entity in a group you have not joined.
+
+> ✓ one log per audience, so a write is not broadcast to the whole cell · ✗ a group is replicated in full, and a ref across groups does not travel with it
+> SPEC §7.8
+
+---
+
+### 19. Retention — active on the client, stale on the server
+
+Connect and join groups once. Every `watch` / `useQuery` reads that local set
+and does not know which facts the server kept back. Retention is that choice,
+declared per entity on the server:
+
+```ts
+defineRetention({
+  issue: (issue, ctx) =>
+    issue.status !== "closed" || Number(issue.closedAt) > ctx.daysAgo(90),
+  comment: (comment, ctx) => ctx.isRetained(comment.issue),
+})
+```
+
+The key is the schema's entity name. No rule means the entity is always synced.
+A rule that returns false is **stale**: still stored, absent from snapshots,
+tails, and live deltas. Becoming stale is a removal; becoming active again
+(reopen an issue, and its comments follow via `ctx.isRetained`) is an addition
+of the current facts. Group membership and per-fact policy still apply —
+retention only removes, it never reveals.
+
+`server.sweepRetention(now)` is the clock. The first call learns which rules
+use `daysAgo`. Later calls rescan only those entity types, then entities that
+point at one that flipped (the ref index, not a second full scan). It does not
+append to the log. Live clients get a `retention` message; a client that was
+offline gets the same answer because the next snapshot is filtered with that
+clock.
+
+Snapshot blobs keep the whole group, stale facts included, and the filter runs
+when the blob is sent. A time-based answer changes without a new version, so
+baking it into the immutable blob would rot. The raw blob is not the client image.
+
+```ts
+await client.pin(issueId);   // or client.load(issueId) — one archived entity
+await client.transact((tx) => { tx.edit(Issue, issueId).title = "still there"; });
+client.unpin(issueId);       // a stale pin leaves; an active one stays
+```
+
+A pin is fetched under the same group and policy checks. The stream will not
+evict it. A write that leaves it stale is echoed only to the client that pinned
+it. A write that makes it active puts it back on the normal sync.
+
+> ✓ one sync at the top, and closed history does not sit on every client · ✗ the sweep still walks every subject of a time-based entity type
+> SPEC §7.9
+
+---
+
 ## Why this design
 
 Three commitments, each carried end to end through the sections above:
@@ -869,7 +988,7 @@ The API surface, in one table:
 | **Live queries**          | the only read: data, status, per-query reactivity                  | `client.watch()`, `useQuery()`                               |
 | **Writes**                | drafts → intent; optimistic layer; outcome reported                | `client.transact((tx) => …)` → `"committed" \| "queued"`, `useTransaction()` |
 | **Permissions**           | entity verbs + declared fields + the actor's own row, filtered inside the scan | `definePolicy({ actor })` → `Policy.from(Entity, rules)` → `Policy.build(schema, …)` |
-| **Realtime**              | SSE push, per-reader filtered; permission changes arrive as deltas | `client.connect()`                                           |
+| **Realtime**              | SSE push per joined group; permission changes inside a group arrive as deltas | `client.connect()`, `client.join()`, `client.leave()` |
 | **Offline**               | cache + write queue survive reloads; drain in order when healed    | `persistence`, `onRejected()`                                |
 | **Presence**              | who's online — roster once, O(1) diffs; unlogged broadcasts        | `usePresence()`, `broadcast()`, `onEphemeral()`              |
 | **Migrations**            | accrete-never-break, compat windows, schema freeze                 | `compatibleSchemas`, `Schema.union()`                        |
@@ -942,7 +1061,7 @@ Every row is a different answer to one question: *what is the unit of fan-out?*
 
 |                 | Unit of sync                                               | Permissions                                            | Writes                                                         | Where it wins                                                                                   |
 | --------------- | ---------------------------------------------------------- | ------------------------------------------------------ | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| **This SDK**    | the query, per-reader filtered                             | per-triple, in the scan; revocation arrives as a delta | owned end-to-end: intent ops, optimistic layers, offline queue | workspace products: private-by-row data inside shared spaces, one integrated contract           |
+| **This SDK**    | the sync group (a log per audience); queries run locally over loaded groups | group membership, then optional per-fact rules inside the group | owned end-to-end: intent ops, optimistic layers, offline queue | workspace products: a shared cell plus private and explicit groups, one integrated contract |
 | **ElectricSQL** | the shape (table + WHERE), identical bytes for all readers | at the shape boundary, via your proxy                  | none — bring your own API; Electric tails the WAL              | shared data to unlimited readers: CDN does the fan-out (1M clients, flat latency)               |
 | **Zero**        | synced queries with server permissions + IVM               | declarative, server-evaluated                          | custom mutators                                                | instant local reads at scale; closest cousin to this design                                     |
 | **Replicache**  | key-value spaces, poke + pull                              | in your push endpoint                                  | mutation replay (the pattern our outbox borrows)               | the proven minimal loop; predecessor to Zero                                                    |
@@ -989,6 +1108,8 @@ members watch happen (`pnpm service:smoke` proves it end to end, keylessly).
 pnpm dev           # demo at localhost:5173 — open TWO windows, they sync live
 pnpm smoke         # 37 steps against a real server (memory, or RDF_DB=.data/app.db for sqlite)
 pnpm invariant     # state === fold(log), both adapters · policy · repair · whole roots
+pnpm --filter triple-sdk groups      # sync groups: snapshot, catch-up, fan-out, leave, rejections
+pnpm --filter triple-sdk retention  # stale entities, sweep, pin, dependent rules
 pnpm bench         # the measurements
 pnpm typecheck     # the type-level tests — typecheck IS the test
 pnpm service:dev   # the real service on workerd: edge auth + a cell per workspace

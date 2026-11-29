@@ -227,8 +227,10 @@ export class WorkspaceCell {
           return json(200, this.#storage.match([subject, undefined, undefined]).slice(0, limit));
         }
         case "log": {
-          const since = typeof body.since === "number" ? body.since : Math.max(0, this.#storage.version - 20);
-          return json(200, this.#storage.entriesSince(since) ?? { compacted: true, floorAbove: since });
+          const group = typeof body.group === "string" ? body.group : "group:workspace";
+          const version = this.#storage.groupVersion(group);
+          const since = typeof body.since === "number" ? body.since : Math.max(0, version - 20);
+          return json(200, this.#storage.entriesSince(group, since) ?? { compacted: true, group, floorAbove: since });
         }
         case "delete":
           return json(200, remove(Array.isArray(body.ids) ? (body.ids as string[]) : []));

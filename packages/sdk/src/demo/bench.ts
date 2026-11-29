@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { TripleServer } from "../sdk/server/server.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
+import { WORKSPACE_GROUP } from "../sdk/shared/groups.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import { TripleClient } from "../sdk/client/index.ts";
 import type { Transport } from "../sdk/client/transport.ts";
@@ -44,6 +45,7 @@ function bench(label: string, storage: StorageAdapter) {
   storage.apply({ added: seedTriples, removed: [] }, "system");
   const seedMs = performance.now() - t0;
   const server = new TripleServer({ schema: appSchema, policy, storage });
+  for (let u = 0; u < USERS; u++) server.ensureActor(`user_${u}`);
 
   const q = Query.from(Todo).where("owner", { id: "user_3" }).select({ text: true, completed: true });
   const query = time(
@@ -96,7 +98,10 @@ rmSync(dbPath, { force: true }); rmSync(dbPath + "-wal", { force: true }); rmSyn
 // --- fan-out and the revocation cliff (memory server) ------------------------
 console.log(`\nfan-out (memory, ${SUBSCRIBERS} connected subscribers)`);
 const stops: (() => void)[] = [];
-for (let i = 0; i < SUBSCRIBERS; i++) stops.push(memory.subscribe(`u${i % USERS}`, () => {}));
+const head = memory.storage.groupVersion(WORKSPACE_GROUP);
+for (let i = 0; i < SUBSCRIBERS; i++) {
+  stops.push(memory.subscribe(`user_${i % USERS}`, () => {}, { [WORKSPACE_GROUP]: head }));
+}
 let n = 0;
 const fanout = time(() => {
   const tx = new Transaction(memory.schema, memory.storage);
@@ -120,10 +125,11 @@ for (const stop of stops) stop();
 
 // --- client-side reactivity ---------------------------------------------------
 const direct: Transport = {
-  deltas: (_s, on) => memory.subscribe("user_3", on),
+  deltas: (getCursors, on) => memory.subscribe("user_3", on, getCursors()),
   query: async (m) => memory.query(m, "user_3"),
   transact: async (m) => memory.transact(m, "user_3"),
   broadcast: async (m) => memory.broadcast("user_3", m.payload),
+  pin: async (message) => memory.pin("user_3", message.subject),
 };
 const client = new TripleClient({ schema: appSchema, transport: direct });
 const live = client.watch(Query.from(Todo).where("owner", { id: "user_3" }).select({ text: true, completed: true }));
