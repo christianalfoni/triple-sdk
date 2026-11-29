@@ -981,10 +981,13 @@ a member is not permission to edit the member list.
 **Join.** `GET /api/subscribe` with no `groups` parameter bootstraps every group
 the actor belongs to. Otherwise the parameter is `{ [groupId]: lastVersion | null }`.
 
-- `null` — snapshot of the group's current facts at version V, then the log since V.
-- a number — the log since that cursor.
-- a number below the group's retention floor — a snapshot instead of a gap. The
-  snapshot is the fold; compaction (`retainLog`, or `compact`) only drops replay.
+- `null`, or a cursor below the newest cached snapshot — that snapshot, then the log since its version.
+- a number at or above the cached snapshot, still inside the log — the log since that cursor only.
+- no usable cache (nothing stored, or the log above it was lost) — fold the live triples once, store that blob, send it.
+
+Snapshots are immutable blobs keyed by `(group, version)`, kept two per group, JSON today so a later object store can serve the same bytes at `groups/{group}/{version}.json`. They are written every `snapshotEvery` commits and when a join would otherwise replay at least `snapshotTail` entries (default 100). The blob is the **whole group**, not one reader's view. At send time it is filtered by per-fact policy, so two members can share the cache and still see different facts. A group with no policy sends the blob unchanged — that is the image a CDN could cache. The raw blob is not safe to publish while policy hides facts inside the group.
+
+Compaction (`retainLog`) never moves a group's floor above its newest snapshot, so snapshot + the log after it always covers history. With no snapshot yet, `retainLog` still drops replay as before and a stale cursor heals by folding triples.
 
 The stream then sends `synced` and, after that, live deltas **only for groups
 this stream joined**. A non-member who names a group receives `group-gone` and

@@ -12,6 +12,7 @@
 
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { WORKSPACE_GROUP } from "../shared/groups.ts";
+import { compactionFloor, decodeSnapshot, encodeSnapshot, SNAPSHOTS_KEPT } from "../shared/snapshot.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
 import { isEmptyDelta } from "../shared/types.ts";
 import type { Delta, Id, LogEntry, Pattern, Triple } from "../shared/types.ts";
@@ -44,6 +45,10 @@ export class SqliteStorage implements StorageAdapter {
       );
       CREATE TABLE IF NOT EXISTS subject_group (
         subject TEXT PRIMARY KEY, group_id TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS snapshot (
+        group_id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL,
+        PRIMARY KEY (group_id, version)
       );
     `);
     this.#migrate();
@@ -127,6 +132,17 @@ export class SqliteStorage implements StorageAdapter {
       ),
       membersOf: this.#db.prepare("SELECT actor FROM membership WHERE group_id = ?"),
       groupsOf: this.#db.prepare("SELECT group_id FROM membership WHERE actor = ?"),
+      snapshotPut: this.#db.prepare(
+        `INSERT INTO snapshot (group_id, version, body) VALUES (?, ?, ?)
+         ON CONFLICT(group_id, version) DO UPDATE SET body = excluded.body`,
+      ),
+      snapshotLatest: this.#db.prepare(
+        "SELECT version, body FROM snapshot WHERE group_id = ? ORDER BY version DESC LIMIT 1",
+      ),
+      snapshotVersions: this.#db.prepare(
+        "SELECT version FROM snapshot WHERE group_id = ? ORDER BY version DESC",
+      ),
+      snapshotDelete: this.#db.prepare("DELETE FROM snapshot WHERE group_id = ? AND version = ?"),
     };
 
     const stored = this.#meta("epoch");
@@ -337,7 +353,8 @@ export class SqliteStorage implements StorageAdapter {
   }
 
   compact(group: Id, upTo: number): void {
-    const floor = Math.min(upTo, this.groupVersion(group));
+    const latest = this.latestSnapshot(group);
+    const floor = compactionFloor(upTo, this.groupVersion(group), latest?.version ?? null);
     if (floor <= this.#floor(group)) return;
     this.#db.exec("BEGIN");
     try {
@@ -401,6 +418,30 @@ export class SqliteStorage implements StorageAdapter {
 
   snapshot(): { version: number; triples: Triple[] } {
     return { version: this.version, triples: this.match([undefined, undefined, undefined]) };
+  }
+
+  latestSnapshot(group: Id): { version: number; triples: Triple[] } | null {
+    const row = this.#stmt.snapshotLatest!.get(group) as { version: number; body: string } | undefined;
+    if (!row) return null;
+    return { version: row.version, triples: decodeSnapshot(row.body).triples };
+  }
+
+  snapshotVersions(group: Id): number[] {
+    return (this.#stmt.snapshotVersions!.all(group) as { version: number }[]).map((row) => row.version);
+  }
+
+  putSnapshot(group: Id, version: number, triples: Triple[]): void {
+    this.ensureGroup(group);
+    this.#db.exec("BEGIN");
+    try {
+      this.#stmt.snapshotPut!.run(group, version, encodeSnapshot(group, version, triples));
+      const versions = this.snapshotVersions(group);
+      for (const old of versions.slice(SNAPSHOTS_KEPT)) this.#stmt.snapshotDelete!.run(group, old);
+      this.#db.exec("COMMIT");
+    } catch (cause) {
+      this.#db.exec("ROLLBACK");
+      throw cause;
+    }
   }
 
   snapshotGroup(group: Id): { version: number; triples: Triple[] } {

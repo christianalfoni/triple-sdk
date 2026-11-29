@@ -869,12 +869,22 @@ A client remembers a cursor per group and sends them when it subscribes:
 GET /api/subscribe?groups={"group:room":12,"private:user_ada":null}
 ```
 
-`null` means "I have never seen this group": the server sends a **snapshot**
-(the group's current facts, at version V) and then the log since V. A number
-replays since that cursor. A cursor older than the retained log gets a fresh
-snapshot instead of a gap — the snapshot is the fold, and compaction only
-forgets replay. After catch-up the stream sends `synced`, then live deltas for
-the joined groups only.
+`null` means "I have never seen this group". The server keeps an immutable
+snapshot of each group at a version — a JSON blob, two per group, rewritten
+every `snapshotEvery` commits and when a join would replay at least
+`snapshotTail` entries (default 100). The same bytes could later live in
+object storage at `groups/{group}/{version}.json`. A join below that version
+(or with a null cursor) is sent the blob plus the log after it, and does not
+scan `triples`. A cursor at or above the blob gets only the tail. If nothing
+is cached, the server folds the live triples once and stores the blob.
+
+The blob is the whole group. Per-fact policy is applied when it is sent, so
+members who may not see every fact still share one cache and receive different
+triples. With no policy the blob is sent as stored, which is the CDN-safe
+case. Compaction never drops log entries above the newest snapshot, so the
+blob plus the remaining log is the whole history; a cursor below the floor
+still heals from that snapshot. After catch-up the stream sends `synced`,
+then live deltas for the joined groups only.
 
 ```ts
 client.connect();                 // bootstrap: private group + every membership
@@ -891,8 +901,10 @@ Writes stay optimistic, including the offline outbox. The server checks the
 actor is a member of the target group, then (when a policy is set) the per-fact
 rules. The ack and the echo carry the group's id and that group's version.
 
-Not built yet: loading part of a large group instead of its full snapshot, and
-placeholders when a ref points at an entity in a group you have not joined.
+Not built yet: loading part of a large group instead of its snapshot, serving
+the snapshot blob from a CDN (the bytes are ready; a group with per-fact
+policy must not publish the raw blob), and placeholders when a ref points at
+an entity in a group you have not joined.
 
 > ✓ one log per audience, so a write is not broadcast to the whole cell · ✗ a group is replicated in full, and a ref across groups does not travel with it
 > SPEC §7.8

@@ -12,6 +12,12 @@
 
 import { Store } from "./store.ts";
 import { WORKSPACE_GROUP } from "./groups.ts";
+import {
+  compactionFloor,
+  decodeSnapshot,
+  encodeSnapshot,
+  SNAPSHOTS_KEPT,
+} from "./snapshot.ts";
 import { encodeValue } from "./value.ts";
 import type { Delta, Id, LogEntry, Pattern, Triple } from "./types.ts";
 import { isEmptyDelta } from "./types.ts";
@@ -46,9 +52,25 @@ export interface StorageAdapter {
    */
   entriesSince(group: Id, since: number): LogEntry[] | null;
   snapshot(): { version: number; triples: Triple[] };
-  /** Current facts of one group — the snapshot a null cursor hydrates from. */
+  /** Current facts of one group, read from the live triples. */
   snapshotGroup(group: Id): { version: number; triples: Triple[] };
-  /** Forget `group`'s log entries at or below `upTo`. The store keeps the fold. */
+  /**
+   * Newest immutable snapshot of `group`, or null. The bytes were stored at
+   * that version and are not updated when later commits land — the log tail
+   * after `version` is the rest of history.
+   */
+  latestSnapshot(group: Id): { version: number; triples: Triple[] } | null;
+  /** Cached snapshot versions, newest first. At most {@link SNAPSHOTS_KEPT}. */
+  snapshotVersions(group: Id): number[];
+  /**
+   * Store the facts of `group` at `version`. Replacing the same version is
+   * idempotent. Older snapshots beyond the newest two are dropped.
+   */
+  putSnapshot(group: Id, version: number, triples: Triple[]): void;
+  /**
+   * Forget `group`'s log entries at or below `upTo`, but never above the
+   * newest cached snapshot. With no snapshot, `upTo` stands.
+   */
   compact(group: Id, upTo: number): void;
 
   ensureGroup(group: Id): void;
@@ -74,6 +96,8 @@ export class MemoryStorage implements StorageAdapter {
   readonly #members = new Map<Id, Set<Id>>();
   readonly #groupOf = new Map<Id, Id>();
   readonly #subjects = new Map<Id, Set<Id>>();
+  /** Newest first. */
+  readonly #snapshots = new Map<Id, { version: number; body: string }[]>();
 
   get version(): number {
     let max = 0;
@@ -229,12 +253,31 @@ export class MemoryStorage implements StorageAdapter {
 
   compact(group: Id, upTo: number): void {
     const version = this.groupVersion(group);
-    const floor = Math.min(upTo, version);
+    const floor = compactionFloor(upTo, version, this.#snapshots.get(group)?.[0]?.version ?? null);
     const current = this.#floors.get(group) ?? 0;
     if (floor <= current) return;
     const log = this.#logs.get(group);
     if (log) log.splice(0, floor - current);
     this.#floors.set(group, floor);
+  }
+
+  latestSnapshot(group: Id): { version: number; triples: Triple[] } | null {
+    const top = this.#snapshots.get(group)?.[0];
+    if (!top) return null;
+    return { version: top.version, triples: decodeSnapshot(top.body).triples };
+  }
+
+  snapshotVersions(group: Id): number[] {
+    return (this.#snapshots.get(group) ?? []).map((snapshot) => snapshot.version);
+  }
+
+  putSnapshot(group: Id, version: number, triples: Triple[]): void {
+    this.ensureGroup(group);
+    const body = encodeSnapshot(group, version, triples);
+    const next = (this.#snapshots.get(group) ?? []).filter((snapshot) => snapshot.version !== version);
+    next.push({ version, body });
+    next.sort((a, b) => b.version - a.version);
+    this.#snapshots.set(group, next.slice(0, SNAPSHOTS_KEPT));
   }
 
   snapshot(): { version: number; triples: Triple[] } {

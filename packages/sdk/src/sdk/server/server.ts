@@ -74,9 +74,23 @@ export type TripleServerOptions = {
    * are forgotten once per that many commits. The store is the snapshot, so
    * compaction never loses data — only replayability: a subscriber whose cursor
    * predates the floor gets `resync` and re-queries from state (built, §7.4).
-   * Omit to retain the full log. Meaningless without an adapter `compact`.
+   * Omit to retain the full log. The floor never moves past the newest cached
+   * snapshot (§7.8): snapshot + the log after it always covers the group. With
+   * no snapshot yet, a stale cursor still heals by reading triples.
    */
   retainLog?: number;
+  /**
+   * Persist an immutable snapshot of a group every N committed versions
+   * (`version % N === 0`). Omit to snapshot only when a join would replay a
+   * long tail (`snapshotTail`) or when no cache exists.
+   */
+  snapshotEvery?: number;
+  /**
+   * If a join would replay at least this many entries, write a snapshot at the
+   * head first and serve that instead. Default 100. `0` disables the on-demand
+   * rebuild (a missing cache still falls back to the live triples).
+   */
+  snapshotTail?: number;
 };
 
 type Subscriber = {
@@ -102,10 +116,15 @@ export class TripleServer {
   /** Per entity name, the predicates of its required fields (§4.5). */
   readonly #required = new Map<string, string[]>();
   readonly #retainLog: number | undefined;
+  readonly #snapshotEvery: number | undefined;
+  /** Rebuild a snapshot when a join's tail is at least this long. 0 disables. */
+  readonly #snapshotTail: number;
 
   constructor(options: TripleServerOptions) {
     this.storage = options.storage ?? new MemoryStorage();
     this.#retainLog = options.retainLog;
+    this.#snapshotEvery = options.snapshotEvery;
+    this.#snapshotTail = options.snapshotTail ?? 100;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
   }
@@ -223,7 +242,7 @@ export class TripleServer {
     const subs = this.#subscribersFor(group);
     const fanOut = this.#prepareFanOut(delta, subs, group, actor);
     const entry = this.storage.apply(delta, actor, group);
-    if (entry) this.#compactIfDue(group, entry.version);
+    if (entry) this.#noteCommit(group, entry.version);
 
     if (!entry) {
       // Nothing changed. Still an ack: the client's intent holds (§8.2).
@@ -603,14 +622,45 @@ export class TripleServer {
   }
 
   /**
+   * §7.3 / §7.8 — after a commit, maybe persist a snapshot at this version,
+   * then compact. The snapshot is written first so compaction can drop the log
+   * it covers and no further.
+   */
+  #noteCommit(group: Id, version: number): void {
+    const every = this.#snapshotEvery;
+    if (every !== undefined && every > 0 && version % every === 0) this.#writeSnapshot(group);
+    this.#compactIfDue(group, version);
+  }
+
+  /**
    * §7.3 — opportunistic compaction: once every `retainLog` commits, forget
-   * everything older than the last `retainLog` entries. Deterministic (a pure
-   * function of version), so restarts change nothing.
+   * entries at or below `version - retainLog`. Deterministic in the version.
+   * The adapter refuses to move the floor above the newest cached snapshot.
    */
   #compactIfDue(group: Id, version: number): void {
     const retain = this.#retainLog;
     if (retain === undefined) return;
     if (version % retain === 0) this.storage.compact(group, version - retain);
+  }
+
+  /** Facts of `group` at its current version, stored as an immutable blob. */
+  #writeSnapshot(group: Id): void {
+    const snap = this.storage.snapshotGroup(group);
+    this.storage.putSnapshot(group, snap.version, snap.triples);
+  }
+
+  /**
+   * A long tail is cheaper to fold once into a snapshot than to ship on every
+   * join. Skipped when a recent snapshot already covers the gap.
+   */
+  #maybeSnapshotForTail(group: Id, from: number): void {
+    const limit = this.#snapshotTail;
+    if (limit <= 0) return;
+    const head = this.storage.groupVersion(group);
+    if (head - from < limit) return;
+    const latest = this.storage.latestSnapshot(group);
+    if (latest && head - latest.version < limit) return;
+    this.#writeSnapshot(group);
   }
 
   #send(outgoing: [Subscriber, Delta][], group: Id, version: number, actor: Id): void {
@@ -717,15 +767,17 @@ export class TripleServer {
     const fanOut = this.#prepareFanOut(delta, subs, group);
     const entry = this.storage.apply(delta, actor, group);
     if (!entry) return null;
-    this.#compactIfDue(group, entry.version);
+    this.#noteCommit(group, entry.version);
     this.#send(fanOut.subscribers, group, entry.version, actor);
     return entry;
   }
 
   /**
-   * Snapshot (null cursor, or a cursor the log no longer covers) then the tail
-   * after that version. A numeric cursor replays only the tail, then repairs
-   * visibility the tail could not express (§10.6).
+   * Null cursor, a cursor below the cached snapshot, or a cursor the log no
+   * longer covers: send a snapshot (cached if we have one) and the log after
+   * that version. A cursor at or above the cache, still inside the log, gets
+   * only the tail. Per-fact policy is applied at send time — the blob itself
+   * is the whole group, identical for every member (§7.8).
    */
   #catchUp(
     actor: Id,
@@ -733,21 +785,47 @@ export class TripleServer {
     since: number | null,
     send: (message: StreamMessage) => void,
   ): void {
-    // Null cursor, or a cursor older than the retained log: the snapshot IS the
-    // fold through V. Replay only what was appended after that read.
-    if (since === null || this.storage.entriesSince(group, since) === null) {
-      const snap = this.storage.snapshotGroup(group);
-      const visible = this.#visibleNow(actor);
-      send({
-        kind: "snapshot",
-        group,
-        version: snap.version,
-        triples: snap.triples.filter(visible),
-      });
-      this.#replay(actor, group, snap.version, send);
+    this.#maybeSnapshotForTail(group, since ?? 0);
+    const cached = this.storage.latestSnapshot(group);
+    const logCovers = since !== null && this.storage.entriesSince(group, since) !== null;
+    if (since !== null && logCovers && (cached === null || since >= cached.version)) {
+      this.#replay(actor, group, since, send);
       return;
     }
-    this.#replay(actor, group, since, send);
+
+    const cachedTailOk = cached !== null && this.storage.entriesSince(group, cached.version) !== null;
+    if (cached && cachedTailOk && (since === null || since < cached.version || !logCovers)) {
+      this.#sendSnapshot(actor, group, cached.version, cached.triples, send);
+      this.#replay(actor, group, cached.version, send);
+      return;
+    }
+
+    // No usable cache: fold the live triples once and keep the blob.
+    const snap = this.storage.snapshotGroup(group);
+    this.storage.putSnapshot(group, snap.version, snap.triples);
+    this.#sendSnapshot(actor, group, snap.version, snap.triples, send);
+    this.#replay(actor, group, snap.version, send);
+  }
+
+  /**
+   * The cached blob is every fact in the group. Filter it here so two members
+   * with different per-fact visibility do not share a wire image. A group with
+   * no policy sends the blob unchanged — that is the one a CDN could serve.
+   */
+  #sendSnapshot(
+    actor: Id,
+    group: Id,
+    version: number,
+    triples: Triple[],
+    send: (message: StreamMessage) => void,
+  ): void {
+    const policy = this.#visibleInLog(actor);
+    const visible = triples.filter((triple) => {
+      const owner = this.storage.groupOf(triple[0]);
+      if (owner !== undefined && owner !== group) return false;
+      return policy ? policy(triple) : true;
+    });
+    send({ kind: "snapshot", group, version, triples: visible });
   }
 
   #replay(
