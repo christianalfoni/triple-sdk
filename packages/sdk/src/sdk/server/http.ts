@@ -44,7 +44,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
       });
       res.write(":connected\n\n");
 
-      // `pieces` resumes a sync definition (§7.8). `since` replays the one log
+      // `pieces` resumes a sync schema (§7.8). `since` replays the one log
       // (§7.3). Absent → live only: a fresh client gets state from its queries.
       const piecesParam = url.searchParams.get("pieces");
       let since: number | PieceCursors | undefined;

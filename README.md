@@ -8,7 +8,7 @@ The idea in five lines:
 
 1. Every fact is a triple `[subject, predicate, object]`; every change is a delta `{added, removed}` — there is no update.
 2. The **log** is the truth (append-only, versioned); the **store** is a fold of it. One adapter owns both, atomically.
-3. The **query** is what you read and what notifies you. What syncs is either those queries, or one server-side **sync definition** (§18) — the client then only connects, and every query is local.
+3. The **query** is what you read and what notifies you. What syncs is either those queries, or one server-side **sync schema** (§18) — the client then only connects, and every query is local.
 4. **Schema is shared shape; policy is server-only logic** — the file boundary is the trust boundary.
 5. Writes are **optimistic layers** over confirmed state; ack or reject just drops a layer.
 
@@ -39,7 +39,7 @@ the rule inside that decides. One dataset runs through every section.
 | [15](#15-presence-and-ephemeral--live-but-never-history) | Presence & ephemeral | what is live but never history | `server/server.ts` |
 | [16](#16-migration--the-schema-generation-freeze) | Migration | what an old client may still do | `server/server.ts` |
 | [17](#17-cells--one-workspace-one-process-one-sqlite) | Cells | where a workspace runs | `server/cells.ts` · `server/durable.ts` |
-| [18](#18-sync-definitions--what-a-user-receives) | Sync definitions | which facts a user syncs, as one server-side definition | `server/sync.ts` · `server/retention.ts` |
+| [18](#18-sync-schema--what-a-user-receives) | Sync schema | which facts a user syncs, written like the schema and the query | `server/sync.ts` · `server/retention.ts` |
 
 ## The running example
 
@@ -841,58 +841,67 @@ at every step: two sources of truth for the same fact.
 
 ---
 
-### 18. Sync definitions — what a user receives
+### 18. Sync schema — what a user receives
 
-Sections 1–17 sync **by query**: the client asks for the triples a query needs, and the server filters each one. A sync definition inverts that. The server holds one definition per cell. The client connects. Every `watch` after that runs on the local store.
+Sections 1–17 sync **by query**: the client asks for the triples a query needs, and the server filters each one. A sync schema inverts that. It is written the same way as the data schema and read the same way as a query: `Sync.from` starts one snapshot, the chain describes it, `Sync.build` names them. The client connects. Every `watch` after that runs on the local store.
 
 The database does not change. It is still facts plus one append-only log. There is no group table and no `group_id` column. "Which users share a cache" is derived.
 
 ```ts
-const teamIssues = piece(Issue, {
-  // Pure projection of this row. The tuple is the instance key.
-  route: (issue) => {
-    const team = issue.team as { id: string } | undefined;
-    return team ? [[team.id]] : [];
-  },
-  // A comment is placed by looking up its issue, not by a query.
-  include: [{ entity: Comment, ref: "issue" }],
-});
+const teamIssues = Sync.from(Issue)
+  .include(Comment, "issue")          // comments follow their issue
+  .snapshot({ by: "team" });          // one cached snapshot per team id
 
-const myDrafts = piece(Issue, {
-  route: (issue) => {
-    const owner = issue.owner as { id: string } | undefined;
-    return issue.status === "draft" && owner ? [[owner.id]] : [];
-  },
-});
+const myDrafts = Sync.from(Issue)
+  .where("status", "draft")           // a filter, not part of the key
+  .snapshot({ by: "owner" });         // one cached snapshot per owner id
 
-const sync = defineSync({
-  pieces: { teamIssues, myDrafts },
-  forUser: (user, ctx) => [
+const sync = Sync.build({ teamIssues, myDrafts })
+  .for((user, ctx) => [
     myDrafts(user.id),
     ...ctx.where(Member, "user", { id: user.id }).flatMap((membership) => {
       const team = membership.team as { id: string } | undefined;
       return team ? [teamIssues(team.id)] : [];
     }),
-  ],
-  retention: {
+  ])
+  .retain({
     issue: (issue, ctx) =>
       issue.status !== "closed" || Number(issue.closedAt) > ctx.daysAgo(90),
     comment: (comment, ctx) => ctx.isRetained(comment.issue as { id: string } | undefined),
-  },
-});
+  });
 
 new TripleServer({ schema, sync });
 ```
 
-`teamIssues("team_platform")` is one **piece instance**: one snapshot blob, one cursor. Every user whose `forUser` returns that call shares it. `myDrafts(user.id)` is a different instance per user. The client cannot add to the list. When `forUser` changes — someone joins a team — the open stream receives the new instance's snapshot and a `piece-gone` for each instance that dropped out.
+`.snapshot({ by: "team" })` is the partition. The field `team` is a ref, so the key is the team's id: `teamIssues("team_platform")` is one blob and one cursor, shared by every user `.for()` hands that id to. `.where("status", "draft")` does not partition — a row that fails it is simply not in that snapshot. `.for()` is the only place that picks which key values a user receives. The client cannot add to the list. When it changes — someone joins a team — the open stream receives the new instance and a `piece-gone` for each one that dropped out.
 
-A write is routed by `route`, not by re-running the definition for every subscriber. `route` may read only the row it is given, and it must return the same tuples for the same row. Params are strings, numbers, or booleans. `include` is only for a follower with a single ref to the root. Changing the tuples moves the entity: a removal on the old instance, an addition on the new one, followers included.
+A write is routed by reading the `by` fields off the row, not by re-running `.for()` for every subscriber. A ref contributes its id; a string, number, or boolean contributes itself. Changing `team` moves the issue: a removal on the old team snapshot, an addition on the new one, and included comments move with it.
+
+The same behavior used to be declared as objects. The chain replaced that:
+
+```ts
+// before
+const teamIssues = piece(Issue, {
+  route: (issue) => (issue.team ? [[issue.team.id]] : []),
+  include: [{ entity: Comment, ref: "issue" }],
+});
+defineSync({
+  pieces: { teamIssues },
+  forUser: (user, ctx) => [teamIssues(user.teamId)],
+});
+
+// after
+const teamIssues = Sync.from(Issue)
+  .include(Comment, "issue")
+  .snapshot({ by: "team" });
+Sync.build({ teamIssues }).for((user, ctx) => [teamIssues(user.teamId)]);
+```
 
 A client write is rejected unless the subject already sits in an instance that user syncs, and every instance the write newly places it in is one they sync. `commit()` is the server and may write anything. Per-fact `policy` is optional and still useful for a rule finer than an instance — "team members see the issue, only the owner edits the text". It filters on the way out. It is not how you hide another team's issues; that team is a different instance, and you were never subscribed.
 
-**Cursors and snapshots.** Each instance has a version, the global log version of the last commit that touched it, and a tail of those commits. A client resumes with `{ [instanceKey]: version | null }`. `null`, or a cursor below the floor or the newest snapshot, gets the snapshot and then the tail. A cursor at or above the snapshot gets the tail only. Snapshots are canonical JSON (`{ encoding, piece, version, triples }`), the newest two are kept, and one is written every `snapshotEvery` commits to that instance or when a join would otherwise replay `snapshotTail` entries. Compaction never moves the floor past the newest snapshot. The cache is memory, rebuilt by replaying the log; a log that has already been compacted below its start folds current facts and clients snapshot.
+**Cursors and snapshots.** Each instance has a version, the global log version of the last commit that touched it, and a tail of those commits. A client resumes with `{ [instanceKey]: version | null }`. `null`, or a cursor below the floor or the newest snapshot, gets the snapshot and then the tail. A cursor at or above the snapshot gets the tail only. Blobs are canonical JSON (`{ encoding, piece, version, triples }`), the newest two are kept, and `.every(n)` writes one every n commits of that instance (default 50). `.tail(n)` folds one when a join would otherwise replay n entries (default 100; `0` disables it). Compaction never moves the floor past the newest snapshot. The cache is memory, rebuilt by replaying the log; a log that has already been compacted below its start folds current facts and clients snapshot.
 
-**Retention** is not another piece. A route cannot see the clock, and a time-based answer must not be baked into an immutable blob. Rules say which entities of a type are *active*. Stale facts stay stored and stay in the blob; the stream omits them. Becoming stale is a removal, becoming active again is an addition. `sweepRetention(now)` re-evaluates rules that read `ctx.daysAgo` and tells live subscribers. `client.pin(id)` / `client.load(id)` fetches one entity the user may already sync, even if it is stale, and holds it until `unpin`.
+**Retention** is not a snapshot key. A `by` field is read off the row, and a time-based answer changes with no write, so it must not be baked into an immutable blob. `.retain({ issue, comment })` says which entities of a type are *active*. Stale facts stay stored and stay in the blob; the stream omits them. Becoming stale is a removal, becoming active again is an addition. `sweepRetention(now)` re-evaluates rules that read `ctx.daysAgo` and tells live subscribers. `client.pin(id)` / `client.load(id)` fetches one entity the user may already sync, even if it is stale, and holds it until `unpin`.
 
 ```ts
 const client = new TripleClient({ schema, transport, sync: true });
@@ -900,7 +909,7 @@ client.connect();
 const board = client.watch(Query.from(Issue).select({ title: true }));
 ```
 
-> ✓ one definition is the whole access story; a shared team is one cached snapshot · ✗ a piece cannot express "issues where I am mentioned in a comment" unless that fact is on the issue, or the comment is a follower of it
+> ✓ one schema is the whole access story; a shared team is one cached snapshot · ✗ a snapshot cannot express "issues where I am mentioned in a comment" unless that fact is a field on the issue, or the comment is included on it
 > SPEC §7.8 · §7.9
 
 ---

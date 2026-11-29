@@ -33,10 +33,10 @@ import type {
 import { withDelta } from "../shared/store.ts";
 import { isEmptyDelta, type Delta, type LogEntry, type Readable, type Triple } from "../shared/types.ts";
 import { tripleKey } from "../shared/value.ts";
-import { SyncEngine, type PieceInfo, type SyncDefinition, type SyncSubscriber } from "./sync.ts";
+import { SyncEngine, type PieceInfo, type SyncSchema, type SyncSubscriber } from "./sync.ts";
 
-export { defineSync, piece, instanceKey } from "./sync.ts";
-export type { Param, PieceFn, PieceRef, SyncCtx, SyncDefinition, SyncRow, PieceInfo } from "./sync.ts";
+export { Sync, instanceKey } from "./sync.ts";
+export type { Param, PieceRef, SyncCtx, SyncSchema, SyncRow, PieceInfo, SyncBuilder } from "./sync.ts";
 export { defineRetention } from "./retention.ts";
 export type { Retention, RetentionCtx, RetentionRule, RetentionRow } from "./retention.ts";
 
@@ -76,18 +76,18 @@ export type TripleServerOptions = {
    */
   retainLog?: number;
   /**
-   * §7.8 — one server-side sync definition. When set, a connection streams
-   * the piece instances `forUser` returns, and a client write outside those
-   * instances is rejected. Omit to keep the query-sync path (one log, one
-   * cursor, policy inside the scan). The definition is not stored.
+   * §7.8 — the sync schema (`Sync.build`). When set, a connection streams the
+   * snapshot keys `.for()` returns, and a client write outside those instances
+   * is rejected. Omit to keep the query-sync path (one log, one cursor, policy
+   * inside the scan). The schema is not stored.
    */
-  sync?: SyncDefinition;
+  sync?: SyncSchema;
 };
 
 type Subscriber = {
   actor: Id;
   send: (message: StreamMessage) => void;
-  /** Set on the sync-definition path: instance key → cursor installed. */
+  /** Set on the sync-schema path: instance key → cursor installed. */
   pieces?: Map<string, number>;
 };
 
@@ -318,7 +318,7 @@ export class TripleServer {
 
     if (this.#engine) {
       // A numeric `since` is the query-sync cursor. This stream speaks piece
-      // cursors; a missing map bootstraps every instance the definition returns.
+      // cursors; a missing map bootstraps every instance `.for()` returns.
       const cursors = since !== undefined && typeof since === "object" ? since : {};
       this.#engine.catchUp(subscriber as SyncSubscriber, cursors);
       return () => this.#unsubscribe(subscriber);
@@ -599,7 +599,7 @@ export class TripleServer {
 
   /**
    * Apply a delta through the sync engine. `trusted` is `commit()` — the
-   * server — which may write facts no user's definition names. A client
+   * server — which may write facts no user's schema names. A client
    * transaction is checked against `forUser` first.
    */
   #syncWrite(
@@ -632,7 +632,7 @@ export class TripleServer {
     return { version: entry.version, ack, entry };
   }
 
-  /** Derived cache for one piece instance, when a sync definition is installed. */
+  /** Derived cache for one snapshot instance, when a sync schema is installed. */
   pieceInfo(key: string): PieceInfo | undefined {
     return this.#engine?.info(key);
   }
@@ -648,7 +648,7 @@ export class TripleServer {
   /**
    * Re-evaluate time-based retention at `now`. Stale facts stay stored. Live
    * subscribers are told which subjects left or came back. With no sync
-   * definition this is a no-op.
+   * schema this is a no-op.
    */
   sweepRetention(now: number): { evict: Id[]; restore: Id[] } {
     if (!this.#engine) return { evict: [], restore: [] };
@@ -661,7 +661,7 @@ export class TripleServer {
   }
 
   /**
-   * One entity the actor's definition already covers, including when retention
+   * One entity the actor's sync schema already covers, including when retention
    * has made it stale. An invisible subject is an empty result.
    */
   pin(actor: Id, subject: Id): { triples: Triple[]; piece: string | null; retained: boolean } {

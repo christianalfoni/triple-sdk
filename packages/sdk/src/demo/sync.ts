@@ -12,7 +12,7 @@
 import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { TripleServer, defineSync, piece } from "../sdk/server/server.ts";
+import { TripleServer, Sync } from "../sdk/server/server.ts";
 import { definePolicy } from "../sdk/server/policy.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
@@ -49,43 +49,33 @@ const schema = Schema.build({
   comment: Comment,
 });
 
-const teamIssues = piece(Issue, {
-  route: (issue) => {
-    const team = issue.team as { id: string } | undefined;
-    return team ? [[team.id]] : [];
-  },
-  include: [{ entity: Comment, ref: "issue" }],
-});
+const teamIssues = Sync.from(Issue)
+  .include(Comment, "issue")
+  .snapshot({ by: "team" });
 
-const myDrafts = piece(Issue, {
-  route: (issue) => {
-    if (issue.status !== "draft") return [];
-    const owner = issue.owner as { id: string } | undefined;
-    return owner ? [[owner.id]] : [];
-  },
-});
+const myDrafts = Sync.from(Issue)
+  .where("status", "draft")
+  .snapshot({ by: "owner" });
 
 const DAY = 86_400_000;
 
 function syncFor(options?: { snapshotEvery?: number; snapshotTail?: number }) {
-  return defineSync({
-    pieces: { teamIssues, myDrafts },
-    forUser: (user, ctx) => {
+  return Sync.build({ teamIssues, myDrafts })
+    .for((user, ctx) => {
       const pieces = [myDrafts(user.id)];
       for (const membership of ctx.where(Member, "user", { id: user.id })) {
         const team = membership.team as { id: string } | undefined;
         if (team) pieces.push(teamIssues(team.id));
       }
       return pieces;
-    },
-    retention: {
+    })
+    .retain({
       issue: (issue, ctx) =>
         issue.status !== "closed" || Number(issue.closedAt) > ctx.daysAgo(90),
       comment: (comment, ctx) => ctx.isRetained(comment.issue as { id: string } | undefined),
-    },
-    snapshotEvery: options?.snapshotEvery ?? 1000,
-    snapshotTail: options?.snapshotTail ?? 0,
-  });
+    })
+    .every(options?.snapshotEvery ?? 1000)
+    .tail(options?.snapshotTail ?? 0);
 }
 
 function fail(message: string): never {
@@ -193,7 +183,7 @@ function run(label: string, storage: StorageAdapter): void {
   const stolen: StreamMessage[] = [];
   server.subscribe("user_a", (message) => stolen.push(message), { [other]: null });
   if (!stolen.some((message) => message.kind === "piece-gone" && message.piece === other)) {
-    fail(`${label}: an instance outside forUser was not refused`);
+    fail(`${label}: an instance .for() does not hand out was not refused`);
   }
   if (texts(stolen).includes("Other team")) fail(`${label}: refused instance still sent facts`);
 
@@ -334,7 +324,7 @@ function run(label: string, storage: StorageAdapter): void {
     fail(`${label}: leaving a team did not drop the instance`);
   }
 
-  console.log(`  ${label.padEnd(8)} share · route · move · resume · definition ✓`);
+  console.log(`  ${label.padEnd(8)} share · route · move · resume · schema ✓`);
 }
 
 function runCompaction(storage: StorageAdapter): void {
@@ -641,9 +631,7 @@ function runPolicy(): void {
     team: Schema.string(),
   });
   const noteSchema = Schema.build({ user: User, note: Note });
-  const notes = piece(Note, {
-    route: (note) => [[String(note.team)]],
-  });
+  const notes = Sync.from(Note).snapshot({ by: "team" });
   const Policy = definePolicy({ actor: User });
   const policy = Policy.build(noteSchema, {
     user: Policy.from(User, {
@@ -663,12 +651,10 @@ function runPolicy(): void {
   const server = new TripleServer({
     schema: noteSchema,
     policy,
-    sync: defineSync({
-      pieces: { notes },
-      forUser: () => [notes("red")],
-      snapshotEvery: 1000,
-      snapshotTail: 0,
-    }),
+    sync: Sync.build({ notes })
+      .for(() => [notes("red")])
+      .every(1000)
+      .tail(0),
   });
   const seed = server.transaction();
   seed.edit(User, "user_a").name = "A";

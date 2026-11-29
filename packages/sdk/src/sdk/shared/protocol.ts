@@ -125,8 +125,8 @@ export type SyncedMessage = {
 };
 
 /**
- * The client's definition no longer includes this piece instance (they left
- * a team, the server re-ran `forUser`). Drop the instance's facts.
+ * The sync schema no longer hands this user the instance (they left a team,
+ * `.for()` was re-run). Drop the instance's facts.
  */
 export type PieceGoneMessage = {
   kind: "piece-gone";
@@ -179,7 +179,7 @@ export type HelloMessage = {
   compatible?: string[];
   /** Set when a sync definition is driving this stream (§7.8). */
   actor?: Id;
-  /** The instances `forUser` currently returns, with each one's version. */
+  /** The snapshot instances `.for()` currently returns, with each one's version. */
   pieces?: { id: string; version: number }[];
 };
 

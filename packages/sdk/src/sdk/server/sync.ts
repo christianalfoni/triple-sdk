@@ -1,48 +1,56 @@
 /**
- * SPEC §7.8 — sync definitions.
+ * SPEC §7.8 — sync schema.
  *
- * The database stays facts + one append-only log. What a user receives is not
- * a table of groups. It is one server-side definition: named pieces, each a
- * function of parameters, and `forUser`, which returns the piece instances that
- * user syncs. Clients connect. They do not choose the set.
+ * The database stays facts + one append-only log. What a user receives is a
+ * schema, written the same way as `Schema.from` / `Schema.build` and read the
+ * same way as `Query.from().where()`:
  *
- * A piece *instance* (the piece plus its params) is the unit of sharing.
- * `teamIssues("team_platform")` is one cached snapshot and one cursor, shared
- * by every user whose `forUser` returns it. The cache is derived. Restart
- * rebuilds it by replaying the log. Nothing here adds a column or a table.
+ *   const teamIssues = Sync.from(Issue)
+ *     .include(Comment, "issue")
+ *     .snapshot({ by: "team" });
  *
- * Constraints — a piece that breaks these cannot be routed:
+ *   const sync = Sync.build({ teamIssues, myDrafts })
+ *     .for((user, ctx) => [teamIssues(user.teamId), myDrafts(user.id)]);
  *
- * 1. `route` is a pure projection of the row it is given. It reads that
- *    entity's own fields and returns param tuples. It does not query the
- *    store, and it does not close over a user. The same row always returns
- *    the same tuples, so a write is routed by lookup, not by re-running
- *    `forUser` for every subscriber.
- * 2. Params are strings, numbers, or booleans, in a stable order. The
- *    instance key is `name` + the canonical JSON of the params. Two users
- *    who pass the same params share one cache entry.
- * 3. One root entity per piece. `include` adds followers whose single ref
- *    field points at that root (a comment's `issue`). A follower is placed
- *    by looking up the root's instances, one index read, not a query.
- * 4. A change in the tuples is a move: the entity (and its followers) is
- *    removed from the old instance and added to the new one.
- * 5. `forUser` may read the user row and `ctx.read` / `ctx.where` (one
- *    subject, or one POS lookup). Those reads are the dependencies. When
- *    one of them changes, connected clients gain the new instances and lose
- *    the ones that dropped out. `forUser` does not scan the store.
+ * `.snapshot({ by })` is the shareable cache. `by` names the entity fields
+ * that partition it — issues by `team` are one snapshot per team id, shared
+ * by every user `.for()` hands that id to. The field is the route: a write is
+ * placed by reading it, not by re-running `.for()` per subscriber. `.for()` is
+ * the only place that picks which key values a user receives.
+ *
+ * Constraints:
+ *
+ * 1. `by` fields are read off the row. A ref's key is its id; a string,
+ *    number, or boolean is itself. The chain does not query, and it does not
+ *    close over a user.
+ * 2. Key values are strings, numbers, or booleans, in the order `by` lists
+ *    them. The instance key is the snapshot's name plus the canonical JSON of
+ *    those values. Two users given the same values share one cache entry.
+ * 3. One root entity per snapshot. `.include(Comment, "issue")` adds
+ *    followers whose single ref points at that root. A follower is placed by
+ *    looking up the root, one index read.
+ * 4. `.where("status", "draft")` is a literal filter, not part of the key.
+ *    Failing it, or changing a `by` field, moves the entity: removal on the
+ *    old instance, addition on the new one. Followers move with the root.
+ * 5. `.for()` may read the user row and `ctx.read` / `ctx.where` (one subject,
+ *    or one POS lookup). Those reads are the dependencies. When one changes,
+ *    connected clients gain the new instances and lose the ones that dropped.
  * 6. A client write is allowed when the subject already sits in an instance
  *    the user syncs, and every instance the write newly places it in is one
- *    the user syncs. `commit()` is the server and skips that check.
- * 7. Register entities with `Schema.build` before `piece()`, so each entity
- *    has the name stamped on it.
+ *    they sync. `commit()` is the server and skips that check.
+ * 7. Register entities with `Schema.build` before `Sync.build`, so each
+ *    entity has the name stamped on it. Snapshot names are the keys of
+ *    `Sync.build({ … })`, stated once — the same rule as `Schema.build`.
  */
 
-import { materializeEntity, type RuntimeSelection } from "../shared/query.ts";
+import { materializeEntity, type RuntimeSelection, type ValueOfField } from "../shared/query.ts";
 import {
   entityName,
   predicateOf,
   subjectEntityName,
+  FieldBuilder,
   type EntityDef,
+  type FieldType,
   type Schema,
 } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
@@ -75,18 +83,14 @@ export type PieceRef = {
 };
 
 export type SyncCtx = {
-  /** Materialize one entity. The read is a dependency of `forUser`. */
+  /** Materialize one entity. The read is a dependency of `.for()`. */
   read(entity: EntityDef, id: Id): SyncRow | undefined;
   /**
    * Every entity of this type where `field` equals `value`. One POS lookup.
    * The lookup is a dependency: a later write of that predicate re-runs
-   * `forUser` for this user.
+   * `.for()` for this user.
    */
   where(entity: EntityDef, field: string, value: Value): SyncRow[];
-};
-
-export type PieceFn = {
-  (...params: Param[]): PieceRef;
 };
 
 type FollowerSpec = { entity: string; ref: string };
@@ -100,107 +104,272 @@ type PieceState = {
   followers: FollowerSpec[];
 };
 
-const PIECE = Symbol("piece");
+type WhereClause = { field: string; value: Value };
 
-type PieceInternal = PieceFn & { [PIECE]: PieceState };
+type SnapshotState = {
+  name: string;
+  entity: EntityDef;
+  wheres: readonly WhereClause[];
+  includes: readonly { entity: EntityDef; ref: string }[];
+  /** Field names that partition the snapshot, in key order. */
+  by: readonly string[];
+};
+
+const SNAPSHOT = Symbol("snapshot");
+
+type SnapshotFn = ((...params: Param[]) => PieceRef) & { [SNAPSHOT]: SnapshotState };
 
 /**
- * A named, parameterized slice of the store.
- *
- * `route` returns one param tuple per instance this row belongs to, or `[]`
- * when it belongs to none. `teamIssues` routes an issue by `issue.team.id`.
- * Call the returned function with those params — `teamIssues(teamId)` — to
- * name the instance inside `forUser`.
+ * The value a `by` field contributes to the snapshot key. A ref contributes
+ * its id — issues keyed by `team` are shared once per team id, not once per
+ * issue. A string, number, or boolean contributes itself.
  */
-export function piece(
-  entity: EntityDef,
-  spec: {
-    route: (row: SyncRow) => readonly (readonly Param[])[];
-    /** Followers placed by a single ref to this root. `ref` is the field name. */
-    include?: readonly { entity: EntityDef; ref: string }[];
-  },
-): PieceFn {
-  const state: PieceState = {
-    name: "",
-    entity,
-    root: "",
-    route: spec.route,
-    include: spec.include ?? [],
-    followers: [],
-  };
+type FieldKey<B> = B extends FieldBuilder<"ref", boolean, boolean, unknown>
+  ? string
+  : B extends FieldBuilder<"number", boolean, boolean, unknown>
+    ? number
+    : B extends FieldBuilder<"boolean", boolean, boolean, unknown>
+      ? boolean
+      : string;
+
+/**
+ * One snapshot in progress. Immutable, like `QueryBuilder`: each call returns
+ * a new builder. `.snapshot()` ends the chain and names the cached unit.
+ */
+export class SyncBuilder<E extends EntityDef> {
+  constructor(
+    readonly entity: E,
+    private readonly wheres: readonly WhereClause[] = [],
+    private readonly includes: readonly { entity: EntityDef; ref: string }[] = [],
+  ) {}
+
+  /**
+   * Keep rows whose field equals this value. A literal, not a partition: it
+   * does not appear in the snapshot key. `.where("status", "draft")` means a
+   * non-draft is simply not in this snapshot.
+   */
+  where<K extends keyof E & string>(field: K, value: ValueOfField<E[K]>): SyncBuilder<E> {
+    return new SyncBuilder(this.entity, [...this.wheres, { field, value: value as Value }], this.includes);
+  }
+
+  /**
+   * Followers that travel with the root. `ref` is a single ref on `entity`
+   * pointing at this snapshot's root — `include(Comment, "issue")`. Routing a
+   * follower is a lookup of that root.
+   */
+  include<F extends EntityDef>(entity: F, ref: keyof F & string): SyncBuilder<E> {
+    return new SyncBuilder(this.entity, this.wheres, [...this.includes, { entity, ref }]);
+  }
+
+  /** One shared snapshot of every matching row. No partition. */
+  snapshot(): () => PieceRef;
+  /**
+   * One shared snapshot per value of `field`. A ref field partitions by id,
+   * so `.snapshot({ by: "team" })` is one cache entry per team.
+   */
+  snapshot<K extends keyof E & string>(options: { by: K }): (key: FieldKey<E[K]>) => PieceRef;
+  /**
+   * One shared snapshot per combination of these fields, in this order.
+   * Call it with one argument per field. A list field cannot share a key
+   * with another field.
+   */
+  snapshot(options: { by: readonly (keyof E & string)[] }): (...keys: Param[]) => PieceRef;
+  snapshot(options?: { by?: keyof E & string | readonly (keyof E & string)[] }): (...args: Param[]) => PieceRef {
+    const by = options?.by === undefined ? [] : typeof options.by === "string" ? [options.by] : [...options.by];
+    return createSnapshot({ entity: this.entity, wheres: this.wheres, includes: this.includes, by });
+  }
+}
+
+function createSnapshot(spec: Omit<SnapshotState, "name">): SnapshotFn {
+  const state: SnapshotState = { ...spec, name: "" };
   const fn = ((...params: Param[]): PieceRef => {
     if (!state.name) {
       throw new Error(
-        "This piece is not in a defineSync({ pieces }) map yet — instances are named by that key.",
+        "This snapshot is not in a Sync.build({ … }) map yet — its name is that key.",
+      );
+    }
+    if (params.length !== state.by.length) {
+      const key = state.by.length === 0 ? "nothing" : state.by.join(", ");
+      throw new Error(
+        `Snapshot "${state.name}" is keyed by ${key} and takes ${state.by.length} argument(s).`,
       );
     }
     checkParams(state.name, params);
     return { name: state.name, params, key: instanceKey(state.name, params) };
-  }) as PieceInternal;
-  fn[PIECE] = state;
+  }) as unknown as SnapshotFn;
+  fn[SNAPSHOT] = state;
   return fn;
 }
 
-export type SyncDefinition = {
-  pieces: readonly PieceState[];
-  forUser: (user: SyncRow, ctx: SyncCtx) => readonly PieceRef[];
-  retention?: Retention;
-  /** Snapshot after this many commits to an instance. Default 50. */
-  snapshotEvery: number;
+/**
+ * The assembled sync schema. Methods return a new schema, the way
+ * `FieldBuilder` does. Pass it to `new TripleServer({ sync })`.
+ */
+export class SyncSchema {
+  constructor(
+    readonly pieces: readonly PieceState[],
+    /** Which snapshot keys this user receives. The only access list. */
+    readonly forUser: (user: SyncRow, ctx: SyncCtx) => readonly PieceRef[],
+    readonly retention: Retention | undefined,
+    /** Write a snapshot blob every this many commits of an instance. Default 50. */
+    readonly snapshotEvery: number,
+    /**
+     * When a join would replay at least this many entries, fold a blob at the
+     * head first. `0` disables it. Default 100.
+     */
+    readonly snapshotTail: number,
+    /**
+     * Forget instance-log entries older than the last N, but never past the
+     * newest snapshot. Undefined keeps every entry the snapshots do not cover.
+     */
+    readonly retainLog: number | undefined,
+  ) {}
+
   /**
-   * When a join would replay at least this many instance entries, fold a
-   * snapshot at the head first. `0` disables it. Default 100.
+   * Which key values this user syncs. The snapshot chain says how a row maps
+   * to a key; this function says which of those keys the user is handed.
    */
-  snapshotTail: number;
+  for(select: (user: SyncRow, ctx: SyncCtx) => readonly PieceRef[]): SyncSchema {
+    return this.#with({ forUser: select });
+  }
+
+  /** Send-time retention. Not a snapshot key — the clock is not a partition. */
+  retain(rules: { [entity: string]: RetentionRule | undefined }): SyncSchema {
+    const map = new Map<string, RetentionRule>();
+    for (const [name, rule] of Object.entries(rules)) if (rule) map.set(name, rule);
+    return this.#with({ retention: { rules: map } });
+  }
+
+  /** Write a snapshot blob every this many commits of one instance. */
+  every(commits: number): SyncSchema {
+    return this.#with({ snapshotEvery: commits });
+  }
+
   /**
-   * Forget instance-log entries older than the last N, but never past the
-   * newest snapshot. Omit to keep every entry the snapshots do not already
-   * cover.
+   * When a join would replay at least this many entries, fold a blob at the
+   * head first. `0` disables that trigger.
    */
-  retainLog?: number;
+  tail(entries: number): SyncSchema {
+    return this.#with({ snapshotTail: entries });
+  }
+
+  #with(patch: Partial<Pick<SyncSchema, "forUser" | "retention" | "snapshotEvery" | "snapshotTail" | "retainLog">>): SyncSchema {
+    return new SyncSchema(
+      this.pieces,
+      patch.forUser ?? this.forUser,
+      patch.retention === undefined ? this.retention : patch.retention,
+      patch.snapshotEvery ?? this.snapshotEvery,
+      patch.snapshotTail ?? this.snapshotTail,
+      patch.retainLog === undefined ? this.retainLog : patch.retainLog,
+    );
+  }
+}
+
+function unsetFor(): never {
+  throw new Error(
+    "Sync.build({ … }).for((user, ctx) => […]) decides which snapshot keys a user receives.",
+  );
+}
+
+/**
+ * `Sync.from` starts one snapshot, the way `Query.from` starts one query.
+ * `Sync.build` names them and assembles the schema, the way `Schema.build`
+ * names entities. The key of the map is the snapshot's name, stated once.
+ */
+export const Sync = {
+  from<E extends EntityDef>(entity: E): SyncBuilder<E> {
+    return new SyncBuilder(entity);
+  },
+
+  // The parameter is any function the chain returned. The snapshot state
+  // rides on the function; the call signature stays specific to its key.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  build(snapshots: Record<string, (...args: any[]) => PieceRef>): SyncSchema {
+    const pieces: PieceState[] = [];
+    for (const [name, fn] of Object.entries(snapshots)) {
+      const state = (fn as unknown as SnapshotFn)[SNAPSHOT];
+      if (!state) {
+        throw new Error(`"${name}" is not a snapshot. End the chain with .snapshot({ by }).`);
+      }
+      if (state.name && state.name !== name) {
+        throw new Error(`Snapshot "${state.name}" cannot also be registered as "${name}".`);
+      }
+      state.name = name;
+      const multiple = state.by.filter((field) => {
+        const builder = state.entity[field];
+        if (!(builder instanceof FieldBuilder)) {
+          throw new Error(`Snapshot "${name}" keys by "${field}", which is not a field of this entity.`);
+        }
+        const types = (Array.isArray(builder.field.type) ? builder.field.type : [builder.field.type]) as FieldType[];
+        for (const type of types) {
+          if (type !== "string" && type !== "number" && type !== "boolean" && type !== "ref") {
+            throw new Error(
+              `Snapshot "${name}" keys by "${field}". A partition has to be a string, number, boolean, or ref.`,
+            );
+          }
+        }
+        return builder.field.multiple;
+      });
+      if (multiple.length > 0 && state.by.length > 1) {
+        throw new Error(
+          `Snapshot "${name}" keys by ${state.by.join(", ")}. ` +
+            `${multiple.join(", ")} holds many values, so it has to be the only partition.`,
+        );
+      }
+      pieces.push({
+        name,
+        entity: state.entity,
+        root: entityName(state.entity),
+        route: compileRoute(state, multiple.length === 1),
+        include: state.includes,
+        followers: [],
+      });
+    }
+    return new SyncSchema(pieces, unsetFor, undefined, 50, 100, undefined);
+  },
 };
 
 /**
- * The whole access story for one cell, when the app syncs by definition
- * instead of by query. Piece names come from the keys of `pieces`.
+ * The route is the `by` fields, read off the row. Literals in `.where()` have
+ * to hold or the row is in no instance. A changed key is a different tuple,
+ * which the engine treats as a move.
  */
-export function defineSync(def: {
-  pieces: Record<string, PieceFn>;
-  forUser: (user: SyncRow, ctx: SyncCtx) => readonly PieceRef[];
-  retention?: { [entity: string]: RetentionRule };
-  snapshotEvery?: number;
-  snapshotTail?: number;
-  retainLog?: number;
-}): SyncDefinition {
-  const pieces: PieceState[] = [];
-  for (const [name, fn] of Object.entries(def.pieces)) {
-    const state = (fn as PieceInternal)[PIECE];
-    if (!state) {
-      throw new Error(`"${name}" is not a piece(). Build it with piece(Entity, { route }).`);
+function compileRoute(state: SnapshotState, expandList: boolean): (row: SyncRow) => Param[][] {
+  return (row) => {
+    for (const where of state.wheres) {
+      if (!holds(row[where.field], where.value)) return [];
     }
-    if (state.name && state.name !== name) {
-      throw new Error(`Piece "${state.name}" cannot also be registered as "${name}".`);
+    if (state.by.length === 0) return [[]];
+    if (expandList) {
+      const raw = row[state.by[0]!];
+      const values = Array.isArray(raw) ? raw : raw === undefined ? [] : [raw];
+      const tuples: Param[][] = [];
+      for (const value of values) {
+        const key = keyOf(value);
+        if (key !== undefined) tuples.push([key]);
+      }
+      return tuples;
     }
-    state.name = name;
-    state.root = entityName(state.entity);
-    pieces.push(state);
-  }
-  let retention: Retention | undefined;
-  if (def.retention) {
-    const rules = new Map<string, RetentionRule>();
-    for (const [name, rule] of Object.entries(def.retention)) {
-      if (rule) rules.set(name, rule);
+    const params: Param[] = [];
+    for (const field of state.by) {
+      const key = keyOf(row[field]);
+      if (key === undefined) return [];
+      params.push(key);
     }
-    retention = { rules };
-  }
-  return {
-    pieces,
-    forUser: def.forUser,
-    retention,
-    snapshotEvery: def.snapshotEvery ?? 50,
-    snapshotTail: def.snapshotTail ?? 100,
-    retainLog: def.retainLog,
+    return [params];
   };
+}
+
+function holds(actual: unknown, expected: Value): boolean {
+  if (Array.isArray(actual)) return actual.some((value) => holds(value, expected));
+  if (isRef(expected)) return isRefValue(actual) && actual.id === expected.id;
+  return actual === expected;
+}
+
+function keyOf(value: unknown): Param | undefined {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+  if (isRefValue(value)) return value.id;
+  return undefined;
 }
 
 export function instanceKey(name: string, params: readonly Param[]): string {
@@ -290,11 +459,11 @@ export class SyncEngine {
   constructor(
     readonly storage: StorageAdapter,
     readonly schema: Schema,
-    readonly definition: SyncDefinition,
+    readonly syncSchema: SyncSchema,
     readonly policy: Policy | undefined,
   ) {
     this.#now = Date.now();
-    this.#specs = definition.pieces;
+    this.#specs = syncSchema.pieces;
     for (const spec of this.#specs) {
       spec.followers = spec.include.map((item) => {
         const follower = entityName(item.entity);
@@ -606,10 +775,10 @@ export class SyncEngine {
     wireMaps: Map<string, { added: Map<string, Triple>; removed: Map<string, Triple> }>,
     slot: (key: string) => { added: Map<string, Triple>; removed: Map<string, Triple> },
   ): void {
-    if (!this.definition.retention) return;
-    const beforePass = new RetentionPass(pre, this.schema, this.definition.retention, this.#now, this.#clockTypes);
-    const afterPass = new RetentionPass(post, this.schema, this.definition.retention, this.#now, this.#clockTypes);
-    const ruled = new Set(this.definition.retention.rules.keys());
+    if (!this.syncSchema.retention) return;
+    const beforePass = new RetentionPass(pre, this.schema, this.syncSchema.retention, this.#now, this.#clockTypes);
+    const afterPass = new RetentionPass(post, this.schema, this.syncSchema.retention, this.#now, this.#clockTypes);
+    const ruled = new Set(this.syncSchema.retention.rules.keys());
     const queue: Id[] = [];
     for (const [subject] of [...delta.added, ...delta.removed]) queue.push(subject);
     const seen = new Set<Id>();
@@ -730,7 +899,7 @@ export class SyncEngine {
         return rows;
       },
     };
-    const listed = this.definition.forUser(user, ctx);
+    const listed = this.syncSchema.forUser(user, ctx);
     const pieces: PieceRef[] = [];
     const seen = new Set<string>();
     for (const piece of listed) {
@@ -820,8 +989,8 @@ export class SyncEngine {
         }
       }
     }
-    if (pinned && pinned.length > 0 && this.definition.retention) {
-      const pass = new RetentionPass(plan.post, this.schema, this.definition.retention, this.#now, this.#clockTypes);
+    if (pinned && pinned.length > 0 && this.syncSchema.retention) {
+      const pass = new RetentionPass(plan.post, this.schema, this.syncSchema.retention, this.#now, this.#clockTypes);
       const canRead = this.policy ? createFilterFactory(plan.post, this.policy)(actor) : undefined;
       const canReadPre = this.policy ? createFilterFactory(this.storage, this.policy)(actor) : undefined;
       const touched = subjectsOf(plan.delta);
@@ -862,7 +1031,7 @@ export class SyncEngine {
       inst.version = entry.version;
       inst.commits += 1;
       inst.entries.push({ version: entry.version, delta: wire, actor: entry.actor, at: entry.at });
-      if (this.definition.snapshotEvery > 0 && inst.commits % this.definition.snapshotEvery === 0) {
+      if (this.syncSchema.snapshotEvery > 0 && inst.commits % this.syncSchema.snapshotEvery === 0) {
         this.#snapshot(inst);
       }
       this.#retain(inst);
@@ -993,8 +1162,8 @@ export class SyncEngine {
   }
 
   #visibleTriples(actor: Id, triples: Triple[], store: Readable): Triple[] {
-    const pass = this.definition.retention
-      ? new RetentionPass(store, this.schema, this.definition.retention, this.#now, this.#clockTypes)
+    const pass = this.syncSchema.retention
+      ? new RetentionPass(store, this.schema, this.syncSchema.retention, this.#now, this.#clockTypes)
       : undefined;
     const canRead = this.policy ? createFilterFactory(store, this.policy)(actor) : undefined;
     return triples.filter((triple) => {
@@ -1005,7 +1174,7 @@ export class SyncEngine {
   }
 
   #maybeSnapshot(inst: InstanceLog, cursor: number | null): void {
-    const limit = this.definition.snapshotTail;
+    const limit = this.syncSchema.snapshotTail;
     if (limit <= 0) return;
     const snap = this.#newest(inst);
     const snapVersion = snap?.version ?? -1;
@@ -1030,7 +1199,7 @@ export class SyncEngine {
   }
 
   #retain(inst: InstanceLog): void {
-    const retain = this.definition.retainLog;
+    const retain = this.syncSchema.retainLog;
     if (retain === undefined || retain <= 0) return;
     if (inst.commits % retain !== 0) return;
     const keepFrom = inst.entries[Math.max(0, inst.entries.length - retain)];
@@ -1074,13 +1243,13 @@ export class SyncEngine {
   // -------------------------------------------------------------------------
 
   isRetained(subject: Id): boolean {
-    if (!this.definition.retention) return true;
+    if (!this.syncSchema.retention) return true;
     const cached = this.#retained.get(subject);
     if (cached !== undefined) return cached;
     const pass = new RetentionPass(
       this.storage,
       this.schema,
-      this.definition.retention,
+      this.syncSchema.retention,
       this.#now,
       this.#clockTypes,
     );
@@ -1098,7 +1267,7 @@ export class SyncEngine {
     this.#now = now;
     const evict: Id[] = [];
     const restore: Id[] = [];
-    const retention = this.definition.retention;
+    const retention = this.syncSchema.retention;
     if (!retention) return { evict, restore };
     const types =
       this.#retentionClassified && this.#clockTypes.size > 0

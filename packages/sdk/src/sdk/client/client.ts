@@ -51,7 +51,7 @@ export type TripleClientOptions = {
   /**
    * §7.8 — the server decides what syncs. `connect` resumes piece cursors,
    * and `watch` reads the local store after catch-up instead of posting a query.
-   * Set this when the server was constructed with `sync: defineSync(...)`.
+   * Set this when the server was constructed with a `Sync.build` schema.
    */
   sync?: boolean;
 };

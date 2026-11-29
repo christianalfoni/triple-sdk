@@ -962,41 +962,63 @@ cache entirely.
 
 ---
 
-### 7.8 Sync definitions
+### 7.8 Sync schema
 
-When a server is constructed with `sync: defineSync(...)`, the stream no longer
+When a server is constructed with `sync: Sync.build(...)`, the stream no longer
 replays the cell's one log at one cursor. The client connects. The server
-evaluates `forUser` and streams those piece instances. Queries on that client
+evaluates `.for()` and streams those snapshot instances. Queries on that client
 run against the local store; they are not requests.
 
+The schema is written like the data schema and the query. `Sync.from(Entity)`
+starts one snapshot. `.where(field, literal)` filters. `.include(Entity, ref)`
+pulls followers. `.snapshot({ by })` ends the chain and names the partition.
+`Sync.build({ teamIssues, myDrafts })` stamps each name from the key, the same
+rule as `Schema.build`. `.for((user, ctx) => [teamIssues(teamId), …])` picks
+which key values that user receives.
+
+```ts
+const teamIssues = Sync.from(Issue)
+  .include(Comment, "issue")
+  .snapshot({ by: "team" });
+```
+
+`by: "team"` reads the `team` field. A ref contributes its id, so this is one
+cached snapshot per team id, shared by every user `.for()` passes that id to.
+A string, number, or boolean contributes itself. Several fields —
+`.snapshot({ by: ["team", "status"] })` — are one snapshot per combination, in
+that order. No `by` is one snapshot of every matching row.
+`.where("status", "draft")` is not part of the key.
+
 The stored shape does not change (§5). Facts and the append-only log are the
-database. Piece instances, their cursors, and their snapshot blobs are a cache
-the sync engine rebuilds by replaying that log. A restarted process that can
-still read the log reproduces the same instance versions. A log already
-compacted below its start folds the current facts once and clients take a
-fresh snapshot.
+database. Snapshot instances, their cursors, and their blobs are a cache the
+engine rebuilds by replaying that log. A restarted process that can still read
+the log reproduces the same instance versions. A log already compacted below
+its start folds the current facts once and clients take a fresh snapshot.
 
-**Piece.** `piece(Entity, { route, include? })`. `route(row)` returns zero or
-more param tuples. A tuple plus the piece's name is the instance key
-(`name:` + canonical JSON of the params). Constraints, all of them so a write
-can be routed without running `forUser` per subscriber:
+Constraints, so a write is routed by reading `by` and not by re-running
+`.for()` per subscriber:
 
-1. `route` is a pure function of the row it is given. It reads that entity's
-   own fields. It does not query, and it does not close over a user.
-2. Params are strings, numbers, or booleans, in a stable order.
-3. The piece has one root entity. `include` lists followers that hold a
+1. `by` is a pure projection of the row. It does not query, and it does not
+   close over a user.
+2. Key values are strings, numbers, or booleans, in `by` order. The instance
+   key is `name:` + canonical JSON of those values.
+3. One root entity per snapshot. `.include` lists followers that hold a
    *single* ref to that root. A follower is placed by one lookup of the root.
-4. A different tuple is a move: every fact of the entity is removed from the
-   old instance and added to the new one. Followers move with the root.
-5. Names come from the keys of `defineSync({ pieces })`. Register the entity
-   with `Schema.build` first, so it has a name.
+   A list field can be a key only when it is the only field in `by`; each
+   value is then its own instance.
+4. Failing a `.where`, or changing a `by` field, is a move: every fact of the
+   entity is removed from the old instance and added to the new one. Followers
+   move with the root.
+5. Names come from the keys of `Sync.build`. Register the entity with
+   `Schema.build` first, so it has a name.
 
-**forUser.** `(user, ctx) => PieceRef[]`. `user` is the actor's row, or
-`{ id }` when they have none. `ctx.read` and `ctx.where` are the only store
-access, and each is a dependency: a later write of that subject or that
-predicate/value re-runs `forUser` for connected users. New instances arrive as
-a snapshot (plus the tail after it). Dropped instances arrive as `piece-gone`,
-and the client deletes the facts it held only for those instances.
+**.for().** `(user, ctx) => PieceRef[]`. `user` is the actor's row, or `{ id }`
+when they have none. `ctx.read` and `ctx.where` are the only store access, and
+each is a dependency: a later write of that subject or that predicate/value
+re-runs `.for()` for connected users. New instances arrive as a snapshot (plus
+the tail after it). Dropped instances arrive as `piece-gone`, and the client
+deletes the facts it held only for those instances. The chain does not infer
+access from the key. `.for()` is the whole list.
 
 **Cursors.** `GET /api/subscribe?pieces=` is a JSON map of instance key to
 version or `null`.
@@ -1005,7 +1027,7 @@ version or `null`.
 |---|---|
 | `null`, or below the floor, or below the newest snapshot | snapshot at the newest cached version, then log entries after it |
 | at or above the snapshot, and at or above the floor | the tail only |
-| an instance `forUser` does not return | `piece-gone`, and no facts |
+| an instance `.for()` does not return | `piece-gone`, and no facts |
 
 The instance version is the global log version of the last commit that touched
 it. The tail is the subsequence of the log that routed there. Empty of visible
@@ -1013,25 +1035,25 @@ triples, a commit still advances that cursor.
 
 **Snapshots.** Canonical JSON `{ encoding: "json", piece, version, triples }`,
 triple order normalized. The newest `SNAPSHOTS_KEPT` (2) blobs are retained.
-One is written every `snapshotEvery` commits of that instance (default 50),
-and when a join would replay at least `snapshotTail` entries (default 100;
-`0` disables that trigger). The compaction floor never moves past the newest
+`.every(n)` writes one every n commits of that instance (default 50),
+and `.tail(n)` folds one when a join would replay at least n entries (default
+100; `0` disables that trigger). The compaction floor never moves past the newest
 snapshot: snapshot + the log after it is the whole instance. The blob is the
 unfiltered instance, stale facts included.
 
 **Writes.** `transact` is rejected unless every subject it touches already
 sits in an instance the actor syncs, and every instance the write *newly*
 places a subject in is one they sync. `commit()` skips that check. When a
-`policy` is also set, it still runs (§10): the definition is the set of
+`policy` is also set, it still runs (§10): the sync schema is the set of
 instances, the policy is an optional per-fact filter inside them. The blob
 stays shared; policy is applied when the bytes are sent. Omit policy when the
-definition is the whole rule.
+schema is the whole rule.
 
-**Wire**, added to §7.1 when a definition is installed:
+**Wire**, added to §7.1 when a sync schema is installed:
 
 | Message | Meaning |
 |---|---|
-| `hello.pieces` | the instances `forUser` returns, each with its version |
+| `hello.pieces` | the instances `.for()` returns, each with its version |
 | `snapshot` | replace this instance's facts at `version` |
 | `delta` | one commit, with `piece` set |
 | `synced` | catch-up for this connection is done |
@@ -1044,8 +1066,8 @@ the sum of the cursors; reconnect sends the map.
 
 ### 7.9 Retention
 
-Retention decides which entities are *on the stream*. It is not a piece and
-not a route. A route has to be a pure projection of one row, and a time-based
+Retention decides which entities are *on the stream*. It is not a snapshot
+key. A `by` field has to be a pure projection of one row, and a time-based
 answer changes with no write, so it cannot be an instance key and must not be
 baked into an immutable snapshot. Pieces choose membership. Retention is one
 rule per entity name, applied when a snapshot or a delta is sent, and shared
