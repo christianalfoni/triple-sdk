@@ -10,7 +10,7 @@
 
 import type { TripleServer } from "./server.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type { BroadcastMessage, PieceCursors, PinMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
 
 export type ResolveFetchActor = (request: Request) => Id | null;
@@ -23,6 +23,13 @@ export function createFetchHandler(server: TripleServer, resolveActor: ResolveFe
     if (actor === null) return json(401, { error: "Who are you?" });
 
     try {
+      if (request.method === "POST" && route === "/pin") {
+        const message = (await request.json()) as PinMessage;
+        if (!server.acceptedSchemas.has(message.schema)) {
+          return json(409, { error: new SchemaMismatchError().message, code: "schema-mismatch" });
+        }
+        return json(200, server.pin(actor, message.subject));
+      }
       if (request.method === "POST" && route === "/query") {
         return json(200, server.query((await request.json()) as QueryMessage, actor));
       }
@@ -51,8 +58,18 @@ export function createFetchHandler(server: TripleServer, resolveActor: ResolveFe
 
 /** SSE over a streamed Response. The DO stays pinned while the stream is open. */
 function subscribe(server: TripleServer, actor: Id, url: URL): Response {
-  const sinceParam = url.searchParams.get("since");
-  const since = sinceParam === null ? undefined : Number(sinceParam);
+  const piecesParam = url.searchParams.get("pieces");
+  let since: number | PieceCursors | undefined;
+  if (piecesParam !== null) {
+    try {
+      since = JSON.parse(piecesParam) as PieceCursors;
+    } catch {
+      return json(400, { error: "Malformed pieces cursor" });
+    }
+  } else {
+    const sinceParam = url.searchParams.get("since");
+    since = sinceParam === null ? undefined : Number(sinceParam);
+  }
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | undefined;
   let ping: ReturnType<typeof setInterval> | undefined;

@@ -8,7 +8,7 @@ The idea in five lines:
 
 1. Every fact is a triple `[subject, predicate, object]`; every change is a delta `{added, removed}` — there is no update.
 2. The **log** is the truth (append-only, versioned); the **store** is a fold of it. One adapter owns both, atomically.
-3. The **query** is the unit of everything: what syncs, what you read, what notifies you.
+3. The **query** is what you read and what notifies you. What syncs is either those queries, or one server-side **sync definition** (§18) — the client then only connects, and every query is local.
 4. **Schema is shared shape; policy is server-only logic** — the file boundary is the trust boundary.
 5. Writes are **optimistic layers** over confirmed state; ack or reject just drops a layer.
 
@@ -39,6 +39,7 @@ the rule inside that decides. One dataset runs through every section.
 | [15](#15-presence-and-ephemeral--live-but-never-history) | Presence & ephemeral | what is live but never history | `server/server.ts` |
 | [16](#16-migration--the-schema-generation-freeze) | Migration | what an old client may still do | `server/server.ts` |
 | [17](#17-cells--one-workspace-one-process-one-sqlite) | Cells | where a workspace runs | `server/cells.ts` · `server/durable.ts` |
+| [18](#18-sync-definitions--what-a-user-receives) | Sync definitions | which facts a user syncs, as one server-side definition | `server/sync.ts` · `server/retention.ts` |
 
 ## The running example
 
@@ -840,6 +841,70 @@ at every step: two sources of truth for the same fact.
 
 ---
 
+### 18. Sync definitions — what a user receives
+
+Sections 1–17 sync **by query**: the client asks for the triples a query needs, and the server filters each one. A sync definition inverts that. The server holds one definition per cell. The client connects. Every `watch` after that runs on the local store.
+
+The database does not change. It is still facts plus one append-only log. There is no group table and no `group_id` column. "Which users share a cache" is derived.
+
+```ts
+const teamIssues = piece(Issue, {
+  // Pure projection of this row. The tuple is the instance key.
+  route: (issue) => {
+    const team = issue.team as { id: string } | undefined;
+    return team ? [[team.id]] : [];
+  },
+  // A comment is placed by looking up its issue, not by a query.
+  include: [{ entity: Comment, ref: "issue" }],
+});
+
+const myDrafts = piece(Issue, {
+  route: (issue) => {
+    const owner = issue.owner as { id: string } | undefined;
+    return issue.status === "draft" && owner ? [[owner.id]] : [];
+  },
+});
+
+const sync = defineSync({
+  pieces: { teamIssues, myDrafts },
+  forUser: (user, ctx) => [
+    myDrafts(user.id),
+    ...ctx.where(Member, "user", { id: user.id }).flatMap((membership) => {
+      const team = membership.team as { id: string } | undefined;
+      return team ? [teamIssues(team.id)] : [];
+    }),
+  ],
+  retention: {
+    issue: (issue, ctx) =>
+      issue.status !== "closed" || Number(issue.closedAt) > ctx.daysAgo(90),
+    comment: (comment, ctx) => ctx.isRetained(comment.issue as { id: string } | undefined),
+  },
+});
+
+new TripleServer({ schema, sync });
+```
+
+`teamIssues("team_platform")` is one **piece instance**: one snapshot blob, one cursor. Every user whose `forUser` returns that call shares it. `myDrafts(user.id)` is a different instance per user. The client cannot add to the list. When `forUser` changes — someone joins a team — the open stream receives the new instance's snapshot and a `piece-gone` for each instance that dropped out.
+
+A write is routed by `route`, not by re-running the definition for every subscriber. `route` may read only the row it is given, and it must return the same tuples for the same row. Params are strings, numbers, or booleans. `include` is only for a follower with a single ref to the root. Changing the tuples moves the entity: a removal on the old instance, an addition on the new one, followers included.
+
+A client write is rejected unless the subject already sits in an instance that user syncs, and every instance the write newly places it in is one they sync. `commit()` is the server and may write anything. Per-fact `policy` is optional and still useful for a rule finer than an instance — "team members see the issue, only the owner edits the text". It filters on the way out. It is not how you hide another team's issues; that team is a different instance, and you were never subscribed.
+
+**Cursors and snapshots.** Each instance has a version, the global log version of the last commit that touched it, and a tail of those commits. A client resumes with `{ [instanceKey]: version | null }`. `null`, or a cursor below the floor or the newest snapshot, gets the snapshot and then the tail. A cursor at or above the snapshot gets the tail only. Snapshots are canonical JSON (`{ encoding, piece, version, triples }`), the newest two are kept, and one is written every `snapshotEvery` commits to that instance or when a join would otherwise replay `snapshotTail` entries. Compaction never moves the floor past the newest snapshot. The cache is memory, rebuilt by replaying the log; a log that has already been compacted below its start folds current facts and clients snapshot.
+
+**Retention** is not another piece. A route cannot see the clock, and a time-based answer must not be baked into an immutable blob. Rules say which entities of a type are *active*. Stale facts stay stored and stay in the blob; the stream omits them. Becoming stale is a removal, becoming active again is an addition. `sweepRetention(now)` re-evaluates rules that read `ctx.daysAgo` and tells live subscribers. `client.pin(id)` / `client.load(id)` fetches one entity the user may already sync, even if it is stale, and holds it until `unpin`.
+
+```ts
+const client = new TripleClient({ schema, transport, sync: true });
+client.connect();
+const board = client.watch(Query.from(Issue).select({ title: true }));
+```
+
+> ✓ one definition is the whole access story; a shared team is one cached snapshot · ✗ a piece cannot express "issues where I am mentioned in a comment" unless that fact is on the issue, or the comment is a follower of it
+> SPEC §7.8 · §7.9
+
+---
+
 ## Why this design
 
 Three commitments, each carried end to end through the sections above:
@@ -989,6 +1054,7 @@ members watch happen (`pnpm service:smoke` proves it end to end, keylessly).
 pnpm dev           # demo at localhost:5173 — open TWO windows, they sync live
 pnpm smoke         # 37 steps against a real server (memory, or RDF_DB=.data/app.db for sqlite)
 pnpm invariant     # state === fold(log), both adapters · policy · repair · whole roots
+pnpm --filter triple-sdk sync   # piece instances, routing, snapshots, retention, pin
 pnpm bench         # the measurements
 pnpm typecheck     # the type-level tests — typecheck IS the test
 pnpm service:dev   # the real service on workerd: edge auth + a cell per workspace

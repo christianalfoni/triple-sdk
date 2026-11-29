@@ -23,6 +23,7 @@ import {
 } from "../shared/protocol.ts";
 import type {
   AckMessage,
+  PieceCursors,
   QueryMessage,
   QueryResultMessage,
   RejectMessage,
@@ -30,8 +31,14 @@ import type {
   TransactMessage,
 } from "../shared/protocol.ts";
 import { withDelta } from "../shared/store.ts";
-import { isEmptyDelta, type Delta, type Readable, type Triple } from "../shared/types.ts";
+import { isEmptyDelta, type Delta, type LogEntry, type Readable, type Triple } from "../shared/types.ts";
 import { tripleKey } from "../shared/value.ts";
+import { SyncEngine, type PieceInfo, type SyncDefinition, type SyncSubscriber } from "./sync.ts";
+
+export { defineSync, piece, instanceKey } from "./sync.ts";
+export type { Param, PieceFn, PieceRef, SyncCtx, SyncDefinition, SyncRow, PieceInfo } from "./sync.ts";
+export { defineRetention } from "./retention.ts";
+export type { Retention, RetentionCtx, RetentionRule, RetentionRow } from "./retention.ts";
 
 export type TripleServerOptions = {
   /** The app's schema — `Schema.build({...})`, the same object clients hold. */
@@ -68,11 +75,20 @@ export type TripleServerOptions = {
    * Omit to retain the full log. Meaningless without an adapter `compact`.
    */
   retainLog?: number;
+  /**
+   * §7.8 — one server-side sync definition. When set, a connection streams
+   * the piece instances `forUser` returns, and a client write outside those
+   * instances is rejected. Omit to keep the query-sync path (one log, one
+   * cursor, policy inside the scan). The definition is not stored.
+   */
+  sync?: SyncDefinition;
 };
 
 type Subscriber = {
   actor: Id;
   send: (message: StreamMessage) => void;
+  /** Set on the sync-definition path: instance key → cursor installed. */
+  pieces?: Map<string, number>;
 };
 
 export class TripleServer {
@@ -91,12 +107,17 @@ export class TripleServer {
   /** Per entity name, the predicates of its required fields (§4.5). */
   readonly #required = new Map<string, string[]>();
   readonly #retainLog: number | undefined;
+  /** Present when `sync` was passed. Derived cache over the one log. */
+  readonly #engine?: SyncEngine;
 
   constructor(options: TripleServerOptions) {
     this.storage = options.storage ?? new MemoryStorage();
     this.#retainLog = options.retainLog;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
+    if (options.sync) {
+      this.#engine = new SyncEngine(this.storage, this.schema, options.sync, this.policy);
+    }
   }
 
   /**
@@ -204,6 +225,27 @@ export class TripleServer {
       }
     }
 
+    if (this.#engine) {
+      const outcome = this.#syncWrite(delta, actor, false, message.pinned);
+      if ("reject" in outcome && outcome.reject) {
+        return { kind: "reject", mutationId: message.mutationId, reason: outcome.reject };
+      }
+      if (!("version" in outcome)) {
+        return {
+          kind: "ack",
+          mutationId: message.mutationId,
+          version: this.storage.version,
+          delta: { added: [], removed: [] },
+        };
+      }
+      return {
+        kind: "ack",
+        mutationId: message.mutationId,
+        version: outcome.version,
+        delta: outcome.ack,
+      };
+    }
+
     const fanOut = this.#prepareFanOut(delta, actor);
 
     const entry = this.storage.apply(delta, actor);
@@ -243,9 +285,13 @@ export class TripleServer {
   subscribe(
     actor: Id,
     send: (message: StreamMessage) => void,
-    since?: number,
+    since?: number | PieceCursors,
   ): () => void {
-    const subscriber: Subscriber = { actor, send };
+    const subscriber: Subscriber = {
+      actor,
+      send,
+      ...(this.#engine ? { pieces: new Map<string, number>() } : {}),
+    };
     const firstOfActor = ![...this.#subscribers].some((s) => s.actor === actor);
     this.#subscribers.add(subscriber);
 
@@ -257,6 +303,9 @@ export class TripleServer {
       version: this.storage.version,
       schema: this.schemaHash,
       compatible: [...this.acceptedSchemas],
+      ...(this.#engine
+        ? { actor, pieces: this.#engine.catalog(actor) }
+        : {}),
     });
 
     // §13 — the newcomer gets the roster once; everyone else gets an O(1) diff.
@@ -267,7 +316,15 @@ export class TripleServer {
       }
     }
 
-    if (since !== undefined) {
+    if (this.#engine) {
+      // A numeric `since` is the query-sync cursor. This stream speaks piece
+      // cursors; a missing map bootstraps every instance the definition returns.
+      const cursors = since !== undefined && typeof since === "object" ? since : {};
+      this.#engine.catchUp(subscriber as SyncSubscriber, cursors);
+      return () => this.#unsubscribe(subscriber);
+    }
+
+    if (typeof since === "number") {
       const entries = this.storage.entriesSince(since);
       if (entries === null) {
         // §7.3 — the cursor predates the retention floor. The gap cannot be
@@ -527,6 +584,10 @@ export class TripleServer {
     // is not (§7.7): a migration or seed reaches every subscriber, each seeing only
     // what they may. This is what makes a data migration land live on connected
     // clients instead of waiting for their next reconnect.
+    if (this.#engine) {
+      const outcome = this.#syncWrite(delta, actor, true);
+      return "entry" in outcome ? outcome.entry : null;
+    }
     const fanOut = this.#prepareFanOut(delta);
     const entry = this.storage.apply(delta, actor);
     if (entry) {
@@ -534,6 +595,78 @@ export class TripleServer {
       this.#send(fanOut.subscribers, entry.version, actor);
     }
     return entry;
+  }
+
+  /**
+   * Apply a delta through the sync engine. `trusted` is `commit()` — the
+   * server — which may write facts no user's definition names. A client
+   * transaction is checked against `forUser` first.
+   */
+  #syncWrite(
+    delta: Delta,
+    actor: Id,
+    trusted: boolean,
+    pinned?: Id[],
+  ): { reject: string } | { version: number; ack: Delta; entry: LogEntry } | { empty: true } {
+    const engine = this.#engine;
+    if (!engine) return { empty: true };
+    const plan = engine.plan(delta);
+    if (!trusted) {
+      const reason = engine.authorize(actor, plan);
+      if (reason) return { reject: reason };
+    }
+    const actors = [...new Set([...this.#subscribers].map((subscriber) => subscriber.actor))];
+    if (!actors.includes(actor)) actors.push(actor);
+    const filtered = engine.filterWire(plan, actors);
+    const ack = engine.ackDelta(actor, plan, filtered.get(actor), pinned);
+    const entry = this.storage.apply(delta, actor);
+    if (!entry) return { empty: true };
+    engine.commit(entry, plan);
+    this.#compactIfDue(entry.version);
+    const subscribers: SyncSubscriber[] = [];
+    for (const subscriber of this.#subscribers) {
+      if (!subscriber.pieces) continue;
+      subscribers.push({ actor: subscriber.actor, send: subscriber.send, pieces: subscriber.pieces });
+    }
+    engine.fanout(entry, plan, subscribers, filtered);
+    return { version: entry.version, ack, entry };
+  }
+
+  /** Derived cache for one piece instance, when a sync definition is installed. */
+  pieceInfo(key: string): PieceInfo | undefined {
+    return this.#engine?.info(key);
+  }
+
+  /**
+   * Forget instance-log entries at or below `upTo`, but never past the newest
+   * snapshot of that instance. The triple store is not touched.
+   */
+  compactPiece(key: string, upTo: number): void {
+    this.#engine?.compact(key, upTo);
+  }
+
+  /**
+   * Re-evaluate time-based retention at `now`. Stale facts stay stored. Live
+   * subscribers are told which subjects left or came back. With no sync
+   * definition this is a no-op.
+   */
+  sweepRetention(now: number): { evict: Id[]; restore: Id[] } {
+    if (!this.#engine) return { evict: [], restore: [] };
+    const subscribers: SyncSubscriber[] = [];
+    for (const subscriber of this.#subscribers) {
+      if (!subscriber.pieces) continue;
+      subscribers.push({ actor: subscriber.actor, send: subscriber.send, pieces: subscriber.pieces });
+    }
+    return this.#engine.sweep(now, subscribers);
+  }
+
+  /**
+   * One entity the actor's definition already covers, including when retention
+   * has made it stale. An invisible subject is an empty result.
+   */
+  pin(actor: Id, subject: Id): { triples: Triple[]; piece: string | null; retained: boolean } {
+    if (!this.#engine) return { triples: [], piece: null, retained: false };
+    return this.#engine.pin(actor, subject);
   }
 
   /**

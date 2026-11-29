@@ -1,0 +1,1228 @@
+/**
+ * SPEC §7.8 — sync definitions.
+ *
+ * The database stays facts + one append-only log. What a user receives is not
+ * a table of groups. It is one server-side definition: named pieces, each a
+ * function of parameters, and `forUser`, which returns the piece instances that
+ * user syncs. Clients connect. They do not choose the set.
+ *
+ * A piece *instance* (the piece plus its params) is the unit of sharing.
+ * `teamIssues("team_platform")` is one cached snapshot and one cursor, shared
+ * by every user whose `forUser` returns it. The cache is derived. Restart
+ * rebuilds it by replaying the log. Nothing here adds a column or a table.
+ *
+ * Constraints — a piece that breaks these cannot be routed:
+ *
+ * 1. `route` is a pure projection of the row it is given. It reads that
+ *    entity's own fields and returns param tuples. It does not query the
+ *    store, and it does not close over a user. The same row always returns
+ *    the same tuples, so a write is routed by lookup, not by re-running
+ *    `forUser` for every subscriber.
+ * 2. Params are strings, numbers, or booleans, in a stable order. The
+ *    instance key is `name` + the canonical JSON of the params. Two users
+ *    who pass the same params share one cache entry.
+ * 3. One root entity per piece. `include` adds followers whose single ref
+ *    field points at that root (a comment's `issue`). A follower is placed
+ *    by looking up the root's instances, one index read, not a query.
+ * 4. A change in the tuples is a move: the entity (and its followers) is
+ *    removed from the old instance and added to the new one.
+ * 5. `forUser` may read the user row and `ctx.read` / `ctx.where` (one
+ *    subject, or one POS lookup). Those reads are the dependencies. When
+ *    one of them changes, connected clients gain the new instances and lose
+ *    the ones that dropped out. `forUser` does not scan the store.
+ * 6. A client write is allowed when the subject already sits in an instance
+ *    the user syncs, and every instance the write newly places it in is one
+ *    the user syncs. `commit()` is the server and skips that check.
+ * 7. Register entities with `Schema.build` before `piece()`, so each entity
+ *    has the name stamped on it.
+ */
+
+import { materializeEntity, type RuntimeSelection } from "../shared/query.ts";
+import {
+  entityName,
+  predicateOf,
+  subjectEntityName,
+  type EntityDef,
+  type Schema,
+} from "../shared/schema.ts";
+import { Store, withDelta } from "../shared/store.ts";
+import type { StorageAdapter } from "../shared/storage.ts";
+import {
+  compactionFloor,
+  encodeSnapshot,
+  SNAPSHOTS_KEPT,
+} from "../shared/snapshot.ts";
+import { isEmptyDelta, type Delta, type Id, type LogEntry, type Readable, type Ref, type Triple, type Value } from "../shared/types.ts";
+import { encodeValue, isRef, tripleKey } from "../shared/value.ts";
+import { createFilterFactory, type Policy } from "./policy.ts";
+import {
+  RetentionPass,
+  subjectsPointingAt,
+  type Retention,
+  type RetentionRule,
+} from "./retention.ts";
+import type { PieceCursors, StreamMessage } from "../shared/protocol.ts";
+
+export type Param = string | number | boolean;
+
+/** One materialized entity. Field names are the schema's, refs are `{ id }`. */
+export type SyncRow = { id: Id; [field: string]: unknown };
+
+export type PieceRef = {
+  readonly name: string;
+  readonly params: readonly Param[];
+  readonly key: string;
+};
+
+export type SyncCtx = {
+  /** Materialize one entity. The read is a dependency of `forUser`. */
+  read(entity: EntityDef, id: Id): SyncRow | undefined;
+  /**
+   * Every entity of this type where `field` equals `value`. One POS lookup.
+   * The lookup is a dependency: a later write of that predicate re-runs
+   * `forUser` for this user.
+   */
+  where(entity: EntityDef, field: string, value: Value): SyncRow[];
+};
+
+export type PieceFn = {
+  (...params: Param[]): PieceRef;
+};
+
+type FollowerSpec = { entity: string; ref: string };
+
+type PieceState = {
+  name: string;
+  entity: EntityDef;
+  root: string;
+  route: (row: SyncRow) => readonly (readonly Param[])[];
+  include: readonly { entity: EntityDef; ref: string }[];
+  followers: FollowerSpec[];
+};
+
+const PIECE = Symbol("piece");
+
+type PieceInternal = PieceFn & { [PIECE]: PieceState };
+
+/**
+ * A named, parameterized slice of the store.
+ *
+ * `route` returns one param tuple per instance this row belongs to, or `[]`
+ * when it belongs to none. `teamIssues` routes an issue by `issue.team.id`.
+ * Call the returned function with those params — `teamIssues(teamId)` — to
+ * name the instance inside `forUser`.
+ */
+export function piece(
+  entity: EntityDef,
+  spec: {
+    route: (row: SyncRow) => readonly (readonly Param[])[];
+    /** Followers placed by a single ref to this root. `ref` is the field name. */
+    include?: readonly { entity: EntityDef; ref: string }[];
+  },
+): PieceFn {
+  const state: PieceState = {
+    name: "",
+    entity,
+    root: "",
+    route: spec.route,
+    include: spec.include ?? [],
+    followers: [],
+  };
+  const fn = ((...params: Param[]): PieceRef => {
+    if (!state.name) {
+      throw new Error(
+        "This piece is not in a defineSync({ pieces }) map yet — instances are named by that key.",
+      );
+    }
+    checkParams(state.name, params);
+    return { name: state.name, params, key: instanceKey(state.name, params) };
+  }) as PieceInternal;
+  fn[PIECE] = state;
+  return fn;
+}
+
+export type SyncDefinition = {
+  pieces: readonly PieceState[];
+  forUser: (user: SyncRow, ctx: SyncCtx) => readonly PieceRef[];
+  retention?: Retention;
+  /** Snapshot after this many commits to an instance. Default 50. */
+  snapshotEvery: number;
+  /**
+   * When a join would replay at least this many instance entries, fold a
+   * snapshot at the head first. `0` disables it. Default 100.
+   */
+  snapshotTail: number;
+  /**
+   * Forget instance-log entries older than the last N, but never past the
+   * newest snapshot. Omit to keep every entry the snapshots do not already
+   * cover.
+   */
+  retainLog?: number;
+};
+
+/**
+ * The whole access story for one cell, when the app syncs by definition
+ * instead of by query. Piece names come from the keys of `pieces`.
+ */
+export function defineSync(def: {
+  pieces: Record<string, PieceFn>;
+  forUser: (user: SyncRow, ctx: SyncCtx) => readonly PieceRef[];
+  retention?: { [entity: string]: RetentionRule };
+  snapshotEvery?: number;
+  snapshotTail?: number;
+  retainLog?: number;
+}): SyncDefinition {
+  const pieces: PieceState[] = [];
+  for (const [name, fn] of Object.entries(def.pieces)) {
+    const state = (fn as PieceInternal)[PIECE];
+    if (!state) {
+      throw new Error(`"${name}" is not a piece(). Build it with piece(Entity, { route }).`);
+    }
+    if (state.name && state.name !== name) {
+      throw new Error(`Piece "${state.name}" cannot also be registered as "${name}".`);
+    }
+    state.name = name;
+    state.root = entityName(state.entity);
+    pieces.push(state);
+  }
+  let retention: Retention | undefined;
+  if (def.retention) {
+    const rules = new Map<string, RetentionRule>();
+    for (const [name, rule] of Object.entries(def.retention)) {
+      if (rule) rules.set(name, rule);
+    }
+    retention = { rules };
+  }
+  return {
+    pieces,
+    forUser: def.forUser,
+    retention,
+    snapshotEvery: def.snapshotEvery ?? 50,
+    snapshotTail: def.snapshotTail ?? 100,
+    retainLog: def.retainLog,
+  };
+}
+
+export function instanceKey(name: string, params: readonly Param[]): string {
+  return `${name}:${JSON.stringify(params)}`;
+}
+
+function checkParams(name: string, params: readonly Param[]): void {
+  for (const param of params) {
+    if (typeof param !== "string" && typeof param !== "number" && typeof param !== "boolean") {
+      throw new Error(
+        `Piece "${name}" params must be string, number, or boolean so the instance key can be shared.`,
+      );
+    }
+  }
+}
+
+export type PieceInfo = {
+  version: number;
+  floor: number;
+  commits: number;
+  builds: number;
+  snapshots: { version: number }[];
+  /** Newest blob, canonical JSON. Null before the first snapshot. */
+  blob: string | null;
+  /** Global versions still replayable above the floor. */
+  tail: number[];
+  triples: number;
+};
+
+type InstanceLog = {
+  key: string;
+  name: string;
+  params: Param[];
+  /** Global version of the last commit that touched this instance. */
+  version: number;
+  floor: number;
+  commits: number;
+  builds: number;
+  entries: { version: number; delta: Delta; actor: Id; at: number }[];
+  snapshots: { version: number; body: string }[];
+  triples: Map<string, Triple>;
+};
+
+type Deps = { subjects: Set<Id>; pos: Set<string> };
+
+export type SyncPlan = {
+  delta: Delta;
+  post: Readable;
+  /** Instance key → raw triple diff (what the cache stores, stale facts included). */
+  raw: Map<string, Delta>;
+  /** Instance key → what the stream stores (retention already applied). */
+  wire: Map<string, Delta>;
+  meta: Map<string, { name: string; params: Param[] }>;
+  beforeKeys: Map<Id, string[]>;
+  afterKeys: Map<Id, string[]>;
+  considered: Id[];
+  /** Retention answers to record if the commit lands. */
+  retained: Map<Id, boolean>;
+};
+
+export type SyncSubscriber = {
+  actor: Id;
+  send: (message: StreamMessage) => void;
+  /** Instance key → cursor this stream has installed. */
+  pieces: Map<string, number>;
+};
+
+/**
+ * Derived index over one storage adapter. Not durable on its own: `hydrate`
+ * replays the log, and a log that has been compacted below its start rebuilds
+ * from current facts at the head (clients snapshot).
+ */
+export class SyncEngine {
+  readonly #specs: readonly PieceState[];
+  readonly #selection = new Map<string, RuntimeSelection>();
+  readonly #instances = new Map<string, InstanceLog>();
+  /** subject → instance keys it currently occupies. */
+  readonly #location = new Map<Id, Set<string>>();
+  /** piece name → root subject → follower subjects. */
+  readonly #followers = new Map<string, Map<Id, Set<Id>>>();
+  readonly #deps = new Map<Id, Deps>();
+  readonly #retained = new Map<Id, boolean>();
+  readonly #clockTypes = new Set<string>();
+  #retentionClassified = false;
+  #now: number;
+
+  constructor(
+    readonly storage: StorageAdapter,
+    readonly schema: Schema,
+    readonly definition: SyncDefinition,
+    readonly policy: Policy | undefined,
+  ) {
+    this.#now = Date.now();
+    this.#specs = definition.pieces;
+    for (const spec of this.#specs) {
+      spec.followers = spec.include.map((item) => {
+        const follower = entityName(item.entity);
+        const predicate = predicateOf(item.entity, item.ref);
+        const field = schema[predicate];
+        if (!field) {
+          throw new Error(
+            `Piece "${spec.name}" includes ${follower}.${item.ref}, which is not in this schema.`,
+          );
+        }
+        const types = Array.isArray(field.type) ? field.type : [field.type];
+        if (!types.includes("ref") || field.multiple) {
+          throw new Error(
+            `Piece "${spec.name}" includes ${follower}.${item.ref}. ` +
+              `That field must be a single ref so a follower is routed by one lookup of its root.`,
+          );
+        }
+        return { entity: follower, ref: item.ref };
+      });
+    }
+    this.#hydrate();
+  }
+
+  get now(): number {
+    return this.#now;
+  }
+
+  /** Replay the log into the instance cache, or fold current facts if it cannot. */
+  #hydrate(): void {
+    const entries = this.storage.entriesSince(0);
+    if (entries === null) {
+      this.#placeAll(this.storage);
+      const head = this.storage.version;
+      for (const inst of this.#instances.values()) {
+        inst.version = head;
+        inst.floor = 0;
+        this.#snapshot(inst);
+      }
+      return;
+    }
+    const scratch = new Store();
+    for (const entry of entries) {
+      const plan = this.#plan(scratch, entry.delta);
+      scratch.apply(entry.delta);
+      this.#commit(entry, plan, scratch);
+    }
+  }
+
+  #placeAll(store: Readable): void {
+    const seen = new Set<Id>();
+    for (const triple of store.match([undefined, undefined, undefined])) {
+      if (seen.has(triple[0])) continue;
+      seen.add(triple[0]);
+      const keys = this.#keys(store, triple[0]);
+      const triples = store.match([triple[0], undefined, undefined]);
+      for (const key of keys) {
+        const inst = this.#ensure(this.#parse(key).name, this.#parse(key).params);
+        for (const fact of triples) inst.triples.set(tripleKey(fact), fact);
+      }
+      if (keys.length > 0) this.#location.set(triple[0], new Set(keys));
+      this.#relink(triple[0], store);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Routing
+  // -------------------------------------------------------------------------
+
+  #parse(key: string): { name: string; params: Param[] } {
+    const cut = key.indexOf(":");
+    const name = key.slice(0, cut);
+    const params = JSON.parse(key.slice(cut + 1)) as Param[];
+    return { name, params };
+  }
+
+  #ensure(name: string, params: readonly Param[]): InstanceLog {
+    const key = instanceKey(name, params);
+    let inst = this.#instances.get(key);
+    if (inst) return inst;
+    inst = {
+      key,
+      name,
+      params: [...params],
+      version: 0,
+      floor: 0,
+      commits: 0,
+      builds: 0,
+      entries: [],
+      snapshots: [],
+      triples: new Map(),
+    };
+    this.#instances.set(key, inst);
+    return inst;
+  }
+
+  #selectionFor(entity: string): RuntimeSelection {
+    let selection = this.#selection.get(entity);
+    if (selection) return selection;
+    selection = {};
+    const prefix = `${entity}/`;
+    for (const predicate of Object.keys(this.schema)) {
+      if (predicate.startsWith(prefix)) selection[predicate] = true;
+    }
+    this.#selection.set(entity, selection);
+    return selection;
+  }
+
+  #row(store: Readable, subject: Id): SyncRow | undefined {
+    if (store.match([subject, undefined, undefined]).length === 0) return undefined;
+    return materializeEntity(
+      store,
+      this.schema,
+      subject,
+      this.#selectionFor(subjectEntityName(subject)),
+    ) as SyncRow;
+  }
+
+  #route(spec: PieceState, row: SyncRow): Param[][] {
+    const tuples = spec.route(row);
+    if (!Array.isArray(tuples)) {
+      throw new Error(
+        `Piece "${spec.name}" route must return an array of param tuples. ` +
+          `It returned ${typeof tuples}. Route reads the entity's own fields and nothing else.`,
+      );
+    }
+    const out: Param[][] = [];
+    for (const tuple of tuples) {
+      if (!Array.isArray(tuple)) {
+        throw new Error(
+          `Piece "${spec.name}" route must return param tuples, like [[issue.team.id]].`,
+        );
+      }
+      checkParams(spec.name, tuple as Param[]);
+      out.push([...(tuple as Param[])]);
+    }
+    return out;
+  }
+
+  /** Instance keys for one subject, from its own fields or its root's. */
+  #keys(store: Readable, subject: Id): string[] {
+    const row = this.#row(store, subject);
+    if (!row) return [];
+    const name = subjectEntityName(subject);
+    const keys: string[] = [];
+    for (const spec of this.#specs) {
+      if (spec.root === name) {
+        for (const params of this.#route(spec, row)) keys.push(instanceKey(spec.name, params));
+      }
+      for (const follower of spec.followers) {
+        if (follower.entity !== name) continue;
+        const ref = row[follower.ref];
+        if (!isRefValue(ref)) continue;
+        const root = this.#row(store, ref.id);
+        if (!root || subjectEntityName(ref.id) !== spec.root) continue;
+        for (const params of this.#route(spec, root)) keys.push(instanceKey(spec.name, params));
+      }
+    }
+    return [...new Set(keys)];
+  }
+
+  #relink(subject: Id, store: Readable): void {
+    for (const byRoot of this.#followers.values()) {
+      for (const set of byRoot.values()) set.delete(subject);
+    }
+    const row = this.#row(store, subject);
+    if (!row) return;
+    const name = subjectEntityName(subject);
+    for (const spec of this.#specs) {
+      for (const follower of spec.followers) {
+        if (follower.entity !== name) continue;
+        const ref = row[follower.ref];
+        if (!isRefValue(ref)) continue;
+        let byRoot = this.#followers.get(spec.name);
+        if (!byRoot) this.#followers.set(spec.name, (byRoot = new Map()));
+        let set = byRoot.get(ref.id);
+        if (!set) byRoot.set(ref.id, (set = new Set()));
+        set.add(subject);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Planning a commit
+  // -------------------------------------------------------------------------
+
+  plan(delta: Delta): SyncPlan {
+    return this.#plan(this.storage, delta);
+  }
+
+  #plan(pre: Readable, delta: Delta): SyncPlan {
+    const post = withDelta(pre, delta);
+    const beforeKeys = new Map<Id, string[]>();
+    const afterKeys = new Map<Id, string[]>();
+    const considered: Id[] = [];
+
+    const consider = (subject: Id): void => {
+      if (beforeKeys.has(subject)) return;
+      considered.push(subject);
+      beforeKeys.set(subject, this.#keys(pre, subject));
+      afterKeys.set(subject, this.#keys(post, subject));
+    };
+
+    const seeds = new Set<Id>();
+    for (const [subject] of [...delta.added, ...delta.removed]) seeds.add(subject);
+    for (const subject of seeds) consider(subject);
+
+    // A root that moved takes its followers with it, even when this delta
+    // never mentioned them. The follower index is that lookup.
+    for (const subject of [...considered]) {
+      const before = beforeKeys.get(subject)!;
+      const after = afterKeys.get(subject)!;
+      if (sameStrings(before, after)) continue;
+      const name = subjectEntityName(subject);
+      for (const spec of this.#specs) {
+        if (spec.root !== name) continue;
+        const followers = this.#followers.get(spec.name)?.get(subject);
+        if (!followers) continue;
+        for (const follower of followers) consider(follower);
+      }
+    }
+
+    const raw = new Map<string, { added: Map<string, Triple>; removed: Map<string, Triple> }>();
+    const meta = new Map<string, { name: string; params: Param[] }>();
+    const slot = (key: string) => {
+      let found = raw.get(key);
+      if (!found) {
+        raw.set(key, (found = { added: new Map(), removed: new Map() }));
+        meta.set(key, this.#parse(key));
+      }
+      return found;
+    };
+
+    for (const subject of considered) {
+      const before = beforeKeys.get(subject)!;
+      const after = afterKeys.get(subject)!;
+      const preTriples = pre.match([subject, undefined, undefined]);
+      const postTriples = post.match([subject, undefined, undefined]);
+      const lost = before.filter((key) => !after.includes(key));
+      const gained = after.filter((key) => !before.includes(key));
+      const stayed = before.filter((key) => after.includes(key));
+      for (const key of lost) {
+        const target = slot(key);
+        for (const triple of preTriples) target.removed.set(tripleKey(triple), triple);
+      }
+      for (const key of gained) {
+        const target = slot(key);
+        for (const triple of postTriples) target.added.set(tripleKey(triple), triple);
+      }
+      if (stayed.length > 0) {
+        const preMap = new Map(preTriples.map((triple) => [tripleKey(triple), triple] as const));
+        const postMap = new Map(postTriples.map((triple) => [tripleKey(triple), triple] as const));
+        for (const key of stayed) {
+          const target = slot(key);
+          for (const [keyTriple, triple] of preMap) {
+            if (!postMap.has(keyTriple)) target.removed.set(keyTriple, triple);
+          }
+          for (const [keyTriple, triple] of postMap) {
+            if (!preMap.has(keyTriple)) target.added.set(keyTriple, triple);
+          }
+        }
+      }
+    }
+
+    // The cache applies `raw` (stale facts stay stored). The stream stores
+    // `wire`: a copy of that diff, with retention flips rewritten as a full
+    // remove or a full add. Copy first so the rewrite cannot eat the cache.
+    const wireMaps = new Map<string, { added: Map<string, Triple>; removed: Map<string, Triple> }>();
+    for (const [key, diff] of raw) {
+      wireMaps.set(key, { added: new Map(diff.added), removed: new Map(diff.removed) });
+    }
+    const wireSlot = (key: string) => {
+      let found = wireMaps.get(key);
+      if (!found) {
+        wireMaps.set(key, (found = { added: new Map(), removed: new Map() }));
+        if (!meta.has(key)) meta.set(key, this.#parse(key));
+      }
+      return found;
+    };
+
+    const retained = new Map<Id, boolean>();
+    this.#retentionEdits(pre, post, delta, beforeKeys, afterKeys, considered, retained, wireMaps, wireSlot);
+
+    const wire = new Map<string, Delta>();
+    const rawDelta = new Map<string, Delta>();
+    for (const [key, diff] of raw) {
+      rawDelta.set(key, { added: [...diff.added.values()], removed: [...diff.removed.values()] });
+    }
+    for (const [key, diff] of wireMaps) {
+      wire.set(key, { added: [...diff.added.values()], removed: [...diff.removed.values()] });
+    }
+
+    return { delta, post, raw: rawDelta, wire, meta, beforeKeys, afterKeys, considered, retained };
+  }
+
+  /**
+   * Subjects whose retention flipped (or that stayed stale) contribute a
+   * full remove or a full add, not the field diff. Dependents are found from
+   * the ref index — closing an issue removes the comment that follows it.
+   * `wireMaps` is rewritten in place; the raw cache diff is left alone.
+   */
+  #retentionEdits(
+    pre: Readable,
+    post: Readable,
+    delta: Delta,
+    beforeKeys: Map<Id, string[]>,
+    afterKeys: Map<Id, string[]>,
+    considered: Id[],
+    retained: Map<Id, boolean>,
+    wireMaps: Map<string, { added: Map<string, Triple>; removed: Map<string, Triple> }>,
+    slot: (key: string) => { added: Map<string, Triple>; removed: Map<string, Triple> },
+  ): void {
+    if (!this.definition.retention) return;
+    const beforePass = new RetentionPass(pre, this.schema, this.definition.retention, this.#now, this.#clockTypes);
+    const afterPass = new RetentionPass(post, this.schema, this.definition.retention, this.#now, this.#clockTypes);
+    const ruled = new Set(this.definition.retention.rules.keys());
+    const queue: Id[] = [];
+    for (const [subject] of [...delta.added, ...delta.removed]) queue.push(subject);
+    const seen = new Set<Id>();
+    while (queue.length > 0) {
+      const subject = queue.pop()!;
+      if (seen.has(subject)) continue;
+      seen.add(subject);
+      if (ruled.has(subjectEntityName(subject)) || deltaTouches(delta, subject)) {
+        for (const dep of subjectsPointingAt(pre, this.schema, ruled, subject)) queue.push(dep);
+        for (const dep of subjectsPointingAt(post, this.schema, ruled, subject)) queue.push(dep);
+      }
+    }
+
+    for (const subject of seen) {
+      if (!ruled.has(subjectEntityName(subject))) continue;
+      const previously = this.#retained.get(subject);
+      const was = previously ?? beforePass.isRetained(subject);
+      const now = afterPass.isRetained(subject);
+      retained.set(subject, now);
+      if (!beforeKeys.has(subject)) {
+        considered.push(subject);
+        beforeKeys.set(subject, this.#keys(pre, subject));
+        afterKeys.set(subject, this.#keys(post, subject));
+      }
+      const hideFieldDiff = was === now ? !now : true;
+      if (hideFieldDiff) {
+        for (const diff of wireMaps.values()) {
+          for (const [keyTriple, triple] of [...diff.added]) {
+            if (triple[0] === subject) diff.added.delete(keyTriple);
+          }
+          for (const [keyTriple, triple] of [...diff.removed]) {
+            if (triple[0] === subject) diff.removed.delete(keyTriple);
+          }
+        }
+      }
+      if (was === now) continue;
+      const before = beforeKeys.get(subject)!;
+      const after = afterKeys.get(subject)!;
+      if (was && !now) {
+        for (const key of before) {
+          const target = slot(key);
+          for (const triple of pre.match([subject, undefined, undefined])) {
+            target.removed.set(tripleKey(triple), triple);
+          }
+        }
+      } else {
+        for (const key of before) {
+          const target = slot(key);
+          for (const triple of pre.match([subject, undefined, undefined])) {
+            target.removed.set(tripleKey(triple), triple);
+          }
+        }
+        for (const key of after) {
+          const target = slot(key);
+          for (const triple of post.match([subject, undefined, undefined])) {
+            target.removed.delete(tripleKey(triple));
+            target.added.set(tripleKey(triple), triple);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Reject a client write the user's current instances do not cover.
+   * Called before the delta is applied, against `forUser` as it stands now.
+   */
+  authorize(actor: Id, plan: SyncPlan): string | null {
+    const allowed = new Set(this.evaluate(actor).pieces.map((piece) => piece.key));
+    for (const subject of subjectsOf(plan.delta)) {
+      const before = plan.beforeKeys.get(subject) ?? [];
+      const after = plan.afterKeys.get(subject) ?? [];
+      const preTriples = this.storage.match([subject, undefined, undefined]);
+      const postTriples = plan.post.match([subject, undefined, undefined]);
+      if (before.length === 0 && after.length === 0 && (preTriples.length > 0 || postTriples.length > 0)) {
+        return `${subject} is not part of any piece you sync.`;
+      }
+      if (before.length > 0 && !before.some((key) => allowed.has(key))) {
+        return `${subject} is not in a piece you sync.`;
+      }
+      const gained = after.filter((key) => !before.includes(key));
+      if (gained.some((key) => !allowed.has(key))) {
+        return `${subject} would move into a piece you do not sync.`;
+      }
+      if (after.length > 0 && gained.length === 0 && !after.some((key) => allowed.has(key))) {
+        return `${subject} is not in a piece you sync.`;
+      }
+    }
+    return null;
+  }
+
+  // -------------------------------------------------------------------------
+  // forUser
+  // -------------------------------------------------------------------------
+
+  evaluate(actor: Id, store: Readable = this.storage): { pieces: PieceRef[]; deps: Deps } {
+    const deps: Deps = { subjects: new Set([actor]), pos: new Set() };
+    const user = this.#row(store, actor) ?? { id: actor };
+    const ctx: SyncCtx = {
+      read: (entity, id) => {
+        deps.subjects.add(id);
+        const row = this.#row(store, id);
+        if (!row || subjectEntityName(id) !== entityName(entity)) return undefined;
+        return row;
+      },
+      where: (entity, field, value) => {
+        const predicate = predicateOf(entity, field);
+        deps.pos.add(posKey(predicate, value));
+        const rows: SyncRow[] = [];
+        const seen = new Set<Id>();
+        for (const [subject] of store.match([undefined, predicate, value])) {
+          if (seen.has(subject)) continue;
+          seen.add(subject);
+          deps.subjects.add(subject);
+          const row = this.#row(store, subject);
+          if (row && subjectEntityName(subject) === entityName(entity)) rows.push(row);
+        }
+        return rows;
+      },
+    };
+    const listed = this.definition.forUser(user, ctx);
+    const pieces: PieceRef[] = [];
+    const seen = new Set<string>();
+    for (const piece of listed) {
+      if (seen.has(piece.key)) continue;
+      seen.add(piece.key);
+      pieces.push(piece);
+    }
+    this.#deps.set(actor, deps);
+    return { pieces, deps };
+  }
+
+  #affected(delta: Delta): Set<Id> {
+    const subjects = new Set<Id>();
+    const pos = new Set<string>();
+    for (const triple of [...delta.added, ...delta.removed]) {
+      subjects.add(triple[0]);
+      pos.add(posKey(triple[1], triple[2]));
+    }
+    const actors = new Set<Id>();
+    for (const [actor, deps] of this.#deps) {
+      let hit = false;
+      for (const subject of subjects) {
+        if (deps.subjects.has(subject)) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit) {
+        for (const key of pos) {
+          if (deps.pos.has(key)) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (hit) actors.add(actor);
+    }
+    return actors;
+  }
+
+  catalog(actor: Id): { id: string; version: number }[] {
+    return this.evaluate(actor).pieces.map((piece) => ({
+      id: piece.key,
+      version: this.#instances.get(piece.key)?.version ?? 0,
+    }));
+  }
+
+  // -------------------------------------------------------------------------
+  // Commit + fan-out
+  // -------------------------------------------------------------------------
+
+  /**
+   * Policy-filtered wire deltas, computed against the pre-state (for removes)
+   * and the post overlay (for adds). Call before `storage.apply`.
+   */
+  filterWire(plan: SyncPlan, actors: readonly Id[]): Map<Id, Map<string, Delta>> {
+    const preFilter = this.policy ? createFilterFactory(this.storage, this.policy) : undefined;
+    const postFilter = this.policy ? createFilterFactory(plan.post, this.policy) : undefined;
+    const out = new Map<Id, Map<string, Delta>>();
+    for (const actor of actors) {
+      const pre = preFilter?.(actor);
+      const post = postFilter?.(actor);
+      const byKey = new Map<string, Delta>();
+      for (const [key, delta] of plan.wire) {
+        byKey.set(key, {
+          removed: pre ? delta.removed.filter(pre) : delta.removed.slice(),
+          added: post ? delta.added.filter(post) : delta.added.slice(),
+        });
+      }
+      out.set(actor, byKey);
+    }
+    return out;
+  }
+
+  /** The author's ack: their filtered wire, plus any pinned stale edit. */
+  ackDelta(actor: Id, plan: SyncPlan, filtered: Map<string, Delta> | undefined, pinned: readonly Id[] | undefined): Delta {
+    const allowed = new Set(this.evaluate(actor).pieces.map((piece) => piece.key));
+    const added = new Map<string, Triple>();
+    const removed = new Map<string, Triple>();
+    if (filtered) {
+      for (const [key, delta] of filtered) {
+        if (!allowed.has(key)) continue;
+        for (const triple of delta.removed) removed.set(tripleKey(triple), triple);
+        for (const triple of delta.added) {
+          removed.delete(tripleKey(triple));
+          added.set(tripleKey(triple), triple);
+        }
+      }
+    }
+    if (pinned && pinned.length > 0 && this.definition.retention) {
+      const pass = new RetentionPass(plan.post, this.schema, this.definition.retention, this.#now, this.#clockTypes);
+      const canRead = this.policy ? createFilterFactory(plan.post, this.policy)(actor) : undefined;
+      const canReadPre = this.policy ? createFilterFactory(this.storage, this.policy)(actor) : undefined;
+      const touched = subjectsOf(plan.delta);
+      for (const subject of pinned) {
+        if (!touched.has(subject) || pass.isRetained(subject)) continue;
+        const keys = plan.afterKeys.get(subject) ?? plan.beforeKeys.get(subject) ?? [];
+        if (!keys.some((key) => allowed.has(key))) continue;
+        for (const triple of this.storage.match([subject, undefined, undefined])) {
+          if (canReadPre && !canReadPre(triple)) continue;
+          removed.set(tripleKey(triple), triple);
+        }
+        for (const triple of plan.post.match([subject, undefined, undefined])) {
+          if (canRead && !canRead(triple)) continue;
+          removed.delete(tripleKey(triple));
+          added.set(tripleKey(triple), triple);
+        }
+      }
+    }
+    return { added: [...added.values()], removed: [...removed.values()] };
+  }
+
+  /** Fold a landed commit into the instance caches. `post` is the store after apply. */
+  commit(entry: LogEntry, plan: SyncPlan): void {
+    this.#commit(entry, plan, this.storage);
+  }
+
+  #commit(entry: LogEntry, plan: SyncPlan, post: Readable): void {
+    for (const [subject, answer] of plan.retained) this.#retained.set(subject, answer);
+    const keys = new Set<string>([...plan.raw.keys(), ...plan.wire.keys()]);
+    for (const key of keys) {
+      const rawDelta = plan.raw.get(key) ?? { added: [], removed: [] };
+      const wire = plan.wire.get(key) ?? rawDelta;
+      if (isEmptyDelta(rawDelta) && isEmptyDelta(wire)) continue;
+      const meta = plan.meta.get(key) ?? this.#parse(key);
+      const inst = this.#ensure(meta.name, meta.params);
+      for (const triple of rawDelta.removed) inst.triples.delete(tripleKey(triple));
+      for (const triple of rawDelta.added) inst.triples.set(tripleKey(triple), triple);
+      inst.version = entry.version;
+      inst.commits += 1;
+      inst.entries.push({ version: entry.version, delta: wire, actor: entry.actor, at: entry.at });
+      if (this.definition.snapshotEvery > 0 && inst.commits % this.definition.snapshotEvery === 0) {
+        this.#snapshot(inst);
+      }
+      this.#retain(inst);
+    }
+    for (const subject of plan.considered) {
+      const after = plan.afterKeys.get(subject) ?? [];
+      if (after.length === 0) this.#location.delete(subject);
+      else this.#location.set(subject, new Set(after));
+      this.#relink(subject, post);
+    }
+  }
+
+  /**
+   * Push the commit to current subscribers, then hand out snapshots for
+   * instances `forUser` gained and drop the ones it lost.
+   * `filtered` was computed before apply.
+   */
+  fanout(
+    entry: LogEntry,
+    plan: SyncPlan,
+    subscribers: readonly SyncSubscriber[],
+    filtered: Map<Id, Map<string, Delta>>,
+  ): void {
+    const affected = this.#affected(plan.delta);
+    for (const subscriber of subscribers) {
+      const had = new Set(subscriber.pieces.keys());
+      let next = had;
+      if (affected.has(subscriber.actor)) {
+        next = new Set(this.evaluate(subscriber.actor).pieces.map((piece) => piece.key));
+      }
+      // Deltas go only to instances the subscriber already held and still
+      // holds. A newly gained instance is a snapshot of the post-state, which
+      // already includes this commit — sending the delta too would apply it twice.
+      const byKey = filtered.get(subscriber.actor);
+      if (byKey) {
+        for (const [key, delta] of byKey) {
+          if (!had.has(key) || !next.has(key)) continue;
+          subscriber.send({
+            kind: "delta",
+            piece: key,
+            version: entry.version,
+            ...(isEmptyDelta(delta) ? {} : { actor: entry.actor }),
+            delta,
+          });
+          subscriber.pieces.set(key, entry.version);
+        }
+      }
+      if (next === had) continue;
+      for (const key of had) {
+        if (next.has(key)) continue;
+        subscriber.send({ kind: "piece-gone", piece: key });
+        subscriber.pieces.delete(key);
+      }
+      for (const key of next) {
+        if (had.has(key)) continue;
+        this.deliver(subscriber, key, null);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Subscribe, snapshot, compact
+  // -------------------------------------------------------------------------
+
+  catchUp(subscriber: SyncSubscriber, cursors: PieceCursors): void {
+    const wanted = this.evaluate(subscriber.actor).pieces;
+    const keys = new Set(wanted.map((piece) => piece.key));
+    for (const key of Object.keys(cursors)) {
+      if (!keys.has(key)) subscriber.send({ kind: "piece-gone", piece: key });
+    }
+    for (const piece of wanted) {
+      const has = Object.prototype.hasOwnProperty.call(cursors, piece.key);
+      const cursor = has ? cursors[piece.key]! : null;
+      this.deliver(subscriber, piece.key, cursor);
+    }
+    subscriber.send({ kind: "synced" });
+  }
+
+  /** Snapshot + tail, or tail only, for one instance. Updates `subscriber.pieces`. */
+  deliver(subscriber: SyncSubscriber, key: string, cursor: number | null): void {
+    const parsed = this.#parse(key);
+    const inst = this.#ensure(parsed.name, parsed.params);
+    this.#maybeSnapshot(inst, cursor);
+    if (this.#newest(inst) === undefined) this.#snapshot(inst);
+    const snap = this.#newest(inst)!;
+    const caughtUp = cursor !== null && cursor >= inst.floor && cursor >= snap.version;
+    if (!caughtUp) {
+      const triples = this.#visibleTriples(subscriber.actor, decodeTriples(snap.body), this.storage);
+      subscriber.send({ kind: "snapshot", piece: key, version: snap.version, triples });
+      subscriber.pieces.set(key, snap.version);
+      for (const logEntry of inst.entries) {
+        if (logEntry.version <= snap.version) continue;
+        this.#sendEntry(subscriber, inst, logEntry);
+      }
+      return;
+    }
+    for (const logEntry of inst.entries) {
+      if (logEntry.version <= cursor) continue;
+      this.#sendEntry(subscriber, inst, logEntry);
+    }
+    if (!subscriber.pieces.has(key)) subscriber.pieces.set(key, cursor);
+  }
+
+  #sendEntry(
+    subscriber: SyncSubscriber,
+    inst: InstanceLog,
+    logEntry: { version: number; delta: Delta; actor: Id },
+  ): void {
+    const delta = this.#filterOne(subscriber.actor, logEntry.delta);
+    subscriber.send({
+      kind: "delta",
+      piece: inst.key,
+      version: logEntry.version,
+      ...(isEmptyDelta(delta) ? {} : { actor: logEntry.actor }),
+      delta,
+    });
+    subscriber.pieces.set(inst.key, logEntry.version);
+  }
+
+  /** Tail replay has no pre-state. Filter adds by current readability; keep removes. */
+  #filterOne(actor: Id, delta: Delta): Delta {
+    if (!this.policy) return delta;
+    const canRead = createFilterFactory(this.storage, this.policy)(actor);
+    return {
+      added: delta.added.filter(canRead),
+      removed: delta.removed,
+    };
+  }
+
+  #visibleTriples(actor: Id, triples: Triple[], store: Readable): Triple[] {
+    const pass = this.definition.retention
+      ? new RetentionPass(store, this.schema, this.definition.retention, this.#now, this.#clockTypes)
+      : undefined;
+    const canRead = this.policy ? createFilterFactory(store, this.policy)(actor) : undefined;
+    return triples.filter((triple) => {
+      if (pass && !pass.isRetained(triple[0])) return false;
+      if (canRead && !canRead(triple)) return false;
+      return true;
+    });
+  }
+
+  #maybeSnapshot(inst: InstanceLog, cursor: number | null): void {
+    const limit = this.definition.snapshotTail;
+    if (limit <= 0) return;
+    const snap = this.#newest(inst);
+    const snapVersion = snap?.version ?? -1;
+    const replayFrom =
+      cursor === null || cursor < inst.floor || cursor < snapVersion ? snapVersion : cursor;
+    const pending = inst.entries.filter((entry) => entry.version > replayFrom).length;
+    if (pending < limit) return;
+    if (snap && inst.entries.filter((entry) => entry.version > snap.version).length < limit) return;
+    this.#snapshot(inst);
+  }
+
+  #snapshot(inst: InstanceLog): void {
+    const body = encodeSnapshot(inst.key, inst.version, [...inst.triples.values()]);
+    inst.snapshots.push({ version: inst.version, body });
+    inst.builds += 1;
+    while (inst.snapshots.length > SNAPSHOTS_KEPT) inst.snapshots.shift();
+    this.#applyFloor(inst, inst.version);
+  }
+
+  #newest(inst: InstanceLog): { version: number; body: string } | undefined {
+    return inst.snapshots[inst.snapshots.length - 1];
+  }
+
+  #retain(inst: InstanceLog): void {
+    const retain = this.definition.retainLog;
+    if (retain === undefined || retain <= 0) return;
+    if (inst.commits % retain !== 0) return;
+    const keepFrom = inst.entries[Math.max(0, inst.entries.length - retain)];
+    if (!keepFrom) return;
+    const requested = keepFrom.version - 1;
+    this.#applyFloor(inst, requested < 0 ? 0 : requested);
+  }
+
+  compact(key: string, upTo: number): void {
+    const inst = this.#instances.get(key);
+    if (!inst) return;
+    this.#applyFloor(inst, upTo);
+  }
+
+  #applyFloor(inst: InstanceLog, requested: number): void {
+    const snap = this.#newest(inst);
+    const floor = compactionFloor(requested, inst.version, snap ? snap.version : null);
+    if (floor <= inst.floor) return;
+    inst.floor = floor;
+    inst.entries = inst.entries.filter((entry) => entry.version > inst.floor);
+  }
+
+  info(key: string): PieceInfo | undefined {
+    const inst = this.#instances.get(key);
+    if (!inst) return undefined;
+    const snap = this.#newest(inst);
+    return {
+      version: inst.version,
+      floor: inst.floor,
+      commits: inst.commits,
+      builds: inst.builds,
+      snapshots: inst.snapshots.map((snapshot) => ({ version: snapshot.version })),
+      blob: snap?.body ?? null,
+      tail: inst.entries.map((entry) => entry.version),
+      triples: inst.triples.size,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Retention sweep + pin
+  // -------------------------------------------------------------------------
+
+  isRetained(subject: Id): boolean {
+    if (!this.definition.retention) return true;
+    const cached = this.#retained.get(subject);
+    if (cached !== undefined) return cached;
+    const pass = new RetentionPass(
+      this.storage,
+      this.schema,
+      this.definition.retention,
+      this.#now,
+      this.#clockTypes,
+    );
+    const value = pass.isRetained(subject);
+    this.#retained.set(subject, value);
+    return value;
+  }
+
+  /**
+   * Re-evaluate time-based rules at `now`. Not a commit: stale facts stay in
+   * the store and in the snapshot blob. Live subscribers get a `retention`
+   * message. A client that missed it heals from the next filtered snapshot.
+   */
+  sweep(now: number, subscribers: readonly SyncSubscriber[]): { evict: Id[]; restore: Id[] } {
+    this.#now = now;
+    const evict: Id[] = [];
+    const restore: Id[] = [];
+    const retention = this.definition.retention;
+    if (!retention) return { evict, restore };
+    const types =
+      this.#retentionClassified && this.#clockTypes.size > 0
+        ? this.#clockTypes
+        : new Set(retention.rules.keys());
+    if (this.#retentionClassified && this.#clockTypes.size === 0) return { evict, restore };
+
+    const ruled = new Set(retention.rules.keys());
+    const flipped: { id: Id; retained: boolean }[] = [];
+    const consider = (subject: Id): boolean => {
+      const name = subjectEntityName(subject);
+      if (!ruled.has(name)) return false;
+      const pass = new RetentionPass(this.storage, this.schema, retention, now, this.#clockTypes);
+      const next = pass.isRetained(subject);
+      const prev = this.#retained.get(subject);
+      this.#retained.set(subject, next);
+      if (prev === undefined || prev === next) return false;
+      flipped.push({ id: subject, retained: next });
+      return true;
+    };
+
+    const seen = new Set<Id>();
+    for (const [subject] of this.storage.match([undefined, undefined, undefined])) {
+      const name = subjectEntityName(subject);
+      if (!types.has(name) || seen.has(subject)) continue;
+      seen.add(subject);
+      consider(subject);
+    }
+    const queue = flipped.map((flip) => flip.id);
+    const queued = new Set(queue);
+    while (queue.length > 0) {
+      const subject = queue.pop()!;
+      for (const dep of subjectsPointingAt(this.storage, this.schema, ruled, subject)) {
+        if (queued.has(dep)) continue;
+        queued.add(dep);
+        if (consider(dep)) queue.push(dep);
+      }
+    }
+    this.#retentionClassified = true;
+
+    for (const flip of flipped) {
+      if (flip.retained) restore.push(flip.id);
+      else evict.push(flip.id);
+    }
+    if (flipped.length === 0) return { evict, restore };
+
+    for (const subscriber of subscribers) {
+      const byPiece = new Map<string, { evict: Id[]; restore: Triple[] }>();
+      const canRead = this.policy ? createFilterFactory(this.storage, this.policy)(subscriber.actor) : undefined;
+      for (const flip of flipped) {
+        const keys = this.#location.get(flip.id);
+        if (!keys) continue;
+        for (const key of keys) {
+          if (!subscriber.pieces.has(key)) continue;
+          let bucket = byPiece.get(key);
+          if (!bucket) byPiece.set(key, (bucket = { evict: [], restore: [] }));
+          if (!flip.retained) {
+            if (!canRead || this.storage.match([flip.id, undefined, undefined]).some(canRead)) {
+              bucket.evict.push(flip.id);
+            }
+          } else {
+            for (const triple of this.storage.match([flip.id, undefined, undefined])) {
+              if (!canRead || canRead(triple)) bucket.restore.push(triple);
+            }
+          }
+        }
+      }
+      for (const [piece, bucket] of byPiece) {
+        if (bucket.evict.length === 0 && bucket.restore.length === 0) continue;
+        subscriber.send({ kind: "retention", piece, evict: bucket.evict, restore: bucket.restore });
+      }
+    }
+    return { evict, restore };
+  }
+
+  /**
+   * One entity, even when retention has made it stale. It still has to route
+   * into an instance the actor syncs. `retained` tells the client whether the
+   * stream will keep the facts or the pin has to.
+   */
+  pin(actor: Id, subject: Id): { triples: Triple[]; piece: string | null; retained: boolean } {
+    const allowed = new Set(this.evaluate(actor).pieces.map((piece) => piece.key));
+    const keys = this.#keys(this.storage, subject).filter((key) => allowed.has(key));
+    if (keys.length === 0) return { triples: [], piece: null, retained: false };
+    const canRead = this.policy ? createFilterFactory(this.storage, this.policy)(actor) : undefined;
+    const triples = this.storage.match([subject, undefined, undefined]).filter((triple) =>
+      canRead ? canRead(triple) : true,
+    );
+    const piece = keys[0] ?? null;
+    if (triples.length === 0) return { triples: [], piece, retained: false };
+    return { triples, piece, retained: this.isRetained(subject) };
+  }
+}
+
+function posKey(predicate: string, value: Value): string {
+  return `${predicate}\u0000${encodeValue(value)}`;
+}
+
+function isRefValue(value: unknown): value is Ref {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { id?: unknown }).id === "string" &&
+    isRef(value as Value)
+  );
+}
+
+function sameStrings(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const set = new Set(b);
+  return a.every((item) => set.has(item));
+}
+
+function subjectsOf(delta: Delta): Set<Id> {
+  const subjects = new Set<Id>();
+  for (const [subject] of [...delta.added, ...delta.removed]) subjects.add(subject);
+  return subjects;
+}
+
+function deltaTouches(delta: Delta, subject: Id): boolean {
+  return delta.added.some((triple) => triple[0] === subject) || delta.removed.some((triple) => triple[0] === subject);
+}
+
+function decodeTriples(body: string): Triple[] {
+  const blob = JSON.parse(body) as { triples: Triple[] };
+  return blob.triples;
+}

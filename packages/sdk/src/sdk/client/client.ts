@@ -28,7 +28,7 @@ import { Store, withDelta } from "../shared/store.ts";
 import { tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
-import type { DeltaMessage, Operation, StreamMessage } from "../shared/protocol.ts";
+import type { DeltaMessage, Operation, PieceCursors, PinResult, RetentionMessage, StreamMessage } from "../shared/protocol.ts";
 import { SchemaMismatchError, type Transport } from "./transport.ts";
 
 /**
@@ -48,6 +48,12 @@ export type TripleClientOptions = {
   schema: AppSchema;
   transport: Transport;
   persistence?: ClientPersistence;
+  /**
+   * §7.8 — the server decides what syncs. `connect` resumes piece cursors,
+   * and `watch` reads the local store after catch-up instead of posting a query.
+   * Set this when the server was constructed with `sync: defineSync(...)`.
+   */
+  sync?: boolean;
 };
 
 /**
@@ -100,12 +106,23 @@ export class TripleClient {
   #coalesced = new Map<string, { payload: unknown; about?: Id }>();
   #flushTimer?: ReturnType<typeof setTimeout>;
   #live = new Set<AnyLiveQuery>();
+  /** §7.8 — piece-instance cursors. Empty on the query-sync path. */
+  #cursors = new Map<string, number>();
+  #syncMode: boolean;
+  #synced = false;
+  #syncedWaiters: (() => void)[] = [];
+  #resubscribe = false;
+  #pins = new Set<Id>();
+  #pinnedStale = new Set<Id>();
+  #tagged = new Map<string, { triple: Triple; pieces: Set<string> }>();
+  #byPiece = new Map<string, Set<string>>();
 
   constructor(options: TripleClientOptions) {
     this.schema = options.schema.flat;
     this.#schemaHash = options.schema.hash;
     this.#transport = options.transport;
     this.#persistence = options.persistence;
+    this.#syncMode = options.sync ?? false;
     this.#hydrate();
   }
 
@@ -120,6 +137,8 @@ export class TripleClient {
         version: number;
         triples: Triple[];
         outbox: { mutationId: string; operations: Operation[]; delta: Delta }[];
+        pieces?: Record<string, number>;
+        tags?: Record<string, string[]>;
       };
       if (saved.schema !== this.#schemaHash) {
         // The CACHE is disposable across schema generations — the user's unsent
@@ -144,6 +163,19 @@ export class TripleClient {
       this.#confirmed.apply({ added: saved.triples, removed: [] });
       this.#version = saved.version;
       this.#epoch = saved.epoch;
+      if (this.#syncMode && saved.pieces) {
+        for (const [key, version] of Object.entries(saved.pieces)) {
+          if (typeof version === "number") this.#cursors.set(key, version);
+        }
+      }
+      if (this.#syncMode && saved.tags) {
+        const byKey = new Map(saved.triples.map((triple) => [tripleKey(triple), triple] as const));
+        for (const [key, pieces] of Object.entries(saved.tags)) {
+          const triple = byKey.get(key);
+          if (!triple) continue;
+          for (const piece of pieces) this.#tag(piece, triple);
+        }
+      }
       for (const entry of saved.outbox) {
         this.#outbox.push(entry);
         this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta });
@@ -159,7 +191,8 @@ export class TripleClient {
     if (!this.#persistence) return;
     // Cheap dirty check before the O(store) stringify (§13): nothing durable
     // changed, nothing to save.
-    const key = `${this.#version}|${this.#outbox.length}|${this.#confirmed.size}|${this.#pending.length}`;
+    const cursors = [...this.#cursors].map(([key, version]) => `${key}=${version}`).join(",");
+    const key = `${this.version}|${cursors}|${this.#outbox.length}|${this.#confirmed.size}|${this.#pending.length}`;
     if (key === this.#lastSavedKey) return;
     this.#lastSavedKey = key;
     clearTimeout(this.#saveTimer);
@@ -168,9 +201,17 @@ export class TripleClient {
         JSON.stringify({
           schema: this.#schemaHash,
           epoch: this.#epoch,
-          version: this.#version,
+          version: this.version,
           triples: this.#confirmed.snapshot(),
           outbox: this.#outbox,
+          ...(this.#syncMode
+            ? {
+                pieces: Object.fromEntries(this.#cursors),
+                tags: Object.fromEntries(
+                  [...this.#tagged].map(([key, entry]) => [key, [...entry.pieces]]),
+                ),
+              }
+            : {}),
         }),
       );
     }, 100);
@@ -190,9 +231,16 @@ export class TripleClient {
     return this.#outbox.length;
   }
 
-  /** The last server version this client has seen. The sync cursor (SPEC §3.2). */
+  /**
+   * The last server version this client has seen (SPEC §3.2). On the
+   * sync-definition path this is the sum of per-instance cursors — reconnect
+   * sends the map, not the sum.
+   */
   get version(): number {
-    return this.#version;
+    if (this.#cursors.size === 0) return this.#version;
+    let sum = 0;
+    for (const cursor of this.#cursors.values()) sum += cursor;
+    return sum;
   }
 
   /**
@@ -257,10 +305,18 @@ export class TripleClient {
    */
   connect(): void {
     if (this.#disconnect) return;
+    this.#synced = false;
     this.#disconnect = this.#transport.deltas(
       () => this.#version,
       (message) => this.#onStream(message),
+      () => (this.#syncMode ? this.#pieceCursors() : null),
     );
+    if (this.#resubscribe) {
+      this.#resubscribe = false;
+      this.disconnect();
+      this.connect();
+      return;
+    }
     this.#scheduleDrain();
   }
 
@@ -311,6 +367,29 @@ export class TripleClient {
   }
 
   #onStream(message: StreamMessage): void {
+    if (this.#resubscribe && message.kind !== "hello") return;
+    if (message.kind === "synced") {
+      this.#markSynced();
+      return;
+    }
+    if (message.kind === "piece-gone") {
+      this.#dropPiece(message.piece);
+      return;
+    }
+    if (message.kind === "snapshot") {
+      this.#syncMode = true;
+      this.#installSnapshot(message.piece, message.version, message.triples);
+      return;
+    }
+    if (message.kind === "retention") {
+      this.#applyRetention(message);
+      return;
+    }
+    if (message.kind === "delta" && message.piece) {
+      this.#syncMode = true;
+      this.#applyPiece(message.piece, message.version, message.delta);
+      return;
+    }
     if (message.kind === "resync") {
       // §7.3 — same history, but our cursor predates the retained log. The gap is
       // unreplayable, so fall back to state: exactly the epoch move.
@@ -350,11 +429,24 @@ export class TripleClient {
         this.#outdate();
         return;
       }
+      if (message.pieces) this.#syncMode = true;
       // A different epoch means the server's history or policy is not the
       // one this cache was built against: drop everything and re-query.
       if (this.#epoch !== undefined && this.#epoch !== message.epoch) {
         this.#epoch = message.epoch;
-        this.#resync();
+        if (this.#syncMode) {
+          this.#confirmed = new Store();
+          this.#cursors.clear();
+          this.#tagged.clear();
+          this.#byPiece.clear();
+          this.#pins.clear();
+          this.#pinnedStale.clear();
+          this.#version = 0;
+          this.#synced = false;
+          this.#resubscribe = true;
+        } else {
+          this.#resync();
+        }
       } else {
         this.#epoch = message.epoch;
       }
@@ -412,6 +504,8 @@ export class TripleClient {
   }
 
   #evict(): void {
+    // §7.8 — the cache is the synced set. Closing a query must not drop it.
+    if (this.#syncMode) return;
     const view = this.#view();
     const needed = new Set<string>();
     for (const live of this.#live) {
@@ -445,8 +539,19 @@ export class TripleClient {
    *     after resync) takes the snapshot's version as its starting cursor.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  async load(query: QueryBuilder<any, any, any>): Promise<void> {
+  async load(query: QueryBuilder<any, any, any> | Id): Promise<void> {
     this.#assertCurrent();
+    // A subject id is the stale-data escape hatch (§7.9).
+    if (typeof query === "string") {
+      await this.pin(query);
+      return;
+    }
+    // §7.8 — the stream already delivered everything this user syncs.
+    if (this.#syncMode) {
+      if (!this.#disconnect) this.connect();
+      await this.#waitSynced();
+      return;
+    }
     const payload = toPayload(query);
 
     for (let attempt = 0; ; attempt++) {
@@ -538,6 +643,7 @@ export class TripleClient {
         schema: this.#schemaHash,
         mutationId,
         operations,
+        ...(this.#pins.size > 0 ? { pinned: [...this.#pins] } : {}),
       }),
     );
     // The chain must survive a failed send — the NEXT mutation still goes out.
@@ -599,6 +705,7 @@ export class TripleClient {
             schema: this.#schemaHash,
             mutationId: entry.mutationId,
             operations: entry.operations,
+            ...(this.#pins.size > 0 ? { pinned: [...this.#pins] } : {}),
           });
         } catch (cause) {
           if (cause instanceof SchemaMismatchError) this.#outdate();
@@ -620,6 +727,189 @@ export class TripleClient {
     } finally {
       this.#draining = false;
     }
+  }
+
+  #pieceCursors(): PieceCursors {
+    const cursors: PieceCursors = {};
+    for (const [key, version] of this.#cursors) cursors[key] = version;
+    return cursors;
+  }
+
+  #waitSynced(): Promise<void> {
+    if (this.#synced) return Promise.resolve();
+    return new Promise((resolve) => this.#syncedWaiters.push(resolve));
+  }
+
+  #markSynced(): void {
+    this.#synced = true;
+    const waiters = this.#syncedWaiters.splice(0);
+    for (const waiter of waiters) waiter();
+  }
+
+  /**
+   * Bring one entity into the local store even when retention has made it stale.
+   * It stays until `unpin`. The stream will not evict a pin. A write that makes
+   * it active syncs normally, and `unpin` then leaves it in place.
+   */
+  async pin(subject: Id): Promise<PinResult> {
+    this.#assertCurrent();
+    if (!this.#transport.pin) throw new Error("This transport cannot pin an entity.");
+    let result: PinResult;
+    try {
+      result = await this.#transport.pin({ kind: "pin", schema: this.#schemaHash, subject });
+    } catch (cause) {
+      if (cause instanceof SchemaMismatchError) this.#outdate();
+      throw cause;
+    }
+    if (result.triples.length === 0 || !result.piece) return result;
+    this.#pins.add(subject);
+    if (result.retained) this.#pinnedStale.delete(subject);
+    else this.#pinnedStale.add(subject);
+    const previous = this.#confirmed.match([subject, undefined, undefined]);
+    for (const triple of previous) this.#untagEverywhere(triple);
+    for (const triple of result.triples) this.#tag(result.piece, triple);
+    this.#confirmed.apply({ added: result.triples, removed: previous });
+    this.#notify({ added: result.triples, removed: previous });
+    return result;
+  }
+
+  /**
+   * Drop a pin. A stale entity leaves the local store. An entity the stream has
+   * since made active stays, because it is part of the instance again.
+   */
+  unpin(subject: Id): void {
+    const stale = this.#pinnedStale.has(subject);
+    this.#pins.delete(subject);
+    this.#pinnedStale.delete(subject);
+    if (!stale) return;
+    const removed = this.#confirmed.match([subject, undefined, undefined]);
+    for (const triple of removed) this.#untagEverywhere(triple);
+    if (removed.length === 0) return;
+    this.#confirmed.apply({ added: [], removed });
+    this.#notify({ added: [], removed });
+  }
+
+  #tag(piece: string, triple: Triple): void {
+    const key = tripleKey(triple);
+    let entry = this.#tagged.get(key);
+    if (!entry) this.#tagged.set(key, (entry = { triple, pieces: new Set() }));
+    entry.pieces.add(piece);
+    let keys = this.#byPiece.get(piece);
+    if (!keys) this.#byPiece.set(piece, (keys = new Set()));
+    keys.add(key);
+  }
+
+  #untag(piece: string, triple: Triple): void {
+    const key = tripleKey(triple);
+    const entry = this.#tagged.get(key);
+    if (!entry) return;
+    entry.pieces.delete(piece);
+    if (entry.pieces.size === 0) this.#tagged.delete(key);
+    this.#byPiece.get(piece)?.delete(key);
+  }
+
+  #untagEverywhere(triple: Triple): void {
+    const key = tripleKey(triple);
+    const entry = this.#tagged.get(key);
+    if (!entry) return;
+    for (const piece of entry.pieces) this.#byPiece.get(piece)?.delete(key);
+    this.#tagged.delete(key);
+  }
+
+  #taggedElsewhere(triple: Triple): boolean {
+    return (this.#tagged.get(tripleKey(triple))?.pieces.size ?? 0) > 0;
+  }
+
+  #installSnapshot(piece: string, version: number, triples: Triple[]): void {
+    const current = this.#cursors.get(piece);
+    if (typeof current === "number" && version < current) return;
+    const removed: Triple[] = [];
+    for (const key of [...(this.#byPiece.get(piece) ?? [])]) {
+      if (triples.some((triple) => tripleKey(triple) === key)) continue;
+      const entry = this.#tagged.get(key);
+      if (!entry) continue;
+      entry.pieces.delete(piece);
+      this.#byPiece.get(piece)?.delete(key);
+      if (entry.pieces.size > 0) continue;
+      this.#tagged.delete(key);
+      if (this.#pins.has(entry.triple[0]) && this.#pinnedStale.has(entry.triple[0])) continue;
+      removed.push(entry.triple);
+    }
+    const have = new Set(
+      this.#confirmed.match([undefined, undefined, undefined]).map((triple) => tripleKey(triple)),
+    );
+    const added = triples.filter((triple) => !have.has(tripleKey(triple)));
+    for (const triple of triples) {
+      this.#tag(piece, triple);
+      this.#pinnedStale.delete(triple[0]);
+    }
+    this.#confirmed.apply({ added, removed });
+    this.#cursors.set(piece, version);
+    this.#notify({ added, removed });
+  }
+
+  #applyPiece(piece: string, version: number, delta: Delta): void {
+    const cursor = this.#cursors.get(piece);
+    if (cursor === undefined || version <= cursor) return;
+    const removed: Triple[] = [];
+    const added: Triple[] = [];
+    for (const triple of delta.removed) {
+      this.#untag(piece, triple);
+      if (this.#taggedElsewhere(triple)) continue;
+      if (this.#pins.has(triple[0]) && !delta.added.some((addedTriple) => addedTriple[0] === triple[0])) {
+        this.#pinnedStale.add(triple[0]);
+        continue;
+      }
+      removed.push(triple);
+    }
+    for (const triple of delta.added) {
+      this.#tag(piece, triple);
+      added.push(triple);
+      this.#pinnedStale.delete(triple[0]);
+    }
+    const effective = this.#confirmed.apply({ added, removed });
+    this.#cursors.set(piece, version);
+    this.#notify(effective);
+  }
+
+  #applyRetention(message: RetentionMessage): void {
+    if (!this.#cursors.has(message.piece)) return;
+    const removed: Triple[] = [];
+    for (const subject of message.evict) {
+      if (this.#pins.has(subject)) {
+        this.#pinnedStale.add(subject);
+        continue;
+      }
+      for (const triple of this.#confirmed.match([subject, undefined, undefined])) {
+        this.#untag(message.piece, triple);
+        if (this.#taggedElsewhere(triple)) continue;
+        removed.push(triple);
+      }
+    }
+    for (const triple of message.restore) {
+      this.#pinnedStale.delete(triple[0]);
+      this.#tag(message.piece, triple);
+    }
+    const effective = this.#confirmed.apply({ added: message.restore, removed });
+    this.#notify(effective);
+  }
+
+  #dropPiece(piece: string): void {
+    const removed: Triple[] = [];
+    for (const key of [...(this.#byPiece.get(piece) ?? [])]) {
+      const entry = this.#tagged.get(key);
+      if (!entry) continue;
+      entry.pieces.delete(piece);
+      if (entry.pieces.size > 0) continue;
+      this.#tagged.delete(key);
+      if (this.#pins.has(entry.triple[0]) && this.#pinnedStale.has(entry.triple[0])) continue;
+      removed.push(entry.triple);
+    }
+    this.#byPiece.delete(piece);
+    this.#cursors.delete(piece);
+    if (removed.length === 0) return;
+    this.#confirmed.apply({ added: [], removed });
+    this.#notify({ added: [], removed });
   }
 
   /** Remove one pending delta and re-run the queries it touched (SPEC §8.2). */

@@ -757,9 +757,13 @@ constraints only — no windows, ids or subqueries inside.
 | `transact`    | C → S | `{ schema, mutationId, operations }` — intent, not deltas (§9.1) | built |
 | `ack`         | S → C | `{ mutationId, version, delta }` | built |
 | `reject`      | S → C | `{ mutationId, reason }` | built |
-| `subscribe`   | C → S | `GET /api/subscribe?since=N` (SSE) | built |
-| `delta`       | S → C | `{ version, actor, delta }` | built |
+| `subscribe`   | C → S | `GET /api/subscribe?since=N`, or `?pieces=` (§7.8) | built |
+| `delta`       | S → C | `{ version, actor, delta }`, plus `piece` on the definition path | built |
 | `hello`       | S → C | `{ epoch, version, schema, compatible }`, first on every stream | built |
+| `snapshot`    | S → C | `{ piece, version, triples }` — one piece instance (§7.8) | built |
+| `synced`      | S → C | catch-up for this definition stream is done | built |
+| `piece-gone`  | S → C | drop one piece instance | built |
+| `pin`         | C → S | `{ schema, subject }` — one entity, even if stale (§7.9) | built |
 | `resync`      | S → C | cursor predates the retained log — rebuild from state | built |
 
 `subscribe` is not a JSON message: it is the act of opening the Server-Sent Events
@@ -955,6 +959,118 @@ Server-side `commit()` — seeds, migrations — fans out through the same path.
 The ack is the actor's own filtered view too, visibility diffs included (§10.6):
 give an entity away and the ack carries the removes that clean it out of your own
 cache entirely.
+
+---
+
+### 7.8 Sync definitions
+
+When a server is constructed with `sync: defineSync(...)`, the stream no longer
+replays the cell's one log at one cursor. The client connects. The server
+evaluates `forUser` and streams those piece instances. Queries on that client
+run against the local store; they are not requests.
+
+The stored shape does not change (§5). Facts and the append-only log are the
+database. Piece instances, their cursors, and their snapshot blobs are a cache
+the sync engine rebuilds by replaying that log. A restarted process that can
+still read the log reproduces the same instance versions. A log already
+compacted below its start folds the current facts once and clients take a
+fresh snapshot.
+
+**Piece.** `piece(Entity, { route, include? })`. `route(row)` returns zero or
+more param tuples. A tuple plus the piece's name is the instance key
+(`name:` + canonical JSON of the params). Constraints, all of them so a write
+can be routed without running `forUser` per subscriber:
+
+1. `route` is a pure function of the row it is given. It reads that entity's
+   own fields. It does not query, and it does not close over a user.
+2. Params are strings, numbers, or booleans, in a stable order.
+3. The piece has one root entity. `include` lists followers that hold a
+   *single* ref to that root. A follower is placed by one lookup of the root.
+4. A different tuple is a move: every fact of the entity is removed from the
+   old instance and added to the new one. Followers move with the root.
+5. Names come from the keys of `defineSync({ pieces })`. Register the entity
+   with `Schema.build` first, so it has a name.
+
+**forUser.** `(user, ctx) => PieceRef[]`. `user` is the actor's row, or
+`{ id }` when they have none. `ctx.read` and `ctx.where` are the only store
+access, and each is a dependency: a later write of that subject or that
+predicate/value re-runs `forUser` for connected users. New instances arrive as
+a snapshot (plus the tail after it). Dropped instances arrive as `piece-gone`,
+and the client deletes the facts it held only for those instances.
+
+**Cursors.** `GET /api/subscribe?pieces=` is a JSON map of instance key to
+version or `null`.
+
+| Client cursor | Server sends |
+|---|---|
+| `null`, or below the floor, or below the newest snapshot | snapshot at the newest cached version, then log entries after it |
+| at or above the snapshot, and at or above the floor | the tail only |
+| an instance `forUser` does not return | `piece-gone`, and no facts |
+
+The instance version is the global log version of the last commit that touched
+it. The tail is the subsequence of the log that routed there. Empty of visible
+triples, a commit still advances that cursor.
+
+**Snapshots.** Canonical JSON `{ encoding: "json", piece, version, triples }`,
+triple order normalized. The newest `SNAPSHOTS_KEPT` (2) blobs are retained.
+One is written every `snapshotEvery` commits of that instance (default 50),
+and when a join would replay at least `snapshotTail` entries (default 100;
+`0` disables that trigger). The compaction floor never moves past the newest
+snapshot: snapshot + the log after it is the whole instance. The blob is the
+unfiltered instance, stale facts included.
+
+**Writes.** `transact` is rejected unless every subject it touches already
+sits in an instance the actor syncs, and every instance the write *newly*
+places a subject in is one they sync. `commit()` skips that check. When a
+`policy` is also set, it still runs (§10): the definition is the set of
+instances, the policy is an optional per-fact filter inside them. The blob
+stays shared; policy is applied when the bytes are sent. Omit policy when the
+definition is the whole rule.
+
+**Wire**, added to §7.1 when a definition is installed:
+
+| Message | Meaning |
+|---|---|
+| `hello.pieces` | the instances `forUser` returns, each with its version |
+| `snapshot` | replace this instance's facts at `version` |
+| `delta` | one commit, with `piece` set |
+| `synced` | catch-up for this connection is done |
+| `piece-gone` | drop this instance |
+| `retention` | subjects that left or rejoined the active set (§7.9) |
+
+A client built for this path sets `sync: true`. It sends the cursor map,
+applies snapshots and deltas, and does not post queries. `client.version` is
+the sum of the cursors; reconnect sends the map.
+
+### 7.9 Retention
+
+Retention decides which entities are *on the stream*. It is not a piece and
+not a route. A route has to be a pure projection of one row, and a time-based
+answer changes with no write, so it cannot be an instance key and must not be
+baked into an immutable snapshot. Pieces choose membership. Retention is one
+rule per entity name, applied when a snapshot or a delta is sent, and shared
+by every piece.
+
+A rule returns true when the entity is active. No rule means always active.
+`ctx.isRetained(ref)` reads another entity (a comment follows its issue).
+`ctx.daysAgo(n)` reads the clock and marks that entity type as time-based.
+`sweepRetention(now)` sets the clock. The first call classifies which rules
+read it; later calls walk those types, then dependents of anything that
+flipped, found from the ref index. The sweep is not a log entry. Stale triples
+stay stored. Live subscribers get a `retention` message (`evict` ids,
+`restore` triples). A client that missed it heals from the next filtered
+snapshot.
+
+Becoming stale is a removal of the facts the client held. Becoming active is
+an addition of the current facts. A write that leaves an entity stale is not
+broadcast. Retention never grants visibility: the instance and, if set, the
+read policy still apply.
+
+`POST /api/pin` and `client.pin(subject)` / `client.load(subjectId)` fetch one
+entity the actor's definition already covers, even when it is stale, and hold
+it until `unpin`. The stream will not evict a pin. A write that makes the
+entity active puts it back on the normal path, and `unpin` then leaves it in
+the local store. A write that leaves it stale is echoed only to the author.
 
 ---
 

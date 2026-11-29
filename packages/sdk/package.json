@@ -11,6 +11,7 @@
     "smoke": "tsx src/demo/smoke.ts",
     "bench": "tsx src/demo/bench.ts",
     "invariant": "tsx src/demo/invariant.ts",
+    "sync": "tsx src/demo/sync.ts",
     "hooks": "tsx src/demo/hooks-check.tsx",
     "do:dev": "wrangler dev --local --port 8787",
     "do:smoke": "SMOKE_API=http://localhost:8787/w/smoke-run/api tsx src/demo/smoke.ts",
