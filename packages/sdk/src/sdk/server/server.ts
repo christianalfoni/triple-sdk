@@ -36,7 +36,7 @@ import { tripleKey } from "../shared/value.ts";
 import { SyncEngine, type PieceInfo, type SyncSchema, type SyncSubscriber } from "./sync.ts";
 
 export { Sync, instanceKey } from "./sync.ts";
-export type { Param, PieceRef, SyncCtx, SyncSchema, SyncRow, PieceInfo, SyncBuilder } from "./sync.ts";
+export type { Param, PieceRef, SyncSchema, SyncRow, PieceInfo, SyncBuilder } from "./sync.ts";
 export { defineRetention } from "./retention.ts";
 export type { Retention, RetentionCtx, RetentionRule, RetentionRow } from "./retention.ts";
 
@@ -77,7 +77,7 @@ export type TripleServerOptions = {
   retainLog?: number;
   /**
    * §7.8 — the sync schema (`Sync.build`). When set, a connection streams the
-   * snapshot keys `.for()` returns, and a client write outside those instances
+   * snapshot keys `.access()` (or the user's own id) grants, and a client write outside those instances
    * is rejected. Omit to keep the query-sync path (one log, one cursor, policy
    * inside the scan). The schema is not stored.
    */
@@ -90,6 +90,19 @@ type Subscriber = {
   /** Set on the sync-schema path: instance key → cursor installed. */
   pieces?: Map<string, number>;
 };
+
+/**
+ * Thrown by `query` when a sync schema is installed. Facts reach the client
+ * on the sync stream; a query does not fetch another slice from the database.
+ */
+export class ClientQueryError extends Error {
+  constructor() {
+    super(
+      "This server syncs with a sync schema. Client data comes from the sync stream; queries run locally over those facts.",
+    );
+    this.name = "ClientQueryError";
+  }
+}
 
 export class TripleServer {
   /** The flat predicate map (`"todo/text" → Field`) the runtime layers consume. */
@@ -162,13 +175,19 @@ export class TripleServer {
   }
 
   /**
-   * SPEC §7.5 — answer a query with the triples needed to evaluate it locally,
-   * filtered to what this actor may read (§10).
+   * SPEC §7.5 — answer a query with the triples needed to evaluate it locally.
+   *
+   * Deprecated as a client data path. A server with a sync schema refuses this:
+   * facts reach the client only on the sync stream, and queries run locally
+   * over that store. Cells that have not adopted a sync schema still answer
+   * here — the demo, the smoke test, and the invariant bench — so the method
+   * stays, but it is not a second way to fill a synced client.
    *
    * The filter is pushed INTO the scan rather than applied to the result, so an
    * entity you cannot see never becomes a root and never leaks through a count.
    */
   query(message: QueryMessage, actor: Id): QueryResultMessage {
+    if (this.#engine) throw new ClientQueryError();
     if (!this.acceptedSchemas.has(message.schema)) throw new SchemaMismatchError();
     const canRead = this.policy
       ? createReadFilter(this.storage, this.policy, actor)
@@ -318,7 +337,7 @@ export class TripleServer {
 
     if (this.#engine) {
       // A numeric `since` is the query-sync cursor. This stream speaks piece
-      // cursors; a missing map bootstraps every instance `.for()` returns.
+      // cursors; a missing map bootstraps every instance access grants.
       const cursors = since !== undefined && typeof since === "object" ? since : {};
       this.#engine.catchUp(subscriber as SyncSubscriber, cursors);
       return () => this.#unsubscribe(subscriber);
@@ -600,7 +619,7 @@ export class TripleServer {
   /**
    * Apply a delta through the sync engine. `trusted` is `commit()` — the
    * server — which may write facts no user's schema names. A client
-   * transaction is checked against `forUser` first.
+   * transaction is checked against the snapshot access rules first.
    */
   #syncWrite(
     delta: Delta,

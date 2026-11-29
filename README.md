@@ -849,21 +849,15 @@ The database does not change. It is still facts plus one append-only log. There 
 
 ```ts
 const teamIssues = Sync.from(Issue)
-  .include(Comment, "issue")          // comments follow their issue
-  .snapshot({ by: "team" });          // one cached snapshot per team id
+  .include(Comment, "issue")
+  .snapshotBy("team")
+  .access(Member, "team", "user"); // a Member linking you to team X grants that snapshot
 
 const myDrafts = Sync.from(Issue)
-  .where("status", "draft")           // a filter, not part of the key
-  .snapshot({ by: "owner" });         // one cached snapshot per owner id
+  .where("status", "draft")        // a filter, not part of the key
+  .snapshotBy("owner");            // no .access(): the key is your own id
 
 const sync = Sync.build({ teamIssues, myDrafts })
-  .for((user, ctx) => [
-    myDrafts(user.id),
-    ...ctx.where(Member, "user", { id: user.id }).flatMap((membership) => {
-      const team = membership.team as { id: string } | undefined;
-      return team ? [teamIssues(team.id)] : [];
-    }),
-  ])
   .retain({
     issue: (issue, ctx) =>
       issue.status !== "closed" || Number(issue.closedAt) > ctx.daysAgo(90),
@@ -873,29 +867,32 @@ const sync = Sync.build({ teamIssues, myDrafts })
 new TripleServer({ schema, sync });
 ```
 
-`.snapshot({ by: "team" })` is the partition. The field `team` is a ref, so the key is the team's id: `teamIssues("team_platform")` is one blob and one cursor, shared by every user `.for()` hands that id to. `.where("status", "draft")` does not partition — a row that fails it is simply not in that snapshot. `.for()` is the only place that picks which key values a user receives. The client cannot add to the list. When it changes — someone joins a team — the open stream receives the new instance and a `piece-gone` for each one that dropped out.
+`.snapshotBy("team")` is the partition. The field `team` is a ref, so the key is the team's id: `teamIssues("team_platform")` is one blob and one cursor. `.access(Member, "team", "user")` is who may hold that key: a `Member` whose `user` is the actor and whose `team` is that id. There is no per-user function. `.snapshotBy("owner")` with no `.access()` means the key is the user's own id, which is the private case. `.where("status", "draft")` does not partition. The client cannot ask for a key the chain does not grant. Joining a team (a new `Member` row) streams that team's snapshot; leaving drops it.
 
-A write is routed by reading the `by` fields off the row, not by re-running `.for()` for every subscriber. A ref contributes its id; a string, number, or boolean contributes itself. Changing `team` moves the issue: a removal on the old team snapshot, an addition on the new one, and included comments move with it.
+A write is routed by reading the `snapshotBy` fields off the row, not by re-checking access for every subscriber. A ref contributes its id; a string, number, or boolean contributes itself. Changing `team` moves the issue: a removal on the old team snapshot, an addition on the new one, and included comments move with it.
 
 The same behavior used to be declared as objects. The chain replaced that:
 
 ```ts
-// before
+// before — a route callback, plus a function that listed each user's keys
 const teamIssues = piece(Issue, {
   route: (issue) => (issue.team ? [[issue.team.id]] : []),
   include: [{ entity: Comment, ref: "issue" }],
 });
 defineSync({
   pieces: { teamIssues },
-  forUser: (user, ctx) => [teamIssues(user.teamId)],
+  forUser: (user, ctx) =>
+    ctx.where(Member, "user", { id: user.id }).map((m) => teamIssues(m.team.id)),
 });
 
-// after
+// after — the partition and the access are both on the chain
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
-  .snapshot({ by: "team" });
-Sync.build({ teamIssues }).for((user, ctx) => [teamIssues(user.teamId)]);
+  .snapshotBy("team")
+  .access(Member, "team", "user");
 ```
+
+A synced server does not answer `POST /api/query`. That request was a second database-to-client path: the client described a query and the server sent the triples. With a sync schema the stream is the only such path; `watch` / `useQuery` still run, locally, over the facts the stream delivered. `server.query` remains for a cell that has no sync schema — the demo and the invariant bench — and is refused (HTTP 410) once a schema is installed. `pin` stays, as the one-entity escape hatch for something retention has hidden.
 
 A client write is rejected unless the subject already sits in an instance that user syncs, and every instance the write newly places it in is one they sync. `commit()` is the server and may write anything. Per-fact `policy` is optional and still useful for a rule finer than an instance — "team members see the issue, only the owner edits the text". It filters on the way out. It is not how you hide another team's issues; that team is a different instance, and you were never subscribed.
 

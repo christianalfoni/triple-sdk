@@ -964,30 +964,38 @@ cache entirely.
 
 ### 7.8 Sync schema
 
-When a server is constructed with `sync: Sync.build(...)`, the stream no longer
-replays the cell's one log at one cursor. The client connects. The server
-evaluates `.for()` and streams those snapshot instances. Queries on that client
-run against the local store; they are not requests.
+When a server is constructed with `sync: Sync.build(...)`, the stream is the
+only way facts move from the database to a client. `POST /api/query` is
+refused. Queries on the client still run, against the local store, over what
+the stream delivered. `pin` remains the one-entity fetch for a stale row.
 
 The schema is written like the data schema and the query. `Sync.from(Entity)`
 starts one snapshot. `.where(field, literal)` filters. `.include(Entity, ref)`
-pulls followers. `.snapshot({ by })` ends the chain and names the partition.
+pulls followers. `.snapshotBy(field)` ends the chain and names the partition.
 `Sync.build({ teamIssues, myDrafts })` stamps each name from the key, the same
-rule as `Schema.build`. `.for((user, ctx) => [teamIssues(teamId), …])` picks
-which key values that user receives.
+rule as `Schema.build`.
 
 ```ts
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
-  .snapshot({ by: "team" });
+  .snapshotBy("team")
+  .access(Member, "team", "user");
+
+const myDrafts = Sync.from(Issue)
+  .where("status", "draft")
+  .snapshotBy("owner");
 ```
 
-`by: "team"` reads the `team` field. A ref contributes its id, so this is one
-cached snapshot per team id, shared by every user `.for()` passes that id to.
-A string, number, or boolean contributes itself. Several fields —
-`.snapshot({ by: ["team", "status"] })` — are one snapshot per combination, in
-that order. No `by` is one snapshot of every matching row.
-`.where("status", "draft")` is not part of the key.
+`.snapshotBy("team")` reads the `team` field. A ref contributes its id, so
+this is one cached snapshot per team id. `.access(Member, "team", "user")`
+grants the keys: every `Member` whose `user` is the actor contributes its
+`team` id. That lookup is the dependency, so creating or deleting the member
+streams the snapshot or drops it. `.snapshotBy("owner")` with no `.access()`
+grants exactly one key, the actor's id. `.snapshot()` with no key is one
+snapshot, and every connection receives it. A string, number, or boolean
+field contributes itself. Several fields — `.snapshotBy("team", "status")` —
+are one snapshot per combination, in that order, and do not default to the
+user id. `.where("status", "draft")` is not part of the key.
 
 The stored shape does not change (§5). Facts and the append-only log are the
 database. Snapshot instances, their cursors, and their blobs are a cache the
@@ -995,8 +1003,8 @@ engine rebuilds by replaying that log. A restarted process that can still read
 the log reproduces the same instance versions. A log already compacted below
 its start folds the current facts once and clients take a fresh snapshot.
 
-Constraints, so a write is routed by reading `by` and not by re-running
-`.for()` per subscriber:
+Constraints, so a write is routed by reading the `snapshotBy` fields and not
+by re-checking `.access()` per subscriber:
 
 1. `by` is a pure projection of the row. It does not query, and it does not
    close over a user.
@@ -1011,14 +1019,10 @@ Constraints, so a write is routed by reading `by` and not by re-running
    move with the root.
 5. Names come from the keys of `Sync.build`. Register the entity with
    `Schema.build` first, so it has a name.
-
-**.for().** `(user, ctx) => PieceRef[]`. `user` is the actor's row, or `{ id }`
-when they have none. `ctx.read` and `ctx.where` are the only store access, and
-each is a dependency: a later write of that subject or that predicate/value
-re-runs `.for()` for connected users. New instances arrive as a snapshot (plus
-the tail after it). Dropped instances arrive as `piece-gone`, and the client
-deletes the facts it held only for those instances. The chain does not infer
-access from the key. `.for()` is the whole list.
+6. `.access(Link, keyField, userField)` is the only join. `userField` is
+   matched against the actor (a ref matches `{ id }`, a string matches the
+   id). `keyField` is the snapshot key, read off that link row. There is no
+   callback.
 
 **Cursors.** `GET /api/subscribe?pieces=` is a JSON map of instance key to
 version or `null`.
@@ -1027,7 +1031,7 @@ version or `null`.
 |---|---|
 | `null`, or below the floor, or below the newest snapshot | snapshot at the newest cached version, then log entries after it |
 | at or above the snapshot, and at or above the floor | the tail only |
-| an instance `.for()` does not return | `piece-gone`, and no facts |
+| an instance `.access()` / the self key does not grant | `piece-gone`, and no facts |
 
 The instance version is the global log version of the last commit that touched
 it. The tail is the subsequence of the log that routed there. Empty of visible
@@ -1053,7 +1057,7 @@ schema is the whole rule.
 
 | Message | Meaning |
 |---|---|
-| `hello.pieces` | the instances `.for()` returns, each with its version |
+| `hello.pieces` | the instances access grants, each with its version |
 | `snapshot` | replace this instance's facts at `version` |
 | `delta` | one commit, with `piece` set |
 | `synced` | catch-up for this connection is done |

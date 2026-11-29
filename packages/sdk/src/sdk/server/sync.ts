@@ -7,16 +7,21 @@
  *
  *   const teamIssues = Sync.from(Issue)
  *     .include(Comment, "issue")
- *     .snapshot({ by: "team" });
+ *     .snapshotBy("team")
+ *     .access(Member, "team", "user");
  *
- *   const sync = Sync.build({ teamIssues, myDrafts })
- *     .for((user, ctx) => [teamIssues(user.teamId), myDrafts(user.id)]);
+ *   const myDrafts = Sync.from(Issue)
+ *     .where("status", "draft")
+ *     .snapshotBy("owner");
  *
- * `.snapshot({ by })` is the shareable cache. `by` names the entity fields
- * that partition it — issues by `team` are one snapshot per team id, shared
- * by every user `.for()` hands that id to. The field is the route: a write is
- * placed by reading it, not by re-running `.for()` per subscriber. `.for()` is
- * the only place that picks which key values a user receives.
+ *   const sync = Sync.build({ teamIssues, myDrafts });
+ *
+ * `.snapshotBy("team")` is the shareable cache: one snapshot per team id.
+ * `.access(Member, "team", "user")` says which of those keys a user receives —
+ * a Member row whose user is them and whose team is that id. With no
+ * `.access()`, the key is the user's own id, which is what private data
+ * (`owner`) wants. There is no per-user function. The field is the route: a
+ * write is placed by reading it, not by re-checking access per subscriber.
  *
  * Constraints:
  *
@@ -32,9 +37,10 @@
  * 4. `.where("status", "draft")` is a literal filter, not part of the key.
  *    Failing it, or changing a `by` field, moves the entity: removal on the
  *    old instance, addition on the new one. Followers move with the root.
- * 5. `.for()` may read the user row and `ctx.read` / `ctx.where` (one subject,
- *    or one POS lookup). Those reads are the dependencies. When one changes,
- *    connected clients gain the new instances and lose the ones that dropped.
+ * 5. `.access(Link, keyField, userField)` is one POS lookup: link rows whose
+ *    user field is the actor. Those reads are the dependencies. A new or
+ *    removed link streams the snapshot or drops it. `.snapshotBy` without
+ *    `.access()` depends only on the actor id.
  * 6. A client write is allowed when the subject already sits in an instance
  *    the user syncs, and every instance the write newly places it in is one
  *    they sync. `commit()` is the server and skips that check.
@@ -82,18 +88,23 @@ export type PieceRef = {
   readonly key: string;
 };
 
-export type SyncCtx = {
-  /** Materialize one entity. The read is a dependency of `.for()`. */
-  read(entity: EntityDef, id: Id): SyncRow | undefined;
-  /**
-   * Every entity of this type where `field` equals `value`. One POS lookup.
-   * The lookup is a dependency: a later write of that predicate re-runs
-   * `.for()` for this user.
-   */
-  where(entity: EntityDef, field: string, value: Value): SyncRow[];
-};
-
 type FollowerSpec = { entity: string; ref: string };
+
+/**
+ * Who receives which keys. `all` is an unpartitioned snapshot (every
+ * connection). `self` is "the key is my id". `link` is a join row.
+ */
+type AccessSpec =
+  | { kind: "all" }
+  | { kind: "self" }
+  | {
+      kind: "link";
+      entity: EntityDef;
+      keyField: string;
+      userField: string;
+      /** True when the user field is a ref, so the lookup value is `{ id }`. */
+      userIsRef: boolean;
+    };
 
 type PieceState = {
   name: string;
@@ -102,6 +113,7 @@ type PieceState = {
   route: (row: SyncRow) => readonly (readonly Param[])[];
   include: readonly { entity: EntityDef; ref: string }[];
   followers: FollowerSpec[];
+  access: AccessSpec;
 };
 
 type WhereClause = { field: string; value: Value };
@@ -113,28 +125,21 @@ type SnapshotState = {
   includes: readonly { entity: EntityDef; ref: string }[];
   /** Field names that partition the snapshot, in key order. */
   by: readonly string[];
+  access: AccessSpec;
 };
 
 const SNAPSHOT = Symbol("snapshot");
 
-type SnapshotFn = ((...params: Param[]) => PieceRef) & { [SNAPSHOT]: SnapshotState };
-
-/**
- * The value a `by` field contributes to the snapshot key. A ref contributes
- * its id — issues keyed by `team` are shared once per team id, not once per
- * issue. A string, number, or boolean contributes itself.
- */
-type FieldKey<B> = B extends FieldBuilder<"ref", boolean, boolean, unknown>
-  ? string
-  : B extends FieldBuilder<"number", boolean, boolean, unknown>
-    ? number
-    : B extends FieldBuilder<"boolean", boolean, boolean, unknown>
-      ? boolean
-      : string;
+type SnapshotFn = ((...params: Param[]) => PieceRef) & {
+  [SNAPSHOT]: SnapshotState;
+  access<L extends EntityDef>(link: L, keyField: keyof L & string, userField: keyof L & string): SnapshotFn;
+};
 
 /**
  * One snapshot in progress. Immutable, like `QueryBuilder`: each call returns
- * a new builder. `.snapshot()` ends the chain and names the cached unit.
+ * a new builder. `.snapshot()` / `.snapshotBy()` ends the chain and names
+ * the cached unit. `.access()` on a keyed snapshot says which keys a user
+ * may hold.
  */
 export class SyncBuilder<E extends EntityDef> {
   constructor(
@@ -161,28 +166,47 @@ export class SyncBuilder<E extends EntityDef> {
     return new SyncBuilder(this.entity, this.wheres, [...this.includes, { entity, ref }]);
   }
 
-  /** One shared snapshot of every matching row. No partition. */
-  snapshot(): () => PieceRef;
   /**
-   * One shared snapshot per value of `field`. A ref field partitions by id,
-   * so `.snapshot({ by: "team" })` is one cache entry per team.
+   * One shared snapshot of every matching row, received by every connection.
+   * No partition.
    */
-  snapshot<K extends keyof E & string>(options: { by: K }): (key: FieldKey<E[K]>) => PieceRef;
+  snapshot(): SnapshotFn {
+    return createSnapshot({
+      entity: this.entity,
+      wheres: this.wheres,
+      includes: this.includes,
+      by: [],
+      access: { kind: "all" },
+    });
+  }
+
+  /**
+   * One shared snapshot per value of `field`. A ref partitions by id, so
+   * `.snapshotBy("team")` is one cache entry per team. With no `.access()`,
+   * the user receives the single key equal to their own id — private data
+   * such as `.snapshotBy("owner")`.
+   */
+  snapshotBy<K extends keyof E & string>(field: K): SnapshotFn;
   /**
    * One shared snapshot per combination of these fields, in this order.
-   * Call it with one argument per field. A list field cannot share a key
-   * with another field.
+   * More than one field cannot default to "key equals the user id"; add an
+   * `.access()` only when there is a single field.
    */
-  snapshot(options: { by: readonly (keyof E & string)[] }): (...keys: Param[]) => PieceRef;
-  snapshot(options?: { by?: keyof E & string | readonly (keyof E & string)[] }): (...args: Param[]) => PieceRef {
-    const by = options?.by === undefined ? [] : typeof options.by === "string" ? [options.by] : [...options.by];
-    return createSnapshot({ entity: this.entity, wheres: this.wheres, includes: this.includes, by });
+  snapshotBy(...fields: (keyof E & string)[]): SnapshotFn;
+  snapshotBy(...fields: (keyof E & string)[]): SnapshotFn {
+    return createSnapshot({
+      entity: this.entity,
+      wheres: this.wheres,
+      includes: this.includes,
+      by: fields,
+      access: { kind: "self" },
+    });
   }
 }
 
 function createSnapshot(spec: Omit<SnapshotState, "name">): SnapshotFn {
   const state: SnapshotState = { ...spec, name: "" };
-  const fn = ((...params: Param[]): PieceRef => {
+  const call = (...params: Param[]): PieceRef => {
     if (!state.name) {
       throw new Error(
         "This snapshot is not in a Sync.build({ … }) map yet — its name is that key.",
@@ -196,9 +220,45 @@ function createSnapshot(spec: Omit<SnapshotState, "name">): SnapshotFn {
     }
     checkParams(state.name, params);
     return { name: state.name, params, key: instanceKey(state.name, params) };
-  }) as unknown as SnapshotFn;
+  };
+  const fn = Object.assign(call, {
+    access<L extends EntityDef>(link: L, keyField: keyof L & string, userField: keyof L & string): SnapshotFn {
+      if (state.by.length !== 1) {
+        const key = state.by.length === 0 ? "nothing" : state.by.join(", ");
+        throw new Error(
+          `".access()" needs a snapshot keyed by one field. This one is keyed by ${key}.`,
+        );
+      }
+      const userBuilder = link[userField];
+      const keyBuilder = link[keyField];
+      if (!(userBuilder instanceof FieldBuilder)) {
+        throw new Error(`".access()" user field "${userField}" is not a field of the link entity.`);
+      }
+      if (!(keyBuilder instanceof FieldBuilder)) {
+        throw new Error(`".access()" key field "${keyField}" is not a field of the link entity.`);
+      }
+      return createSnapshot({
+        entity: state.entity,
+        wheres: state.wheres,
+        includes: state.includes,
+        by: state.by,
+        access: {
+          kind: "link",
+          entity: link,
+          keyField,
+          userField,
+          userIsRef: isRefField(userBuilder),
+        },
+      });
+    },
+  }) as SnapshotFn;
   fn[SNAPSHOT] = state;
   return fn;
+}
+
+function isRefField(builder: FieldBuilder<FieldType, boolean, boolean, unknown>): boolean {
+  const types = Array.isArray(builder.field.type) ? builder.field.type : [builder.field.type];
+  return types.includes("ref");
 }
 
 /**
@@ -208,8 +268,6 @@ function createSnapshot(spec: Omit<SnapshotState, "name">): SnapshotFn {
 export class SyncSchema {
   constructor(
     readonly pieces: readonly PieceState[],
-    /** Which snapshot keys this user receives. The only access list. */
-    readonly forUser: (user: SyncRow, ctx: SyncCtx) => readonly PieceRef[],
     readonly retention: Retention | undefined,
     /** Write a snapshot blob every this many commits of an instance. Default 50. */
     readonly snapshotEvery: number,
@@ -224,14 +282,6 @@ export class SyncSchema {
      */
     readonly retainLog: number | undefined,
   ) {}
-
-  /**
-   * Which key values this user syncs. The snapshot chain says how a row maps
-   * to a key; this function says which of those keys the user is handed.
-   */
-  for(select: (user: SyncRow, ctx: SyncCtx) => readonly PieceRef[]): SyncSchema {
-    return this.#with({ forUser: select });
-  }
 
   /** Send-time retention. Not a snapshot key — the clock is not a partition. */
   retain(rules: { [entity: string]: RetentionRule | undefined }): SyncSchema {
@@ -253,22 +303,15 @@ export class SyncSchema {
     return this.#with({ snapshotTail: entries });
   }
 
-  #with(patch: Partial<Pick<SyncSchema, "forUser" | "retention" | "snapshotEvery" | "snapshotTail" | "retainLog">>): SyncSchema {
+  #with(patch: Partial<Pick<SyncSchema, "retention" | "snapshotEvery" | "snapshotTail" | "retainLog">>): SyncSchema {
     return new SyncSchema(
       this.pieces,
-      patch.forUser ?? this.forUser,
       patch.retention === undefined ? this.retention : patch.retention,
       patch.snapshotEvery ?? this.snapshotEvery,
       patch.snapshotTail ?? this.snapshotTail,
       patch.retainLog === undefined ? this.retainLog : patch.retainLog,
     );
   }
-}
-
-function unsetFor(): never {
-  throw new Error(
-    "Sync.build({ … }).for((user, ctx) => […]) decides which snapshot keys a user receives.",
-  );
 }
 
 /**
@@ -289,7 +332,7 @@ export const Sync = {
     for (const [name, fn] of Object.entries(snapshots)) {
       const state = (fn as unknown as SnapshotFn)[SNAPSHOT];
       if (!state) {
-        throw new Error(`"${name}" is not a snapshot. End the chain with .snapshot({ by }).`);
+        throw new Error(`"${name}" is not a snapshot. End the chain with .snapshot() or .snapshotBy(...).`);
       }
       if (state.name && state.name !== name) {
         throw new Error(`Snapshot "${state.name}" cannot also be registered as "${name}".`);
@@ -316,6 +359,22 @@ export const Sync = {
             `${multiple.join(", ")} holds many values, so it has to be the only partition.`,
         );
       }
+      if (state.access.kind === "self") {
+        if (state.by.length !== 1) {
+          throw new Error(
+            `Snapshot "${name}" is keyed by ${state.by.join(", ") || "nothing"}. ` +
+              `Without .access(), the key is the user id, so name exactly one string or ref field.`,
+          );
+        }
+        const keyType = state.entity[state.by[0]!]!.field.type;
+        const types = (Array.isArray(keyType) ? keyType : [keyType]) as FieldType[];
+        if (!types.every((type) => type === "string" || type === "ref")) {
+          throw new Error(
+            `Snapshot "${name}" defaults to "key equals the user id", so "${state.by[0]}" must be a string or a ref. ` +
+              `Use .access() to name the link that grants other keys.`,
+          );
+        }
+      }
       pieces.push({
         name,
         entity: state.entity,
@@ -323,9 +382,10 @@ export const Sync = {
         route: compileRoute(state, multiple.length === 1),
         include: state.includes,
         followers: [],
+        access: state.access,
       });
     }
-    return new SyncSchema(pieces, unsetFor, undefined, 50, 100, undefined);
+    return new SyncSchema(pieces, undefined, 50, 100, undefined);
   },
 };
 
@@ -844,7 +904,7 @@ export class SyncEngine {
 
   /**
    * Reject a client write the user's current instances do not cover.
-   * Called before the delta is applied, against `forUser` as it stands now.
+   * Called before the delta is applied, against the keys access grants now.
    */
   authorize(actor: Id, plan: SyncPlan): string | null {
     const allowed = new Set(this.evaluate(actor).pieces.map((piece) => piece.key));
@@ -871,44 +931,54 @@ export class SyncEngine {
   }
 
   // -------------------------------------------------------------------------
-  // forUser
+  // Which keys this actor receives
   // -------------------------------------------------------------------------
 
   evaluate(actor: Id, store: Readable = this.storage): { pieces: PieceRef[]; deps: Deps } {
     const deps: Deps = { subjects: new Set([actor]), pos: new Set() };
-    const user = this.#row(store, actor) ?? { id: actor };
-    const ctx: SyncCtx = {
-      read: (entity, id) => {
-        deps.subjects.add(id);
-        const row = this.#row(store, id);
-        if (!row || subjectEntityName(id) !== entityName(entity)) return undefined;
-        return row;
-      },
-      where: (entity, field, value) => {
-        const predicate = predicateOf(entity, field);
-        deps.pos.add(posKey(predicate, value));
-        const rows: SyncRow[] = [];
-        const seen = new Set<Id>();
-        for (const [subject] of store.match([undefined, predicate, value])) {
-          if (seen.has(subject)) continue;
-          seen.add(subject);
-          deps.subjects.add(subject);
-          const row = this.#row(store, subject);
-          if (row && subjectEntityName(subject) === entityName(entity)) rows.push(row);
-        }
-        return rows;
-      },
-    };
-    const listed = this.syncSchema.forUser(user, ctx);
     const pieces: PieceRef[] = [];
     const seen = new Set<string>();
-    for (const piece of listed) {
-      if (seen.has(piece.key)) continue;
-      seen.add(piece.key);
-      pieces.push(piece);
+    for (const spec of this.#specs) {
+      for (const piece of this.#granted(spec, actor, store, deps)) {
+        if (seen.has(piece.key)) continue;
+        seen.add(piece.key);
+        pieces.push(piece);
+      }
     }
     this.#deps.set(actor, deps);
     return { pieces, deps };
+  }
+
+  /**
+   * Keys of one snapshot this actor may hold. `all` is the single unkeyed
+   * instance. `self` is their id. `link` is one POS lookup on the user field,
+   * then the key field of each hit — recorded as dependencies so a join or
+   * leave updates the open stream.
+   */
+  #granted(spec: PieceState, actor: Id, store: Readable, deps: Deps): PieceRef[] {
+    if (spec.access.kind === "all") {
+      return [{ name: spec.name, params: [], key: instanceKey(spec.name, []) }];
+    }
+    if (spec.access.kind === "self") {
+      return [{ name: spec.name, params: [actor], key: instanceKey(spec.name, [actor]) }];
+    }
+    const { entity, keyField, userField, userIsRef } = spec.access;
+    const predicate = predicateOf(entity, userField);
+    const userValue: Value = userIsRef ? { id: actor } : actor;
+    deps.pos.add(posKey(predicate, userValue));
+    const out: PieceRef[] = [];
+    const seen = new Set<Id>();
+    for (const [subject] of store.match([undefined, predicate, userValue])) {
+      if (seen.has(subject)) continue;
+      seen.add(subject);
+      if (subjectEntityName(subject) !== entityName(entity)) continue;
+      deps.subjects.add(subject);
+      const row = this.#row(store, subject);
+      const key = row ? keyOf(row[keyField]) : undefined;
+      if (key === undefined) continue;
+      out.push({ name: spec.name, params: [key], key: instanceKey(spec.name, [key]) });
+    }
+    return out;
   }
 
   #affected(delta: Delta): Set<Id> {
@@ -1046,7 +1116,7 @@ export class SyncEngine {
 
   /**
    * Push the commit to current subscribers, then hand out snapshots for
-   * instances `forUser` gained and drop the ones it lost.
+   * instances access newly grants and drop the ones it no longer does.
    * `filtered` was computed before apply.
    */
   fanout(

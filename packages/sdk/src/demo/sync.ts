@@ -12,7 +12,7 @@
 import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { TripleServer, Sync } from "../sdk/server/server.ts";
+import { ClientQueryError, TripleServer, Sync } from "../sdk/server/server.ts";
 import { definePolicy } from "../sdk/server/policy.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
@@ -51,24 +51,17 @@ const schema = Schema.build({
 
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
-  .snapshot({ by: "team" });
+  .snapshotBy("team")
+  .access(Member, "team", "user");
 
 const myDrafts = Sync.from(Issue)
   .where("status", "draft")
-  .snapshot({ by: "owner" });
+  .snapshotBy("owner");
 
 const DAY = 86_400_000;
 
 function syncFor(options?: { snapshotEvery?: number; snapshotTail?: number }) {
   return Sync.build({ teamIssues, myDrafts })
-    .for((user, ctx) => {
-      const pieces = [myDrafts(user.id)];
-      for (const membership of ctx.where(Member, "user", { id: user.id })) {
-        const team = membership.team as { id: string } | undefined;
-        if (team) pieces.push(teamIssues(team.id));
-      }
-      return pieces;
-    })
     .retain({
       issue: (issue, ctx) =>
         issue.status !== "closed" || Number(issue.closedAt) > ctx.daysAgo(90),
@@ -141,6 +134,12 @@ function seedBase(server: TripleServer): void {
 function run(label: string, storage: StorageAdapter): void {
   const server = new TripleServer({ schema, storage, sync: syncFor() });
   server.sweepRetention(0);
+  try {
+    server.query({ kind: "query", schema: schema.hash, payload: { constraints: [], selection: {} } }, "user_a");
+    fail(`${label}: /api/query still answers a synced server`);
+  } catch (cause) {
+    if (!(cause instanceof ClientQueryError)) throw cause;
+  }
   seedBase(server);
 
   const shared = teamIssues("team_1").key;
@@ -183,7 +182,7 @@ function run(label: string, storage: StorageAdapter): void {
   const stolen: StreamMessage[] = [];
   server.subscribe("user_a", (message) => stolen.push(message), { [other]: null });
   if (!stolen.some((message) => message.kind === "piece-gone" && message.piece === other)) {
-    fail(`${label}: an instance .for() does not hand out was not refused`);
+    fail(`${label}: an instance access does not grant was not refused`);
   }
   if (texts(stolen).includes("Other team")) fail(`${label}: refused instance still sent facts`);
 
@@ -631,7 +630,7 @@ function runPolicy(): void {
     team: Schema.string(),
   });
   const noteSchema = Schema.build({ user: User, note: Note });
-  const notes = Sync.from(Note).snapshot({ by: "team" });
+  const notes = Sync.from(Note).snapshot();
   const Policy = definePolicy({ actor: User });
   const policy = Policy.build(noteSchema, {
     user: Policy.from(User, {
@@ -651,10 +650,7 @@ function runPolicy(): void {
   const server = new TripleServer({
     schema: noteSchema,
     policy,
-    sync: Sync.build({ notes })
-      .for(() => [notes("red")])
-      .every(1000)
-      .tail(0),
+    sync: Sync.build({ notes }).every(1000).tail(0),
   });
   const seed = server.transaction();
   seed.edit(User, "user_a").name = "A";
@@ -667,7 +663,7 @@ function runPolicy(): void {
   seed.edit(Note, "note_b").team = "red";
   server.commit(seed);
 
-  const key = notes("red").key;
+  const key = notes().key;
   const a: StreamMessage[] = [];
   const b: StreamMessage[] = [];
   server.subscribe("user_a", (message) => a.push(message), { [key]: null });
