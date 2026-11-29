@@ -16,7 +16,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type { BroadcastMessage, GroupCursors, QueryMessage, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
 import type { TripleServer } from "./server.ts";
 
@@ -35,6 +35,15 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
       const actor = resolveActor(req);
       if (actor === null) return json(res, 401, { error: "Not authenticated" });
 
+      // No `groups` param → bootstrap every group this actor belongs to (§7.8).
+      // Otherwise the value is `{ [groupId]: lastVersion | null }`.
+      let cursors: GroupCursors | null;
+      try {
+        cursors = cursorsFrom(url);
+      } catch {
+        return json(res, 400, { error: "Malformed groups cursor" });
+      }
+
       // Server-Sent Events over plain node:http — no dependency, and the wire
       // format is readable by eye: one `data:` line per DeltaMessage.
       res.writeHead(200, {
@@ -43,11 +52,6 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
         connection: "keep-alive",
       });
       res.write(":connected\n\n");
-
-      // `since` present → replay the backlog after that version first (§7.3).
-      // Absent → live only: a fresh client gets state from its queries, not history.
-      const sinceParam = url.searchParams.get("since");
-      const since = sinceParam === null ? undefined : Number(sinceParam);
 
       const unsubscribe = server.subscribe(
         actor,
@@ -61,7 +65,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
           }
           res.write(`data: ${JSON.stringify(message)}\n\n`);
         },
-        since,
+        cursors,
       );
 
       // Pings keep proxies from timing out the idle stream — and double as the
@@ -141,6 +145,21 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
 
     json(res, 404, { error: `No route for ${req.method} ${url.pathname}` });
   };
+}
+
+function cursorsFrom(url: URL): GroupCursors | null {
+  const raw = url.searchParams.get("groups");
+  if (raw === null) return null;
+  const parsed = JSON.parse(raw) as unknown;
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("groups");
+  }
+  const cursors: GroupCursors = {};
+  for (const [group, version] of Object.entries(parsed)) {
+    if (version !== null && typeof version !== "number") throw new Error("groups");
+    cursors[group] = version;
+  }
+  return cursors;
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {

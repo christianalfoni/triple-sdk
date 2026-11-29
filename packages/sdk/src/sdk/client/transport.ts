@@ -7,6 +7,7 @@ import {
   SchemaMismatchError,
   type AckMessage,
   type BroadcastMessage,
+  type GroupCursors,
   type QueryMessage,
   type QueryResultMessage,
   type RejectMessage,
@@ -21,13 +22,13 @@ export interface Transport {
   transact(message: TransactMessage): Promise<AckMessage | RejectMessage>;
   broadcast(message: BroadcastMessage): Promise<void>;
   /**
-   * Open a live delta stream (SPEC §7.7). `getSince` is consulted on every
-   * (re)connect so a reconnect resumes from the client's current version (§7.3);
-   * a client at version 0 subscribes live-only — state comes from queries, not
-   * history. Returns a disconnect function.
+   * Open a live delta stream (SPEC §7.8). `getCursors` is consulted on every
+   * (re)connect. `null` bootstraps every group the actor belongs to; a map
+   * joins exactly those groups (`null` cursor → snapshot, number → replay).
+   * Returns a disconnect function.
    */
   deltas(
-    getSince: () => number,
+    getCursors: () => GroupCursors | null,
     onMessage: (message: StreamMessage) => void,
   ): () => void;
 }
@@ -71,7 +72,7 @@ export class HttpTransport implements Transport {
   }
 
   deltas(
-    getSince: () => number,
+    getCursors: () => GroupCursors | null,
     onMessage: (message: StreamMessage) => void,
   ): () => void {
     let stopped = false;
@@ -81,8 +82,11 @@ export class HttpTransport implements Transport {
       while (!stopped) {
         controller = new AbortController();
         try {
-          const since = getSince();
-          const query = since > 0 ? `?since=${since}` : "";
+          const cursors = getCursors();
+          const query =
+            cursors === null
+              ? ""
+              : `?groups=${encodeURIComponent(JSON.stringify(cursors))}`;
           const res = await fetch(`${this.baseUrl}/subscribe${query}`, {
             headers: { ...this.headers, accept: "text/event-stream" },
             signal: controller.signal,

@@ -40,8 +40,7 @@ const transport: Transport = {
   query: async (message) => server.query(message, DEMO_USER),
   transact: async (message) => server.transact(message, DEMO_USER),
   broadcast: async () => {},
-  deltas: (getSince, onMessage) =>
-    server.subscribe(DEMO_USER, onMessage, getSince() > 0 ? getSince() : undefined),
+  deltas: (getCursors, onMessage) => server.subscribe(DEMO_USER, onMessage, getCursors()),
 };
 const client = new TripleClient({ schema, transport });
 client.connect();
@@ -120,13 +119,14 @@ await settle();
 if (!container.textContent?.includes("already done")) fail("prop change did not re-key the query");
 if (container.textContent?.includes("hooked!")) fail("old query's rows survived the re-key");
 
-// 4 — unmount closes the watch; eviction drops what nothing watches
+// 4 — unmount closes the watch. Group facts stay: the cache is the joined
+// groups, not the open queries. Leaving a group is what drops them.
 const before = client.size;
 await act(async () => root.unmount());
 await settle();
-if (client.size >= before) fail(`unmount did not evict (size ${before} → ${client.size})`);
+if (client.size !== before) fail(`unmount changed the group replica (size ${before} → ${client.size})`);
 
 console.log(
-  `  hooks   cache-first paint ✓ · live re-render ✓ · callback form re-keys on deps change ✓ · unmount evicts ${before} → ${client.size} triples ✓`,
+  `  hooks   cache-first paint ✓ · live re-render ✓ · callback form re-keys on deps change ✓ · unmount keeps the group replica (${client.size} triples) ✓`,
 );
 process.exit(0);

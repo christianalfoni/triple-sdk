@@ -19,10 +19,19 @@ import {
 } from "./policy.ts";
 import type { Id } from "../shared/types.ts";
 import {
+  isPrivateGroup,
+  isSyncPredicate,
+  membershipSubject,
+  privateGroupId,
+  SYNC_MEMBER,
+  WORKSPACE_GROUP,
+} from "../shared/groups.ts";
+import {
   SchemaMismatchError,
 } from "../shared/protocol.ts";
 import type {
   AckMessage,
+  GroupCursors,
   QueryMessage,
   QueryResultMessage,
   RejectMessage,
@@ -72,6 +81,8 @@ export type TripleServerOptions = {
 
 type Subscriber = {
   actor: Id;
+  /** Groups this stream asked to follow. Live deltas are fanned out only here. */
+  groups: Set<Id>;
   send: (message: StreamMessage) => void;
 };
 
@@ -109,13 +120,7 @@ export class TripleServer {
   reload(options: Pick<TripleServerOptions, "schema" | "policy" | "compatibleSchemas">): void {
     this.#adopt(options);
     for (const subscriber of this.#subscribers) {
-      subscriber.send({
-        kind: "hello",
-        epoch: this.epoch,
-        version: this.storage.version,
-        schema: this.schemaHash,
-        compatible: [...this.acceptedSchemas],
-      });
+      subscriber.send(this.#hello(subscriber.actor));
     }
   }
 
@@ -149,9 +154,9 @@ export class TripleServer {
    */
   query(message: QueryMessage, actor: Id): QueryResultMessage {
     if (!this.acceptedSchemas.has(message.schema)) throw new SchemaMismatchError();
-    const canRead = this.policy
-      ? createReadFilter(this.storage, this.policy, actor)
-      : undefined;
+    this.ensureActor(actor);
+    // Group membership first, then the optional per-fact policy (§7.8, §10.5).
+    const canRead = this.#visibleNow(actor);
 
     return {
       kind: "queryResult",
@@ -167,97 +172,111 @@ export class TripleServer {
    * is NOT read off the message, because the client controls that (SPEC §7.4).
    */
   transact(message: TransactMessage, actor: Id): AckMessage | RejectMessage {
+    const reject = (reason: string): RejectMessage => ({
+      kind: "reject",
+      mutationId: message.mutationId,
+      reason,
+    });
     if (!this.acceptedSchemas.has(message.schema)) {
-      return {
-        kind: "reject",
-        mutationId: message.mutationId,
-        reason: new SchemaMismatchError().message,
-      };
+      return reject(new SchemaMismatchError().message);
     }
+    // Membership facts are server state. A client cannot grant itself a group,
+    // even by writing the fact that mirrors membership into its private group.
+    for (const operation of message.operations) {
+      if (operation.op !== "delete" && isSyncPredicate(operation.predicate)) {
+        return reject("Membership is server-authoritative — clients cannot write sync facts.");
+      }
+      if (operation.op === "delete" && operation.subject.startsWith("mem:")) {
+        return reject("Membership is server-authoritative — clients cannot write sync facts.");
+      }
+    }
+
+    this.ensureActor(actor);
+
     let delta, deleted;
     try {
       // SPEC §9.1 — the wire carried intent; compile it against the truth.
       ({ delta, deleted } = compileOperations(this.storage, this.schema, message.operations));
     } catch (cause) {
-      return {
-        kind: "reject",
-        mutationId: message.mutationId,
-        reason: cause instanceof Error ? cause.message : String(cause),
-      };
+      return reject(cause instanceof Error ? cause.message : String(cause));
     }
+
+    const resolved = this.#resolveGroup(actor, delta, message.group);
+    if ("error" in resolved) return reject(resolved.error);
+    const group = resolved.group;
 
     if (this.policy) {
       // Checked AFTER §9.1 normalization, so the server-derived removes are
       // authorized too. Per subject, per verb, all-or-nothing (§10.4).
+      // Group membership was already required; policy is the finer filter.
       const reason = checkWrite(this.storage, this.policy, actor, delta, deleted);
-      if (reason) {
-        return { kind: "reject", mutationId: message.mutationId, reason };
-      }
+      if (reason) return reject(reason);
     }
 
     {
       // §4.5 — required fields are a schema guarantee, so the types can claim
       // presence. Enforced here, after authorization, even with no policy set.
       const reason = this.#checkRequired(delta);
-      if (reason) {
-        return { kind: "reject", mutationId: message.mutationId, reason };
-      }
+      if (reason) return reject(reason);
     }
 
-    const fanOut = this.#prepareFanOut(delta, actor);
-
-    const entry = this.storage.apply(delta, actor);
-    if (entry) this.#compactIfDue(entry.version);
+    const subs = this.#subscribersFor(group);
+    const fanOut = this.#prepareFanOut(delta, subs, group, actor);
+    const entry = this.storage.apply(delta, actor, group);
+    if (entry) this.#compactIfDue(group, entry.version);
 
     if (!entry) {
-      // Nothing changed — every added triple was already present and every removed
-      // one already absent. Still an ack: from the client's point of view its
-      // intent holds, so it should drop the pending delta (SPEC §8.2).
+      // Nothing changed. Still an ack: the client's intent holds (§8.2).
       return {
         kind: "ack",
         mutationId: message.mutationId,
-        version: this.storage.version,
+        group,
+        version: this.storage.groupVersion(group),
         delta: { added: [], removed: [] },
       };
     }
 
-    this.#send(fanOut.subscribers, entry.version, actor);
+    this.#send(fanOut.subscribers, group, entry.version, actor);
 
     // The ack's delta is the AUTHOR's visible view, including any visibility diffs
-    // their own write caused (§10.6) — give an entity away and the ack carries the
-    // removes that clean it out of your own cache.
+    // their own write caused (§10.6).
     return {
       kind: "ack",
       mutationId: message.mutationId,
+      group,
       version: entry.version,
       delta: fanOut.ackDelta ?? entry.delta,
     };
   }
 
   /**
-   * SPEC §7.7 — register a live subscriber. Every committed delta is pushed to it,
-   * filtered to what its actor may read. With `since` set, the log backlog after
-   * that version is replayed first (§7.3) — filtered against the CURRENT state,
-   * which is the best a replay can do (§10.6).
+   * SPEC §7.8 — register a live subscriber for the groups in `cursors`.
+   *
+   * `null` (or a null cursor) hydrates that group from a snapshot at version V,
+   * then replays the log since V. A number replays since that cursor. A cursor
+   * below the retained floor gets a fresh snapshot instead of a gap. After
+   * catch-up, `synced` marks the handoff to live deltas — and live deltas are
+   * sent only for groups this stream joined.
+   *
+   * Omit `cursors` to bootstrap every group the actor belongs to (first connect).
    */
   subscribe(
     actor: Id,
     send: (message: StreamMessage) => void,
-    since?: number,
+    cursors?: GroupCursors | null,
   ): () => void {
-    const subscriber: Subscriber = { actor, send };
+    this.ensureActor(actor);
+    const wanted: GroupCursors =
+      cursors == null
+        ? Object.fromEntries(this.storage.groupsOf(actor).map((group) => [group, null]))
+        : cursors;
+
+    const subscriber: Subscriber = { actor, send, groups: new Set() };
     const firstOfActor = ![...this.#subscribers].some((s) => s.actor === actor);
     this.#subscribers.add(subscriber);
 
-    // §7.3 — HELLO IS ALWAYS FIRST on a stream: the epoch/schema handshake must be
-    // settled before anything else is interpreted.
-    send({
-      kind: "hello",
-      epoch: this.epoch,
-      version: this.storage.version,
-      schema: this.schemaHash,
-      compatible: [...this.acceptedSchemas],
-    });
+    // §7.3 — HELLO IS ALWAYS FIRST on a stream.
+    send(this.#hello(actor));
 
     // §13 — the newcomer gets the roster once; everyone else gets an O(1) diff.
     send({ kind: "presence", online: this.#online() });
@@ -267,60 +286,15 @@ export class TripleServer {
       }
     }
 
-    if (since !== undefined) {
-      const entries = this.storage.entriesSince(since);
-      if (entries === null) {
-        // §7.3 — the cursor predates the retention floor. The gap cannot be
-        // replayed, so the client must rebuild from state.
-        send({ kind: "resync" });
-        return () => this.#unsubscribe(subscriber);
+    for (const [group, since] of Object.entries(wanted)) {
+      if (!this.storage.isMember(group, actor)) {
+        send({ kind: "group-gone", group });
+        continue;
       }
-      const canRead = this.policy
-        ? createReadFilter(this.storage, this.policy, actor)
-        : undefined;
-      for (const entry of entries) {
-        const visible = canRead
-          ? {
-              added: entry.delta.added.filter(canRead),
-              removed: entry.delta.removed.filter(canRead),
-            }
-          : entry.delta;
-        send({
-          kind: "delta",
-          version: entry.version,
-          ...(isEmptyDelta(visible) ? {} : { actor: entry.actor }),
-          delta: visible,
-        });
-      }
-
-      // §10.6 — visibility REPAIR: the backlog above was filtered by CURRENT
-      // readability, so a policy change that happened while this client was
-      // away is invisible in it (it may not even see the revoking triple). Walk
-      // the backlog's policy-relevant subjects once: now-invisible ones are
-      // EVICTED by id (ids only — the values may no longer be its to see);
-      // still-visible ones get their current readable triples re-sent, which an
-      // up-to-date cache absorbs as no-ops. Idempotent by construction.
-      if (this.policy && canRead && entries.length > 0) {
-        const aggregate = {
-          added: entries.flatMap((entry) => entry.delta.added),
-          removed: entries.flatMap((entry) => entry.delta.removed),
-        };
-        const evict: Id[] = [];
-        const refresh: Triple[] = [];
-        for (const subject of this.#affectedSubjects(aggregate, this.storage)) {
-          if (canSeeSubject(this.storage, this.policy, actor, subject)) {
-            for (const triple of this.storage.match([subject, undefined, undefined])) {
-              if (canRead(triple)) refresh.push(triple);
-            }
-          } else {
-            evict.push(subject);
-          }
-        }
-        if (evict.length > 0 || refresh.length > 0) {
-          send({ kind: "repair", evict, refresh: { added: refresh, removed: [] } });
-        }
-      }
+      subscriber.groups.add(group);
+      this.#catchUp(actor, group, since, send);
     }
+    send({ kind: "synced" });
 
     return () => this.#unsubscribe(subscriber);
   }
@@ -345,11 +319,13 @@ export class TripleServer {
    * transient activity honors the same visibility as the data it concerns.
    */
   broadcast(actor: Id, payload: unknown, about?: Id): void {
-    const visible =
-      about !== undefined && this.policy
-        ? (subscriberActor: Id) =>
-            canSeeSubject(this.storage, this.policy!, subscriberActor, about)
-        : () => true;
+    const aboutGroup = about === undefined ? undefined : this.storage.groupOf(about);
+    const visible = (subscriberActor: Id): boolean => {
+      if (about === undefined) return true;
+      if (aboutGroup === undefined || !this.storage.isMember(aboutGroup, subscriberActor)) return false;
+      if (!this.policy) return true;
+      return canSeeSubject(this.storage, this.policy, subscriberActor, about);
+    };
     const verdicts = new Map<Id, boolean>();
     for (const subscriber of this.#subscribers) {
       let ok = verdicts.get(subscriber.actor);
@@ -406,12 +382,28 @@ export class TripleServer {
    */
   #prepareFanOut(
     delta: Delta,
+    subscribers: Subscriber[],
+    group: Id,
     ackActor?: Id,
   ): { subscribers: [Subscriber, Delta][]; ackDelta?: Delta } {
+    // A new subject's group isn't stored until apply. Treat it as this commit's
+    // group. Facts owned by some other group stay out of this log's fan-out —
+    // a move delivers them on the other group's stream instead.
+    const ownedHere = (triple: Triple): boolean => {
+      const owner = this.storage.groupOf(triple[0]);
+      return owner === undefined || owner === group;
+    };
+    const see = (policyOk: boolean, triple: Triple): boolean =>
+      ownedHere(triple) && (isSyncPredicate(triple[1]) || policyOk);
+
     if (!this.policy) {
+      const visibleDelta = {
+        added: delta.added.filter(ownedHere),
+        removed: delta.removed.filter(ownedHere),
+      };
       return {
-        subscribers: [...this.#subscribers].map((subscriber) => [subscriber, delta]),
-        ...(ackActor !== undefined ? { ackDelta: delta } : {}),
+        subscribers: subscribers.map((subscriber) => [subscriber, visibleDelta]),
+        ...(ackActor !== undefined ? { ackDelta: visibleDelta } : {}),
       };
     }
 
@@ -438,18 +430,18 @@ export class TripleServer {
       const added = new Map<string, Triple>();
       const removed = new Map<string, Triple>();
       for (const triple of delta.added) {
-        if (postFilter(triple)) added.set(tripleKey(triple), triple);
+        if (see(postFilter(triple), triple)) added.set(tripleKey(triple), triple);
       }
       for (const triple of delta.removed) {
-        if (preFilter(triple)) removed.set(tripleKey(triple), triple);
+        if (see(preFilter(triple), triple)) removed.set(tripleKey(triple), triple);
       }
 
       for (const { before, after } of subjectTriples) {
         const visibleBefore = new Map(
-          before.filter(preFilter).map((t) => [tripleKey(t), t] as const),
+          before.filter((t) => see(preFilter(t), t)).map((t) => [tripleKey(t), t] as const),
         );
         const visibleAfter = new Map(
-          after.filter(postFilter).map((t) => [tripleKey(t), t] as const),
+          after.filter((t) => see(postFilter(t), t)).map((t) => [tripleKey(t), t] as const),
         );
         for (const [key, t] of visibleBefore) if (!visibleAfter.has(key)) removed.set(key, t);
         for (const [key, t] of visibleAfter) if (!visibleBefore.has(key)) added.set(key, t);
@@ -461,10 +453,7 @@ export class TripleServer {
     };
 
     return {
-      subscribers: [...this.#subscribers].map((subscriber) => [
-        subscriber,
-        visible(subscriber.actor),
-      ]),
+      subscribers: subscribers.map((subscriber) => [subscriber, visible(subscriber.actor)]),
       ...(ackActor !== undefined ? { ackDelta: visible(ackActor) } : {}),
     };
   }
@@ -519,21 +508,98 @@ export class TripleServer {
    * There is no connection here to derive an actor from, so the log records the
    * server itself — `"system"` — unless the write should be attributed differently.
    */
-  commit(transaction: Transaction, actor: Id = "system") {
+  commit(transaction: Transaction, actor: Id = "system", options?: { group?: Id }) {
     // Server-side transactions read the LIVE store, so their compiled delta is
     // already authoritative — no re-compile needed on this trusted path.
     const { delta } = transaction.build();
-    // Write checks are bypassed — this is the server — but fan-out READ filtering
-    // is not (§7.7): a migration or seed reaches every subscriber, each seeing only
-    // what they may. This is what makes a data migration land live on connected
-    // clients instead of waiting for their next reconnect.
-    const fanOut = this.#prepareFanOut(delta);
-    const entry = this.storage.apply(delta, actor);
-    if (entry) {
-      this.#compactIfDue(entry.version);
-      this.#send(fanOut.subscribers, entry.version, actor);
+    if (actor !== "system") this.ensureActor(actor);
+    const group = options?.group ?? this.#groupForCommit(delta, options?.group);
+    this.storage.ensureGroup(group);
+    return this.#writeRaw(group, delta, actor);
+  }
+
+  /**
+   * Create a shared group. Private groups and the workspace group already exist;
+   * they are not created here. Membership is a separate, server-only step.
+   */
+  createGroup(group: Id): void {
+    if (isPrivateGroup(group) || group === WORKSPACE_GROUP) {
+      throw new Error(`${group} is reserved.`);
     }
-    return entry;
+    this.storage.ensureGroup(group);
+  }
+
+  /**
+   * Grant `actor` membership of `group` and mirror a `sync/member` fact into
+   * their private group so a connected client learns about it and can join.
+   * Clients cannot do this themselves.
+   */
+  addMember(group: Id, actor: Id): void {
+    if (isPrivateGroup(group) && group !== privateGroupId(actor)) {
+      throw new Error("A private group has exactly one member.");
+    }
+    this.ensureActor(actor);
+    this.storage.ensureGroup(group);
+    if (this.storage.isMember(group, actor)) return;
+    this.storage.addMember(group, actor);
+    if (group === privateGroupId(actor)) return;
+    this.#writeRaw(
+      privateGroupId(actor),
+      { added: [[membershipSubject(actor, group), SYNC_MEMBER, { id: group }]], removed: [] },
+      "system",
+    );
+  }
+
+  /** Revoke membership. The actor's private log drops the fact; live streams are told. */
+  removeMember(group: Id, actor: Id): void {
+    if (group === privateGroupId(actor)) {
+      throw new Error("The private group cannot be revoked.");
+    }
+    if (!this.storage.isMember(group, actor)) return;
+    this.storage.removeMember(group, actor);
+    const subject = membershipSubject(actor, group);
+    const removed = this.storage.match([subject, SYNC_MEMBER, undefined]);
+    if (removed.length > 0) {
+      this.#writeRaw(privateGroupId(actor), { added: [], removed }, "system");
+    }
+    for (const subscriber of this.#subscribers) {
+      if (subscriber.actor !== actor || !subscriber.groups.has(group)) continue;
+      subscriber.groups.delete(group);
+      subscriber.send({ kind: "group-gone", group });
+    }
+  }
+
+  /**
+   * Move a subject to another group. Members of the old group see a removal;
+   * members of the new group see an addition. That is the whole move (§7.8).
+   */
+  moveSubject(subject: Id, toGroup: Id, actor: Id = "system"): void {
+    const from = this.storage.groupOf(subject);
+    if (from === undefined || from === toGroup) return;
+    this.storage.ensureGroup(toGroup);
+    const triples = this.storage.match([subject, undefined, undefined]);
+    if (triples.length === 0) return;
+    this.#writeRaw(from, { added: [], removed: triples }, actor);
+    this.#writeRaw(toGroup, { added: triples, removed: [] }, actor);
+  }
+
+  /** Private group plus the workspace group. Idempotent. */
+  ensureActor(actor: Id): void {
+    const personal = privateGroupId(actor);
+    this.storage.ensureGroup(personal);
+    this.storage.addMember(personal, actor);
+    this.storage.ensureGroup(WORKSPACE_GROUP);
+    if (!this.storage.isMember(WORKSPACE_GROUP, actor)) {
+      this.storage.addMember(WORKSPACE_GROUP, actor);
+      this.#writeRaw(
+        personal,
+        {
+          added: [[membershipSubject(actor, WORKSPACE_GROUP), SYNC_MEMBER, { id: WORKSPACE_GROUP }]],
+          removed: [],
+        },
+        "system",
+      );
+    }
   }
 
   /**
@@ -541,22 +607,202 @@ export class TripleServer {
    * everything older than the last `retainLog` entries. Deterministic (a pure
    * function of version), so restarts change nothing.
    */
-  #compactIfDue(version: number): void {
+  #compactIfDue(group: Id, version: number): void {
     const retain = this.#retainLog;
-    if (retain === undefined || !this.storage.compact) return;
-    if (version % retain === 0) this.storage.compact(version - retain);
+    if (retain === undefined) return;
+    if (version % retain === 0) this.storage.compact(group, version - retain);
   }
 
-  #send(outgoing: [Subscriber, Delta][], version: number, actor: Id): void {
+  #send(outgoing: [Subscriber, Delta][], group: Id, version: number, actor: Id): void {
     for (const [subscriber, visible] of outgoing) {
-      // An invisible commit still moves the cursor — but names no author: who
-      // wrote something you cannot see is not yours to know either.
+      // An invisible commit still moves the group's cursor — but names no author.
       subscriber.send({
         kind: "delta",
+        group,
         version,
         ...(isEmptyDelta(visible) ? {} : { actor }),
         delta: visible,
       });
+    }
+  }
+
+  #subscribersFor(group: Id): Subscriber[] {
+    return [...this.#subscribers].filter((subscriber) => subscriber.groups.has(group));
+  }
+
+  #hello(actor: Id): StreamMessage {
+    return {
+      kind: "hello",
+      epoch: this.epoch,
+      version: this.storage.version,
+      schema: this.schemaHash,
+      compatible: [...this.acceptedSchemas],
+      actor,
+      groups: this.storage.groupsOf(actor).map((id) => ({
+        id,
+        version: this.storage.groupVersion(id),
+      })),
+    };
+  }
+
+  /**
+   * Facts this actor may hold right now: member of the subject's group, and —
+   * inside that group — the optional per-fact policy. `sync/*` is readable to
+   * members; it is how a private group advertises the other groups to join.
+   */
+  #visibleNow(actor: Id): (triple: Triple) => boolean {
+    const groups = new Set(this.storage.groupsOf(actor));
+    const policyFilter = this.policy
+      ? createReadFilter(this.storage, this.policy, actor)
+      : undefined;
+    return (triple) => {
+      const owner = this.storage.groupOf(triple[0]);
+      if (owner === undefined || !groups.has(owner)) return false;
+      if (isSyncPredicate(triple[1])) return true;
+      return policyFilter ? policyFilter(triple) : true;
+    };
+  }
+
+  /** Policy filter for a group's log. Membership was already checked. */
+  #visibleInLog(actor: Id): ((triple: Triple) => boolean) | undefined {
+    if (!this.policy) return undefined;
+    const policyFilter = createReadFilter(this.storage, this.policy, actor);
+    return (triple) => isSyncPredicate(triple[1]) || policyFilter(triple);
+  }
+
+  #resolveGroup(
+    actor: Id,
+    delta: Delta,
+    requested?: Id,
+  ): { group: Id } | { error: string } {
+    const subjects = new Set<Id>();
+    for (const [subject] of [...delta.added, ...delta.removed]) subjects.add(subject);
+    const found = new Set<Id>();
+    for (const subject of subjects) {
+      const owner = this.storage.groupOf(subject);
+      if (owner) found.add(owner);
+    }
+    if (found.size > 1) {
+      return { error: `A transaction cannot span groups (${[...found].join(", ")}).` };
+    }
+    let group: Id;
+    if (found.size === 1) {
+      group = [...found][0]!;
+      if (requested !== undefined && requested !== group) {
+        return { error: `Those entities belong to ${group}, not ${requested}.` };
+      }
+    } else {
+      group = requested ?? WORKSPACE_GROUP;
+    }
+    if (!this.storage.isMember(group, actor)) {
+      return { error: `Not a member of ${group}.` };
+    }
+    return { group };
+  }
+
+  #groupForCommit(delta: Delta, requested?: Id): Id {
+    if (requested) return requested;
+    const found = new Set<Id>();
+    for (const [subject] of [...delta.added, ...delta.removed]) {
+      const owner = this.storage.groupOf(subject);
+      if (owner) found.add(owner);
+    }
+    if (found.size === 1) return [...found][0]!;
+    return WORKSPACE_GROUP;
+  }
+
+  #writeRaw(group: Id, delta: Delta, actor: Id) {
+    if (isEmptyDelta(delta)) return null;
+    const subs = this.#subscribersFor(group);
+    const fanOut = this.#prepareFanOut(delta, subs, group);
+    const entry = this.storage.apply(delta, actor, group);
+    if (!entry) return null;
+    this.#compactIfDue(group, entry.version);
+    this.#send(fanOut.subscribers, group, entry.version, actor);
+    return entry;
+  }
+
+  /**
+   * Snapshot (null cursor, or a cursor the log no longer covers) then the tail
+   * after that version. A numeric cursor replays only the tail, then repairs
+   * visibility the tail could not express (§10.6).
+   */
+  #catchUp(
+    actor: Id,
+    group: Id,
+    since: number | null,
+    send: (message: StreamMessage) => void,
+  ): void {
+    // Null cursor, or a cursor older than the retained log: the snapshot IS the
+    // fold through V. Replay only what was appended after that read.
+    if (since === null || this.storage.entriesSince(group, since) === null) {
+      const snap = this.storage.snapshotGroup(group);
+      const visible = this.#visibleNow(actor);
+      send({
+        kind: "snapshot",
+        group,
+        version: snap.version,
+        triples: snap.triples.filter(visible),
+      });
+      this.#replay(actor, group, snap.version, send);
+      return;
+    }
+    this.#replay(actor, group, since, send);
+  }
+
+  #replay(
+    actor: Id,
+    group: Id,
+    since: number,
+    send: (message: StreamMessage) => void,
+  ): void {
+    const entries = this.storage.entriesSince(group, since);
+    if (entries === null || entries.length === 0) return;
+    this.#emitEntries(actor, group, entries, send);
+  }
+
+  #emitEntries(
+    actor: Id,
+    group: Id,
+    entries: { version: number; actor: Id; delta: Delta }[],
+    send: (message: StreamMessage) => void,
+  ): void {
+    const canRead = this.#visibleInLog(actor);
+    for (const entry of entries) {
+      const visible = canRead
+        ? {
+            added: entry.delta.added.filter(canRead),
+            removed: entry.delta.removed.filter(canRead),
+          }
+        : entry.delta;
+      send({
+        kind: "delta",
+        group,
+        version: entry.version,
+        ...(isEmptyDelta(visible) ? {} : { actor: entry.actor }),
+        delta: visible,
+      });
+    }
+
+    if (!this.policy || !canRead || entries.length === 0) return;
+    const aggregate = {
+      added: entries.flatMap((entry) => entry.delta.added),
+      removed: entries.flatMap((entry) => entry.delta.removed),
+    };
+    const evict: Id[] = [];
+    const refresh: Triple[] = [];
+    for (const subject of this.#affectedSubjects(aggregate, this.storage)) {
+      if (this.storage.groupOf(subject) !== group) continue;
+      if (canSeeSubject(this.storage, this.policy, actor, subject)) {
+        for (const triple of this.storage.match([subject, undefined, undefined])) {
+          if (canRead(triple)) refresh.push(triple);
+        }
+      } else {
+        evict.push(subject);
+      }
+    }
+    if (evict.length > 0 || refresh.length > 0) {
+      send({ kind: "repair", group, evict, refresh: { added: refresh, removed: [] } });
     }
   }
 }

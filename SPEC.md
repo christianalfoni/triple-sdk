@@ -956,6 +956,55 @@ The ack is the actor's own filtered view too, visibility diffs included (§10.6)
 give an entity away and the ack carries the removes that clean it out of your own
 cache entirely.
 
+### 7.8 Sync groups
+
+The unit of replication is a **group**, not the whole cell. Each group has its
+own append-only log and its own monotonic version. A client tracks a cursor per
+group. Queries are unchanged: they run over the facts of the groups that client
+has loaded.
+
+| | |
+|---|---|
+| Private group | `private:<actor>`, created on first contact. Exactly one member: that actor. |
+| Workspace group | `group:workspace`. Connecting joins it. This is the cell's shared log — the edge already decided the actor may enter — and per-fact policy (§10) still filters inside it. |
+| Other groups | `createGroup` / `addMember` / `removeMember`. Server only. |
+
+Every subject has exactly one owning group. A move is a removal appended to the
+old group's log and an addition appended to the new one. Clients in only one of
+those groups see only that half.
+
+Membership is server state. The server mirrors it into the actor's private group
+as a `sync/member` fact so the client can learn which groups exist. A client
+transact that writes `sync/*`, or deletes a `mem:` subject, is rejected. Being
+a member is not permission to edit the member list.
+
+**Join.** `GET /api/subscribe` with no `groups` parameter bootstraps every group
+the actor belongs to. Otherwise the parameter is `{ [groupId]: lastVersion | null }`.
+
+- `null` — snapshot of the group's current facts at version V, then the log since V.
+- a number — the log since that cursor.
+- a number below the group's retention floor — a snapshot instead of a gap. The
+  snapshot is the fold; compaction (`retainLog`, or `compact`) only drops replay.
+
+The stream then sends `synced` and, after that, live deltas **only for groups
+this stream joined**. A non-member who names a group receives `group-gone` and
+no facts. Inside a group, a commit the actor's policy hides is still delivered
+as an empty delta so that member's cursor advances (§7.7). Non-members receive
+nothing — there is no cell-wide cursor anymore.
+
+`client.leave(group)` drops that group's facts and live queries re-run. It does
+not change server membership; `client.join(group)` hydrates again. The private
+group cannot be left.
+
+**Writes.** Still optimistic. The server resolves one target group: existing
+subjects stay where they are (a transaction that would span two groups is
+rejected); new subjects use `message.group` or, if omitted, the workspace group.
+The actor must be a member. Policy, when set, is a finer filter on top — not a
+second way to share across groups.
+
+Deferred: lazy loading inside a large group, and placeholders for a ref whose
+target lives in a group the client has not joined.
+
 ---
 
 ## 8. Optimistic client

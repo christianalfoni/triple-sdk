@@ -1,20 +1,18 @@
 /**
  * The client half of the SDK.
  *
- * The query is the unit of everything (SPEC §7.5): it decides what syncs, what you can
- * read, and what you get notified about. There is no "fetch the whole store", and no
- * client-wide change callback — both were ways of pretending the client holds
- * everything, which it does not.
+ * A sync group is what replicates (SPEC §7.8): join one and its facts land in
+ * the local store; queries run over whatever groups are loaded. `watch` still
+ * decides what you read and what notifies you.
  *
- *   const todos = client.watch(myTodos)      // syncs, then stays live
+ *   client.connect()                          // bootstrap private + memberships
+ *   client.join(room)                         // snapshot, then that group's log
+ *   client.leave(room)                        // its facts drop; live queries update
+ *   const todos = client.watch(myTodos)
  *   todos.subscribe((rows) => render(rows))
- *   todos.data                                // synchronous, [] until loaded
- *   todos.status                              // "loading" | "ready" | "error"
- *   todos.close()
  */
 
 import {
-  collectPayloadTriples,
   queryPredicates,
   resultKey,
   runQuery,
@@ -25,10 +23,11 @@ import {
 } from "../shared/query.ts";
 import type { AppSchema, EntityDef, Schema } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
-import { tripleKey } from "../shared/value.ts";
+import { isSyncPredicate, privateGroupId } from "../shared/groups.ts";
+import { isRef, tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
-import type { DeltaMessage, Operation, StreamMessage } from "../shared/protocol.ts";
+import type { DeltaMessage, GroupCursors, Operation, StreamMessage } from "../shared/protocol.ts";
 import { SchemaMismatchError, type Transport } from "./transport.ts";
 
 /**
@@ -70,10 +69,23 @@ export class TripleClient {
    * query, not through this.
    */
   #confirmed = new Store();
-  #pending: { mutationId: string; delta: Delta }[] = [];
+  #pending: { mutationId: string; delta: Delta; group?: Id }[] = [];
 
   #transport: Transport;
-  #version = 0;
+  /** Per-group cursor. `null` means "joined, waiting for a snapshot". */
+  #cursors = new Map<Id, number | null>();
+  /** tripleKey → owning group, for the facts in `#confirmed`. */
+  #tags = new Map<string, Id>();
+  /** Groups the user left. Not re-joined from membership facts until `join`. */
+  #left = new Set<Id>();
+  #actor?: Id;
+  #privateGroup?: Id;
+  /** False until the open stream has finished catch-up (`synced`). */
+  #synced = false;
+  #syncWaiters: (() => void)[] = [];
+  #wantConnected = false;
+  #forceBootstrap = false;
+  #reconnectTimer?: ReturnType<typeof setTimeout>;
   #mutationCounter = 0;
   #disconnect?: () => void;
   #epoch?: number;
@@ -90,7 +102,7 @@ export class TripleClient {
    * is what makes a queue correct after days offline: the server compiles it
    * against present truth on arrival; replaying stale deltas would not be.
    */
-  #outbox: { mutationId: string; operations: Operation[]; delta: Delta }[] = [];
+  #outbox: { mutationId: string; operations: Operation[]; delta: Delta; group?: Id }[] = [];
   #draining = false;
   #drainTimer?: ReturnType<typeof setTimeout>;
   #persistence?: ClientPersistence;
@@ -117,21 +129,21 @@ export class TripleClient {
       const saved = JSON.parse(raw) as {
         schema: string;
         epoch?: number;
-        version: number;
-        triples: Triple[];
-        outbox: { mutationId: string; operations: Operation[]; delta: Delta }[];
+        cursors?: Record<string, number>;
+        left?: Id[];
+        facts?: { group: Id; triple: Triple }[];
+        outbox: { mutationId: string; operations: Operation[]; delta: Delta; group?: Id }[];
       };
-      if (saved.schema !== this.#schemaHash) {
-        // The CACHE is disposable across schema generations — the user's unsent
-        // WRITES are not (§13). Carry over every outbox entry whose intent still
-        // compiles against the new schema; surface the rest, never drop silently.
-        for (const entry of saved.outbox) {
-          const carriable = entry.operations.every((op) =>
-            op.op === "delete" ? true : this.schema[op.predicate] !== undefined,
-          );
+      const carry = (entries: typeof saved.outbox, keep: boolean) => {
+        for (const entry of entries ?? []) {
+          const carriable =
+            keep ||
+            entry.operations.every((op) =>
+              op.op === "delete" ? true : this.schema[op.predicate] !== undefined,
+            );
           if (carriable) {
             this.#outbox.push(entry);
-            this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta });
+            this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta, group: entry.group });
           } else {
             this.#undelivered.push({
               mutationId: entry.mutationId,
@@ -139,15 +151,23 @@ export class TripleClient {
             });
           }
         }
+      };
+      if (saved.schema !== this.#schemaHash || !saved.cursors) {
+        // The CACHE is disposable across schema generations — and across the
+        // move to per-group cursors. Unsent WRITES are not (§13).
+        carry(saved.outbox, saved.schema === this.#schemaHash);
         return;
       }
-      this.#confirmed.apply({ added: saved.triples, removed: [] });
-      this.#version = saved.version;
-      this.#epoch = saved.epoch;
-      for (const entry of saved.outbox) {
-        this.#outbox.push(entry);
-        this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta });
+      for (const fact of saved.facts ?? []) {
+        this.#confirmed.apply({ added: [fact.triple], removed: [] });
+        this.#tags.set(tripleKey(fact.triple), fact.group);
       }
+      for (const [group, version] of Object.entries(saved.cursors)) {
+        this.#cursors.set(group, version);
+      }
+      for (const group of saved.left ?? []) this.#left.add(group);
+      this.#epoch = saved.epoch;
+      carry(saved.outbox, true);
     } catch {
       // Corrupt state loses only a cache — the server has the truth.
     }
@@ -159,17 +179,26 @@ export class TripleClient {
     if (!this.#persistence) return;
     // Cheap dirty check before the O(store) stringify (§13): nothing durable
     // changed, nothing to save.
-    const key = `${this.#version}|${this.#outbox.length}|${this.#confirmed.size}|${this.#pending.length}`;
+    const cursors: Record<string, number> = {};
+    for (const [group, version] of this.#cursors) {
+      if (version !== null) cursors[group] = version;
+    }
+    const key = `${this.version}|${this.#outbox.length}|${this.#confirmed.size}|${this.#pending.length}|${this.#left.size}`;
     if (key === this.#lastSavedKey) return;
     this.#lastSavedKey = key;
     clearTimeout(this.#saveTimer);
     this.#saveTimer = setTimeout(() => {
+      const facts = this.#confirmed.snapshot().flatMap((triple) => {
+        const group = this.#tags.get(tripleKey(triple));
+        return group === undefined ? [] : [{ group, triple }];
+      });
       this.#persistence!.save(
         JSON.stringify({
           schema: this.#schemaHash,
           epoch: this.#epoch,
-          version: this.#version,
-          triples: this.#confirmed.snapshot(),
+          cursors,
+          left: [...this.#left],
+          facts,
           outbox: this.#outbox,
         }),
       );
@@ -190,9 +219,29 @@ export class TripleClient {
     return this.#outbox.length;
   }
 
-  /** The last server version this client has seen. The sync cursor (SPEC §3.2). */
+  /**
+   * Sum of per-group cursors. Useful as a single "did anything commit?" number.
+   * The cursors that reconnect sends are `groupCursors`.
+   */
   get version(): number {
-    return this.#version;
+    let sum = 0;
+    for (const version of this.#cursors.values()) if (version !== null) sum += version;
+    return sum;
+  }
+
+  /** Who the server authenticated this connection as. Set once `hello` arrives. */
+  get actor(): Id | undefined {
+    return this.#actor;
+  }
+
+  /** This actor's private group, once `hello` has named them. */
+  get privateGroup(): Id | undefined {
+    return this.#privateGroup;
+  }
+
+  /** Groups currently loaded or requested, with the cursor last applied. */
+  get groupCursors(): GroupCursors {
+    return this.#cursorsForTransport() ?? {};
   }
 
   /**
@@ -256,17 +305,53 @@ export class TripleClient {
    * (`#applyRemote` skips anything at or below the version the ack already applied).
    */
   connect(): void {
+    this.#wantConnected = true;
     if (this.#disconnect) return;
     this.#disconnect = this.#transport.deltas(
-      () => this.#version,
+      () => this.#cursorsForTransport(),
       (message) => this.#onStream(message),
     );
     this.#scheduleDrain();
   }
 
   disconnect(): void {
+    this.#wantConnected = false;
     this.#disconnect?.();
     this.#disconnect = undefined;
+  }
+
+  /**
+   * Follow `group` from a snapshot (cursor null) and then its log. Facts arrive
+   * on the stream; queries over the local store start seeing them.
+   */
+  join(group: Id): void {
+    this.#assertCurrent();
+    this.#left.delete(group);
+    const cursor = this.#cursors.get(group);
+    if (cursor !== undefined && cursor !== null && this.#disconnect) return;
+    this.#cursors.set(group, null);
+    this.#reconnect();
+  }
+
+  /**
+   * Stop following `group` and drop its facts. Live queries re-run, so rows that
+   * existed only there disappear. The private group stays — it is how membership
+   * of everything else is learned. Server membership is unchanged; `join` returns.
+   */
+  leave(group: Id): void {
+    this.#assertCurrent();
+    if (group === this.#privateGroup) {
+      throw new Error("The private group cannot be left.");
+    }
+    this.#left.add(group);
+    this.#cursors.delete(group);
+    const removed = this.#factsIn(group);
+    if (removed.length > 0) {
+      this.#confirmed.apply({ added: [], removed });
+      for (const triple of removed) this.#tags.delete(tripleKey(triple));
+      this.#notify({ added: [], removed });
+    }
+    this.#reconnect();
   }
 
   /**
@@ -312,9 +397,11 @@ export class TripleClient {
 
   #onStream(message: StreamMessage): void {
     if (message.kind === "resync") {
-      // §7.3 — same history, but our cursor predates the retained log. The gap is
-      // unreplayable, so fall back to state: exactly the epoch move.
-      this.#resync();
+      // §7.3 — the server could not heal a gap. Drop the cache and bootstrap again.
+      this.#epoch = this.#epoch;
+      this.#resetCache();
+      this.#forceBootstrap = true;
+      this.#reconnect();
       return;
     }
     if (message.kind === "ephemeral") {
@@ -330,19 +417,31 @@ export class TripleClient {
       for (const listener of this.#presenceListeners) listener(this.presence);
       return;
     }
+    if (message.kind === "synced") {
+      this.#markSynced();
+      return;
+    }
+    if (message.kind === "group-gone") {
+      this.#dropGroup(message.group);
+      return;
+    }
+    if (message.kind === "snapshot") {
+      this.#installSnapshot(message.group, message.version, message.triples);
+      return;
+    }
     if (message.kind === "repair") {
-      // §10.6 — catch-up visibility repair: drop every cached triple of the
-      // evicted subjects (we may no longer see them; the backlog could not say
-      // so), absorb the refreshed current state, and re-run what watched them.
+      // §10.6 — catch-up visibility repair, scoped to one group.
+      if (this.#left.has(message.group)) return;
       const removed = message.evict.flatMap((subject) =>
         this.#confirmed.match([subject, undefined, undefined]),
       );
       const effective = this.#confirmed.apply({ added: message.refresh.added, removed });
+      for (const triple of removed) this.#tags.delete(tripleKey(triple));
+      for (const triple of message.refresh.added) this.#tags.set(tripleKey(triple), message.group);
       this.#notify(effective);
       return;
     }
     if (message.kind === "hello") {
-      // §7.3 — freeze unless this client's generation is one the server accepts.
       const accepted =
         message.schema === this.#schemaHash ||
         (message.compatible?.includes(this.#schemaHash) ?? false);
@@ -350,11 +449,14 @@ export class TripleClient {
         this.#outdate();
         return;
       }
-      // A different epoch means the server's history or policy is not the
-      // one this cache was built against: drop everything and re-query.
+      this.#actor = message.actor;
+      this.#privateGroup = privateGroupId(message.actor);
+      // A different epoch means this cache belongs to another history.
       if (this.#epoch !== undefined && this.#epoch !== message.epoch) {
         this.#epoch = message.epoch;
-        this.#resync();
+        this.#resetCache();
+        this.#forceBootstrap = true;
+        this.#reconnect();
       } else {
         this.#epoch = message.epoch;
       }
@@ -363,18 +465,68 @@ export class TripleClient {
     this.#applyRemote(message);
   }
 
-  #resync(): void {
+  #resetCache(): void {
     this.#confirmed = new Store();
-    this.#version = 0;
+    this.#tags.clear();
+    this.#cursors.clear();
+    this.#synced = false;
     for (const live of this.#live) void live.refresh();
   }
 
   /** SPEC §8.2 — a remote delta lands in confirmed; pending stays as-is. */
   #applyRemote(message: DeltaMessage): void {
-    if (message.version <= this.#version) return;
+    if (this.#left.has(message.group)) return;
+    const cursor = this.#cursors.get(message.group);
+    // A null cursor is waiting for its snapshot; a delta before that would be a
+    // partial group. Bootstrap always snapshots first.
+    if (cursor === undefined || cursor === null) return;
+    if (message.version <= cursor) return;
     const effective = this.#confirmed.apply(message.delta);
-    this.#version = message.version;
+    this.#tag(message.group, message.delta.added);
+    this.#untag(message.delta.removed);
+    this.#cursors.set(message.group, message.version);
     this.#notify(effective);
+    if (this.#synced) this.#noticeMembership(message.delta);
+  }
+
+  #installSnapshot(group: Id, version: number, triples: Triple[]): void {
+    if (this.#left.has(group)) return;
+    const current = this.#cursors.get(group);
+    if (typeof current === "number" && version < current) return;
+    const previous = this.#factsIn(group);
+    const keep = new Set(triples.map(tripleKey));
+    const removed = previous.filter((triple) => !keep.has(tripleKey(triple)));
+    const have = new Set(previous.map(tripleKey));
+    const added = triples.filter((triple) => !have.has(tripleKey(triple)));
+    this.#confirmed.apply({ added, removed });
+    for (const triple of removed) this.#tags.delete(tripleKey(triple));
+    this.#tag(group, triples);
+    this.#cursors.set(group, version);
+    this.#notify({ added, removed });
+  }
+
+  #dropGroup(group: Id): void {
+    this.#cursors.delete(group);
+    const removed = this.#factsIn(group);
+    if (removed.length === 0) return;
+    this.#confirmed.apply({ added: [], removed });
+    for (const triple of removed) this.#tags.delete(tripleKey(triple));
+    this.#notify({ added: [], removed });
+  }
+
+  #noticeMembership(delta: Delta): void {
+    for (const triple of delta.removed) {
+      if (!isSyncPredicate(triple[1]) || !isRef(triple[2])) continue;
+      // The server revoked membership. Drop the group even if we had joined it.
+      this.#dropGroup(triple[2].id);
+    }
+    for (const triple of delta.added) {
+      if (!isSyncPredicate(triple[1]) || !isRef(triple[2])) continue;
+      const group = triple[2].id;
+      if (this.#left.has(group) || this.#cursors.has(group)) continue;
+      this.#cursors.set(group, null);
+      this.#reconnect();
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -412,16 +564,11 @@ export class TripleClient {
   }
 
   #evict(): void {
-    const view = this.#view();
-    const needed = new Set<string>();
-    for (const live of this.#live) {
-      for (const triple of collectPayloadTriples(view, toPayload(live.query))) {
-        needed.add(tripleKey(triple));
-      }
-    }
+    // Joined groups are the cache (§7.8). Closing a query must not forget them;
+    // `leave` does that. Only untagged strays — facts from nowhere — are swept.
     const removed = this.#confirmed
       .snapshot()
-      .filter((triple) => !needed.has(tripleKey(triple)));
+      .filter((triple) => !this.#tags.has(tripleKey(triple)));
     if (removed.length === 0) return;
     this.#confirmed.apply({ added: [], removed });
     this.#persist();
@@ -447,34 +594,10 @@ export class TripleClient {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   async load(query: QueryBuilder<any, any, any>): Promise<void> {
     this.#assertCurrent();
-    const payload = toPayload(query);
-
-    for (let attempt = 0; ; attempt++) {
-      let response;
-      try {
-        response = await this.#transport.query({
-          kind: "query",
-          schema: this.#schemaHash,
-          payload,
-        });
-      } catch (cause) {
-        if (cause instanceof SchemaMismatchError) this.#outdate();
-        throw cause;
-      }
-
-      if (response.version >= this.#version) {
-        this.#confirmed.apply({ added: response.triples, removed: [] });
-        if (this.#version === 0) this.#version = response.version;
-        this.#notify({ added: response.triples, removed: [] });
-        return;
-      }
-
-      if (attempt >= 4) {
-        throw new Error(
-          "Could not obtain a snapshot at or beyond the stream position.",
-        );
-      }
-    }
+    // Queries read the facts of loaded groups (§7.8). `query` is the caller's
+    // watch; the stream, not a fetch of that payload, is what fills the store.
+    void query;
+    if (this.#wantConnected || this.#disconnect) await this.#waitSynced();
   }
 
   /** Called by LiveQuery to re-run itself against the local cache. */
@@ -511,22 +634,26 @@ export class TripleClient {
    * yet and derive the wrong verb). The optimistic layer keeps the UI instant; only
    * the wire waits.
    */
-  async transact(build: (tx: Transaction) => void): Promise<"committed" | "queued"> {
+  async transact(
+    build: (tx: Transaction) => void,
+    options?: { group?: Id },
+  ): Promise<"committed" | "queued"> {
     this.#assertCurrent();
     const tx = new Transaction(this.schema, this.#view());
     build(tx);
     const { operations, delta } = tx.build();
+    const group = options?.group;
     // Unique within this client only — that is all it needs to be, since the
     // client matches acks against its own pending list (SPEC §8.2).
     const mutationId = `m${++this.#mutationCounter}`;
 
-    this.#pending.push({ mutationId, delta });
+    this.#pending.push({ mutationId, delta, group });
     this.#notify(delta);
 
     // Order is sacred: while queued writes exist, new ones join the queue rather
     // than overtaking it (§13).
     if (this.#outbox.length > 0) {
-      this.#outbox.push({ mutationId, operations, delta });
+      this.#outbox.push({ mutationId, operations, delta, group });
       this.#persist();
       this.#scheduleDrain();
       return "queued";
@@ -538,6 +665,7 @@ export class TripleClient {
         schema: this.#schemaHash,
         mutationId,
         operations,
+        ...(group !== undefined ? { group } : {}),
       }),
     );
     // The chain must survive a failed send — the NEXT mutation still goes out.
@@ -554,7 +682,7 @@ export class TripleClient {
       }
       // Network trouble (§13): keep the optimistic layer, queue the INTENT, and
       // resolve — the write is durable locally and will land when the wire heals.
-      this.#outbox.push({ mutationId, operations, delta });
+      this.#outbox.push({ mutationId, operations, delta, group });
       this.#persist();
       this.#scheduleDrain();
       return "queued";
@@ -571,6 +699,8 @@ export class TripleClient {
     // NOT advanced here (§7.3): our own echo arrives on the stream in order, and
     // jumping past writes we have not yet received would skip their removals.
     this.#confirmed.apply(response.delta);
+    this.#tag(response.group, response.delta.added);
+    this.#untag(response.delta.removed);
     this.#notify(response.delta);
     this.#drop(mutationId);
     return "committed";
@@ -599,6 +729,7 @@ export class TripleClient {
             schema: this.#schemaHash,
             mutationId: entry.mutationId,
             operations: entry.operations,
+            ...(entry.group !== undefined ? { group: entry.group } : {}),
           });
         } catch (cause) {
           if (cause instanceof SchemaMismatchError) this.#outdate();
@@ -612,6 +743,8 @@ export class TripleClient {
           }
         } else {
           this.#confirmed.apply(response.delta);
+          this.#tag(response.group, response.delta.added);
+          this.#untag(response.delta.removed);
           this.#notify(response.delta);
         }
         this.#drop(entry.mutationId);
@@ -636,6 +769,59 @@ export class TripleClient {
    * A query is affected only if the delta touches one of its predicates, so an
    * unrelated write costs one set lookup per live query rather than a re-run.
    */
+  #cursorsForTransport(): GroupCursors | null {
+    if (this.#forceBootstrap) {
+      this.#forceBootstrap = false;
+      return null;
+    }
+    // First connect, nothing remembered: let the server name our groups.
+    if (this.#cursors.size === 0) return null;
+    const cursors: GroupCursors = {};
+    for (const [group, version] of this.#cursors) cursors[group] = version;
+    return cursors;
+  }
+
+  #reconnect(): void {
+    if (!this.#wantConnected) {
+      this.#wantConnected = true;
+    }
+    if (this.#reconnectTimer) return;
+    this.#synced = false;
+    this.#reconnectTimer = setTimeout(() => {
+      this.#reconnectTimer = undefined;
+      if (!this.#wantConnected) return;
+      this.#disconnect?.();
+      this.#disconnect = undefined;
+      this.connect();
+    }, 0);
+    this.#reconnectTimer.unref?.();
+  }
+
+  #waitSynced(): Promise<void> {
+    if (this.#synced) return Promise.resolve();
+    return new Promise((resolve) => this.#syncWaiters.push(resolve));
+  }
+
+  #markSynced(): void {
+    this.#synced = true;
+    const waiters = this.#syncWaiters;
+    this.#syncWaiters = [];
+    for (const resolve of waiters) resolve();
+    this.#persist();
+  }
+
+  #factsIn(group: Id): Triple[] {
+    return this.#confirmed.snapshot().filter((triple) => this.#tags.get(tripleKey(triple)) === group);
+  }
+
+  #tag(group: Id, triples: Triple[]): void {
+    for (const triple of triples) this.#tags.set(tripleKey(triple), group);
+  }
+
+  #untag(triples: Triple[]): void {
+    for (const triple of triples) this.#tags.delete(tripleKey(triple));
+  }
+
   #notify(delta: Delta): void {
     this.#persist();
     const touched = new Set(

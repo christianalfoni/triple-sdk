@@ -1,21 +1,17 @@
 /**
  * SPEC §5 — the durable storage adapter, on Node's built-in SQLite.
  *
- * The same four-method contract as MemoryStorage, made durable: a `triples` table
- * (the STORE), a `log` table (the LOG), and `apply()` as ONE SQL transaction across
- * both — the atomicity the interface demands, now enforced by the database.
+ * The same contract as MemoryStorage, made durable: a `triples` table (the STORE),
+ * a per-group `log` (§7.8), membership, and `apply()` as ONE SQL transaction
+ * across them. `node:sqlite` is synchronous, which is why this adapter exists
+ * before Postgres.
  *
- * `node:sqlite` is synchronous, which is why this adapter exists before Postgres:
- * it slots into the synchronous StorageAdapter contract untouched. Postgres forces
- * the async-adapter refactor (§11.1).
- *
- * Durability changes one semantic: the EPOCH survives restarts. A fresh in-memory
- * server is a new history (epoch = process start); a reopened database is the SAME
- * history, so the epoch is minted once and persisted — reconnecting clients replay
- * the log across a server restart instead of resyncing from scratch.
+ * The epoch survives restarts. A reopened database is the SAME history, so
+ * reconnecting clients replay each group's log instead of resyncing.
  */
 
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { WORKSPACE_GROUP } from "../shared/groups.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
 import { isEmptyDelta } from "../shared/types.ts";
 import type { Delta, Id, LogEntry, Pattern, Triple } from "../shared/types.ts";
@@ -24,6 +20,8 @@ import { decodeValue, encodeValue } from "../shared/value.ts";
 export class SqliteStorage implements StorageAdapter {
   readonly #db: DatabaseSync;
   readonly epoch: number;
+  /** subject → group, filled on demand and updated in `apply`. */
+  readonly #groupCache = new Map<Id, Id | null>();
 
   readonly #stmt: Record<string, StatementSync>;
 
@@ -33,29 +31,48 @@ export class SqliteStorage implements StorageAdapter {
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS triples (
         subject TEXT NOT NULL, predicate TEXT NOT NULL, object TEXT NOT NULL,
+        group_id TEXT NOT NULL DEFAULT '${WORKSPACE_GROUP}',
         PRIMARY KEY (subject, predicate, object)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS idx_po ON triples (predicate, object);
       CREATE INDEX IF NOT EXISTS idx_o  ON triples (object);
-      CREATE TABLE IF NOT EXISTS log (
-        version INTEGER PRIMARY KEY, actor TEXT NOT NULL,
-        at INTEGER NOT NULL, delta TEXT NOT NULL
-      );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS groups (id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS membership (
+        group_id TEXT NOT NULL, actor TEXT NOT NULL,
+        PRIMARY KEY (group_id, actor)
+      );
+      CREATE TABLE IF NOT EXISTS subject_group (
+        subject TEXT PRIMARY KEY, group_id TEXT NOT NULL
+      );
     `);
+    this.#migrate();
+    this.#db.exec(`CREATE INDEX IF NOT EXISTS idx_group ON triples (group_id);`);
 
     this.#stmt = {
       metaGet: this.#db.prepare("SELECT value FROM meta WHERE key = ?"),
       metaSet: this.#db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)"),
-      insert: this.#db.prepare("INSERT OR IGNORE INTO triples VALUES (?, ?, ?)"),
+      insert: this.#db.prepare(
+        "INSERT OR IGNORE INTO triples (subject, predicate, object, group_id) VALUES (?, ?, ?, ?)",
+      ),
       remove: this.#db.prepare(
         "DELETE FROM triples WHERE subject = ? AND predicate = ? AND object = ?",
       ),
-      appendLog: this.#db.prepare("INSERT INTO log VALUES (?, ?, ?, ?)"),
+      subjectLeft: this.#db.prepare("SELECT 1 AS x FROM triples WHERE subject = ? LIMIT 1"),
+      appendLog: this.#db.prepare(
+        "INSERT INTO log (group_id, version, actor, at, delta) VALUES (?, ?, ?, ?, ?)",
+      ),
       maxVersion: this.#db.prepare("SELECT MAX(version) AS v FROM log"),
-      logSince: this.#db.prepare("SELECT * FROM log WHERE version > ? ORDER BY version"),
-      logCompact: this.#db.prepare("DELETE FROM log WHERE version <= ?"),
+      groupVersion: this.#db.prepare("SELECT MAX(version) AS v FROM log WHERE group_id = ?"),
+      logSince: this.#db.prepare(
+        "SELECT group_id, version, actor, at, delta FROM log WHERE group_id = ? AND version > ? ORDER BY version",
+      ),
+      logCompact: this.#db.prepare("DELETE FROM log WHERE group_id = ? AND version <= ?"),
+      tail: this.#db.prepare(
+        "SELECT group_id, version, actor, at, delta FROM log ORDER BY at, version LIMIT ? OFFSET ?",
+      ),
       all: this.#db.prepare("SELECT * FROM triples"),
+      byGroup: this.#db.prepare("SELECT * FROM triples WHERE group_id = ?"),
       s: this.#db.prepare("SELECT * FROM triples WHERE subject = ?"),
       sp: this.#db.prepare("SELECT * FROM triples WHERE subject = ? AND predicate = ?"),
       spo: this.#db.prepare(
@@ -65,11 +82,6 @@ export class SqliteStorage implements StorageAdapter {
       p: this.#db.prepare("SELECT * FROM triples WHERE predicate = ?"),
       po: this.#db.prepare("SELECT * FROM triples WHERE predicate = ? AND object = ?"),
       o: this.#db.prepare("SELECT * FROM triples WHERE object = ?"),
-      // json_each turns an id array into a table: ONE cached statement regardless
-      // of how many subjects — statement preparation was 95% of the chunked cost.
-      // CROSS JOIN pins the join order (SQLite's documented lever): the id list
-      // DRIVES with PK seeks; letting the planner flip it means probing an
-      // unindexed ephemeral table once per row of the predicate. That hangs.
       subjectsIn: this.#db.prepare(
         `SELECT t.subject, t.predicate, t.object FROM json_each(?) AS j
          CROSS JOIN triples AS t
@@ -101,12 +113,83 @@ export class SqliteStorage implements StorageAdapter {
            AND (t.object < ? OR (t.object = ? AND t.subject > ?))
          ORDER BY t.object DESC, t.subject ASC LIMIT ?`,
       ),
+      subjectGroupGet: this.#db.prepare("SELECT group_id FROM subject_group WHERE subject = ?"),
+      subjectGroupSet: this.#db.prepare(
+        "INSERT INTO subject_group (subject, group_id) VALUES (?, ?) ON CONFLICT(subject) DO UPDATE SET group_id = excluded.group_id",
+      ),
+      subjectGroupDel: this.#db.prepare("DELETE FROM subject_group WHERE subject = ?"),
+      groupEnsure: this.#db.prepare("INSERT OR IGNORE INTO groups (id) VALUES (?)"),
+      listGroups: this.#db.prepare("SELECT id FROM groups"),
+      memberAdd: this.#db.prepare("INSERT OR IGNORE INTO membership (group_id, actor) VALUES (?, ?)"),
+      memberDel: this.#db.prepare("DELETE FROM membership WHERE group_id = ? AND actor = ?"),
+      memberHas: this.#db.prepare(
+        "SELECT 1 AS x FROM membership WHERE group_id = ? AND actor = ?",
+      ),
+      membersOf: this.#db.prepare("SELECT actor FROM membership WHERE group_id = ?"),
+      groupsOf: this.#db.prepare("SELECT group_id FROM membership WHERE actor = ?"),
     };
 
-    // The epoch is part of the DATA's identity, so it lives with the data (§7.3).
     const stored = this.#meta("epoch");
     this.epoch = stored !== undefined ? Number(stored) : Date.now();
     if (stored === undefined) this.#stmt.metaSet!.run("epoch", String(this.epoch));
+    this.ensureGroup(WORKSPACE_GROUP);
+  }
+
+  /**
+   * Databases created before sync groups have a version-keyed log and no
+   * `group_id` on triples. Fold that history into the workspace group so a
+   * reopen is still the same cell.
+   */
+  #migrate(): void {
+    const logCols = this.#db.prepare("PRAGMA table_info(log)").all() as { name: string }[];
+    const tripleCols = this.#db.prepare("PRAGMA table_info(triples)").all() as { name: string }[];
+    const logExists = logCols.length > 0;
+    const logHasGroup = logCols.some((column) => column.name === "group_id");
+    const triplesHaveGroup = tripleCols.some((column) => column.name === "group_id");
+
+    if (!logExists) {
+      this.#db.exec(`
+        CREATE TABLE log (
+          group_id TEXT NOT NULL, version INTEGER NOT NULL, actor TEXT NOT NULL,
+          at INTEGER NOT NULL, delta TEXT NOT NULL,
+          PRIMARY KEY (group_id, version)
+        );
+      `);
+    } else if (!logHasGroup) {
+      this.#db.exec(`
+        CREATE TABLE log_v2 (
+          group_id TEXT NOT NULL, version INTEGER NOT NULL, actor TEXT NOT NULL,
+          at INTEGER NOT NULL, delta TEXT NOT NULL,
+          PRIMARY KEY (group_id, version)
+        );
+        INSERT INTO log_v2 (group_id, version, actor, at, delta)
+        SELECT '${WORKSPACE_GROUP}', version, actor, at, delta FROM log;
+        DROP TABLE log;
+        ALTER TABLE log_v2 RENAME TO log;
+      `);
+      const floor = this.#db.prepare("SELECT value FROM meta WHERE key = 'floor'").get() as
+        | { value: string }
+        | undefined;
+      if (floor) {
+        this.#db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(
+          `floor:${WORKSPACE_GROUP}`,
+          floor.value,
+        );
+      }
+    }
+
+    if (!triplesHaveGroup) {
+      this.#db.exec(
+        `ALTER TABLE triples ADD COLUMN group_id TEXT NOT NULL DEFAULT '${WORKSPACE_GROUP}';`,
+      );
+    }
+
+    this.#db.exec(`
+      INSERT OR IGNORE INTO subject_group (subject, group_id)
+      SELECT subject, group_id FROM triples GROUP BY subject;
+      INSERT OR IGNORE INTO groups (id) SELECT DISTINCT group_id FROM triples;
+      INSERT OR IGNORE INTO groups (id) VALUES ('${WORKSPACE_GROUP}');
+    `);
   }
 
   #meta(key: string): string | undefined {
@@ -114,13 +197,57 @@ export class SqliteStorage implements StorageAdapter {
     return row?.value;
   }
 
-  get #floor(): number {
-    return Number(this.#meta("floor") ?? 0);
+  #floor(group: Id): number {
+    return Number(this.#meta(`floor:${group}`) ?? 0);
   }
 
   get version(): number {
     const row = this.#stmt.maxVersion!.get() as { v: number | null };
-    return row.v ?? this.#floor;
+    return row.v ?? 0;
+  }
+
+  groupVersion(group: Id): number {
+    const row = this.#stmt.groupVersion!.get(group) as { v: number | null };
+    return row.v ?? this.#floor(group);
+  }
+
+  ensureGroup(group: Id): void {
+    this.#stmt.groupEnsure!.run(group);
+  }
+
+  addMember(group: Id, actor: Id): void {
+    this.ensureGroup(group);
+    this.#stmt.memberAdd!.run(group, actor);
+  }
+
+  removeMember(group: Id, actor: Id): void {
+    this.#stmt.memberDel!.run(group, actor);
+  }
+
+  isMember(group: Id, actor: Id): boolean {
+    return this.#stmt.memberHas!.get(group, actor) !== undefined;
+  }
+
+  members(group: Id): Id[] {
+    return (this.#stmt.membersOf!.all(group) as { actor: string }[]).map((row) => row.actor);
+  }
+
+  groupsOf(actor: Id): Id[] {
+    return (this.#stmt.groupsOf!.all(actor) as { group_id: string }[]).map((row) => row.group_id);
+  }
+
+  listGroups(): Id[] {
+    return (this.#stmt.listGroups!.all() as { id: string }[]).map((row) => row.id);
+  }
+
+  groupOf(subject: Id): Id | undefined {
+    if (this.#groupCache.has(subject)) {
+      const cached = this.#groupCache.get(subject);
+      return cached ?? undefined;
+    }
+    const row = this.#stmt.subjectGroupGet!.get(subject) as { group_id: string } | undefined;
+    this.#groupCache.set(subject, row?.group_id ?? null);
+    return row?.group_id;
   }
 
   match([s, p, o]: Pattern): Triple[] {
@@ -138,17 +265,28 @@ export class SqliteStorage implements StorageAdapter {
     return rows.map((r) => [r.subject, r.predicate, decodeValue(r.object)]);
   }
 
-  apply(delta: Delta, actor: Id): LogEntry | null {
+  apply(delta: Delta, actor: Id, group: Id = WORKSPACE_GROUP): LogEntry | null {
+    this.ensureGroup(group);
+    const touched = new Set<Id>();
+    for (const [subject] of [...delta.removed, ...delta.added]) {
+      touched.add(subject);
+      const owner = this.groupOf(subject);
+      if (owner !== undefined && owner !== group) {
+        throw new Error(
+          `${subject} belongs to ${owner}, not ${group}. Move it before writing.`,
+        );
+      }
+    }
+
     this.#db.exec("BEGIN");
     try {
       const removed: Triple[] = [];
       const added: Triple[] = [];
-      // `changes` tells us what ACTUALLY happened — the effective delta (§2.1).
       for (const t of delta.removed) {
         if (this.#stmt.remove!.run(t[0], t[1], encodeValue(t[2])).changes > 0) removed.push(t);
       }
       for (const t of delta.added) {
-        if (this.#stmt.insert!.run(t[0], t[1], encodeValue(t[2])).changes > 0) added.push(t);
+        if (this.#stmt.insert!.run(t[0], t[1], encodeValue(t[2]), group).changes > 0) added.push(t);
       }
 
       const effective = { added, removed };
@@ -157,13 +295,25 @@ export class SqliteStorage implements StorageAdapter {
         return null;
       }
 
+      for (const subject of touched) {
+        const left = this.#stmt.subjectLeft!.get(subject);
+        if (left === undefined) {
+          this.#stmt.subjectGroupDel!.run(subject);
+          this.#groupCache.set(subject, null);
+        } else {
+          this.#stmt.subjectGroupSet!.run(subject, group);
+          this.#groupCache.set(subject, group);
+        }
+      }
+
       const entry: LogEntry = {
-        version: this.version + 1,
+        version: this.groupVersion(group) + 1,
+        group,
         delta: effective,
         actor,
         at: Date.now(),
       };
-      this.#stmt.appendLog!.run(entry.version, actor, entry.at, JSON.stringify(effective));
+      this.#stmt.appendLog!.run(group, entry.version, actor, entry.at, JSON.stringify(effective));
       this.#db.exec("COMMIT");
       return entry;
     } catch (cause) {
@@ -172,24 +322,27 @@ export class SqliteStorage implements StorageAdapter {
     }
   }
 
-  entriesSince(since: number): LogEntry[] | null {
-    if (since < this.#floor) return null;
-    const rows = this.#stmt.logSince!.all(since) as {
-      version: number; actor: string; at: number; delta: string;
+  entriesSince(group: Id, since: number): LogEntry[] | null {
+    if (since < this.#floor(group)) return null;
+    const rows = this.#stmt.logSince!.all(group, since) as {
+      group_id: string; version: number; actor: string; at: number; delta: string;
     }[];
     return rows.map((r) => ({
-      version: r.version, actor: r.actor, at: r.at,
+      version: r.version,
+      group: r.group_id,
+      actor: r.actor,
+      at: r.at,
       delta: JSON.parse(r.delta) as Delta,
     }));
   }
 
-  compact(upTo: number): void {
-    const floor = Math.min(upTo, this.version);
-    if (floor <= this.#floor) return;
+  compact(group: Id, upTo: number): void {
+    const floor = Math.min(upTo, this.groupVersion(group));
+    if (floor <= this.#floor(group)) return;
     this.#db.exec("BEGIN");
     try {
-      this.#stmt.logCompact!.run(floor);
-      this.#stmt.metaSet!.run("floor", String(floor));
+      this.#stmt.logCompact!.run(group, floor);
+      this.#stmt.metaSet!.run(`floor:${group}`, String(floor));
       this.#db.exec("COMMIT");
     } catch (cause) {
       this.#db.exec("ROLLBACK");
@@ -201,8 +354,6 @@ export class SqliteStorage implements StorageAdapter {
     predicate: Id,
     range: { gt?: string; gte?: string; lt?: string; lte?: string },
   ): Triple[] {
-    // Built per bound-shape and cached: `object` HOLDS the encoded form, so SQL
-    // comparison IS value comparison, riding idx_po (§6.9).
     const clauses: string[] = [];
     const args: string[] = [predicate];
     if (range.gt !== undefined) { clauses.push("object > ?"); args.push(range.gt); }
@@ -250,6 +401,32 @@ export class SqliteStorage implements StorageAdapter {
 
   snapshot(): { version: number; triples: Triple[] } {
     return { version: this.version, triples: this.match([undefined, undefined, undefined]) };
+  }
+
+  snapshotGroup(group: Id): { version: number; triples: Triple[] } {
+    const rows = this.#stmt.byGroup!.all(group) as {
+      subject: string; predicate: string; object: string;
+    }[];
+    return {
+      version: this.groupVersion(group),
+      triples: rows.map((r) => [r.subject, r.predicate, decodeValue(r.object)]),
+    };
+  }
+
+  tail(limit: number): LogEntry[] {
+    // OFFSET math: count then skip. A small operator view, not a hot path.
+    const count = this.#db.prepare("SELECT COUNT(*) AS n FROM log").get() as { n: number };
+    const offset = Math.max(0, count.n - limit);
+    const rows = this.#stmt.tail!.all(limit, offset) as {
+      group_id: string; version: number; actor: string; at: number; delta: string;
+    }[];
+    return rows.map((r) => ({
+      version: r.version,
+      group: r.group_id,
+      actor: r.actor,
+      at: r.at,
+      delta: JSON.parse(r.delta) as Delta,
+    }));
   }
 
   close(): void {

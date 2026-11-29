@@ -10,7 +10,7 @@
 
 import type { TripleServer } from "./server.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type { BroadcastMessage, GroupCursors, QueryMessage, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
 
 export type ResolveFetchActor = (request: Request) => Id | null;
@@ -51,8 +51,12 @@ export function createFetchHandler(server: TripleServer, resolveActor: ResolveFe
 
 /** SSE over a streamed Response. The DO stays pinned while the stream is open. */
 function subscribe(server: TripleServer, actor: Id, url: URL): Response {
-  const sinceParam = url.searchParams.get("since");
-  const since = sinceParam === null ? undefined : Number(sinceParam);
+  let cursors: GroupCursors | null;
+  try {
+    cursors = cursorsFrom(url);
+  } catch {
+    return json(400, { error: "Malformed groups cursor" });
+  }
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | undefined;
   let ping: ReturnType<typeof setInterval> | undefined;
@@ -67,7 +71,7 @@ function subscribe(server: TripleServer, actor: Id, url: URL): Response {
           clearInterval(ping);
         }
       };
-      unsubscribe = server.subscribe(actor, send, since);
+      unsubscribe = server.subscribe(actor, send, cursors);
       ping = setInterval(() => {
         try {
           controller.enqueue(encoder.encode(": ping\n\n"));
@@ -90,6 +94,21 @@ function subscribe(server: TripleServer, actor: Id, url: URL): Response {
       connection: "keep-alive",
     },
   });
+}
+
+function cursorsFrom(url: URL): GroupCursors | null {
+  const raw = url.searchParams.get("groups");
+  if (raw === null) return null;
+  const parsed = JSON.parse(raw) as unknown;
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Malformed groups cursor");
+  }
+  const cursors: GroupCursors = {};
+  for (const [group, version] of Object.entries(parsed)) {
+    if (version !== null && typeof version !== "number") throw new Error("Malformed groups cursor");
+    cursors[group] = version;
+  }
+  return cursors;
 }
 
 function json(status: number, body: unknown): Response {

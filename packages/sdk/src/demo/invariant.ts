@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { TripleServer } from "../sdk/server/server.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
+import { WORKSPACE_GROUP } from "../sdk/shared/groups.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import { Store } from "../sdk/shared/store.ts";
 import { Transaction } from "../sdk/shared/transaction.ts";
@@ -74,17 +75,17 @@ function run(label: string, storage: StorageAdapter, retainLog?: number): void {
     if (res.kind === "ack") accepted++;
   }
 
-  const version = server.storage.snapshot().version;
+  const version = server.storage.groupVersion(WORKSPACE_GROUP);
 
   if (retainLog !== undefined) {
-    // §7.3 COMPACTION POLICY: the floor moved, a stale cursor is refused honestly,
-    // the retained tail still replays, and the state lost nothing.
-    if (server.storage.entriesSince(0) !== null) {
+    // §7.3 COMPACTION POLICY, per group: the floor moved, a stale cursor is
+    // refused honestly, the retained tail still replays, and the state lost nothing.
+    if (server.storage.entriesSince(WORKSPACE_GROUP, 0) !== null) {
       console.error(`  ${label}: retainLog=${retainLog} but entriesSince(0) still answers`);
       process.exit(1);
     }
     const floor = Math.floor(version / retainLog) * retainLog - retainLog;
-    const tail = server.storage.entriesSince(floor);
+    const tail = server.storage.entriesSince(WORKSPACE_GROUP, floor);
     if (tail === null || tail.length !== version - floor) {
       console.error(`  ${label}: retained tail wrong — wanted ${version - floor} entries above v${floor}`);
       process.exit(1);
@@ -96,11 +97,13 @@ function run(label: string, storage: StorageAdapter, retainLog?: number): void {
     return;
   }
 
-  // THE FOLD: rebuild from nothing by replaying the log.
-  const entries = server.storage.entriesSince(0);
-  if (entries === null) throw new Error("log compacted during invariant run");
+  // THE FOLD: rebuild from nothing by replaying every group's log.
   const folded = new Store();
-  for (const entry of entries) folded.apply(entry.delta);
+  for (const group of server.storage.listGroups()) {
+    const entries = server.storage.entriesSince(group, 0);
+    if (entries === null) throw new Error(`log compacted during invariant run (${group})`);
+    for (const entry of entries) folded.apply(entry.delta);
+  }
 
   const canon = (triples: { map(f: (t: import("../sdk/shared/types.ts").Triple) => string): string[] }) =>
     triples.map(tripleKey).sort().join("\n");
@@ -185,7 +188,8 @@ for (const ext of ["", "-wal", "-shm"]) rmSync(dbPath + ext, { force: true });
   const envelope = received[0];
   const versionOnly =
     envelope !== undefined &&
-    envelope.version === server.storage.version &&
+    envelope.group === WORKSPACE_GROUP &&
+    envelope.version === server.storage.groupVersion(WORKSPACE_GROUP) &&
     envelope.actor === undefined &&
     envelope.delta.added.length === 0 &&
     envelope.delta.removed.length === 0;
@@ -268,8 +272,7 @@ await (async () => {
     query: async (message) => server.query(message, actor),
     transact: async (message) => server.transact(message, actor),
     broadcast: async () => {},
-    deltas: (getSince, onMessage) =>
-      server.subscribe(actor, onMessage, getSince() > 0 ? getSince() : undefined),
+    deltas: (getCursors, onMessage) => server.subscribe(actor, onMessage, getCursors()),
   });
 
   const mate = new TripleClient({ schema: appSchema, transport: inProcess("user_mate2") });

@@ -43,6 +43,12 @@ export type TransactMessage = {
   schema: string;
   mutationId: string;
   operations: Operation[];
+  /**
+   * Group for subjects this transaction creates (§7.8). Omitted → the workspace
+   * group. Subjects that already exist stay in their own group; a transaction
+   * that would span two groups is rejected.
+   */
+  group?: Id;
 };
 
 // --- Server -> Client --------------------------------------------------------
@@ -64,6 +70,9 @@ export type QueryResultMessage = {
 export type AckMessage = {
   kind: "ack";
   mutationId: string;
+  /** The group the transaction was appended to (§7.8). */
+  group: Id;
+  /** That group's version after the commit. */
   version: number;
   /** The EFFECTIVE delta — may be smaller than proposed if some triples existed. */
   delta: Delta;
@@ -90,11 +99,42 @@ export type RejectMessage = {
  */
 export type DeltaMessage = {
   kind: "delta";
+  /** Which group's log this version belongs to (§7.8). */
+  group: Id;
   version: number;
   /** Absent when nothing in `delta` was visible to you. */
   actor?: Id;
   delta: Delta;
 };
+
+/**
+ * Full current facts of one group, at `version` (§7.8). Sent when the client
+ * joins with a null cursor, or when its cursor fell off the retained log.
+ * The client replaces its copy of that group, then applies any later deltas.
+ */
+export type SnapshotMessage = {
+  kind: "snapshot";
+  group: Id;
+  version: number;
+  triples: Triple[];
+};
+
+/** Catch-up for the groups on this stream is done; live deltas follow. */
+export type SyncedMessage = {
+  kind: "synced";
+};
+
+/**
+ * The client asked for a group it is not a member of, or the server revoked
+ * membership. Drop the group's facts.
+ */
+export type GroupGoneMessage = {
+  kind: "group-gone";
+  group: Id;
+};
+
+/** Cursor map for `GET /api/subscribe?groups=`. `null` asks for a snapshot. */
+export type GroupCursors = Record<string, number | null>;
 
 /**
  * First message on every stream (SPEC §7.3). `epoch` identifies the server's
@@ -105,11 +145,16 @@ export type DeltaMessage = {
 export type HelloMessage = {
   kind: "hello";
   epoch: number;
+  /** Highest version across groups — informational. Cursors are per group. */
   version: number;
   /** The server's schema generation — a client on a different one must freeze… */
   schema: string;
   /** …unless its generation is in this accepted list (§7.3, migrations). */
   compatible?: string[];
+  /** Who the connection authenticated as (§7.4). The server says; the client does not. */
+  actor: Id;
+  /** Groups this actor currently belongs to, with each log's version. */
+  groups: { id: Id; version: number }[];
 };
 
 /**
@@ -159,7 +204,10 @@ export type BroadcastMessage = {
 /** Everything the server can push down a stream. */
 export type StreamMessage =
   | HelloMessage
+  | SnapshotMessage
   | DeltaMessage
+  | SyncedMessage
+  | GroupGoneMessage
   | ResyncMessage
   | RepairMessage
   | EphemeralMessage
@@ -175,6 +223,7 @@ export type StreamMessage =
  */
 export type RepairMessage = {
   kind: "repair";
+  group: Id;
   evict: Id[];
   refresh: Delta;
 };
