@@ -855,10 +855,10 @@ export const Issue = Schema.from({
   owner: Schema.ref(User),
   team: Schema.ref(Team).optional(),
   status: Schema.string(),
-}).access(
-  Rule.me("owner").when("status", "draft"),
-  Rule.via("team", Member, "user").whenNot("status", "draft"),
-);
+}).access((r) => [
+  r.me("owner").when("status", "draft"),
+  r.via("team", Member, "user").whenNot("status", "draft"),
+]);
 
 // The sync schema only says what is synced, and how it is partitioned.
 const teamIssues = Sync.from(Issue)
@@ -877,9 +877,15 @@ const sync = Sync.build({ teamIssues, myDrafts })
   });
 
 new TripleServer({ schema, sync });
+
+const client = new TripleClient({ schema, transport, sync });
+const local = client.read(Query.from(Issue).select({ title: true }));
+const found = await client.query(Query.from(Issue).where("title", "Ship it").select({ title: true }));
 ```
 
-`.snapshotBy("team")` is the partition. The field `team` is a ref, so the key is the team's id: `teamIssues("team_platform")` is one blob and one cursor. Which ids a user receives is not on this chain. It is derived from the rule on that field: `Rule.via("team", Member, "user")` is the teams where a `Member`'s `user` is the actor, and `Rule.me("owner")` is the actor's own id. That rule's `.when()` is part of the route, so a draft never enters the team snapshot even though the issue has a team. `.where("status", "draft")` does not partition. A `snapshotBy` field no rule mentions is an error when the schema is built. Joining a team (a new `Member` row) streams that team's snapshot; leaving drops it. The same rules decide a write and a pin.
+Field names on `r.me`, `r.via`, `.when`, `.whenNot`, `.where`, `.snapshotBy`, and `.include` are the model's keys. `r.via("team", Member, "user")` only typechecks when `team` is a ref and `Member` has a `team` ref to the same target, and `user` is a ref. `.when` values have to match the field. `.snapshotBy` is a single ref or scalar. `Sync.build` carries the entities it delivers, so `client.read` and `client.watch` are checked against those types.
+
+`.snapshotBy("team")` is the partition. The field `team` is a ref, so the key is the team's id: `teamIssues("team_platform")` is one blob and one cursor. Which ids a user receives is not on this chain. It is derived from the rule on that field: `r.via("team", Member, "user")` is the teams where a `Member`'s `user` is the actor, and `r.me("owner")` is the actor's own id. That rule's `.when()` is part of the route, so a draft never enters the team snapshot even though the issue has a team. `.where("status", "draft")` does not partition. A `snapshotBy` field no rule mentions is an error when the schema is built. Joining a team (a new `Member` row) streams that team's snapshot; leaving drops it. The same rules decide a write, a pin, and a one-shot query.
 
 The rules are plain data on the entity, in the schema module the client already imports. Knowing that drafts belong to their owner is not a secret, and there is no function for the client to run. Enforcement stays on the server. They are non-enumerable, so they are not fields and they do not change the schema hash.
 
@@ -900,16 +906,16 @@ defineSync({
 });
 
 // after — access is chained on the model; the sync chain only partitions
-export const Issue = Schema.from({ /* … */ }).access(
-  Rule.me("owner").when("status", "draft"),
-  Rule.via("team", Member, "user").whenNot("status", "draft"),
-);
+export const Issue = Schema.from({ /* … */ }).access((r) => [
+  r.me("owner").when("status", "draft"),
+  r.via("team", Member, "user").whenNot("status", "draft"),
+]);
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
   .snapshotBy("team");
 ```
 
-A synced server does not answer `POST /api/query`. That request was a second database-to-client path: the client described a query and the server sent the triples. With a sync schema the stream is the only such path; `watch` / `useQuery` still run, locally, over the facts the stream delivered. `server.query` remains for a cell that has no sync schema — the demo and the invariant bench — and is refused (HTTP 410) once a schema is installed. `pin` stays, as the one-entity escape hatch for something retention has hidden.
+The sync stream fills one local store. `client.read` and `watch` run over that store and do not ask the server. `client.query` is a separate one-shot read: `POST /api/query` still answers, the server applies the same model rules (a teammate does not receive a draft), and the triples are not merged into the store, not subscribed, and not a way to write. `pin` stays, as the one-entity escape hatch for something retention has hidden.
 
 A client write is rejected unless the subject already sits in an instance that user syncs, and every instance the write newly places it in is one they sync. `commit()` is the server and may write anything. Per-fact `policy` is optional and still useful for a rule finer than an instance — "team members see the issue, only the owner edits the text". It filters on the way out. It is not how you hide another team's issues; that team is a different instance, and you were never subscribed.
 

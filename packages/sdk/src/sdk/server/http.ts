@@ -18,7 +18,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { BroadcastMessage, PieceCursors, PinMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
-import { ClientQueryError, type TripleServer } from "./server.ts";
+import type { TripleServer } from "./server.ts";
 
 /**
  * Derive the writer's identity from the request: a session cookie, a verified bearer
@@ -140,9 +140,6 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
           // §7.3 — refuse loudly rather than answer with predicates the other side
           // does not have (which reads as "no data").
           return json(res, 409, { error: cause.message, code: "schema-mismatch" });
-        }
-        if (cause instanceof ClientQueryError) {
-          return json(res, 410, { error: cause.message });
         }
         throw cause;
       }

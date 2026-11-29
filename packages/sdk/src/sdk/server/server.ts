@@ -91,19 +91,6 @@ type Subscriber = {
   pieces?: Map<string, number>;
 };
 
-/**
- * Thrown by `query` when a sync schema is installed. Facts reach the client
- * on the sync stream; a query does not fetch another slice from the database.
- */
-export class ClientQueryError extends Error {
-  constructor() {
-    super(
-      "This server syncs with a sync schema. Client data comes from the sync stream; queries run locally over those facts.",
-    );
-    this.name = "ClientQueryError";
-  }
-}
-
 export class TripleServer {
   /** The flat predicate map (`"todo/text" → Field`) the runtime layers consume. */
   schema!: Schema;
@@ -175,23 +162,29 @@ export class TripleServer {
   }
 
   /**
-   * SPEC §7.5 — answer a query with the triples needed to evaluate it locally.
+   * SPEC §7.5 — answer a query with the triples needed to evaluate it.
    *
-   * Deprecated as a client data path. A server with a sync schema refuses this:
-   * facts reach the client only on the sync stream, and queries run locally
-   * over that store. Cells that have not adopted a sync schema still answer
-   * here — the demo, the smoke test, and the invariant bench — so the method
-   * stays, but it is not a second way to fill a synced client.
+   * This is a one-shot read. It does not subscribe, and the caller must not
+   * fold the triples into the sync store. When a sync schema is installed,
+   * each triple is also checked against the model access rules: a row the
+   * actor does not hold a snapshot key for is omitted. A policy, when set,
+   * still applies.
    *
    * The filter is pushed INTO the scan rather than applied to the result, so an
    * entity you cannot see never becomes a root and never leaks through a count.
    */
   query(message: QueryMessage, actor: Id): QueryResultMessage {
-    if (this.#engine) throw new ClientQueryError();
     if (!this.acceptedSchemas.has(message.schema)) throw new SchemaMismatchError();
-    const canRead = this.policy
-      ? createReadFilter(this.storage, this.policy, actor)
-      : undefined;
+    const policyRead = this.policy ? createReadFilter(this.storage, this.policy, actor) : undefined;
+    const engine = this.#engine;
+    const canRead =
+      policyRead || engine
+        ? (triple: Triple) => {
+            if (policyRead && !policyRead(triple)) return false;
+            if (engine && !engine.visible(actor, triple[0])) return false;
+            return true;
+          }
+        : undefined;
 
     return {
       kind: "queryResult",

@@ -5,10 +5,10 @@
  * schema, written the same way as `Schema.from` / `Schema.build` and read the
  * same way as `Query.from().where()`:
  *
- *   Issue.access(
- *     Rule.me("owner").when("status", "draft"),
- *     Rule.via("team", Member, "user").whenNot("status", "draft"),
- *   );
+ *   Issue = Schema.from({ ... }).access((r) => [
+ *     r.me("owner").when("status", "draft"),
+ *     r.via("team", Member, "user").whenNot("status", "draft"),
+ *   ]);
  *
  *   const teamIssues = Sync.from(Issue)
  *     .include(Comment, "issue")
@@ -41,8 +41,8 @@
  * 4. `.where("status", "draft")` is a literal filter, not part of the key.
  *    Failing it, or changing a `by` field, moves the entity: removal on the
  *    old instance, addition on the new one. Followers move with the root.
- * 5. Access lives on the model (`Schema.from(...).access(Rule...)`), not
- *    on this chain. A `snapshotBy` field must be a `Rule.me` or `Rule.via`
+ * 5. Access lives on the model (`Schema.from(...).access((r) => ...)`), not
+ *    on this chain. A `snapshotBy` field must be an `r.me` or `r.via`
  *    so the key values are one index lookup. That rule's `.when()` is part
  *    of the route. A new or removed link streams the snapshot or drops it.
  * 6. A client write is allowed when the subject already sits in an instance
@@ -63,8 +63,12 @@ import {
   type AccessRule,
   type AccessWhen,
   type EntityDef,
+  type FieldKey,
   type FieldType,
+  type PartitionKey,
+  type RefTo,
   type Schema,
+  type SyncContract,
 } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
@@ -136,14 +140,23 @@ type SnapshotState = {
 
 const SNAPSHOT = Symbol("snapshot");
 
-type SnapshotFn = ((...params: Param[]) => PieceRef) & { [SNAPSHOT]: SnapshotState };
+type SnapshotFn<
+  E extends EntityDef = EntityDef,
+  I extends readonly EntityDef[] = readonly EntityDef[],
+> = ((...params: Param[]) => PieceRef) & {
+  [SNAPSHOT]?: SnapshotState;
+  readonly __entity?: E;
+  readonly __include?: I;
+};
+
+type SnapshotModels<F> = F extends SnapshotFn<infer E, infer I> ? E | I[number] : never;
 
 /**
  * One snapshot in progress. Immutable, like `QueryBuilder`: each call returns
  * a new builder. `.snapshot()` / `.snapshotBy()` ends the chain and names
  * the cached unit. Who may hold a key comes from the model's access rule.
  */
-export class SyncBuilder<E extends EntityDef> {
+export class SyncBuilder<E extends EntityDef, I extends readonly EntityDef[] = []> {
   constructor(
     readonly entity: E,
     private readonly wheres: readonly WhereClause[] = [],
@@ -155,7 +168,7 @@ export class SyncBuilder<E extends EntityDef> {
    * does not appear in the snapshot key. `.where("status", "draft")` means a
    * non-draft is simply not in this snapshot.
    */
-  where<K extends keyof E & string>(field: K, value: ValueOfField<E[K]>): SyncBuilder<E> {
+  where<K extends FieldKey<E>>(field: K, value: ValueOfField<E[K]>): SyncBuilder<E, I> {
     return new SyncBuilder(this.entity, [...this.wheres, { field, value: value as Value }], this.includes);
   }
 
@@ -164,16 +177,16 @@ export class SyncBuilder<E extends EntityDef> {
    * pointing at this snapshot's root — `include(Comment, "issue")`. Routing a
    * follower is a lookup of that root.
    */
-  include<F extends EntityDef>(entity: F, ref: keyof F & string): SyncBuilder<E> {
-    return new SyncBuilder(this.entity, this.wheres, [...this.includes, { entity, ref }]);
+  include<F extends EntityDef>(entity: F, ref: RefTo<F, E>): SyncBuilder<E, [...I, F]> {
+    return new SyncBuilder<E, [...I, F]>(this.entity, this.wheres, [...this.includes, { entity, ref }]);
   }
 
   /**
    * One shared snapshot of every matching row, received by every connection.
    * No partition.
    */
-  snapshot(): SnapshotFn {
-    return createSnapshot({
+  snapshot(): SnapshotFn<E, I> {
+    return createSnapshot<E, I>({
       entity: this.entity,
       wheres: this.wheres,
       includes: this.includes,
@@ -183,26 +196,24 @@ export class SyncBuilder<E extends EntityDef> {
 
   /**
    * One shared snapshot per value of `field`. A ref partitions by id, so
-   * `.snapshotBy("team")` is one cache entry per team. Which values a user
-   * gets is derived from the model's `.access()` rule on this field:
-   * `Rule.me("owner")` yields the actor's id, `Rule.via("team", Member,
-   * "user")` yields the teams they belong to. The rule's `.when()` filters
-   * which rows are in the snapshot.
+   * `.snapshotBy("team")` is one cache entry per team. The field is a single
+   * ref or scalar. Which values a user gets is derived from the model's
+   * `.access()` rule on this field. That rule's `.when()` filters which rows
+   * are in the snapshot.
    */
-  snapshotBy<K extends keyof E & string>(field: K): SnapshotFn;
-  /** One shared snapshot per combination of these fields, in this order. */
-  snapshotBy(...fields: (keyof E & string)[]): SnapshotFn;
-  snapshotBy(...fields: (keyof E & string)[]): SnapshotFn {
-    return createSnapshot({
+  snapshotBy<K extends PartitionKey<E>>(field: K): SnapshotFn<E, I> {
+    return createSnapshot<E, I>({
       entity: this.entity,
       wheres: this.wheres,
       includes: this.includes,
-      by: fields,
+      by: [field],
     });
   }
 }
 
-function createSnapshot(spec: Omit<SnapshotState, "name">): SnapshotFn {
+function createSnapshot<E extends EntityDef, I extends readonly EntityDef[]>(
+  spec: Omit<SnapshotState, "name">,
+): SnapshotFn<E, I> {
   const state: SnapshotState = { ...spec, name: "" };
   const call = (...params: Param[]): PieceRef => {
     if (!state.name) {
@@ -219,7 +230,7 @@ function createSnapshot(spec: Omit<SnapshotState, "name">): SnapshotFn {
     checkParams(state.name, params);
     return { name: state.name, params, key: instanceKey(state.name, params) };
   };
-  const fn = call as SnapshotFn;
+  const fn = call as SnapshotFn<E, I>;
   fn[SNAPSHOT] = state;
   return fn;
 }
@@ -228,7 +239,10 @@ function createSnapshot(spec: Omit<SnapshotState, "name">): SnapshotFn {
  * The assembled sync schema. Methods return a new schema, the way
  * `FieldBuilder` does. Pass it to `new TripleServer({ sync })`.
  */
-export class SyncSchema {
+export class SyncSchema<M extends EntityDef = EntityDef> implements SyncContract<M> {
+  /** Type-level brand. The client store reads this to infer entity types. */
+  declare readonly __syncModels?: M;
+
   constructor(
     readonly pieces: readonly PieceState[],
     readonly retention: Retention | undefined,
@@ -247,14 +261,14 @@ export class SyncSchema {
   ) {}
 
   /** Send-time retention. Not a snapshot key — the clock is not a partition. */
-  retain(rules: { [entity: string]: RetentionRule | undefined }): SyncSchema {
+  retain(rules: { [entity: string]: RetentionRule | undefined }): SyncSchema<M> {
     const map = new Map<string, RetentionRule>();
     for (const [name, rule] of Object.entries(rules)) if (rule) map.set(name, rule);
     return this.#with({ retention: { rules: map } });
   }
 
   /** Write a snapshot blob every this many commits of one instance. */
-  every(commits: number): SyncSchema {
+  every(commits: number): SyncSchema<M> {
     return this.#with({ snapshotEvery: commits });
   }
 
@@ -262,12 +276,12 @@ export class SyncSchema {
    * When a join would replay at least this many entries, fold a blob at the
    * head first. `0` disables that trigger.
    */
-  tail(entries: number): SyncSchema {
+  tail(entries: number): SyncSchema<M> {
     return this.#with({ snapshotTail: entries });
   }
 
-  #with(patch: Partial<Pick<SyncSchema, "retention" | "snapshotEvery" | "snapshotTail" | "retainLog">>): SyncSchema {
-    return new SyncSchema(
+  #with(patch: Partial<Pick<SyncSchema, "retention" | "snapshotEvery" | "snapshotTail" | "retainLog">>): SyncSchema<M> {
+    return new SyncSchema<M>(
       this.pieces,
       patch.retention === undefined ? this.retention : patch.retention,
       patch.snapshotEvery ?? this.snapshotEvery,
@@ -283,14 +297,17 @@ export class SyncSchema {
  * names entities. The key of the map is the snapshot's name, stated once.
  */
 export const Sync = {
-  from<E extends EntityDef>(entity: E): SyncBuilder<E> {
+  from<E extends EntityDef>(entity: E): SyncBuilder<E, []> {
     return new SyncBuilder(entity);
   },
 
   // The parameter is any function the chain returned. The snapshot state
   // rides on the function; the call signature stays specific to its key.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  build(snapshots: Record<string, (...args: any[]) => PieceRef>): SyncSchema {
+  // The type parameter is the entities those snapshots deliver, which is
+  // what a client's store read is checked against.
+  build<S extends Record<string, SnapshotFn<EntityDef, readonly EntityDef[]>>>(
+    snapshots: S,
+  ): SyncSchema<SnapshotModels<S[keyof S]>> {
     const pieces: PieceState[] = [];
     for (const [name, fn] of Object.entries(snapshots)) {
       const state = (fn as unknown as SnapshotFn)[SNAPSHOT];
@@ -333,7 +350,7 @@ export const Sync = {
         access: grant,
       });
     }
-    return new SyncSchema(pieces, undefined, 50, 100, undefined);
+    return new SyncSchema<SnapshotModels<S[keyof S]>>(pieces, undefined, 50, 100, undefined);
   },
 };
 
@@ -530,6 +547,8 @@ export class SyncEngine {
   readonly #deps = new Map<Id, Deps>();
   readonly #retained = new Map<Id, boolean>();
   readonly #clockTypes = new Set<string>();
+  /** Entity names a one-shot query must check against snapshot grants. */
+  readonly #guarded = new Set<string>();
   #retentionClassified = false;
   #now: number;
 
@@ -541,6 +560,12 @@ export class SyncEngine {
   ) {
     this.#now = Date.now();
     this.#specs = syncSchema.pieces;
+    for (const spec of this.#specs) {
+      this.#guarded.add(spec.root);
+      for (const clause of modelAccess(spec.entity) ?? []) {
+        if (clause.link) this.#guarded.add(entityName(clause.link));
+      }
+    }
     for (const spec of this.#specs) {
       spec.followers = spec.include.map((item) => {
         const follower = entityName(item.entity);
@@ -560,6 +585,7 @@ export class SyncEngine {
         }
         return { entity: follower, ref: item.ref };
       });
+      for (const follower of spec.followers) this.#guarded.add(follower.entity);
     }
     this.#hydrate();
   }
@@ -1485,6 +1511,22 @@ export class SyncEngine {
    * into an instance the actor syncs. `retained` tells the client whether the
    * stream will keep the facts or the pin has to.
    */
+  /**
+   * Whether a one-shot query may return this subject. Synced entities and the
+   * link entities named by a `via` rule have to sit in a snapshot key the
+   * actor holds. Anything else (a user, a team) is reference data.
+   */
+  visible(actor: Id, subject: Id): boolean {
+    const name = subjectEntityName(subject);
+    if (!this.#guarded.has(name)) return true;
+    const allowed = new Set(this.evaluate(actor).pieces.map((piece) => piece.key));
+    const keys = this.#keys(this.storage, subject).filter((key) => allowed.has(key));
+    for (const key of keys) {
+      if (this.#visibleToAccess(actor, subject, this.#parse(key).name, this.storage)) return true;
+    }
+    return false;
+  }
+
   pin(actor: Id, subject: Id): { triples: Triple[]; piece: string | null; retained: boolean } {
     const allowed = new Set(this.evaluate(actor).pieces.map((piece) => piece.key));
     const keys = this.#keys(this.storage, subject).filter((key) => allowed.has(key));

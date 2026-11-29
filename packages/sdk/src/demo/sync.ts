@@ -12,13 +12,13 @@
 import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { ClientQueryError, TripleServer, Sync } from "../sdk/server/server.ts";
+import { TripleServer, Sync } from "../sdk/server/server.ts";
 import { definePolicy } from "../sdk/server/policy.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
-import { Rule, Schema } from "../sdk/shared/schema.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import { decodeSnapshot } from "../sdk/shared/snapshot.ts";
-import { Query } from "../sdk/shared/query.ts";
+import { Query, toPayload } from "../sdk/shared/query.ts";
 import { TripleClient } from "../sdk/client/client.ts";
 import type { Transport } from "../sdk/client/transport.ts";
 import type { StreamMessage } from "../sdk/shared/protocol.ts";
@@ -36,12 +36,12 @@ const Issue = Schema.from({
   team: Schema.ref(Team).optional(),
   status: Schema.string(),
   closedAt: Schema.number().optional(),
-}).access(
+}).access((r) => [
   // Drafts are the owner's. Anything else is the team's — so a draft never
   // rides in the team snapshot.
-  Rule.me("owner").when("status", "draft"),
-  Rule.via("team", Member, "user").whenNot("status", "draft"),
-);
+  r.me("owner").when("status", "draft"),
+  r.via("team", Member, "user").whenNot("status", "draft"),
+]);
 const Comment = Schema.from({
   body: Schema.string(),
   issue: Schema.ref(Issue),
@@ -138,13 +138,18 @@ function seedBase(server: TripleServer): void {
 function run(label: string, storage: StorageAdapter): void {
   const server = new TripleServer({ schema, storage, sync: syncFor() });
   server.sweepRetention(0);
-  try {
-    server.query({ kind: "query", schema: schema.hash, payload: { constraints: [], selection: {} } }, "user_a");
-    fail(`${label}: /api/query still answers a synced server`);
-  } catch (cause) {
-    if (!(cause instanceof ClientQueryError)) throw cause;
-  }
   seedBase(server);
+  const asked = server.query(
+    {
+      kind: "query",
+      schema: schema.hash,
+      payload: toPayload(Query.from(Issue).select({ title: true })),
+    },
+    "user_a",
+  );
+  const askedTitles = asked.triples.filter((triple) => triple[1] === "issue/title").map((triple) => triple[2]);
+  if (!askedTitles.includes("Shared")) fail(`${label}: query missed an issue the member can sync`);
+  if (askedTitles.includes("Other team")) fail(`${label}: query returned an issue from another team`);
 
   const shared = teamIssues("team_1").key;
   const other = teamIssues("team_2").key;
@@ -295,6 +300,21 @@ function run(label: string, storage: StorageAdapter): void {
     "user_b",
   );
   if (stolenDraft.kind !== "reject") fail(`${label}: a teammate wrote someone else's draft`);
+
+  const draftQuery = (actor: string) =>
+    server
+      .query(
+        {
+          kind: "query",
+          schema: schema.hash,
+          payload: toPayload(Query.from(Issue).where("title", "Secret draft").select({ title: true })),
+        },
+        actor,
+      )
+      .triples.filter((triple) => triple[1] === "issue/title")
+      .map((triple) => triple[2]);
+  if (!draftQuery("user_a").includes("Secret draft")) fail(`${label}: query hid the owner's draft`);
+  if (draftQuery("user_b").includes("Secret draft")) fail(`${label}: query let a teammate read the draft`);
 
   // --- a write outside the definition is rejected -----------------------------
   const denied = server.transact(
@@ -600,9 +620,9 @@ async function runClient(storage: StorageAdapter): Promise<void> {
 
   let queries = 0;
   const transport = (actor: string): Transport => ({
-    query: async () => {
+    query: async (message) => {
       queries += 1;
-      return { kind: "queryResult", version: 0, triples: [] };
+      return server.query(message, actor);
     },
     transact: async (message) => server.transact(message, actor),
     broadcast: async () => {},
@@ -613,8 +633,9 @@ async function runClient(storage: StorageAdapter): Promise<void> {
     },
   });
 
-  const author = new TripleClient({ schema, transport: transport("user_a"), sync: true });
-  const other = new TripleClient({ schema, transport: transport("user_b"), sync: true });
+  const sync = syncFor();
+  const author = new TripleClient({ schema, transport: transport("user_a"), sync });
+  const other = new TripleClient({ schema, transport: transport("user_b"), sync });
   author.connect();
   other.connect();
   const issues = (client: TripleClient) =>
@@ -674,9 +695,26 @@ async function runClient(storage: StorageAdapter): Promise<void> {
   server.commit(leave);
   if (left() !== 0) fail("client: leaving the team left its issues in the local store");
 
+  // A one-shot query is access-checked and stays out of the sync store.
+  const hidden = server.transaction();
+  hidden.edit(Issue, "issue_secret").title = "Secret draft";
+  hidden.edit(Issue, "issue_secret").owner = { id: "user_a" };
+  hidden.edit(Issue, "issue_secret").team = { id: "team_1" };
+  hidden.edit(Issue, "issue_secret").status = "draft";
+  server.commit(hidden);
+  const before = other.read(Query.from(Issue).select({ title: true })).length;
+  const leaked = await other.query(Query.from(Issue).where("title", "Secret draft").select({ title: true }));
+  const owned = await author.query(Query.from(Issue).where("title", "Secret draft").select({ title: true }));
+  if (leaked.length !== 0) fail("query: a teammate read a draft from the server");
+  if (owned.length !== 1 || owned[0]?.title !== "Secret draft") fail("query: the owner did not get their draft");
+  if (other.read(Query.from(Issue).select({ title: true })).length !== before) {
+    fail("query: a one-shot read was merged into the sync store");
+  }
+  if (queries === 0) fail("query: the one-shot read did not hit the server");
+
   author.disconnect();
   other.disconnect();
-  console.log("  client   local query · pin · unpin · reactivation · leave ✓");
+  console.log("  client   local read · one-shot query · pin · unpin · leave ✓");
 }
 
 function runPolicy(): void {
@@ -684,7 +722,7 @@ function runPolicy(): void {
     text: Schema.string(),
     owner: Schema.ref(User),
     team: Schema.string(),
-  }).access(Rule.me("owner"));
+  }).access((r) => [r.me("owner")]);
   const noteSchema = Schema.build({ user: User, note: Note });
   const notes = Sync.from(Note).snapshot();
   const Policy = definePolicy({ actor: User });
@@ -756,7 +794,7 @@ function assertNoGroupTables(path: string): void {
 }
 
 function runDeriveError(): void {
-  const Bad = Schema.from({ title: Schema.string(), owner: Schema.ref(User) }).access(Rule.me("owner"));
+  const Bad = Schema.from({ title: Schema.string(), owner: Schema.ref(User) }).access((r) => [r.me("owner")]);
   Schema.build({ user: User, bad: Bad });
   const snap = Sync.from(Bad).snapshotBy("title");
   try {

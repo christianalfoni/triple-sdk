@@ -964,10 +964,11 @@ cache entirely.
 
 ### 7.8 Sync schema
 
-When a server is constructed with `sync: Sync.build(...)`, the stream is the
-only way facts move from the database to a client. `POST /api/query` is
-refused. Queries on the client still run, against the local store, over what
-the stream delivered. `pin` remains the one-entity fetch for a stale row.
+When a server is constructed with `sync: Sync.build(...)`, the stream fills
+the client's store. `read` and `watch` run against that store. `POST /api/query`
+stays, as a one-shot read: the server applies the model access rules, and the
+result is not merged into the store, not subscribed, and not writable. `pin`
+remains the one-entity fetch for a stale row.
 
 The schema is written like the data schema and the query. `Sync.from(Entity)`
 starts one snapshot. `.where(field, literal)` filters. `.include(Entity, ref)`
@@ -981,10 +982,10 @@ export const Issue = Schema.from({
   owner: Schema.ref(User),
   team: Schema.ref(Team).optional(),
   status: Schema.string(),
-}).access(
-  Rule.me("owner").when("status", "draft"),
-  Rule.via("team", Member, "user").whenNot("status", "draft"),
-);
+}).access((r) => [
+  r.me("owner").when("status", "draft"),
+  r.via("team", Member, "user").whenNot("status", "draft"),
+]);
 
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
@@ -995,7 +996,12 @@ const myDrafts = Sync.from(Issue)
   .snapshotBy("owner");
 ```
 
-Access is chained on the model with `Schema.from(...).access(...)`. Several
+Access is chained on the model with `Schema.from(...).access((r) => ...)`.
+The callback types `r` to that model's fields: a misspelled field, a `via`
+whose ref target does not match, a `.when` value of the wrong type, and a
+`.snapshotBy` of a list or object are compile errors. `Sync.build`'s result
+carries the entities it delivers, and `new TripleClient({ sync })` checks
+`read` and `watch` against them. Several
 rules are OR. Each rule is one derivable key plus conditions that must all
 hold: `.when(field, value)` and `.whenNot(field, value)`. The team rule above
 does not apply to a draft, so a draft that also has a team stays out of the
@@ -1005,12 +1011,12 @@ moves it. The sync chain does not repeat the rule.
 The rules are declarative data on the entity object (a non-enumerable symbol).
 The schema module is imported by the client, and that is fine: the data names
 who may read a row, it does not decide it, and it is not part of the schema
-hash. Enforcement — keys, the route, writes, pin — is server-side.
+hash. Enforcement — keys, the route, writes, pin, and one-shot queries — is server-side.
 
 `.snapshotBy("team")` reads the `team` field. A ref contributes its id, so
 this is one cached snapshot per team id. The keys a user receives are the
-`Rule.via("team", Member, "user")` rule inverted: every `Member` whose `user`
-is the actor, keyed by that row's `team`. `Rule.me("owner")` inverts to one
+`r.via("team", Member, "user")` rule inverted: every `Member` whose `user`
+is the actor, keyed by that row's `team`. `r.me("owner")` inverts to one
 key, the actor's id, which is what `.snapshotBy("owner")` uses. The matched
 rule's conditions are part of the route. Creating or deleting the member
 streams the snapshot or drops it. `.snapshot()` with no key is one snapshot
@@ -1043,10 +1049,10 @@ by re-checking `.access()` per subscriber:
    move with the root.
 5. Names come from the keys of `Sync.build`. Register the entity with
    `Schema.build` first, so it has a name.
-6. Access rules are `Rule.me(field)` (the field equals the actor) or
-   `Rule.via(field, Link, userField)` (the field matches `Link[field]`, and
-   `Link[userField]` is the actor), each optionally narrowed by `.when` /
-   `.whenNot`. Those are the forms one index lookup can invert. A snapshot
+6. Access rules are `r.me(field)` (the field equals the actor) or
+   `r.via(field, Link, userField)` (the field matches `Link[field]`, and
+   `Link[userField]` is a ref to the actor), each optionally narrowed by
+   `.when` / `.whenNot`. Those are the forms one index lookup can invert. A snapshot
    key is that inversion, and the rule's conditions filter the rows. Writes
    and pin use the same rules.
 

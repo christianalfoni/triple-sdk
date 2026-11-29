@@ -8,7 +8,7 @@
  * identical across node and workers — HttpTransport already speaks it.
  */
 
-import { ClientQueryError, type TripleServer } from "./server.ts";
+import type { TripleServer } from "./server.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { BroadcastMessage, PieceCursors, PinMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
@@ -49,9 +49,6 @@ export function createFetchHandler(server: TripleServer, resolveActor: ResolveFe
     } catch (cause) {
       if (cause instanceof SchemaMismatchError) {
         return json(409, { error: cause.message });
-      }
-      if (cause instanceof ClientQueryError) {
-        return json(410, { error: cause.message });
       }
       throw cause;
     }

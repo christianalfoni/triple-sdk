@@ -23,7 +23,7 @@ import {
   type QueryBuilder,
   type ValueOfField,
 } from "../shared/query.ts";
-import type { AppSchema, EntityDef, Schema } from "../shared/schema.ts";
+import type { AppSchema, EntityDef, Schema, SyncContract } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
 import { tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
@@ -43,24 +43,25 @@ export interface ClientPersistence {
   save(state: string): void;
 }
 
-export type TripleClientOptions = {
+export type TripleClientOptions<M extends EntityDef = EntityDef> = {
   /** The app's schema — the same `Schema.build({...})` the server holds (SPEC §10.1). */
   schema: AppSchema;
   transport: Transport;
   persistence?: ClientPersistence;
   /**
-   * §7.8 — the server decides what syncs. `connect` resumes piece cursors,
-   * and `watch` reads the local store after catch-up instead of posting a query.
-   * Set this when the server was constructed with a `Sync.build` schema.
+   * §7.8 — the server decides what syncs. Pass the `Sync.build` result so the
+   * store's entity types are inferred, or `true` when the types are not needed.
+   * `connect` resumes piece cursors, and `read` / `watch` use the local store.
+   * `query` is a separate one-shot read and does not use this flag.
    */
-  sync?: boolean;
+  sync?: boolean | SyncContract<M>;
 };
 
 /**
  * Note what this does NOT take: an identity. The client does not tell the server who
  * it is — the server derives that from the authenticated connection (SPEC §7.4).
  */
-export class TripleClient {
+export class TripleClient<M extends EntityDef = EntityDef> {
   /** The flat predicate map. The triple layer speaks predicates, not entities. */
   readonly schema: Schema;
 
@@ -117,12 +118,12 @@ export class TripleClient {
   #tagged = new Map<string, { triple: Triple; pieces: Set<string> }>();
   #byPiece = new Map<string, Set<string>>();
 
-  constructor(options: TripleClientOptions) {
+  constructor(options: TripleClientOptions<M>) {
     this.schema = options.schema.flat;
     this.#schemaHash = options.schema.hash;
     this.#transport = options.transport;
     this.#persistence = options.persistence;
-    this.#syncMode = options.sync ?? false;
+    this.#syncMode = options.sync != null && options.sync !== false;
     this.#hydrate();
   }
 
@@ -477,7 +478,7 @@ export class TripleClient {
    * Start watching a query: fetch what it needs, then keep its results current as
    * local writes land. Returns immediately with `status: "loading"`.
    */
-  watch<E extends EntityDef, Sel, K extends (keyof E & string) | undefined>(
+  watch<E extends M, Sel, K extends (keyof E & string) | undefined>(
     query: QueryBuilder<E, Sel, K>,
   ): LiveQuery<E, Sel, K> {
     this.#assertCurrent();
@@ -580,6 +581,46 @@ export class TripleClient {
         );
       }
     }
+  }
+
+  /**
+   * Read the local store. In sync mode that store is whatever the stream has
+   * delivered. This does not ask the server, and it does not go live.
+   */
+  read<E extends M, Sel>(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    query: QueryBuilder<E, Sel, any>,
+  ): EntityResult<E, Sel>[] {
+    this.#assertCurrent();
+    return runQuery(this.#view(), this.schema, query);
+  }
+
+  /**
+   * One-shot read from the server. The rows are not merged into the store,
+   * not subscribed, and not writable — the return value is plain data.
+   * The server applies the model's access rules, so a row this connection
+   * cannot sync is absent.
+   */
+  async query<E extends M, Sel>(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    query: QueryBuilder<E, Sel, any>,
+  ): Promise<EntityResult<E, Sel>[]> {
+    this.#assertCurrent();
+    const payload = toPayload(query);
+    let response;
+    try {
+      response = await this.#transport.query({
+        kind: "query",
+        schema: this.#schemaHash,
+        payload,
+      });
+    } catch (cause) {
+      if (cause instanceof SchemaMismatchError) this.#outdate();
+      throw cause;
+    }
+    const view = new Store();
+    view.apply({ added: response.triples, removed: [] });
+    return runQuery(view, this.schema, query);
   }
 
   /** Called by LiveQuery to re-run itself against the local cache. */
