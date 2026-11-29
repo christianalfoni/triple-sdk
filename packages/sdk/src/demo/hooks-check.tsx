@@ -40,6 +40,7 @@ const transport: Transport = {
   query: async (message) => server.query(message, DEMO_USER),
   transact: async (message) => server.transact(message, DEMO_USER),
   broadcast: async () => {},
+  pin: async (message) => server.pin(DEMO_USER, message.subject),
   deltas: (getCursors, onMessage) => server.subscribe(DEMO_USER, onMessage, getCursors()),
 };
 const client = new TripleClient({ schema, transport });

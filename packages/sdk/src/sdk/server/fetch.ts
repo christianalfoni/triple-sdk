@@ -10,7 +10,7 @@
 
 import type { TripleServer } from "./server.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, GroupCursors, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type { BroadcastMessage, GroupCursors, PinMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
 
 export type ResolveFetchActor = (request: Request) => Id | null;
@@ -23,6 +23,11 @@ export function createFetchHandler(server: TripleServer, resolveActor: ResolveFe
     if (actor === null) return json(401, { error: "Who are you?" });
 
     try {
+      if (request.method === "POST" && route === "/pin") {
+        const message = (await request.json()) as PinMessage;
+        if (!server.acceptedSchemas.has(message.schema)) throw new SchemaMismatchError();
+        return json(200, server.pin(actor, message.subject));
+      }
       if (request.method === "POST" && route === "/query") {
         return json(200, server.query((await request.json()) as QueryMessage, actor));
       }

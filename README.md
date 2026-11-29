@@ -40,6 +40,7 @@ the rule inside that decides. One dataset runs through every section.
 | [16](#16-migration--the-schema-generation-freeze) | Migration | what an old client may still do | `server/server.ts` |
 | [17](#17-cells--one-workspace-one-process-one-sqlite) | Cells | where a workspace runs | `server/cells.ts` · `server/durable.ts` |
 | [18](#18-sync-groups--one-log-per-group) | Sync groups | which log a fact belongs to, and who receives it | `shared/groups.ts` · `server/server.ts` · `client/client.ts` |
+| [19](#19-retention--active-on-the-client-stale-on-the-server) | Retention | which entities in a group are synced, and which stay on the server | `server/retention.ts` |
 
 ## The running example
 
@@ -911,6 +912,53 @@ an entity in a group you have not joined.
 
 ---
 
+### 19. Retention — active on the client, stale on the server
+
+Connect and join groups once. Every `watch` / `useQuery` reads that local set
+and does not know which facts the server kept back. Retention is that choice,
+declared per entity on the server:
+
+```ts
+defineRetention({
+  issue: (issue, ctx) =>
+    issue.status !== "closed" || Number(issue.closedAt) > ctx.daysAgo(90),
+  comment: (comment, ctx) => ctx.isRetained(comment.issue),
+})
+```
+
+The key is the schema's entity name. No rule means the entity is always synced.
+A rule that returns false is **stale**: still stored, absent from snapshots,
+tails, and live deltas. Becoming stale is a removal; becoming active again
+(reopen an issue, and its comments follow via `ctx.isRetained`) is an addition
+of the current facts. Group membership and per-fact policy still apply —
+retention only removes, it never reveals.
+
+`server.sweepRetention(now)` is the clock. The first call learns which rules
+use `daysAgo`. Later calls rescan only those entity types, then entities that
+point at one that flipped (the ref index, not a second full scan). It does not
+append to the log. Live clients get a `retention` message; a client that was
+offline gets the same answer because the next snapshot is filtered with that
+clock.
+
+Snapshot blobs keep the whole group, stale facts included, and the filter runs
+when the blob is sent. A time-based answer changes without a new version, so
+baking it into the immutable blob would rot. The raw blob is not the client image.
+
+```ts
+await client.pin(issueId);   // or client.load(issueId) — one archived entity
+await client.transact((tx) => { tx.edit(Issue, issueId).title = "still there"; });
+client.unpin(issueId);       // a stale pin leaves; an active one stays
+```
+
+A pin is fetched under the same group and policy checks. The stream will not
+evict it. A write that leaves it stale is echoed only to the client that pinned
+it. A write that makes it active puts it back on the normal sync.
+
+> ✓ one sync at the top, and closed history does not sit on every client · ✗ the sweep still walks every subject of a time-based entity type
+> SPEC §7.9
+
+---
+
 ## Why this design
 
 Three commitments, each carried end to end through the sections above:
@@ -1060,7 +1108,8 @@ members watch happen (`pnpm service:smoke` proves it end to end, keylessly).
 pnpm dev           # demo at localhost:5173 — open TWO windows, they sync live
 pnpm smoke         # 37 steps against a real server (memory, or RDF_DB=.data/app.db for sqlite)
 pnpm invariant     # state === fold(log), both adapters · policy · repair · whole roots
-pnpm --filter triple-sdk groups   # sync groups: snapshot, catch-up, fan-out, leave, rejections
+pnpm --filter triple-sdk groups      # sync groups: snapshot, catch-up, fan-out, leave, rejections
+pnpm --filter triple-sdk retention  # stale entities, sweep, pin, dependent rules
 pnpm bench         # the measurements
 pnpm typecheck     # the type-level tests — typecheck IS the test
 pnpm service:dev   # the real service on workerd: edge auth + a cell per workspace

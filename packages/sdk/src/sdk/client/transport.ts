@@ -8,6 +8,8 @@ import {
   type AckMessage,
   type BroadcastMessage,
   type GroupCursors,
+  type PinMessage,
+  type PinResult,
   type QueryMessage,
   type QueryResultMessage,
   type RejectMessage,
@@ -21,6 +23,8 @@ export interface Transport {
   query(message: QueryMessage): Promise<QueryResultMessage>;
   transact(message: TransactMessage): Promise<AckMessage | RejectMessage>;
   broadcast(message: BroadcastMessage): Promise<void>;
+  /** One entity, even if retention has made it stale (§7.9). */
+  pin(message: PinMessage): Promise<PinResult>;
   /**
    * Open a live delta stream (SPEC §7.8). `getCursors` is consulted on every
    * (re)connect. `null` bootstraps every group the actor belongs to; a map
@@ -50,6 +54,17 @@ export class HttpTransport implements Transport {
     if (res.status === 409) throw new SchemaMismatchError();
     if (!res.ok) throw new Error(`query failed: ${res.status}`);
     return (await res.json()) as QueryResultMessage;
+  }
+
+  async pin(message: PinMessage): Promise<PinResult> {
+    const res = await fetch(`${this.baseUrl}/pin`, {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
+    if (res.status === 409) throw new SchemaMismatchError();
+    if (!res.ok) throw new Error(`pin failed: ${res.status}`);
+    return (await res.json()) as PinResult;
   }
 
   async broadcast(message: BroadcastMessage): Promise<void> {

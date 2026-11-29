@@ -1008,6 +1008,50 @@ second way to share across groups.
 Deferred: lazy loading inside a large group, and placeholders for a ref whose
 target lives in a group the client has not joined.
 
+### 7.9 Retention — active on the client, stale on the server
+
+A sync at the top (`connect`, join groups) is the whole replication. Queries
+run on that local set and do not know about retention. History the app does not
+want on every client stays in the cell.
+
+```ts
+defineRetention({
+  issue: (issue, ctx) =>
+    issue.status !== "closed" || Number(issue.closedAt) > ctx.daysAgo(90),
+  comment: (comment, ctx) => ctx.isRetained(comment.issue),
+})
+```
+
+Keys are the schema's entity names. No rule means always retained. A rule
+returns true when the entity is **active**. `ctx.isRetained` reads another
+entity, so a comment follows its issue. `ctx.daysAgo` reads the clock.
+
+The server applies the current answer when it builds a snapshot, replays a
+tail, and fans out a live delta. An entity that becomes stale is a removal of
+the facts the client held. One that becomes active again is an addition of its
+current facts. Dependents are found from the ref index (who points at the
+subject that flipped), not by scanning every entity.
+
+`server.sweepRetention(now)` sets the clock and re-evaluates. The first call
+classifies which rules consult `daysAgo`. Later calls walk only those entity
+types — one pass over the store, filtered to those prefixes — then the
+dependents of anything that flipped. It is not a commit: stale triples stay in
+the store and the log, and subscribers get a `retention` message. A client that
+missed it heals on the next snapshot, which is filtered with the same clock.
+Given `now`, the result does not depend on the wall clock.
+
+Cached snapshot blobs store **every** fact in the group, stale included. The
+filter runs at send time, because a time-based answer changes without a new
+version. A CDN of the raw blob would include stale history; do not publish it
+as the client image. Retention never grants visibility: group membership and
+per-fact policy still drop what this actor may not read.
+
+`client.pin(subject)` (also `client.load(subjectId)`) fetches one entity even
+when it is stale, if the actor may read it, and holds it until `unpin`. A
+retention removal does not drop a pin. A write to a pinned stale entity is
+stored and echoed to that client; other members do not see it. If the write
+makes the entity active, it rejoins normal sync, and `unpin` leaves it in place.
+
 ---
 
 ## 8. Optimistic client

@@ -6,7 +6,7 @@
  * its problem — see ./http.ts for the Node HTTP binding.
  */
 
-import type { AppSchema, Schema } from "../shared/schema.ts";
+import { subjectEntityName, type AppSchema, type Schema } from "../shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples } from "../shared/query.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
@@ -39,6 +39,7 @@ import type {
   TransactMessage,
 } from "../shared/protocol.ts";
 import { withDelta } from "../shared/store.ts";
+import { RetentionPass, subjectsPointingAt, type Retention } from "./retention.ts";
 import { isEmptyDelta, type Delta, type Readable, type Triple } from "../shared/types.ts";
 import { tripleKey } from "../shared/value.ts";
 
@@ -91,6 +92,11 @@ export type TripleServerOptions = {
    * rebuild (a missing cache still falls back to the live triples).
    */
   snapshotTail?: number;
+  /**
+   * Which entities sync, and which stay on the server until pinned (§7.9).
+   * Omit and every entity is active. Rules are server-only, like policy.
+   */
+  retention?: Retention;
 };
 
 type Subscriber = {
@@ -119,12 +125,25 @@ export class TripleServer {
   readonly #snapshotEvery: number | undefined;
   /** Rebuild a snapshot when a join's tail is at least this long. 0 disables. */
   readonly #snapshotTail: number;
+  retention?: Retention;
+  /** Clock for retention rules. `sweepRetention(now)` sets it. */
+  #retentionNow = Date.now();
+  /** Entity names whose rules have called `daysAgo`. */
+  readonly #clockTypes = new Set<string>();
+  #retentionClassified = false;
+  /** Last retention answer per subject, so a sweep can see what flipped. */
+  readonly #retained = new Map<Id, boolean>();
+  readonly #ruled = new Set<string>();
 
   constructor(options: TripleServerOptions) {
     this.storage = options.storage ?? new MemoryStorage();
     this.#retainLog = options.retainLog;
     this.#snapshotEvery = options.snapshotEvery;
     this.#snapshotTail = options.snapshotTail ?? 100;
+    this.retention = options.retention;
+    if (options.retention) {
+      for (const name of options.retention.rules.keys()) this.#ruled.add(name);
+    }
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
   }
@@ -240,7 +259,10 @@ export class TripleServer {
     }
 
     const subs = this.#subscribersFor(group);
-    const fanOut = this.#prepareFanOut(delta, subs, group, actor);
+    const wire = this.#withRetention(delta);
+    const fanOut = this.#prepareFanOut(wire, subs, group, actor);
+    this.#stripStaleAdds(fanOut.subscribers);
+    const ackDelta = this.#pinnedAck(actor, message.pinned, delta, this.#withoutStaleAdds(fanOut.ackDelta ?? wire));
     const entry = this.storage.apply(delta, actor, group);
     if (entry) this.#noteCommit(group, entry.version);
 
@@ -264,7 +286,7 @@ export class TripleServer {
       mutationId: message.mutationId,
       group,
       version: entry.version,
-      delta: fanOut.ackDelta ?? entry.delta,
+      delta: ackDelta,
     };
   }
 
@@ -708,6 +730,7 @@ export class TripleServer {
     return (triple) => {
       const owner = this.storage.groupOf(triple[0]);
       if (owner === undefined || !groups.has(owner)) return false;
+      if (!this.#isRetained(triple[0])) return false;
       if (isSyncPredicate(triple[1])) return true;
       return policyFilter ? policyFilter(triple) : true;
     };
@@ -764,7 +787,9 @@ export class TripleServer {
   #writeRaw(group: Id, delta: Delta, actor: Id) {
     if (isEmptyDelta(delta)) return null;
     const subs = this.#subscribersFor(group);
-    const fanOut = this.#prepareFanOut(delta, subs, group);
+    const wire = this.#withRetention(delta);
+    const fanOut = this.#prepareFanOut(wire, subs, group);
+    this.#stripStaleAdds(fanOut.subscribers);
     const entry = this.storage.apply(delta, actor, group);
     if (!entry) return null;
     this.#noteCommit(group, entry.version);
@@ -823,6 +848,7 @@ export class TripleServer {
     const visible = triples.filter((triple) => {
       const owner = this.storage.groupOf(triple[0]);
       if (owner !== undefined && owner !== group) return false;
+      if (!this.#isRetained(triple[0])) return false;
       return policy ? policy(triple) : true;
     });
     send({ kind: "snapshot", group, version, triples: visible });
@@ -847,12 +873,14 @@ export class TripleServer {
   ): void {
     const canRead = this.#visibleInLog(actor);
     for (const entry of entries) {
-      const visible = canRead
-        ? {
-            added: entry.delta.added.filter(canRead),
-            removed: entry.delta.removed.filter(canRead),
-          }
-        : entry.delta;
+      const admit = (triple: Triple, added: boolean): boolean => {
+        if (added && !this.#isRetained(triple[0])) return false;
+        return canRead ? canRead(triple) : true;
+      };
+      const visible = {
+        added: entry.delta.added.filter((triple) => admit(triple, true)),
+        removed: entry.delta.removed.filter((triple) => admit(triple, false)),
+      };
       send({
         kind: "delta",
         group,
@@ -862,25 +890,256 @@ export class TripleServer {
       });
     }
 
-    if (!this.policy || !canRead || entries.length === 0) return;
+    if (entries.length === 0 || (!this.policy && !this.retention)) return;
     const aggregate = {
       added: entries.flatMap((entry) => entry.delta.added),
       removed: entries.flatMap((entry) => entry.delta.removed),
     };
+    const subjects = new Set<Id>(this.#affectedSubjects(aggregate, this.storage));
+    for (const triple of [...aggregate.added, ...aggregate.removed]) subjects.add(triple[0]);
     const evict: Id[] = [];
     const refresh: Triple[] = [];
-    for (const subject of this.#affectedSubjects(aggregate, this.storage)) {
+    for (const subject of subjects) {
       if (this.storage.groupOf(subject) !== group) continue;
-      if (canSeeSubject(this.storage, this.policy, actor, subject)) {
-        for (const triple of this.storage.match([subject, undefined, undefined])) {
-          if (canRead(triple)) refresh.push(triple);
-        }
-      } else {
+      const readable = !this.policy || canSeeSubject(this.storage, this.policy, actor, subject);
+      if (this.retention && !this.#isRetained(subject)) {
+        // A removal in the tail means the client may already hold the entity.
+        // Evict by id, not by value. A create that was stale from the start
+        // has no removal, so its id stays unmentioned.
+        if (readable && aggregate.removed.some((triple) => triple[0] === subject)) evict.push(subject);
+        continue;
+      }
+      if (!readable) {
         evict.push(subject);
+        continue;
+      }
+      if (!this.policy || !canRead) continue;
+      for (const triple of this.storage.match([subject, undefined, undefined])) {
+        if (canRead(triple) && this.#isRetained(triple[0])) refresh.push(triple);
       }
     }
     if (evict.length > 0 || refresh.length > 0) {
       send({ kind: "repair", group, evict, refresh: { added: refresh, removed: [] } });
     }
+  }
+
+  /**
+   * Adjust a committed delta for retention, without touching the log. A subject
+   * that goes stale is replaced by a removal of every fact it held. One that
+   * becomes active is replaced by an addition of every fact it holds now.
+   * Subjects that stay stale contribute nothing — other members never see the edit.
+   */
+  #withoutStaleAdds(delta: Delta): Delta {
+    if (!this.retention) return delta;
+    return {
+      added: delta.added.filter((triple) => this.#isRetained(triple[0])),
+      removed: delta.removed,
+    };
+  }
+
+  #stripStaleAdds(subscribers: [Subscriber, Delta][]): void {
+    if (!this.retention) return;
+    for (const pair of subscribers) pair[1] = this.#withoutStaleAdds(pair[1]);
+  }
+
+  #withRetention(delta: Delta): Delta {
+    if (!this.retention) return delta;
+    const post = withDelta(this.storage, delta);
+    const beforePass = new RetentionPass(this.storage, this.schema, this.retention, this.#retentionNow, this.#clockTypes);
+    const afterPass = new RetentionPass(post, this.schema, this.retention, this.#retentionNow, this.#clockTypes);
+    const seeds = new Set<Id>();
+    for (const [subject] of [...delta.added, ...delta.removed]) seeds.add(subject);
+    const seen = new Set<Id>();
+    const queue = [...seeds];
+    const subjects: Id[] = [];
+    while (queue.length > 0) {
+      const subject = queue.pop()!;
+      if (seen.has(subject)) continue;
+      seen.add(subject);
+      subjects.push(subject);
+      if (!this.#ruled.has(subjectEntityName(subject)) && !seeds.has(subject)) continue;
+      for (const dep of subjectsPointingAt(this.storage, this.schema, this.#ruled, subject)) queue.push(dep);
+      for (const dep of subjectsPointingAt(post, this.schema, this.#ruled, subject)) queue.push(dep);
+    }
+
+    const replace = new Set<Id>();
+    const added = new Map<string, Triple>();
+    const removed = new Map<string, Triple>();
+    for (const subject of subjects) {
+      const name = subjectEntityName(subject);
+      if (!this.#ruled.has(name)) continue;
+      const previously = this.#retained.get(subject);
+      const was = previously ?? beforePass.isRetained(subject);
+      const now = afterPass.isRetained(subject);
+      this.#retained.set(subject, now);
+      if (was === now) {
+        if (!now) replace.add(subject);
+        continue;
+      }
+      replace.add(subject);
+      if (was && !now) {
+        for (const triple of this.storage.match([subject, undefined, undefined])) {
+          removed.set(tripleKey(triple), triple);
+        }
+      } else {
+        // Full current facts, and drop whatever the pre-state held so a client
+        // that pinned the stale entity replaces it instead of keeping both.
+        for (const triple of this.storage.match([subject, undefined, undefined])) {
+          removed.set(tripleKey(triple), triple);
+        }
+        for (const triple of post.match([subject, undefined, undefined])) {
+          removed.delete(tripleKey(triple));
+          added.set(tripleKey(triple), triple);
+        }
+      }
+    }
+    for (const triple of delta.added) {
+      if (!replace.has(triple[0])) added.set(tripleKey(triple), triple);
+    }
+    for (const triple of delta.removed) {
+      if (!replace.has(triple[0])) removed.set(tripleKey(triple), triple);
+    }
+    return { added: [...added.values()], removed: [...removed.values()] };
+  }
+
+  /**
+   * The author of a write to a pinned stale entity still needs the new facts in
+   * the ack. Everyone else's fan-out keeps the retention-adjusted delta.
+   */
+  #pinnedAck(actor: Id, pinned: Id[] | undefined, original: Delta, ack: Delta): Delta {
+    if (!pinned || pinned.length === 0 || !this.retention) return ack;
+    const post = withDelta(this.storage, original);
+    const touched = new Set<Id>();
+    for (const [subject] of [...original.added, ...original.removed]) touched.add(subject);
+    const added = new Map(ack.added.map((triple) => [tripleKey(triple), triple] as const));
+    const removed = new Map(ack.removed.map((triple) => [tripleKey(triple), triple] as const));
+    const canRead = this.#visibleInLog(actor);
+    for (const subject of pinned) {
+      if (!touched.has(subject) || this.#isRetained(subject)) continue;
+      const group = this.storage.groupOf(subject);
+      if (!group || !this.storage.isMember(group, actor)) continue;
+      for (const triple of this.storage.match([subject, undefined, undefined])) {
+        if (!canRead || canRead(triple)) removed.set(tripleKey(triple), triple);
+      }
+      for (const triple of post.match([subject, undefined, undefined])) {
+        if (canRead && !canRead(triple)) continue;
+        removed.delete(tripleKey(triple));
+        added.set(tripleKey(triple), triple);
+      }
+    }
+    return { added: [...added.values()], removed: [...removed.values()] };
+  }
+
+  #isRetained(subject: Id): boolean {
+    if (!this.retention || !this.#ruled.has(subjectEntityName(subject))) return true;
+    const cached = this.#retained.get(subject);
+    if (cached !== undefined) return cached;
+    const pass = new RetentionPass(this.storage, this.schema, this.retention, this.#retentionNow, this.#clockTypes);
+    const value = pass.isRetained(subject);
+    this.#retained.set(subject, value);
+    return value;
+  }
+
+  /**
+   * Re-evaluate time-based retention at `now`. Deterministic for that clock.
+   * The first call classifies which rules consult `daysAgo`; later calls skip
+   * entity types that do not, and only walk dependents of a subject that
+   * flipped (via the ref index, not a second full scan).
+   *
+   * Not a commit: stale facts stay in the store and the log. Live subscribers
+   * get a `retention` message. A client that missed it heals on the next
+   * snapshot, which is filtered with the same clock.
+   */
+  sweepRetention(now: number): { evict: Id[]; restore: Id[] } {
+    this.#retentionNow = now;
+    const evict: Id[] = [];
+    const restore: Id[] = [];
+    if (!this.retention) return { evict, restore };
+    const types = this.#retentionClassified && this.#clockTypes.size > 0
+      ? this.#clockTypes
+      : new Set(this.retention.rules.keys());
+    if (this.#retentionClassified && this.#clockTypes.size === 0) return { evict, restore };
+
+    const flipped: { id: Id; retained: boolean; group: Id }[] = [];
+    const consider = (subject: Id): void => {
+      const name = subjectEntityName(subject);
+      if (!this.#ruled.has(name)) return;
+      const pass = new RetentionPass(this.storage, this.schema, this.retention, now, this.#clockTypes);
+      const next = pass.isRetained(subject);
+      const prev = this.#retained.get(subject);
+      this.#retained.set(subject, next);
+      if (prev === undefined || prev === next) return;
+      const group = this.storage.groupOf(subject);
+      if (!group) return;
+      flipped.push({ id: subject, retained: next, group });
+    };
+
+    const seen = new Set<Id>();
+    for (const [subject] of this.storage.snapshot().triples) {
+      const name = subjectEntityName(subject);
+      if (!types.has(name) || seen.has(subject)) continue;
+      seen.add(subject);
+      consider(subject);
+    }
+    const queue = flipped.map((flip) => flip.id);
+    const queued = new Set(queue);
+    while (queue.length > 0) {
+      const subject = queue.pop()!;
+      for (const dep of subjectsPointingAt(this.storage, this.schema, this.#ruled, subject)) {
+        if (queued.has(dep)) continue;
+        queued.add(dep);
+        const before = flipped.length;
+        consider(dep);
+        if (flipped.length !== before) queue.push(dep);
+      }
+    }
+    this.#retentionClassified = true;
+
+    const byGroup = new Map<Id, typeof flipped>();
+    for (const flip of flipped) {
+      const list = byGroup.get(flip.group) ?? [];
+      list.push(flip);
+      byGroup.set(flip.group, list);
+      if (flip.retained) restore.push(flip.id);
+      else evict.push(flip.id);
+    }
+    for (const [group, flips] of byGroup) {
+      for (const subscriber of this.#subscribersFor(group)) {
+        const readable = (subject: Id) =>
+          !this.policy || canSeeSubject(this.storage, this.policy, subscriber.actor, subject);
+        const canRead = this.#visibleInLog(subscriber.actor);
+        const gone = flips.filter((flip) => !flip.retained && readable(flip.id)).map((flip) => flip.id);
+        const back: Triple[] = [];
+        for (const flip of flips) {
+          if (!flip.retained || !readable(flip.id)) continue;
+          for (const triple of this.storage.match([flip.id, undefined, undefined])) {
+            if (!canRead || canRead(triple)) back.push(triple);
+          }
+        }
+        if (gone.length === 0 && back.length === 0) continue;
+        subscriber.send({ kind: "retention", group, evict: gone, restore: back });
+      }
+    }
+    return { evict, restore };
+  }
+
+  /**
+   * One entity, including when retention has made it stale. Group membership
+   * and per-fact policy still apply — an invisible subject is an empty result,
+   * same as a missing one. `retained` tells the client whether the stream will
+   * keep the facts or the pin has to.
+   */
+  pin(actor: Id, subject: Id): { triples: Triple[]; group: Id | null; retained: boolean } {
+    this.ensureActor(actor);
+    const group = this.storage.groupOf(subject) ?? null;
+    if (!group || !this.storage.isMember(group, actor)) {
+      return { triples: [], group: null, retained: false };
+    }
+    const canRead = this.#visibleInLog(actor);
+    const triples = this.storage.match([subject, undefined, undefined]).filter((triple) =>
+      canRead ? canRead(triple) : true,
+    );
+    if (triples.length === 0) return { triples: [], group, retained: false };
+    return { triples, group, retained: this.#isRetained(subject) };
   }
 }

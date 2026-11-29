@@ -27,7 +27,7 @@ import { isSyncPredicate, privateGroupId } from "../shared/groups.ts";
 import { isRef, tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
-import type { DeltaMessage, GroupCursors, Operation, StreamMessage } from "../shared/protocol.ts";
+import type { DeltaMessage, GroupCursors, Operation, PinResult, StreamMessage } from "../shared/protocol.ts";
 import { SchemaMismatchError, type Transport } from "./transport.ts";
 
 /**
@@ -112,6 +112,10 @@ export class TripleClient {
   #coalesced = new Map<string, { payload: unknown; about?: Id }>();
   #flushTimer?: ReturnType<typeof setTimeout>;
   #live = new Set<AnyLiveQuery>();
+  /** Subjects fetched despite retention (§7.9). Their facts stay across evicts. */
+  readonly #pins = new Set<Id>();
+  readonly #pinnedStale = new Set<Id>();
+  readonly #pinGroup = new Map<Id, Id>();
 
   constructor(options: TripleClientOptions) {
     this.schema = options.schema.flat;
@@ -429,12 +433,33 @@ export class TripleClient {
       this.#installSnapshot(message.group, message.version, message.triples);
       return;
     }
+    if (message.kind === "retention") {
+      if (this.#left.has(message.group)) return;
+      const removed: Triple[] = [];
+      for (const subject of message.evict) {
+        if (this.#pins.has(subject)) {
+          this.#pinnedStale.add(subject);
+          continue;
+        }
+        removed.push(...this.#confirmed.match([subject, undefined, undefined]));
+      }
+      for (const triple of message.restore) this.#pinnedStale.delete(triple[0]);
+      const effective = this.#confirmed.apply({ added: message.restore, removed });
+      this.#tag(message.group, message.restore);
+      this.#untag(removed);
+      this.#notify({ added: message.restore, removed: effective.removed });
+      return;
+    }
     if (message.kind === "repair") {
       // §10.6 — catch-up visibility repair, scoped to one group.
       if (this.#left.has(message.group)) return;
-      const removed = message.evict.flatMap((subject) =>
-        this.#confirmed.match([subject, undefined, undefined]),
-      );
+      const removed = message.evict.flatMap((subject) => {
+        if (this.#pins.has(subject)) {
+          this.#pinnedStale.add(subject);
+          return [];
+        }
+        return this.#confirmed.match([subject, undefined, undefined]);
+      });
       const effective = this.#confirmed.apply({ added: message.refresh.added, removed });
       for (const triple of removed) this.#tags.delete(tripleKey(triple));
       for (const triple of message.refresh.added) this.#tags.set(tripleKey(triple), message.group);
@@ -481,9 +506,10 @@ export class TripleClient {
     // partial group. Bootstrap always snapshots first.
     if (cursor === undefined || cursor === null) return;
     if (message.version <= cursor) return;
-    const effective = this.#confirmed.apply(message.delta);
-    this.#tag(message.group, message.delta.added);
-    this.#untag(message.delta.removed);
+    const delta = this.#keepPins(message.delta, true);
+    const effective = this.#confirmed.apply(delta);
+    this.#tag(message.group, delta.added);
+    this.#untag(delta.removed);
     this.#cursors.set(message.group, message.version);
     this.#notify(effective);
     if (this.#synced) this.#noticeMembership(message.delta);
@@ -495,7 +521,9 @@ export class TripleClient {
     if (typeof current === "number" && version < current) return;
     const previous = this.#factsIn(group);
     const keep = new Set(triples.map(tripleKey));
-    const removed = previous.filter((triple) => !keep.has(tripleKey(triple)));
+    const removed = previous.filter(
+      (triple) => !keep.has(tripleKey(triple)) && !(this.#pins.has(triple[0]) && this.#pinnedStale.has(triple[0])),
+    );
     const have = new Set(previous.map(tripleKey));
     const added = triples.filter((triple) => !have.has(tripleKey(triple)));
     this.#confirmed.apply({ added, removed });
@@ -505,7 +533,34 @@ export class TripleClient {
     this.#notify({ added, removed });
   }
 
+  #keepPins(delta: Delta, fromStream: boolean): Delta {
+    if (this.#pins.size === 0) return delta;
+    const removed = delta.removed.filter((triple) => {
+      if (!this.#pins.has(triple[0])) return true;
+      const edited = delta.added.some((added) => added[0] === triple[0]);
+      if (!edited) {
+        this.#pinnedStale.add(triple[0]);
+        return false;
+      }
+      return true;
+    });
+    // An ack of a still-stale edit also has adds. Only the stream — which does
+    // not deliver stale entities — means the subject is active again.
+    if (fromStream) {
+      for (const triple of delta.added) {
+        if (this.#pins.has(triple[0])) this.#pinnedStale.delete(triple[0]);
+      }
+    }
+    return { added: delta.added, removed };
+  }
+
   #dropGroup(group: Id): void {
+    for (const [subject, pinnedGroup] of [...this.#pinGroup]) {
+      if (pinnedGroup !== group) continue;
+      this.#pins.delete(subject);
+      this.#pinnedStale.delete(subject);
+      this.#pinGroup.delete(subject);
+    }
     this.#cursors.delete(group);
     const removed = this.#factsIn(group);
     if (removed.length === 0) return;
@@ -592,12 +647,54 @@ export class TripleClient {
    *     after resync) takes the snapshot's version as its starting cursor.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  async load(query: QueryBuilder<any, any, any>): Promise<void> {
+  async load(query: QueryBuilder<any, any, any> | Id): Promise<void> {
     this.#assertCurrent();
-    // Queries read the facts of loaded groups (§7.8). `query` is the caller's
-    // watch; the stream, not a fetch of that payload, is what fills the store.
-    void query;
+    // A subject id is the stale-data escape hatch (§7.9): fetch that one entity
+    // even if retention has kept it off the stream, and pin it. A query waits
+    // until joined groups have caught up — the stream fills the store.
+    if (typeof query === "string") {
+      await this.pin(query);
+      return;
+    }
     if (this.#wantConnected || this.#disconnect) await this.#waitSynced();
+  }
+
+  /**
+   * Bring one entity into the local store even when retention has made it stale.
+   * It stays until `unpin`, and a retention removal will not drop it meanwhile.
+   * Group membership and per-fact policy still apply: an invisible subject pins
+   * nothing.
+   */
+  async pin(subject: Id): Promise<PinResult> {
+    this.#assertCurrent();
+    const result = await this.#transport.pin({ kind: "pin", schema: this.#schemaHash, subject });
+    if (result.triples.length === 0 || !result.group) return result;
+    this.#pins.add(subject);
+    this.#pinGroup.set(subject, result.group);
+    if (result.retained) this.#pinnedStale.delete(subject);
+    else this.#pinnedStale.add(subject);
+    const previous = this.#confirmed.match([subject, undefined, undefined]);
+    this.#confirmed.apply({ added: result.triples, removed: previous });
+    this.#tag(result.group, result.triples);
+    this.#notify({ added: result.triples, removed: previous });
+    return result;
+  }
+
+  /**
+   * Drop a pin. A stale entity leaves the local store. An entity the stream has
+   * since made active stays, because it is part of the group again.
+   */
+  unpin(subject: Id): void {
+    const stale = this.#pinnedStale.has(subject);
+    this.#pins.delete(subject);
+    this.#pinnedStale.delete(subject);
+    this.#pinGroup.delete(subject);
+    if (!stale) return;
+    const removed = this.#confirmed.match([subject, undefined, undefined]);
+    if (removed.length === 0) return;
+    this.#confirmed.apply({ added: [], removed });
+    this.#untag(removed);
+    this.#notify({ added: [], removed });
   }
 
   /** Called by LiveQuery to re-run itself against the local cache. */
@@ -666,6 +763,7 @@ export class TripleClient {
         mutationId,
         operations,
         ...(group !== undefined ? { group } : {}),
+        ...(this.#pins.size > 0 ? { pinned: [...this.#pins] } : {}),
       }),
     );
     // The chain must survive a failed send — the NEXT mutation still goes out.
@@ -698,10 +796,11 @@ export class TripleClient {
     // notify for ITS predicates too, not only the pending delta's. The cursor is
     // NOT advanced here (§7.3): our own echo arrives on the stream in order, and
     // jumping past writes we have not yet received would skip their removals.
-    this.#confirmed.apply(response.delta);
-    this.#tag(response.group, response.delta.added);
-    this.#untag(response.delta.removed);
-    this.#notify(response.delta);
+    const acked = this.#keepPins(response.delta, false);
+    this.#confirmed.apply(acked);
+    this.#tag(response.group, acked.added);
+    this.#untag(acked.removed);
+    this.#notify(acked);
     this.#drop(mutationId);
     return "committed";
   }
@@ -730,6 +829,7 @@ export class TripleClient {
             mutationId: entry.mutationId,
             operations: entry.operations,
             ...(entry.group !== undefined ? { group: entry.group } : {}),
+            ...(this.#pins.size > 0 ? { pinned: [...this.#pins] } : {}),
           });
         } catch (cause) {
           if (cause instanceof SchemaMismatchError) this.#outdate();
@@ -742,10 +842,11 @@ export class TripleClient {
             listener(entry.mutationId, response.reason);
           }
         } else {
-          this.#confirmed.apply(response.delta);
-          this.#tag(response.group, response.delta.added);
-          this.#untag(response.delta.removed);
-          this.#notify(response.delta);
+          const acked = this.#keepPins(response.delta, false);
+          this.#confirmed.apply(acked);
+          this.#tag(response.group, acked.added);
+          this.#untag(acked.removed);
+          this.#notify(acked);
         }
         this.#drop(entry.mutationId);
         this.#persist();

@@ -16,7 +16,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, GroupCursors, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type { BroadcastMessage, GroupCursors, PinMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
 import type { TripleServer } from "./server.ts";
 
@@ -99,6 +99,21 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
       } catch {
         return json(res, 400, { error: "Malformed JSON body" });
       }
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/pin") {
+      const actor = resolveActor(req);
+      if (actor === null) return json(res, 401, { error: "Not authenticated" });
+      let message: PinMessage;
+      try {
+        message = JSON.parse(await readBody(req)) as PinMessage;
+      } catch {
+        return json(res, 400, { error: "Malformed JSON body" });
+      }
+      if (!server.acceptedSchemas.has(message.schema)) {
+        return json(res, 409, { error: new SchemaMismatchError().message, code: "schema-mismatch" });
+      }
+      return json(res, 200, server.pin(actor, message.subject));
     }
 
     if (req.method === "POST" && url.pathname === "/api/query") {

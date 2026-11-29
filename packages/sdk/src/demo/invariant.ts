@@ -272,6 +272,7 @@ await (async () => {
     query: async (message) => server.query(message, actor),
     transact: async (message) => server.transact(message, actor),
     broadcast: async () => {},
+    pin: async (message) => server.pin(actor, message.subject),
     deltas: (getCursors, onMessage) => server.subscribe(actor, onMessage, getCursors()),
   });
 

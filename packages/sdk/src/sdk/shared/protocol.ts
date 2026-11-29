@@ -49,6 +49,12 @@ export type TransactMessage = {
    * that would span two groups is rejected.
    */
   group?: Id;
+  /**
+   * Subjects this client has pinned (§7.9). A write that leaves them stale is
+   * still echoed in the ack, so the pin can show it. Fan-out to everyone else
+   * does not include a stale entity.
+   */
+  pinned?: Id[];
 };
 
 // --- Server -> Client --------------------------------------------------------
@@ -136,6 +142,33 @@ export type GroupGoneMessage = {
 /** Cursor map for `GET /api/subscribe?groups=`. `null` asks for a snapshot. */
 export type GroupCursors = Record<string, number | null>;
 
+/** Fetch one entity even if retention has made it stale (§7.9). */
+export type PinMessage = {
+  kind: "pin";
+  schema: string;
+  subject: Id;
+};
+
+export type PinResult = {
+  triples: Triple[];
+  group: Id | null;
+  /** False when retention currently keeps this entity off the sync stream. */
+  retained: boolean;
+};
+
+/**
+ * A retention sweep (or a flip with no store change the log can express) told
+ * live subscribers which subjects left or rejoined the active set. Not a log
+ * entry: the server still holds the stale facts. Reconnect re-derives the same
+ * answer by filtering the snapshot.
+ */
+export type RetentionMessage = {
+  kind: "retention";
+  group: Id;
+  evict: Id[];
+  restore: Triple[];
+};
+
 /**
  * First message on every stream (SPEC §7.3). `epoch` identifies the server's
  * history+policy generation: a client that reconnects and sees a different epoch
@@ -211,7 +244,8 @@ export type StreamMessage =
   | ResyncMessage
   | RepairMessage
   | EphemeralMessage
-  | PresenceMessage;
+  | PresenceMessage
+  | RetentionMessage;
 
 /**
  * §10.6 — visibility repair on CATCH-UP. Backlog replay cannot reconstruct

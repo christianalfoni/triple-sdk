@@ -129,6 +129,7 @@ const direct: Transport = {
   query: async (m) => memory.query(m, "user_3"),
   transact: async (m) => memory.transact(m, "user_3"),
   broadcast: async (m) => memory.broadcast("user_3", m.payload),
+  pin: async (message) => memory.pin("user_3", message.subject),
 };
 const client = new TripleClient({ schema: appSchema, transport: direct });
 const live = client.watch(Query.from(Todo).where("owner", { id: "user_3" }).select({ text: true, completed: true }));

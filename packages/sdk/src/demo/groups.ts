@@ -236,6 +236,7 @@ async function run(label: string, storage: StorageAdapter): Promise<void> {
     query: async (message) => server.query(message, "user_a"),
     transact: async (message) => server.transact(message, "user_a"),
     broadcast: async () => {},
+    pin: async (message) => server.pin("user_a", message.subject),
     deltas: (getCursors, onMessage) => server.subscribe("user_a", onMessage, getCursors()),
   };
   const client = new TripleClient({ schema, transport });
