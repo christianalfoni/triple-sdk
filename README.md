@@ -848,14 +848,17 @@ Sections 1–17 sync **by query**: the client asks for the triples a query needs
 The database does not change. It is still facts plus one append-only log. There is no group table and no `group_id` column. "Which users share a cache" is derived.
 
 ```ts
+// On the model. Same clauses govern sync keys, writes, and pin.
+Access.on(Issue).me("owner").via("team", Member, "user");
+
+// The sync schema only says what is synced, and how it is partitioned.
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
-  .snapshotBy("team")
-  .access(Member, "team", "user"); // a Member linking you to team X grants that snapshot
+  .snapshotBy("team"); // one cached snapshot per team id
 
 const myDrafts = Sync.from(Issue)
-  .where("status", "draft")        // a filter, not part of the key
-  .snapshotBy("owner");            // no .access(): the key is your own id
+  .where("status", "draft")
+  .snapshotBy("owner"); // one cached snapshot per owner id
 
 const sync = Sync.build({ teamIssues, myDrafts })
   .retain({
@@ -867,7 +870,7 @@ const sync = Sync.build({ teamIssues, myDrafts })
 new TripleServer({ schema, sync });
 ```
 
-`.snapshotBy("team")` is the partition. The field `team` is a ref, so the key is the team's id: `teamIssues("team_platform")` is one blob and one cursor. `.access(Member, "team", "user")` is who may hold that key: a `Member` whose `user` is the actor and whose `team` is that id. There is no per-user function. `.snapshotBy("owner")` with no `.access()` means the key is the user's own id, which is the private case. `.where("status", "draft")` does not partition. The client cannot ask for a key the chain does not grant. Joining a team (a new `Member` row) streams that team's snapshot; leaving drops it.
+`.snapshotBy("team")` is the partition. The field `team` is a ref, so the key is the team's id: `teamIssues("team_platform")` is one blob and one cursor. Which ids a user receives is not on this chain. It is derived from the model: `via("team", Member, "user")` is the teams where a `Member`'s `user` is the actor, and `me("owner")` is the actor's own id. `.where("status", "draft")` does not partition. A `snapshotBy` field the rule does not mention is an error when the schema is built. Joining a team (a new `Member` row) streams that team's snapshot; leaving drops it. The same clauses decide a write and a pin.
 
 A write is routed by reading the `snapshotBy` fields off the row, not by re-checking access for every subscriber. A ref contributes its id; a string, number, or boolean contributes itself. Changing `team` moves the issue: a removal on the old team snapshot, an addition on the new one, and included comments move with it.
 
@@ -885,11 +888,11 @@ defineSync({
     ctx.where(Member, "user", { id: user.id }).map((m) => teamIssues(m.team.id)),
 });
 
-// after — the partition and the access are both on the chain
+// after — access is on the model; the chain only partitions
+Access.on(Issue).me("owner").via("team", Member, "user");
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
-  .snapshotBy("team")
-  .access(Member, "team", "user");
+  .snapshotBy("team");
 ```
 
 A synced server does not answer `POST /api/query`. That request was a second database-to-client path: the client described a query and the server sent the triples. With a sync schema the stream is the only such path; `watch` / `useQuery` still run, locally, over the facts the stream delivered. `server.query` remains for a cell that has no sync schema — the demo and the invariant bench — and is refused (HTTP 410) once a schema is installed. `pin` stays, as the one-entity escape hatch for something retention has hidden.

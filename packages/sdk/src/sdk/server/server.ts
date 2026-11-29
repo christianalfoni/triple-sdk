@@ -37,6 +37,8 @@ import { SyncEngine, type PieceInfo, type SyncSchema, type SyncSubscriber } from
 
 export { Sync, instanceKey } from "./sync.ts";
 export type { Param, PieceRef, SyncSchema, SyncRow, PieceInfo, SyncBuilder } from "./sync.ts";
+export { Access } from "./policy.ts";
+export type { AccessClause } from "./policy.ts";
 export { defineRetention } from "./retention.ts";
 export type { Retention, RetentionCtx, RetentionRule, RetentionRow } from "./retention.ts";
 

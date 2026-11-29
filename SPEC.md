@@ -976,26 +976,30 @@ pulls followers. `.snapshotBy(field)` ends the chain and names the partition.
 rule as `Schema.build`.
 
 ```ts
+Access.on(Issue).me("owner").via("team", Member, "user");
+
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
-  .snapshotBy("team")
-  .access(Member, "team", "user");
+  .snapshotBy("team");
 
 const myDrafts = Sync.from(Issue)
   .where("status", "draft")
   .snapshotBy("owner");
 ```
 
+Access is stamped on the entity, in the server module, the way `Policy.from`
+is the server half of a model. The sync chain does not repeat it.
 `.snapshotBy("team")` reads the `team` field. A ref contributes its id, so
-this is one cached snapshot per team id. `.access(Member, "team", "user")`
-grants the keys: every `Member` whose `user` is the actor contributes its
-`team` id. That lookup is the dependency, so creating or deleting the member
-streams the snapshot or drops it. `.snapshotBy("owner")` with no `.access()`
-grants exactly one key, the actor's id. `.snapshot()` with no key is one
-snapshot, and every connection receives it. A string, number, or boolean
-field contributes itself. Several fields — `.snapshotBy("team", "status")` —
-are one snapshot per combination, in that order, and do not default to the
-user id. `.where("status", "draft")` is not part of the key.
+this is one cached snapshot per team id. The keys a user receives are the
+`via("team", Member, "user")` clause inverted: every `Member` whose `user` is
+the actor, keyed by that row's `team`. `me("owner")` inverts to one key, the
+actor's id, which is what `.snapshotBy("owner")` uses. Creating or deleting
+the member streams the snapshot or drops it. `.snapshot()` with no key is one
+snapshot and every connection receives it; rows are still filtered by the
+clauses. A string, number, or boolean field contributes itself. Several
+fields — `.snapshotBy("team", "status")` — are rejected: one clause inverts
+to one field. `.where("status", "draft")` is not part of the key. A
+`snapshotBy` field with no matching clause is an error at `Sync.build`.
 
 The stored shape does not change (§5). Facts and the append-only log are the
 database. Snapshot instances, their cursors, and their blobs are a cache the
@@ -1019,10 +1023,11 @@ by re-checking `.access()` per subscriber:
    move with the root.
 5. Names come from the keys of `Sync.build`. Register the entity with
    `Schema.build` first, so it has a name.
-6. `.access(Link, keyField, userField)` is the only join. `userField` is
-   matched against the actor (a ref matches `{ id }`, a string matches the
-   id). `keyField` is the snapshot key, read off that link row. There is no
-   callback.
+6. Access clauses are `me(field)` (the field equals the actor) or
+   `via(field, Link, userField)` (the field matches `Link[field]`, and
+   `Link[userField]` is the actor). Those are the forms one index lookup can
+   invert. A snapshot key is that inversion. Writes and pin use the same
+   clauses.
 
 **Cursors.** `GET /api/subscribe?pieces=` is a JSON map of instance key to
 version or `null`.

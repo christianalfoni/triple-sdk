@@ -5,10 +5,11 @@
  * schema, written the same way as `Schema.from` / `Schema.build` and read the
  * same way as `Query.from().where()`:
  *
+ *   Access.on(Issue).me("owner").via("team", Member, "user");
+ *
  *   const teamIssues = Sync.from(Issue)
  *     .include(Comment, "issue")
- *     .snapshotBy("team")
- *     .access(Member, "team", "user");
+ *     .snapshotBy("team");
  *
  *   const myDrafts = Sync.from(Issue)
  *     .where("status", "draft")
@@ -16,12 +17,12 @@
  *
  *   const sync = Sync.build({ teamIssues, myDrafts });
  *
- * `.snapshotBy("team")` is the shareable cache: one snapshot per team id.
- * `.access(Member, "team", "user")` says which of those keys a user receives —
- * a Member row whose user is them and whose team is that id. With no
- * `.access()`, the key is the user's own id, which is what private data
- * (`owner`) wants. There is no per-user function. The field is the route: a
- * write is placed by reading it, not by re-checking access per subscriber.
+ * The chain only says what is synced and how it is partitioned.
+ * `.snapshotBy("team")` is one cached snapshot per team id. Which of those
+ * ids a user receives is derived from the model's access rule: `via("team",
+ * Member, "user")` means the teams where a Member's user is the actor.
+ * `me("owner")` means the key is the actor's id. The field is also the
+ * route: a write is placed by reading it.
  *
  * Constraints:
  *
@@ -37,10 +38,10 @@
  * 4. `.where("status", "draft")` is a literal filter, not part of the key.
  *    Failing it, or changing a `by` field, moves the entity: removal on the
  *    old instance, addition on the new one. Followers move with the root.
- * 5. `.access(Link, keyField, userField)` is one POS lookup: link rows whose
- *    user field is the actor. Those reads are the dependencies. A new or
- *    removed link streams the snapshot or drops it. `.snapshotBy` without
- *    `.access()` depends only on the actor id.
+ * 5. Access lives on the model (`Access.on`), not on this chain. A
+ *    `snapshotBy` field must be a `me` clause or a `via` clause so the key
+ *    values are one index lookup. A new or removed link streams the snapshot
+ *    or drops it.
  * 6. A client write is allowed when the subject already sits in an instance
  *    the user syncs, and every instance the write newly places it in is one
  *    they sync. `commit()` is the server and skips that check.
@@ -68,7 +69,7 @@ import {
 } from "../shared/snapshot.ts";
 import { isEmptyDelta, type Delta, type Id, type LogEntry, type Readable, type Ref, type Triple, type Value } from "../shared/types.ts";
 import { encodeValue, isRef, tripleKey } from "../shared/value.ts";
-import { createFilterFactory, type Policy } from "./policy.ts";
+import { createFilterFactory, modelAccess, type AccessClause, type Policy } from "./policy.ts";
 import {
   RetentionPass,
   subjectsPointingAt,
@@ -91,8 +92,8 @@ export type PieceRef = {
 type FollowerSpec = { entity: string; ref: string };
 
 /**
- * Who receives which keys. `all` is an unpartitioned snapshot (every
- * connection). `self` is "the key is my id". `link` is a join row.
+ * Derived from the model's access clauses. `all` is an unpartitioned
+ * snapshot. `self` is a `me` clause (key = actor id). `link` is a `via` clause.
  */
 type AccessSpec =
   | { kind: "all" }
@@ -102,7 +103,6 @@ type AccessSpec =
       entity: EntityDef;
       keyField: string;
       userField: string;
-      /** True when the user field is a ref, so the lookup value is `{ id }`. */
       userIsRef: boolean;
     };
 
@@ -125,21 +125,16 @@ type SnapshotState = {
   includes: readonly { entity: EntityDef; ref: string }[];
   /** Field names that partition the snapshot, in key order. */
   by: readonly string[];
-  access: AccessSpec;
 };
 
 const SNAPSHOT = Symbol("snapshot");
 
-type SnapshotFn = ((...params: Param[]) => PieceRef) & {
-  [SNAPSHOT]: SnapshotState;
-  access<L extends EntityDef>(link: L, keyField: keyof L & string, userField: keyof L & string): SnapshotFn;
-};
+type SnapshotFn = ((...params: Param[]) => PieceRef) & { [SNAPSHOT]: SnapshotState };
 
 /**
  * One snapshot in progress. Immutable, like `QueryBuilder`: each call returns
  * a new builder. `.snapshot()` / `.snapshotBy()` ends the chain and names
- * the cached unit. `.access()` on a keyed snapshot says which keys a user
- * may hold.
+ * the cached unit. Who may hold a key comes from the model's access rule.
  */
 export class SyncBuilder<E extends EntityDef> {
   constructor(
@@ -176,22 +171,18 @@ export class SyncBuilder<E extends EntityDef> {
       wheres: this.wheres,
       includes: this.includes,
       by: [],
-      access: { kind: "all" },
     });
   }
 
   /**
    * One shared snapshot per value of `field`. A ref partitions by id, so
-   * `.snapshotBy("team")` is one cache entry per team. With no `.access()`,
-   * the user receives the single key equal to their own id — private data
-   * such as `.snapshotBy("owner")`.
+   * `.snapshotBy("team")` is one cache entry per team. Which values a user
+   * gets is derived from `Access.on` for this entity: `me("owner")` yields
+   * the actor's id, `via("team", Member, "user")` yields the teams they
+   * belong to.
    */
   snapshotBy<K extends keyof E & string>(field: K): SnapshotFn;
-  /**
-   * One shared snapshot per combination of these fields, in this order.
-   * More than one field cannot default to "key equals the user id"; add an
-   * `.access()` only when there is a single field.
-   */
+  /** One shared snapshot per combination of these fields, in this order. */
   snapshotBy(...fields: (keyof E & string)[]): SnapshotFn;
   snapshotBy(...fields: (keyof E & string)[]): SnapshotFn {
     return createSnapshot({
@@ -199,7 +190,6 @@ export class SyncBuilder<E extends EntityDef> {
       wheres: this.wheres,
       includes: this.includes,
       by: fields,
-      access: { kind: "self" },
     });
   }
 }
@@ -221,44 +211,9 @@ function createSnapshot(spec: Omit<SnapshotState, "name">): SnapshotFn {
     checkParams(state.name, params);
     return { name: state.name, params, key: instanceKey(state.name, params) };
   };
-  const fn = Object.assign(call, {
-    access<L extends EntityDef>(link: L, keyField: keyof L & string, userField: keyof L & string): SnapshotFn {
-      if (state.by.length !== 1) {
-        const key = state.by.length === 0 ? "nothing" : state.by.join(", ");
-        throw new Error(
-          `".access()" needs a snapshot keyed by one field. This one is keyed by ${key}.`,
-        );
-      }
-      const userBuilder = link[userField];
-      const keyBuilder = link[keyField];
-      if (!(userBuilder instanceof FieldBuilder)) {
-        throw new Error(`".access()" user field "${userField}" is not a field of the link entity.`);
-      }
-      if (!(keyBuilder instanceof FieldBuilder)) {
-        throw new Error(`".access()" key field "${keyField}" is not a field of the link entity.`);
-      }
-      return createSnapshot({
-        entity: state.entity,
-        wheres: state.wheres,
-        includes: state.includes,
-        by: state.by,
-        access: {
-          kind: "link",
-          entity: link,
-          keyField,
-          userField,
-          userIsRef: isRefField(userBuilder),
-        },
-      });
-    },
-  }) as SnapshotFn;
+  const fn = call as SnapshotFn;
   fn[SNAPSHOT] = state;
   return fn;
-}
-
-function isRefField(builder: FieldBuilder<FieldType, boolean, boolean, unknown>): boolean {
-  const types = Array.isArray(builder.field.type) ? builder.field.type : [builder.field.type];
-  return types.includes("ref");
 }
 
 /**
@@ -359,22 +314,6 @@ export const Sync = {
             `${multiple.join(", ")} holds many values, so it has to be the only partition.`,
         );
       }
-      if (state.access.kind === "self") {
-        if (state.by.length !== 1) {
-          throw new Error(
-            `Snapshot "${name}" is keyed by ${state.by.join(", ") || "nothing"}. ` +
-              `Without .access(), the key is the user id, so name exactly one string or ref field.`,
-          );
-        }
-        const keyType = state.entity[state.by[0]!]!.field.type;
-        const types = (Array.isArray(keyType) ? keyType : [keyType]) as FieldType[];
-        if (!types.every((type) => type === "string" || type === "ref")) {
-          throw new Error(
-            `Snapshot "${name}" defaults to "key equals the user id", so "${state.by[0]}" must be a string or a ref. ` +
-              `Use .access() to name the link that grants other keys.`,
-          );
-        }
-      }
       pieces.push({
         name,
         entity: state.entity,
@@ -382,12 +321,62 @@ export const Sync = {
         route: compileRoute(state, multiple.length === 1),
         include: state.includes,
         followers: [],
-        access: state.access,
+        access: deriveGrant(name, state.entity, state.by),
       });
     }
     return new SyncSchema(pieces, undefined, 50, 100, undefined);
   },
 };
+
+/**
+ * Which keys of this snapshot a user may hold, read off the model's access
+ * clauses. One field only: a `me` clause is the actor id, a `via` clause is
+ * one POS lookup. Several `snapshotBy` fields cannot be inverted cheaply.
+ */
+function deriveGrant(name: string, entity: EntityDef, by: readonly string[]): AccessSpec {
+  if (by.length === 0) return { kind: "all" };
+  if (by.length > 1) {
+    throw new Error(
+      `Snapshot "${name}" keys by ${by.join(", ")}. ` +
+        `A snapshot key is derived from one access clause, so snapshotBy one field.`,
+    );
+  }
+  const field = by[0]!;
+  const root = entityName(entity);
+  const clauses = modelAccess(entity);
+  if (!clauses || clauses.length === 0) {
+    throw new Error(
+      `Snapshot "${name}" keys by "${field}", but ${root} has no access rule. ` +
+        `Declare Access.on(${root}).me("${field}") or .via("${field}", Link, "user") on the model.`,
+    );
+  }
+  const matches = clauses.filter((clause) => clause.field === field);
+  if (matches.length === 0) {
+    throw new Error(
+      `snapshotBy("${field}") on ${root} cannot be derived from its access rule ` +
+        `(${describeClauses(clauses)}). The rule must say "${field}" equals the actor, ` +
+        `or "${field}" reaches a link whose field equals the actor.`,
+    );
+  }
+  if (matches.length > 1) {
+    throw new Error(`snapshotBy("${field}") matches more than one access clause on ${root}.`);
+  }
+  const clause = matches[0]!;
+  if (clause.kind === "me") return { kind: "self" };
+  return {
+    kind: "link",
+    entity: clause.link,
+    keyField: clause.keyField,
+    userField: clause.userField,
+    userIsRef: clause.userIsRef,
+  };
+}
+
+function describeClauses(clauses: readonly AccessClause[]): string {
+  return clauses
+    .map((clause) => (clause.kind === "me" ? `me("${clause.field}")` : `via("${clause.field}")`))
+    .join(", ");
+}
 
 /**
  * The route is the `by` fields, read off the row. Literals in `.where()` have
@@ -926,8 +915,21 @@ export class SyncEngine {
       if (after.length > 0 && gained.length === 0 && !after.some((key) => allowed.has(key))) {
         return `${subject} is not in a piece you sync.`;
       }
+      const clauses = this.#rootClauses(subject);
+      if (clauses) {
+        const live = postTriples.length > 0 ? plan.post : this.storage;
+        if (!this.#clauseAllows(clauses, subject, actor, live)) {
+          return `${subject} is outside its model's access rule.`;
+        }
+      }
     }
     return null;
+  }
+
+  #rootClauses(subject: Id): readonly AccessClause[] | undefined {
+    const name = subjectEntityName(subject);
+    const spec = this.#specs.find((piece) => piece.root === name);
+    return spec ? modelAccess(spec.entity) : undefined;
   }
 
   // -------------------------------------------------------------------------
@@ -1189,7 +1191,7 @@ export class SyncEngine {
     const snap = this.#newest(inst)!;
     const caughtUp = cursor !== null && cursor >= inst.floor && cursor >= snap.version;
     if (!caughtUp) {
-      const triples = this.#visibleTriples(subscriber.actor, decodeTriples(snap.body), this.storage);
+      const triples = this.#visibleTriples(subscriber.actor, decodeTriples(snap.body), this.storage, inst.name);
       subscriber.send({ kind: "snapshot", piece: key, version: snap.version, triples });
       subscriber.pieces.set(key, snap.version);
       for (const logEntry of inst.entries) {
@@ -1210,7 +1212,7 @@ export class SyncEngine {
     inst: InstanceLog,
     logEntry: { version: number; delta: Delta; actor: Id },
   ): void {
-    const delta = this.#filterOne(subscriber.actor, logEntry.delta);
+    const delta = this.#filterOne(subscriber.actor, logEntry.delta, inst.name);
     subscriber.send({
       kind: "delta",
       piece: inst.key,
@@ -1222,16 +1224,16 @@ export class SyncEngine {
   }
 
   /** Tail replay has no pre-state. Filter adds by current readability; keep removes. */
-  #filterOne(actor: Id, delta: Delta): Delta {
-    if (!this.policy) return delta;
-    const canRead = createFilterFactory(this.storage, this.policy)(actor);
-    return {
-      added: delta.added.filter(canRead),
-      removed: delta.removed,
-    };
+  #filterOne(actor: Id, delta: Delta, pieceName: string): Delta {
+    const canRead = this.policy ? createFilterFactory(this.storage, this.policy)(actor) : undefined;
+    const added = delta.added.filter((triple) => {
+      if (canRead && !canRead(triple)) return false;
+      return this.#visibleToAccess(actor, triple[0], pieceName, this.storage);
+    });
+    return { added, removed: delta.removed };
   }
 
-  #visibleTriples(actor: Id, triples: Triple[], store: Readable): Triple[] {
+  #visibleTriples(actor: Id, triples: Triple[], store: Readable, pieceName: string): Triple[] {
     const pass = this.syncSchema.retention
       ? new RetentionPass(store, this.schema, this.syncSchema.retention, this.#now, this.#clockTypes)
       : undefined;
@@ -1239,8 +1241,43 @@ export class SyncEngine {
     return triples.filter((triple) => {
       if (pass && !pass.isRetained(triple[0])) return false;
       if (canRead && !canRead(triple)) return false;
-      return true;
+      return this.#visibleToAccess(actor, triple[0], pieceName, store);
     });
+  }
+
+  /**
+   * Keyed snapshots are uniform: everyone granted the key may see the whole
+   * partition. An unpartitioned snapshot still hides rows the model's rule
+   * does not allow, so one blob can be filtered per reader.
+   */
+  #visibleToAccess(actor: Id, subject: Id, pieceName: string, store: Readable): boolean {
+    const spec = this.#specs.find((piece) => piece.name === pieceName);
+    if (!spec || spec.access.kind !== "all") return true;
+    if (subjectEntityName(subject) !== spec.root) return true;
+    const clauses = modelAccess(spec.entity);
+    if (!clauses || clauses.length === 0) return true;
+    return this.#clauseAllows(clauses, subject, actor, store);
+  }
+
+  #clauseAllows(clauses: readonly AccessClause[], subject: Id, actor: Id, store: Readable): boolean {
+    const row = this.#row(store, subject);
+    if (!row) return false;
+    for (const clause of clauses) {
+      if (clause.kind === "me") {
+        if (keyOf(row[clause.field]) === actor) return true;
+        continue;
+      }
+      const want = keyOf(row[clause.field]);
+      if (want === undefined) continue;
+      const predicate = predicateOf(clause.link, clause.userField);
+      const userValue: Value = clause.userIsRef ? { id: actor } : actor;
+      for (const [linkSubject] of store.match([undefined, predicate, userValue])) {
+        if (subjectEntityName(linkSubject) !== entityName(clause.link)) continue;
+        const linkRow = this.#row(store, linkSubject);
+        if (linkRow && keyOf(linkRow[clause.keyField]) === want) return true;
+      }
+    }
+    return false;
   }
 
   #maybeSnapshot(inst: InstanceLog, cursor: number | null): void {

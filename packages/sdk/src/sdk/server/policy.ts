@@ -47,6 +47,7 @@ import {
 } from "../shared/query.ts";
 import {
   entityName,
+  FieldBuilder,
   predicateOf,
   refTarget,
   subjectEntityName,
@@ -54,6 +55,7 @@ import {
   type AppSchema,
   type Entities,
   type EntityDef,
+  type FieldType,
   type Schema,
 } from "../shared/schema.ts";
 import { withDelta } from "../shared/store.ts";
@@ -615,4 +617,115 @@ export function canSeeSubject(
       read: (s2, p2) => store.match([s2, p2, undefined]).map((t) => t[2]),
     }) === true
   );
+}
+
+// -----------------------------------------------------------------------------
+// Model access — the indexable rules a sync schema can invert
+// -----------------------------------------------------------------------------
+
+/**
+ * Who may read and write an entity. Stamped on the entity object (server
+ * module only — the client schema file never calls this), the same way
+ * `Schema.build` stamps the entity name.
+ *
+ * Two forms, because those are the ones a snapshot key can be derived from
+ * with one index lookup:
+ *
+ *   Access.on(Issue).me("owner")
+ *     // owner is the actor → snapshotBy("owner") keys are [actor id]
+ *
+ *   Access.on(Issue).me("owner").via("team", Member, "user")
+ *     // or a Member whose user is the actor and whose team matches
+ *     // → snapshotBy("team") keys are those Member.team ids
+ *
+ * Anything else (a role check, a count, a free predicate) is a Policy lambda,
+ * and a `snapshotBy` of a field the rule does not mention is an error at
+ * startup. The same clauses govern sync visibility, writes, and pin.
+ */
+
+const ACCESS = Symbol("modelAccess");
+
+export type AccessClause =
+  | { kind: "me"; field: string }
+  | {
+      kind: "via";
+      field: string;
+      link: EntityDef;
+      /** Field on the link whose value equals the model's field. Defaults to the same name. */
+      keyField: string;
+      userField: string;
+      userIsRef: boolean;
+    };
+
+export class AccessBuilder<E extends EntityDef> {
+  constructor(
+    readonly entity: E,
+    private readonly clauses: readonly AccessClause[],
+  ) {
+    Object.defineProperty(entity, ACCESS, { value: clauses, configurable: true });
+  }
+
+  /** `field` equals the actor. A ref compares ids; a string compares the id. */
+  me<K extends keyof E & string>(field: K): AccessBuilder<E> {
+    assertModelField(this.entity, field);
+    return new AccessBuilder(this.entity, [...this.clauses, { kind: "me", field }]);
+  }
+
+  /**
+   * `field` matches `link[keyField]`, and `link[userField]` is the actor.
+   * `keyField` defaults to `field` when the link uses the same name
+   * (`Issue.team` ↔ `Member.team`).
+   */
+  via<K extends keyof E & string, L extends EntityDef>(
+    field: K,
+    link: L,
+    userField: keyof L & string,
+    keyField?: keyof L & string,
+  ): AccessBuilder<E> {
+    assertModelField(this.entity, field);
+    const on = (keyField ?? field) as keyof L & string;
+    assertModelField(link, on);
+    assertModelField(link, userField);
+    const userBuilder = link[userField] as AnyFieldBuilder;
+    return new AccessBuilder(this.entity, [
+      ...this.clauses,
+      {
+        kind: "via",
+        field,
+        link,
+        keyField: on,
+        userField,
+        userIsRef: fieldTypes(userBuilder).includes("ref"),
+      },
+    ]);
+  }
+}
+
+export const Access = {
+  /** Start the rule for one entity. Chain `.me` / `.via`. */
+  on<E extends EntityDef>(entity: E): AccessBuilder<E> {
+    return new AccessBuilder(entity, []);
+  },
+};
+
+export function modelAccess(entity: EntityDef): readonly AccessClause[] | undefined {
+  return (entity as { [ACCESS]?: readonly AccessClause[] })[ACCESS];
+}
+
+function assertModelField(entity: EntityDef, field: string): void {
+  const builder = entity[field] as AnyFieldBuilder | undefined;
+  if (!(builder instanceof FieldBuilder)) {
+    throw new Error(`Access rule names "${field}", which is not a field of this entity.`);
+  }
+  for (const type of fieldTypes(builder)) {
+    if (type !== "string" && type !== "number" && type !== "boolean" && type !== "ref") {
+      throw new Error(
+        `Access on "${field}" has to be a string, number, boolean, or ref so a snapshot key can be read off it.`,
+      );
+    }
+  }
+}
+
+function fieldTypes(builder: AnyFieldBuilder): FieldType[] {
+  return (Array.isArray(builder.field.type) ? builder.field.type : [builder.field.type]) as FieldType[];
 }

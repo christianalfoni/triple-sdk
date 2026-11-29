@@ -12,7 +12,7 @@
 import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { ClientQueryError, TripleServer, Sync } from "../sdk/server/server.ts";
+import { Access, ClientQueryError, TripleServer, Sync } from "../sdk/server/server.ts";
 import { definePolicy } from "../sdk/server/policy.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
@@ -49,10 +49,13 @@ const schema = Schema.build({
   comment: Comment,
 });
 
+// On the model, not the sync chain. owner = the actor, or team reaches a
+// Member whose user is the actor. snapshotBy derives its keys from these.
+Access.on(Issue).me("owner").via("team", Member, "user");
+
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
-  .snapshotBy("team")
-  .access(Member, "team", "user");
+  .snapshotBy("team");
 
 const myDrafts = Sync.from(Issue)
   .where("status", "draft")
@@ -630,6 +633,7 @@ function runPolicy(): void {
     team: Schema.string(),
   });
   const noteSchema = Schema.build({ user: User, note: Note });
+  Access.on(Note).me("owner");
   const notes = Sync.from(Note).snapshot();
   const Policy = definePolicy({ actor: User });
   const policy = Policy.build(noteSchema, {
@@ -699,7 +703,22 @@ function assertNoGroupTables(path: string): void {
   }
 }
 
+function runDeriveError(): void {
+  const Bad = Schema.from({ title: Schema.string(), owner: Schema.ref(User) });
+  Schema.build({ user: User, bad: Bad });
+  Access.on(Bad).me("owner");
+  const snap = Sync.from(Bad).snapshotBy("title");
+  try {
+    Sync.build({ snap });
+    fail("derive: snapshotBy(title) built without a matching access clause");
+  } catch (cause) {
+    if (!(cause instanceof Error) || !cause.message.includes("cannot be derived")) throw cause;
+  }
+  console.log("  derive   snapshotBy without a matching rule is an error ✓");
+}
+
 console.log("sync:");
+runDeriveError();
 run("memory", new MemoryStorage());
 const dbPath = `${tmpdir()}/rdf-sync-${process.pid}.db`;
 const sqlite = new SqliteStorage(dbPath);
