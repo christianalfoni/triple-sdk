@@ -976,7 +976,15 @@ pulls followers. `.snapshotBy(field)` ends the chain and names the partition.
 rule as `Schema.build`.
 
 ```ts
-Access.on(Issue).me("owner").via("team", Member, "user");
+export const Issue = Schema.from({
+  title: Schema.string(),
+  owner: Schema.ref(User),
+  team: Schema.ref(Team).optional(),
+  status: Schema.string(),
+}).access(
+  Rule.me("owner").when("status", "draft"),
+  Rule.via("team", Member, "user").whenNot("status", "draft"),
+);
 
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
@@ -987,19 +995,31 @@ const myDrafts = Sync.from(Issue)
   .snapshotBy("owner");
 ```
 
-Access is stamped on the entity, in the server module, the way `Policy.from`
-is the server half of a model. The sync chain does not repeat it.
+Access is chained on the model with `Schema.from(...).access(...)`. Several
+rules are OR. Each rule is one derivable key plus conditions that must all
+hold: `.when(field, value)` and `.whenNot(field, value)`. The team rule above
+does not apply to a draft, so a draft that also has a team stays out of the
+team snapshot. The owner rule does not apply once it is opened, so opening it
+moves it. The sync chain does not repeat the rule.
+
+The rules are declarative data on the entity object (a non-enumerable symbol).
+The schema module is imported by the client, and that is fine: the data names
+who may read a row, it does not decide it, and it is not part of the schema
+hash. Enforcement — keys, the route, writes, pin — is server-side.
+
 `.snapshotBy("team")` reads the `team` field. A ref contributes its id, so
 this is one cached snapshot per team id. The keys a user receives are the
-`via("team", Member, "user")` clause inverted: every `Member` whose `user` is
-the actor, keyed by that row's `team`. `me("owner")` inverts to one key, the
-actor's id, which is what `.snapshotBy("owner")` uses. Creating or deleting
-the member streams the snapshot or drops it. `.snapshot()` with no key is one
-snapshot and every connection receives it; rows are still filtered by the
-clauses. A string, number, or boolean field contributes itself. Several
-fields — `.snapshotBy("team", "status")` — are rejected: one clause inverts
-to one field. `.where("status", "draft")` is not part of the key. A
-`snapshotBy` field with no matching clause is an error at `Sync.build`.
+`Rule.via("team", Member, "user")` rule inverted: every `Member` whose `user`
+is the actor, keyed by that row's `team`. `Rule.me("owner")` inverts to one
+key, the actor's id, which is what `.snapshotBy("owner")` uses. The matched
+rule's conditions are part of the route. Creating or deleting the member
+streams the snapshot or drops it. `.snapshot()` with no key is one snapshot
+and every connection receives it; rows are still filtered by the rules,
+conditions included. A string, number, or boolean field contributes itself.
+Several fields — `.snapshotBy("team", "status")` — are rejected: one rule
+inverts to one field. `.where("status", "draft")` is not part of the key. A
+`snapshotBy` field with no matching rule is an error at `Sync.build`. Two
+rules on the same field are an error too.
 
 The stored shape does not change (§5). Facts and the append-only log are the
 database. Snapshot instances, their cursors, and their blobs are a cache the
@@ -1023,11 +1043,12 @@ by re-checking `.access()` per subscriber:
    move with the root.
 5. Names come from the keys of `Sync.build`. Register the entity with
    `Schema.build` first, so it has a name.
-6. Access clauses are `me(field)` (the field equals the actor) or
-   `via(field, Link, userField)` (the field matches `Link[field]`, and
-   `Link[userField]` is the actor). Those are the forms one index lookup can
-   invert. A snapshot key is that inversion. Writes and pin use the same
-   clauses.
+6. Access rules are `Rule.me(field)` (the field equals the actor) or
+   `Rule.via(field, Link, userField)` (the field matches `Link[field]`, and
+   `Link[userField]` is the actor), each optionally narrowed by `.when` /
+   `.whenNot`. Those are the forms one index lookup can invert. A snapshot
+   key is that inversion, and the rule's conditions filter the rows. Writes
+   and pin use the same rules.
 
 **Cursors.** `GET /api/subscribe?pieces=` is a JSON map of instance key to
 version or `null`.

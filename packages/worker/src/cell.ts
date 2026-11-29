@@ -17,7 +17,7 @@
  */
 import type { DurableObjectState, SqlStorage } from "@cloudflare/workers-types";
 import { Query, runQuery } from "triple-sdk/query";
-import type { EntityDef } from "triple-sdk/schema";
+import { FieldBuilder, type EntityDef } from "triple-sdk/schema";
 import { TripleServer } from "triple-sdk/server";
 import { DurableStorage } from "triple-sdk/server/durable";
 import { createFetchHandler } from "triple-sdk/server/fetch";
@@ -191,7 +191,7 @@ export class WorkspaceCell {
       let query = Query.from(entity);
       for (const [field, raw] of Object.entries(where)) {
         const builder = entity[field];
-        if (!builder) throw new Error(`"${name}" has no field "${field}"`);
+        if (!(builder instanceof FieldBuilder)) throw new Error(`"${name}" has no field "${field}"`);
         const value = builder.field.type === "ref" && typeof raw === "string" ? { id: raw } : raw;
         query = query.where(field as never, value as never);
       }

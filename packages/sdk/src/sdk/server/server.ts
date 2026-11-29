@@ -6,7 +6,7 @@
  * its problem — see ./http.ts for the Node HTTP binding.
  */
 
-import type { AppSchema, Schema } from "../shared/schema.ts";
+import { eachField, type AppSchema, type Schema } from "../shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples } from "../shared/query.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
@@ -37,8 +37,6 @@ import { SyncEngine, type PieceInfo, type SyncSchema, type SyncSubscriber } from
 
 export { Sync, instanceKey } from "./sync.ts";
 export type { Param, PieceRef, SyncSchema, SyncRow, PieceInfo, SyncBuilder } from "./sync.ts";
-export { Access } from "./policy.ts";
-export type { AccessClause } from "./policy.ts";
 export { defineRetention } from "./retention.ts";
 export type { Retention, RetentionCtx, RetentionRule, RetentionRow } from "./retention.ts";
 
@@ -169,7 +167,7 @@ export class TripleServer {
     this.acceptedSchemas = new Set([this.schemaHash, ...(options.compatibleSchemas ?? [])]);
     this.#required.clear();
     for (const [name, entity] of Object.entries(app.entities)) {
-      const required = Object.entries(entity)
+      const required = eachField(entity)
         .filter(([, builder]) => !builder.field.multiple && !builder.field.optional)
         .map(([field]) => `${name}/${field}`);
       this.#required.set(name, required);

@@ -12,11 +12,11 @@
 import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { Access, ClientQueryError, TripleServer, Sync } from "../sdk/server/server.ts";
+import { ClientQueryError, TripleServer, Sync } from "../sdk/server/server.ts";
 import { definePolicy } from "../sdk/server/policy.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
-import { Schema } from "../sdk/shared/schema.ts";
+import { Rule, Schema } from "../sdk/shared/schema.ts";
 import { decodeSnapshot } from "../sdk/shared/snapshot.ts";
 import { Query } from "../sdk/shared/query.ts";
 import { TripleClient } from "../sdk/client/client.ts";
@@ -36,7 +36,12 @@ const Issue = Schema.from({
   team: Schema.ref(Team).optional(),
   status: Schema.string(),
   closedAt: Schema.number().optional(),
-});
+}).access(
+  // Drafts are the owner's. Anything else is the team's — so a draft never
+  // rides in the team snapshot.
+  Rule.me("owner").when("status", "draft"),
+  Rule.via("team", Member, "user").whenNot("status", "draft"),
+);
 const Comment = Schema.from({
   body: Schema.string(),
   issue: Schema.ref(Issue),
@@ -48,10 +53,6 @@ const schema = Schema.build({
   issue: Issue,
   comment: Comment,
 });
-
-// On the model, not the sync chain. owner = the actor, or team reaches a
-// Member whose user is the actor. snapshotBy derives its keys from these.
-Access.on(Issue).me("owner").via("team", Member, "user");
 
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
@@ -242,6 +243,58 @@ function run(label: string, storage: StorageAdapter): void {
     fail(`${label}: owner missed their draft`);
   }
   if (texts(liveB).includes("Secret draft")) fail(`${label}: the other user saw the draft`);
+
+  // A draft that names a team still stays out of the team snapshot. The team
+  // rule does not apply while status is draft, so OR-ing it with the owner
+  // rule cannot leak the draft to teammates.
+  liveA.length = 0;
+  liveB.length = 0;
+  const teamDraft = server.transaction();
+  teamDraft.edit(Issue, "issue_teamdraft").title = "Team draft";
+  teamDraft.edit(Issue, "issue_teamdraft").owner = { id: "user_a" };
+  teamDraft.edit(Issue, "issue_teamdraft").team = { id: "team_1" };
+  teamDraft.edit(Issue, "issue_teamdraft").status = "draft";
+  server.commit(teamDraft);
+  if (!texts(deltasFor(liveA, draftKey)).includes("Team draft")) {
+    fail(`${label}: owner missed a draft that names a team`);
+  }
+  if (
+    texts(deltasFor(liveA, shared)).includes("Team draft") ||
+    texts(deltasFor(liveB, shared)).includes("Team draft") ||
+    texts(liveB).includes("Team draft")
+  ) {
+    fail(`${label}: a draft leaked into the team snapshot`);
+  }
+  liveA.length = 0;
+  liveB.length = 0;
+  const publish = server.transaction();
+  publish.edit(Issue, "issue_teamdraft").status = "open";
+  server.commit(publish);
+  if (!texts(deltasFor(liveB, shared)).includes("Team draft")) {
+    fail(`${label}: opening a draft did not publish it to the team`);
+  }
+  const leftDrafts = deltasFor(liveA, draftKey).flatMap((message) =>
+    message.kind === "delta" ? message.delta.removed : [],
+  );
+  if (!leftDrafts.some((triple) => triple[0] === "issue_teamdraft")) {
+    fail(`${label}: opening a draft left it in the owner snapshot`);
+  }
+
+  const stolenDraft = server.transact(
+    {
+      kind: "transact",
+      schema: schema.hash,
+      mutationId: "draft-steal",
+      operations: [
+        { op: "set", subject: "issue_stolen", predicate: "issue/title", value: "Stolen draft" },
+        { op: "set", subject: "issue_stolen", predicate: "issue/owner", value: { id: "user_a" } },
+        { op: "set", subject: "issue_stolen", predicate: "issue/team", value: { id: "team_1" } },
+        { op: "set", subject: "issue_stolen", predicate: "issue/status", value: "draft" },
+      ],
+    },
+    "user_b",
+  );
+  if (stolenDraft.kind !== "reject") fail(`${label}: a teammate wrote someone else's draft`);
 
   // --- a write outside the definition is rejected -----------------------------
   const denied = server.transact(
@@ -631,9 +684,8 @@ function runPolicy(): void {
     text: Schema.string(),
     owner: Schema.ref(User),
     team: Schema.string(),
-  });
+  }).access(Rule.me("owner"));
   const noteSchema = Schema.build({ user: User, note: Note });
-  Access.on(Note).me("owner");
   const notes = Sync.from(Note).snapshot();
   const Policy = definePolicy({ actor: User });
   const policy = Policy.build(noteSchema, {
@@ -704,9 +756,8 @@ function assertNoGroupTables(path: string): void {
 }
 
 function runDeriveError(): void {
-  const Bad = Schema.from({ title: Schema.string(), owner: Schema.ref(User) });
+  const Bad = Schema.from({ title: Schema.string(), owner: Schema.ref(User) }).access(Rule.me("owner"));
   Schema.build({ user: User, bad: Bad });
-  Access.on(Bad).me("owner");
   const snap = Sync.from(Bad).snapshotBy("title");
   try {
     Sync.build({ snap });

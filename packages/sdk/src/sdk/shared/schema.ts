@@ -31,6 +31,91 @@
 
 import type { Id, Value } from "./types.ts";
 
+/**
+ * Declarative access on a model. Pure data — no functions — so a client that
+ * imports the schema can see the rules and cannot enforce them. The server
+ * inverts them into snapshot keys.
+ *
+ *   Schema.from({ ... }).access(
+ *     Rule.me("owner").when("status", "draft"),
+ *     Rule.via("team", Member, "user").whenNot("status", "draft"),
+ *   )
+ *
+ * Several rules are OR. Each rule is one derivable key (`me` or `via`) plus
+ * optional conditions that must all hold. A draft therefore stays out of the
+ * team snapshot: the team rule does not apply when status is draft.
+ */
+const MODEL_ACCESS = Symbol("modelAccess");
+
+export type AccessWhen =
+  | { field: string; equals: Value | readonly Value[] }
+  | { field: string; not: Value | readonly Value[] };
+
+export type AccessRule = {
+  kind: "me" | "via";
+  field: string;
+  link?: EntityDef;
+  keyField?: string;
+  userField?: string;
+  userIsRef?: boolean;
+  when: readonly AccessWhen[];
+};
+
+export class AccessRuleBuilder {
+  constructor(private readonly rule: AccessRule) {}
+
+  /** This rule applies only when `field` equals `value` (or any of an array). */
+  when(field: string, value: Value | readonly Value[]): AccessRuleBuilder {
+    return new AccessRuleBuilder({ ...this.rule, when: [...this.rule.when, { field, equals: value }] });
+  }
+
+  /** This rule applies only when `field` is not `value` (and not any of an array). */
+  whenNot(field: string, value: Value | readonly Value[]): AccessRuleBuilder {
+    return new AccessRuleBuilder({ ...this.rule, when: [...this.rule.when, { field, not: value }] });
+  }
+
+  /** @internal */
+  data(): AccessRule {
+    return this.rule;
+  }
+}
+
+export const Rule = {
+  /** `field` equals the actor. A ref compares ids. */
+  me(field: string): AccessRuleBuilder {
+    return new AccessRuleBuilder({ kind: "me", field, when: [] });
+  },
+  /**
+   * `field` matches `link[keyField]` (default: the same name), and
+   * `link[userField]` is the actor.
+   */
+  via(field: string, link: object, userField: string, keyField?: string): AccessRuleBuilder {
+    const on = keyField ?? field;
+    const entity = link as EntityDef;
+    const user = entity[userField];
+    if (!(user instanceof FieldBuilder)) {
+      throw new Error(`Rule.via user field "${userField}" is not a field of the link entity.`);
+    }
+    if (!(entity[on] instanceof FieldBuilder)) {
+      throw new Error(`Rule.via key field "${on}" is not a field of the link entity.`);
+    }
+    const types = Array.isArray(user.field.type) ? user.field.type : [user.field.type];
+    return new AccessRuleBuilder({
+      kind: "via",
+      field,
+      link: entity,
+      keyField: on,
+      userField,
+      userIsRef: types.includes("ref"),
+      when: [],
+    });
+  },
+};
+
+export function modelAccess(entity: EntityDef): readonly AccessRule[] | undefined {
+  return (entity as { [MODEL_ACCESS]?: readonly AccessRule[] })[MODEL_ACCESS];
+}
+
 export type FieldType = "string" | "number" | "boolean" | "ref" | "object";
 
 /**
@@ -163,8 +248,14 @@ export type ObjectShape = Record<
   FieldBuilder<Exclude<FieldType, "ref">, false, boolean, unknown>
 >;
 
-/** One entity: just its fields. The NAME is the key in `Schema.build` (§4.6). */
-export type EntityDef = Record<string, AnyFieldBuilder>;
+/**
+ * One entity: its fields, plus the optional `.access()` chain `Schema.from`
+ * attaches. The chain is a function, so the index has to allow it; it is
+ * non-enumerable and is never a field. The NAME is the key in `Schema.build`.
+ */
+export type EntityDef = {
+  [field: string]: AnyFieldBuilder | ((...rules: AccessRuleBuilder[]) => EntityDef);
+};
 
 /** The app's entity registry, e.g. `{ user: User, team: Team, todo: Todo }`. */
 export type Entities = Record<string, EntityDef>;
@@ -240,7 +331,7 @@ export const Schema = {
    * through `from` checks every value is a field builder AT THE DEFINITION, not
    * three files away where the registry assembles.
    */
-  from<F extends EntityDef>(fields: F): F {
+  from<F extends EntityDef>(fields: F): F & { access(...rules: AccessRuleBuilder[]): F } {
     for (const [field, builder] of Object.entries(fields)) {
       if (!(builder instanceof FieldBuilder)) {
         throw new Error(
@@ -248,7 +339,33 @@ export const Schema = {
         );
       }
     }
-    return fields;
+    // Non-enumerable, so Schema.build / the schema hash never see it as a field.
+    // The rules are plain data: a client that imports this module can read them
+    // and cannot enforce them. Authority stays on the server.
+    Object.defineProperty(fields, "access", {
+      enumerable: false,
+      configurable: true,
+      value: (...rules: AccessRuleBuilder[]) => {
+        for (const rule of rules) {
+          const data = rule.data();
+          if (!(fields[data.field] instanceof FieldBuilder)) {
+            throw new Error(`Access rule names "${data.field}", which is not a field of this entity.`);
+          }
+          for (const cond of data.when) {
+            if (!(fields[cond.field] instanceof FieldBuilder)) {
+              throw new Error(`Access condition names "${cond.field}", which is not a field of this entity.`);
+            }
+          }
+        }
+        Object.defineProperty(fields, MODEL_ACCESS, {
+          value: rules.map((rule) => rule.data()),
+          enumerable: false,
+          configurable: true,
+        });
+        return fields;
+      },
+    });
+    return fields as F & { access(...rules: AccessRuleBuilder[]): F };
   },
 
   /** Assemble the app's schema: `Schema.build({ user: User, team: Team, todo: Todo })`. */
@@ -365,10 +482,19 @@ export const Schema = {
  * Collapse entity definitions into the flat predicate map the store, transaction
  * and executor layers read. Those layers never see an entity.
  */
+/** Field builders only. Skips the non-enumerable `.access()` chain. */
+export function eachField(entity: EntityDef): [string, AnyFieldBuilder][] {
+  const out: [string, AnyFieldBuilder][] = [];
+  for (const [field, builder] of Object.entries(entity)) {
+    if (builder instanceof FieldBuilder) out.push([field, builder]);
+  }
+  return out;
+}
+
 export function flattenEntities(entities: Entities): Schema {
   const flat: Schema = {};
   for (const [name, entity] of Object.entries(entities)) {
-    for (const [field, builder] of Object.entries(entity)) {
+    for (const [field, builder] of eachField(entity)) {
       flat[`${name}/${field}`] = builder.field;
     }
   }
@@ -474,7 +600,7 @@ export function schemaHash(entities: Entities): string {
   const canonical = Object.entries(entities)
     .map(([entity, fields]) => ({
       name: entity,
-      fields: Object.entries(fields)
+      fields: eachField(fields)
         .map(([name, builder]) => ({
           name,
           type: builder.field.type,
@@ -634,7 +760,7 @@ export function declarationOf(entities: Entities): SchemaDeclaration {
   const out: SchemaDeclaration = { entities: {} };
   for (const [name, entity] of Object.entries(entities)) {
     const fields: Record<string, FieldDeclaration> = {};
-    for (const [field, builder] of Object.entries(entity)) fields[field] = declarationOfField(builder);
+    for (const [field, builder] of eachField(entity)) fields[field] = declarationOfField(builder);
     out.entities[name] = { fields };
   }
   return out;

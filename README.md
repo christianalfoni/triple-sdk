@@ -848,8 +848,17 @@ Sections 1–17 sync **by query**: the client asks for the triples a query needs
 The database does not change. It is still facts plus one append-only log. There is no group table and no `group_id` column. "Which users share a cache" is derived.
 
 ```ts
-// On the model. Same clauses govern sync keys, writes, and pin.
-Access.on(Issue).me("owner").via("team", Member, "user");
+// On the model. Same rules govern sync keys, writes, and pin.
+// Rules are OR. Each rule's .when() / .whenNot() must all hold.
+export const Issue = Schema.from({
+  title: Schema.string(),
+  owner: Schema.ref(User),
+  team: Schema.ref(Team).optional(),
+  status: Schema.string(),
+}).access(
+  Rule.me("owner").when("status", "draft"),
+  Rule.via("team", Member, "user").whenNot("status", "draft"),
+);
 
 // The sync schema only says what is synced, and how it is partitioned.
 const teamIssues = Sync.from(Issue)
@@ -870,7 +879,9 @@ const sync = Sync.build({ teamIssues, myDrafts })
 new TripleServer({ schema, sync });
 ```
 
-`.snapshotBy("team")` is the partition. The field `team` is a ref, so the key is the team's id: `teamIssues("team_platform")` is one blob and one cursor. Which ids a user receives is not on this chain. It is derived from the model: `via("team", Member, "user")` is the teams where a `Member`'s `user` is the actor, and `me("owner")` is the actor's own id. `.where("status", "draft")` does not partition. A `snapshotBy` field the rule does not mention is an error when the schema is built. Joining a team (a new `Member` row) streams that team's snapshot; leaving drops it. The same clauses decide a write and a pin.
+`.snapshotBy("team")` is the partition. The field `team` is a ref, so the key is the team's id: `teamIssues("team_platform")` is one blob and one cursor. Which ids a user receives is not on this chain. It is derived from the rule on that field: `Rule.via("team", Member, "user")` is the teams where a `Member`'s `user` is the actor, and `Rule.me("owner")` is the actor's own id. That rule's `.when()` is part of the route, so a draft never enters the team snapshot even though the issue has a team. `.where("status", "draft")` does not partition. A `snapshotBy` field no rule mentions is an error when the schema is built. Joining a team (a new `Member` row) streams that team's snapshot; leaving drops it. The same rules decide a write and a pin.
+
+The rules are plain data on the entity, in the schema module the client already imports. Knowing that drafts belong to their owner is not a secret, and there is no function for the client to run. Enforcement stays on the server. They are non-enumerable, so they are not fields and they do not change the schema hash.
 
 A write is routed by reading the `snapshotBy` fields off the row, not by re-checking access for every subscriber. A ref contributes its id; a string, number, or boolean contributes itself. Changing `team` moves the issue: a removal on the old team snapshot, an addition on the new one, and included comments move with it.
 
@@ -888,8 +899,11 @@ defineSync({
     ctx.where(Member, "user", { id: user.id }).map((m) => teamIssues(m.team.id)),
 });
 
-// after — access is on the model; the chain only partitions
-Access.on(Issue).me("owner").via("team", Member, "user");
+// after — access is chained on the model; the sync chain only partitions
+export const Issue = Schema.from({ /* … */ }).access(
+  Rule.me("owner").when("status", "draft"),
+  Rule.via("team", Member, "user").whenNot("status", "draft"),
+);
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
   .snapshotBy("team");

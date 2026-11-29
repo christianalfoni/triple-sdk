@@ -5,7 +5,10 @@
  * schema, written the same way as `Schema.from` / `Schema.build` and read the
  * same way as `Query.from().where()`:
  *
- *   Access.on(Issue).me("owner").via("team", Member, "user");
+ *   Issue.access(
+ *     Rule.me("owner").when("status", "draft"),
+ *     Rule.via("team", Member, "user").whenNot("status", "draft"),
+ *   );
  *
  *   const teamIssues = Sync.from(Issue)
  *     .include(Comment, "issue")
@@ -38,10 +41,10 @@
  * 4. `.where("status", "draft")` is a literal filter, not part of the key.
  *    Failing it, or changing a `by` field, moves the entity: removal on the
  *    old instance, addition on the new one. Followers move with the root.
- * 5. Access lives on the model (`Access.on`), not on this chain. A
- *    `snapshotBy` field must be a `me` clause or a `via` clause so the key
- *    values are one index lookup. A new or removed link streams the snapshot
- *    or drops it.
+ * 5. Access lives on the model (`Schema.from(...).access(Rule...)`), not
+ *    on this chain. A `snapshotBy` field must be a `Rule.me` or `Rule.via`
+ *    so the key values are one index lookup. That rule's `.when()` is part
+ *    of the route. A new or removed link streams the snapshot or drops it.
  * 6. A client write is allowed when the subject already sits in an instance
  *    the user syncs, and every instance the write newly places it in is one
  *    they sync. `commit()` is the server and skips that check.
@@ -53,9 +56,12 @@
 import { materializeEntity, type RuntimeSelection, type ValueOfField } from "../shared/query.ts";
 import {
   entityName,
+  modelAccess,
   predicateOf,
   subjectEntityName,
   FieldBuilder,
+  type AccessRule,
+  type AccessWhen,
   type EntityDef,
   type FieldType,
   type Schema,
@@ -69,7 +75,7 @@ import {
 } from "../shared/snapshot.ts";
 import { isEmptyDelta, type Delta, type Id, type LogEntry, type Readable, type Ref, type Triple, type Value } from "../shared/types.ts";
 import { encodeValue, isRef, tripleKey } from "../shared/value.ts";
-import { createFilterFactory, modelAccess, type AccessClause, type Policy } from "./policy.ts";
+import { createFilterFactory, type Policy } from "./policy.ts";
 import {
   RetentionPass,
   subjectsPointingAt,
@@ -96,14 +102,15 @@ type FollowerSpec = { entity: string; ref: string };
  * snapshot. `self` is a `me` clause (key = actor id). `link` is a `via` clause.
  */
 type AccessSpec =
-  | { kind: "all" }
-  | { kind: "self" }
+  | { kind: "all"; when: readonly AccessWhen[] }
+  | { kind: "self"; when: readonly AccessWhen[] }
   | {
       kind: "link";
       entity: EntityDef;
       keyField: string;
       userField: string;
       userIsRef: boolean;
+      when: readonly AccessWhen[];
     };
 
 type PieceState = {
@@ -177,9 +184,10 @@ export class SyncBuilder<E extends EntityDef> {
   /**
    * One shared snapshot per value of `field`. A ref partitions by id, so
    * `.snapshotBy("team")` is one cache entry per team. Which values a user
-   * gets is derived from `Access.on` for this entity: `me("owner")` yields
-   * the actor's id, `via("team", Member, "user")` yields the teams they
-   * belong to.
+   * gets is derived from the model's `.access()` rule on this field:
+   * `Rule.me("owner")` yields the actor's id, `Rule.via("team", Member,
+   * "user")` yields the teams they belong to. The rule's `.when()` filters
+   * which rows are in the snapshot.
    */
   snapshotBy<K extends keyof E & string>(field: K): SnapshotFn;
   /** One shared snapshot per combination of these fields, in this order. */
@@ -314,14 +322,15 @@ export const Sync = {
             `${multiple.join(", ")} holds many values, so it has to be the only partition.`,
         );
       }
+      const grant = deriveGrant(name, state.entity, state.by);
       pieces.push({
         name,
         entity: state.entity,
         root: entityName(state.entity),
-        route: compileRoute(state, multiple.length === 1),
+        route: compileRoute(state, multiple.length === 1, grant.when),
         include: state.includes,
         followers: [],
-        access: deriveGrant(name, state.entity, state.by),
+        access: grant,
       });
     }
     return new SyncSchema(pieces, undefined, 50, 100, undefined);
@@ -334,7 +343,7 @@ export const Sync = {
  * one POS lookup. Several `snapshotBy` fields cannot be inverted cheaply.
  */
 function deriveGrant(name: string, entity: EntityDef, by: readonly string[]): AccessSpec {
-  if (by.length === 0) return { kind: "all" };
+  if (by.length === 0) return { kind: "all", when: [] };
   if (by.length > 1) {
     throw new Error(
       `Snapshot "${name}" keys by ${by.join(", ")}. ` +
@@ -347,7 +356,7 @@ function deriveGrant(name: string, entity: EntityDef, by: readonly string[]): Ac
   if (!clauses || clauses.length === 0) {
     throw new Error(
       `Snapshot "${name}" keys by "${field}", but ${root} has no access rule. ` +
-        `Declare Access.on(${root}).me("${field}") or .via("${field}", Link, "user") on the model.`,
+        `Chain .access(Rule.me("${field}")) or .access(Rule.via("${field}", Link, "user")) on ${root}.`,
     );
   }
   const matches = clauses.filter((clause) => clause.field === field);
@@ -362,17 +371,18 @@ function deriveGrant(name: string, entity: EntityDef, by: readonly string[]): Ac
     throw new Error(`snapshotBy("${field}") matches more than one access clause on ${root}.`);
   }
   const clause = matches[0]!;
-  if (clause.kind === "me") return { kind: "self" };
+  if (clause.kind === "me") return { kind: "self", when: clause.when };
   return {
     kind: "link",
-    entity: clause.link,
-    keyField: clause.keyField,
-    userField: clause.userField,
-    userIsRef: clause.userIsRef,
+    entity: clause.link!,
+    keyField: clause.keyField!,
+    userField: clause.userField!,
+    userIsRef: clause.userIsRef === true,
+    when: clause.when,
   };
 }
 
-function describeClauses(clauses: readonly AccessClause[]): string {
+function describeClauses(clauses: readonly AccessRule[]): string {
   return clauses
     .map((clause) => (clause.kind === "me" ? `me("${clause.field}")` : `via("${clause.field}")`))
     .join(", ");
@@ -383,11 +393,16 @@ function describeClauses(clauses: readonly AccessClause[]): string {
  * to hold or the row is in no instance. A changed key is a different tuple,
  * which the engine treats as a move.
  */
-function compileRoute(state: SnapshotState, expandList: boolean): (row: SyncRow) => Param[][] {
+function compileRoute(
+  state: SnapshotState,
+  expandList: boolean,
+  when: readonly AccessWhen[],
+): (row: SyncRow) => Param[][] {
   return (row) => {
     for (const where of state.wheres) {
       if (!holds(row[where.field], where.value)) return [];
     }
+    if (!matchesWhen(row, when)) return [];
     if (state.by.length === 0) return [[]];
     if (expandList) {
       const raw = row[state.by[0]!];
@@ -407,6 +422,19 @@ function compileRoute(state: SnapshotState, expandList: boolean): (row: SyncRow)
     }
     return [params];
   };
+}
+
+function matchesWhen(row: SyncRow, when: readonly AccessWhen[]): boolean {
+  for (const cond of when) {
+    if ("not" in cond) {
+      const banned = Array.isArray(cond.not) ? cond.not : [cond.not];
+      if (banned.some((value) => holds(row[cond.field], value))) return false;
+    } else {
+      const allowed = Array.isArray(cond.equals) ? cond.equals : [cond.equals];
+      if (!allowed.some((value) => holds(row[cond.field], value))) return false;
+    }
+  }
+  return true;
 }
 
 function holds(actual: unknown, expected: Value): boolean {
@@ -926,7 +954,7 @@ export class SyncEngine {
     return null;
   }
 
-  #rootClauses(subject: Id): readonly AccessClause[] | undefined {
+  #rootClauses(subject: Id): readonly AccessRule[] | undefined {
     const name = subjectEntityName(subject);
     const spec = this.#specs.find((piece) => piece.root === name);
     return spec ? modelAccess(spec.entity) : undefined;
@@ -1259,14 +1287,16 @@ export class SyncEngine {
     return this.#clauseAllows(clauses, subject, actor, store);
   }
 
-  #clauseAllows(clauses: readonly AccessClause[], subject: Id, actor: Id, store: Readable): boolean {
+  #clauseAllows(clauses: readonly AccessRule[], subject: Id, actor: Id, store: Readable): boolean {
     const row = this.#row(store, subject);
     if (!row) return false;
     for (const clause of clauses) {
+      if (!matchesWhen(row, clause.when)) continue;
       if (clause.kind === "me") {
         if (keyOf(row[clause.field]) === actor) return true;
         continue;
       }
+      if (!clause.link || !clause.keyField || !clause.userField) continue;
       const want = keyOf(row[clause.field]);
       if (want === undefined) continue;
       const predicate = predicateOf(clause.link, clause.userField);
