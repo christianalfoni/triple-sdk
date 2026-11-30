@@ -201,6 +201,36 @@ async function seed(actors: number): Promise<void> {
   }
 }
 
+async function writeDuringStorm(schema: string, n: number, cursor: number): Promise<void> {
+  const started = performance.now();
+  let writeMs = -1;
+  const sockets = connect(schema, n, cursor);
+  const gate = new Promise<void>((resolve) => {
+    const timer = setInterval(() => {
+      if (performance.now() - started > 150) {
+        clearInterval(timer);
+        resolve();
+      }
+    }, 20);
+  });
+  await gate;
+  const writeStarted = performance.now();
+  await post("/write");
+  writeMs = Math.round(performance.now() - writeStarted);
+  const open = await sockets;
+  await waitFor(open, '"kind":"', n);
+  console.log(JSON.stringify({
+    label: "write-during-storm",
+    actors: n,
+    writeMs,
+    stormMs: Math.round(performance.now() - started),
+    rssMb: rssMb(),
+    ...(await stats()),
+  }));
+  for (const ws of open) ws.close();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+}
+
 async function storm(label: string, schema: string, n: number, cursor: number | null): Promise<void> {
   const started = performance.now();
   const cpu = process.cpuUsage();
@@ -267,10 +297,17 @@ for (const n of sizes) {
 
   const head = (await stats()).version;
   await storm("reconnect-near-head", before.schema, n, head);
+  for (let i = 0; i < 3; i++) await post("/write");
+  await storm("reconnect-behind-3", before.schema, n, head);
+  await writeDuringStorm(before.schema, n, (await stats()).version);
   await post("/compact");
   await storm("reconnect-behind-floor", before.schema, n, 1);
 }
 
+if (process.env.SKIP_BULK === "1") {
+  await mf.dispose();
+  process.exit(0);
+}
 const bytesBefore = (await stats()).bytes;
 const bulkStarted = performance.now();
 let written = 0;

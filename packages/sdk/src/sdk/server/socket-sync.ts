@@ -22,6 +22,7 @@ export type SyncSocket = {
   send(data: string): void;
   serializeAttachment(value: unknown): void;
   deserializeAttachment(): unknown;
+  close?(code?: number, reason?: string): void;
 };
 
 type AttQuery = { name: string; version: number; stamp: number; key: string };
@@ -32,7 +33,8 @@ type Attachment = {
   queries: AttQuery[];
 };
 
-const YIELD_EVERY = 64;
+const YIELD_EVERY = 8;
+const BUSY_AFTER = 1024;
 
 function yieldThread(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -46,9 +48,11 @@ export function createSocketSync(
   server: TripleServer,
   sockets: () => readonly SyncSocket[],
   yieldEvery = YIELD_EVERY,
+  busyAfter = BUSY_AFTER,
 ) {
   const queue: { socket: SyncSocket; actor: string; sync: SyncSubscribe }[] = [];
   let draining = false;
+  let servingWrite = 0;
 
   const connect = (item: { socket: SyncSocket; actor: string; sync: SyncSubscribe }): void => {
     const sub = server.openSync(item.actor, (message) => {
@@ -60,10 +64,16 @@ export function createSocketSync(
 
   const drain = async (): Promise<void> => {
     draining = true;
+    // Let the rest of this turn's accepts land so they share one batch,
+    // and so a write queued alongside them runs first.
+    await yieldThread();
     try {
       while (queue.length > 0) {
+        // A commit sets this and runs to completion before the next batch.
+        while (servingWrite > 0) await yieldThread();
         const batch = queue.splice(0, yieldEvery);
         for (const item of batch) connect(item);
+        // Yield even when more accepts are waiting, so a write can run.
         if (queue.length > 0) await yieldThread();
       }
     } finally {
@@ -130,8 +140,14 @@ export function createSocketSync(
   };
 
   return {
-    /** Queue a socket. The drain yields every `yieldEvery` accepts. */
+    /** Queue a socket. Past `busyAfter` the socket is told to retry instead of joining. */
     accept(socket: SyncSocket, actor: string, sync: SyncSubscribe): void {
+      if (queue.length >= busyAfter) {
+        const afterMs = Math.min(5_000, 200 + queue.length);
+        socket.send(`{"kind":"retry","afterMs":${afterMs}}`);
+        socket.close?.(1013, "busy");
+        return;
+      }
       queue.push({ socket, actor, sync });
       if (!draining) void drain();
     },
@@ -143,11 +159,16 @@ export function createSocketSync(
     push(frames: readonly SharedFrame[], info: { membership: boolean }): void {
       const open = sockets();
       if (open.length === 0) return;
+      servingWrite++;
+      try {
       if (info.membership || server.syncGroups() === 0) {
         void rejoin(open);
         return;
       }
       for (const socket of open) apply(socket, frames);
+      } finally {
+        servingWrite--;
+      }
     },
   };
 }

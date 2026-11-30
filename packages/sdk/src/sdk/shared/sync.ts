@@ -197,6 +197,7 @@ export function toSyncSubscribe(
   sync: SyncSchema,
   schemaHash: string,
   cursors: Readonly<Record<string, number | null>> = {},
+  stamps: Readonly<Record<string, number>> = {},
 ): SyncSubscribe {
   return {
     schema: schemaHash,
@@ -215,6 +216,7 @@ export function toSyncSubscribe(
       ...(spec.order ? { order: spec.order } : {}),
       ...(spec.limit !== undefined ? { limit: spec.limit } : {}),
       cursor: cursors[spec.name] ?? null,
+      ...(stamps[spec.name] !== undefined ? { stamp: stamps[spec.name] } : {}),
     })),
   };
 }

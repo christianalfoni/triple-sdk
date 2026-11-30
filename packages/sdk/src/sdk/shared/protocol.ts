@@ -109,6 +109,11 @@ export type SyncWireQuery = {
   order?: { field: string; direction: "asc" | "desc" };
   limit?: number;
   cursor: number | null;
+  /**
+   * Shared-result stamp the client has applied. When it equals the result's
+   * current stamp, the server attaches the socket and sends only an ack.
+   */
+  stamp?: number;
 };
 
 /**
@@ -145,6 +150,8 @@ export type ResetMessage = {
   kind: "reset";
   query: string;
   version: number;
+  /** Shared-result stamp. Send it back as `stamp` on the next handshake. */
+  stamp?: number;
   triples: Triple[];
 };
 
@@ -158,8 +165,19 @@ export type DiffMessage = {
   kind: "diff";
   query: string;
   version: number;
+  /** Shared-result stamp after this diff. */
+  stamp?: number;
   added: Triple[];
   removed: Triple[];
+};
+
+/**
+ * The server is busy with a reconnect storm. Wait `afterMs` and try again.
+ * Clients also add their own jitter so the retries do not line up.
+ */
+export type RetryMessage = {
+  kind: "retry";
+  afterMs: number;
 };
 
 /** Catch-up for every sync query on this stream is done; live diffs follow. */
@@ -235,6 +253,7 @@ export type StreamMessage =
   | DiffMessage
   | SyncErrorMessage
   | SyncedMessage
+  | RetryMessage
   | ResyncMessage
   | RepairMessage
   | EphemeralMessage

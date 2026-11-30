@@ -54,7 +54,7 @@ export class BenchCell {
       },
       onSyncFrames: (frames, info) => sockets.push(frames, info),
     });
-    sockets = createSocketSync(this.#server, () => this.#hibernating());
+    sockets = createSocketSync(this.#server, () => this.#hibernating(), 8, 100_000);
     this.#sockets = sockets;
   }
 

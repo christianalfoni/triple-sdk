@@ -1055,6 +1055,18 @@ isolate is evicted, the next write finds no shared results in memory, so
 each socket catches up from the cursor it stored — rebuilt from SQLite, not
 from a snapshot blob — and then joins the shared stream.
 
+A reconnect that is already at the head sends its stamp (or a cursor at the
+result's log version) and gets `{"kind":"synced"}` back. The server does not
+re-run the query and does not resend the triples. Clients a few versions
+behind share one encoded catch-up per result and cursor, so the second
+connection at that cursor does not rebuild the diff. The accept queue yields
+every few sockets, and a write runs before the next batch. When the queue is
+past its limit the server sends `{"kind":"retry","afterMs":…}` instead of
+joining. The client waits at least that long, and otherwise
+`0..jitterMs`, doubled on each consecutive failure and capped (default
+1s jitter, 30s cap). Pass `{ jitterMs, maxMs }` as the third argument of
+`HttpTransport`.
+
 The platform limits that matter:
 
 - **One thread.** A seed, a reconnect storm, and a write share it. Accepts

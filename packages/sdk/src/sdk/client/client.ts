@@ -109,7 +109,7 @@ export class TripleClient<M extends EntityDef = EntityDef> {
   #live = new Set<AnyLiveQuery>();
   /** §7.8 — one triple set per sync query. The confirmed store is their union. */
   #sync?: SyncSchema<M>;
-  #queries = new Map<string, { version: number; triples: Map<string, Triple> }>();
+  #queries = new Map<string, { version: number; stamp?: number; triples: Map<string, Triple> }>();
   #syncErrors = new Map<string, { code: SyncErrorMessage["code"]; reason: string }>();
   #syncWait: Promise<void> = Promise.resolve();
   #releaseSync?: () => void;
@@ -150,7 +150,7 @@ export class TripleClient<M extends EntityDef = EntityDef> {
         version: number;
         triples: Triple[];
         outbox: { mutationId: string; operations: Operation[]; delta: Delta }[];
-        queries?: { name: string; version: number; triples: Triple[] }[];
+        queries?: { name: string; version: number; stamp?: number; triples: Triple[] }[];
       };
       if (saved.schema !== this.#schemaHash) {
         // The CACHE is disposable across schema generations — the user's unsent
@@ -176,6 +176,7 @@ export class TripleClient<M extends EntityDef = EntityDef> {
         for (const query of saved.queries) {
           this.#queries.set(query.name, {
             version: query.version,
+            ...(typeof query.stamp === "number" ? { stamp: query.stamp } : {}),
             triples: new Map(query.triples.map((triple) => [tripleKey(triple), triple])),
           });
         }
@@ -225,6 +226,7 @@ export class TripleClient<M extends EntityDef = EntityDef> {
                 queries: [...this.#queries.entries()].map(([name, slot]) => ({
                   name,
                   version: slot.version,
+                  ...(slot.stamp !== undefined ? { stamp: slot.stamp } : {}),
                   triples: [...slot.triples.values()],
                 })),
               }
@@ -405,6 +407,7 @@ export class TripleClient<M extends EntityDef = EntityDef> {
       if (previous && message.version < previous.version) return;
       this.#queries.set(message.query, {
         version: message.version,
+        ...(message.stamp !== undefined ? { stamp: message.stamp } : {}),
         triples: new Map(message.triples.map((triple) => [tripleKey(triple), triple])),
       });
       this.#version = Math.max(this.#version, message.version);
@@ -420,6 +423,7 @@ export class TripleClient<M extends EntityDef = EntityDef> {
       for (const triple of message.removed) slot.triples.delete(tripleKey(triple));
       for (const triple of message.added) slot.triples.set(tripleKey(triple), triple);
       slot.version = message.version;
+      if (message.stamp !== undefined) slot.stamp = message.stamp;
       this.#queries.set(message.query, slot);
       this.#version = Math.max(this.#version, message.version);
       this.#reconcile();
@@ -496,10 +500,13 @@ export class TripleClient<M extends EntityDef = EntityDef> {
 
   #syncRequest(): SyncSubscribe {
     const cursors: Record<string, number | null> = {};
+    const stamps: Record<string, number> = {};
     for (const query of this.#sync?.queries ?? []) {
-      cursors[query.name] = this.#queries.get(query.name)?.version ?? null;
+      const slot = this.#queries.get(query.name);
+      cursors[query.name] = slot?.version ?? null;
+      if (slot?.stamp !== undefined) stamps[query.name] = slot.stamp;
     }
-    return toSyncSubscribe(this.#sync!, this.#schemaHash, cursors);
+    return toSyncSubscribe(this.#sync!, this.#schemaHash, cursors, stamps);
   }
 
   /** The confirmed store becomes the union of every sync query's triples. */

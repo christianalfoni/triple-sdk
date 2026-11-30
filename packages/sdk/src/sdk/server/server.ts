@@ -447,6 +447,10 @@ export class TripleServer {
     if (!this.#engine) throw new Error("Sync is not available.");
     const adopted = this.#engine.adopt(request);
     const sub: SyncSubscription = { actor, send, held: new Map(), queries: adopted.queries, track: false };
+    if (adopted.errors.length === 0 && this.#engine.attachFast(sub)) {
+      send({ kind: "synced" });
+      return sub;
+    }
     send({
       kind: "hello",
       epoch: this.epoch,

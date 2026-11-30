@@ -94,6 +94,8 @@ export type AcceptedQuery = {
   /** Identity of the shape, ignoring the client's name and cursor. */
   shape: string;
   cursor: number | null;
+  /** Stamp the client says it has applied. Equal to the live stamp means "at the head". */
+  stamp?: number;
 };
 
 export type SyncSubscription = {
@@ -184,6 +186,15 @@ export class SyncEngine {
   readonly #listeners = new Map<string, Set<SyncSubscription>>();
   /** Frames from the latest commit or clock sweep. Not cleared until the next one. */
   #frames: SharedFrame[] = [];
+  /** `actor \\0 shape` → access-key string. Cleared when membership changes. */
+  readonly #accessCache = new Map<string, string>();
+  /** Wire shape (no name, no cursor) → parsed query. A storm resolves each shape once. */
+  readonly #shapeCache = new Map<string, AcceptedQuery>();
+  /**
+   * Encoded catch-up from a log cursor to the current result.
+   * Key is `groupKey \\0 fromCursor`. Dropped when the result changes.
+   */
+  readonly #gap = new Map<string, { added: Triple[]; removed: Triple[]; shared: string; encoded: Map<string, string>; version: number; stamp: number }>();
 
   constructor(
     readonly storage: StorageAdapter,
@@ -309,9 +320,41 @@ export class SyncEngine {
     return { queries, errors };
   }
 
+  /**
+   * Attach a connection that is already at every result's head. No query is
+   * re-run and nothing but the caller's ack is sent. False when any query
+   * still needs a diff, a reset, or a first evaluation.
+   */
+  attachFast(sub: SyncSubscription): boolean {
+    const head = this.storage.version;
+    const next: { spec: AcceptedQuery; held: HeldQuery }[] = [];
+    for (const spec of sub.queries) {
+      const access = this.#accessCache.get(`${sub.actor}\0${spec.shape}`);
+      if (access === undefined) return false;
+      const key = `${spec.shape}\0${access}`;
+      if (!this.#views.triplesOf(key)) return false;
+      const shapeVersion = this.#shapeVersion.get(key);
+      if (shapeVersion === undefined) return false;
+      const stamp = this.#stamp.get(key) ?? 0;
+      const atHead =
+        spec.stamp !== undefined
+          ? spec.stamp === stamp
+          : typeof spec.cursor === "number" && spec.cursor >= shapeVersion && spec.cursor <= head;
+      if (!atHead) return false;
+      next.push({ spec, held: { version: shapeVersion, stamp, key } });
+    }
+    if (next.length === 0) return false;
+    for (const item of next) this.#bind(sub, item.spec, item.held);
+    return true;
+  }
+
   /** Install current results, or the diff since each query's cursor, then `synced`. */
   catchUp(sub: SyncSubscription, errors: readonly SyncErrorMessage[] = []): void {
     for (const error of errors) sub.send(error);
+    if (errors.length === 0 && this.attachFast(sub)) {
+      sub.send({ kind: "synced" });
+      return;
+    }
     const head = this.storage.version;
     for (const spec of sub.queries) this.#join(sub, spec, head);
     sub.send({ kind: "synced" });
@@ -340,6 +383,8 @@ export class SyncEngine {
     // Rebind those connections. Every other write delivers the encoded frame
     // only to the connections already on that result.
     if (delta && this.#touchesMembership(delta)) {
+      this.#accessCache.clear();
+      this.#gap.clear();
       for (const sub of subs) for (const spec of sub.queries) this.#rebind(sub, spec, head);
       this.#onFrames?.(this.#frames, { membership: true });
       return;
@@ -379,6 +424,7 @@ export class SyncEngine {
   }
 
   #note(patches: readonly MaintainPatch[], version: number): void {
+    if (patches.length > 0) this.#gap.clear();
     for (const patch of patches) {
       this.#resetCache.delete(patch.key);
       const delta = diffTriples(patch.before, patch.after);
@@ -435,8 +481,14 @@ export class SyncEngine {
       this.#sendReset(sub, spec, shapeVersion, id.key, id.triples, stamp);
       return;
     }
+    const from = typeof cursor === "number" ? cursor : null;
+    const gap = from === null ? undefined : this.#gap.get(`${id.key}\0${from}`);
+    if (gap && gap.version === shapeVersion) {
+      this.#sendGap(sub, spec, gap, id.key);
+      return;
+    }
     const previous = this.#compute(spec, sub.actor, past, false);
-    this.#sendComputedDiff(sub, spec, shapeVersion, stamp, id.key, diffTriples(previous.triples, id.triples));
+    this.#sendComputedDiff(sub, spec, shapeVersion, stamp, id.key, diffTriples(previous.triples, id.triples), from);
   }
 
   /** Access class changed. Diff the result they held onto the one they have now. */
@@ -458,7 +510,7 @@ export class SyncEngine {
       this.#join(sub, spec, head);
       return;
     }
-    this.#sendComputedDiff(sub, spec, shapeVersion, stamp, id.key, diffTriples(previous, id.triples));
+    this.#sendComputedDiff(sub, spec, shapeVersion, stamp, id.key, diffTriples(previous, id.triples), null);
   }
 
   #bind(sub: SyncSubscription, spec: AcceptedQuery, next: HeldQuery): void {
@@ -479,6 +531,7 @@ export class SyncEngine {
       kind: "diff",
       query: spec.name,
       version: frame.version,
+      stamp: frame.stamp,
       added: frame.added,
       removed: frame.removed,
     };
@@ -505,11 +558,31 @@ export class SyncEngine {
       kind: "reset",
       query: spec.name,
       version,
+      stamp,
       triples: cached.triples,
     };
     rememberShared(message, cached.shared, cached.encoded);
     sub.send(message);
     this.#bind(sub, spec, { version, stamp, key });
+  }
+
+  #sendGap(
+    sub: SyncSubscription,
+    spec: AcceptedQuery,
+    gap: { added: Triple[]; removed: Triple[]; shared: string; encoded: Map<string, string>; version: number; stamp: number },
+    key: string,
+  ): void {
+    const message: DiffMessage = {
+      kind: "diff",
+      query: spec.name,
+      version: gap.version,
+      stamp: gap.stamp,
+      added: gap.added,
+      removed: gap.removed,
+    };
+    rememberShared(message, gap.shared, gap.encoded);
+    sub.send(message);
+    this.#bind(sub, spec, { version: gap.version, stamp: gap.stamp, key });
   }
 
   #sendComputedDiff(
@@ -519,20 +592,28 @@ export class SyncEngine {
     stamp: number,
     key: string,
     delta: Delta,
+    from: number | null,
   ): void {
     this.#bind(sub, spec, { version, stamp, key });
     if (isEmptyDelta(delta)) return;
     const addedJson = JSON.stringify(delta.added);
     const removedJson = JSON.stringify(delta.removed);
-    const message: DiffMessage = {
-      kind: "diff",
-      query: spec.name,
-      version,
+    const gap = {
       added: delta.added,
       removed: delta.removed,
+      shared: `"added":${addedJson},"removed":${removedJson}`,
+      encoded: new Map<string, string>(),
+      version,
+      stamp,
     };
-    rememberShared(message, `"added":${addedJson},"removed":${removedJson}`, new Map());
-    sub.send(message);
+    if (from !== null) {
+      this.#gap.set(`${key}\0${from}`, gap);
+      if (this.#gap.size > 64) {
+        const oldest = this.#gap.keys().next().value;
+        if (oldest !== undefined) this.#gap.delete(oldest);
+      }
+    }
+    this.#sendGap(sub, spec, gap, key);
   }
 
   #touchesMembership(delta: Delta): boolean {
@@ -599,12 +680,17 @@ export class SyncEngine {
   }
 
   #accessKey(spec: AcceptedQuery, actor: Id): string {
+    const id = `${actor}\0${spec.shape}`;
+    const hit = this.#accessCache.get(id);
+    if (hit !== undefined) return hit;
     const parts = [
       ...bindingsFor(this.storage, actor, spec.entity, spec.wheres),
       ...spec.includes.flatMap((include) => bindingsFor(this.storage, actor, include.entity, [])),
     ];
     parts.sort();
-    return parts.join("|") || "public";
+    const key = parts.join("|") || "public";
+    this.#accessCache.set(id, key);
+    return key;
   }
 
   #visible(spec: AcceptedQuery, actor: Id, subject: Id): boolean {
@@ -656,6 +742,19 @@ export class SyncEngine {
   }
 
   #one(name: string, raw: SyncWireQuery): { query: AcceptedQuery } | { error: SyncErrorMessage } {
+    const fingerprint = JSON.stringify({
+      entity: raw?.entity,
+      where: raw?.where,
+      include: raw?.include,
+      order: raw?.order ?? null,
+      limit: raw?.limit ?? null,
+    });
+    const cached = this.#shapeCache.get(fingerprint);
+    if (cached) {
+      const cursor = raw.cursor === null || (typeof raw.cursor === "number" && Number.isInteger(raw.cursor)) ? raw.cursor : null;
+      const stamp = typeof raw.stamp === "number" && Number.isInteger(raw.stamp) ? raw.stamp : undefined;
+      return { query: { ...cached, name, cursor, stamp } };
+    }
     const fail = (code: SyncErrorMessage["code"], reason: string): { error: SyncErrorMessage } => ({
       error: { kind: "sync-error", query: name, code, reason },
     });
@@ -767,6 +866,7 @@ export class SyncEngine {
       return fail("invalid_query", `Sync query "${name}" limit must be a positive integer.`);
     }
     const cursor = raw.cursor === null || (typeof raw.cursor === "number" && Number.isInteger(raw.cursor)) ? raw.cursor : null;
+    const stamp = typeof raw.stamp === "number" && Number.isInteger(raw.stamp) ? raw.stamp : undefined;
     const shape = JSON.stringify({
       entity: raw.entity,
       where: parsedWheres,
@@ -774,7 +874,7 @@ export class SyncEngine {
       order: order ?? null,
       limit: raw.limit ?? null,
     });
-    return {
+    const result = {
       query: {
         name,
         entity,
@@ -784,8 +884,11 @@ export class SyncEngine {
         ...(raw.limit !== undefined ? { limit: raw.limit } : {}),
         shape,
         cursor,
+        ...(stamp !== undefined ? { stamp } : {}),
       },
     };
+    this.#shapeCache.set(fingerprint, result.query);
+    return result;
   }
 
   /** A size signal only. The triples are already the result that will be sent. */
@@ -819,12 +922,16 @@ export function rememberShared(message: object, body: string, encoded: Map<strin
  * Wire text for a stream message. A shared diff or reset is stringified once
  * per query name; later subscribers of that name get the same string.
  */
+const SYNCED_FRAME = '{"kind":"synced"}';
+
 export function encodeStreamMessage(message: StreamMessage): string {
+  if (message.kind === "synced") return SYNCED_FRAME;
   const shared = sharedBody.get(message);
   if (!shared || (message.kind !== "diff" && message.kind !== "reset")) return JSON.stringify(message);
   const hit = shared.encoded.get(message.query);
   if (hit) return hit;
-  const text = `{"kind":"${message.kind}","query":${JSON.stringify(message.query)},"version":${message.version},${shared.body}}`;
+  const stamp = message.stamp !== undefined ? `,"stamp":${message.stamp}` : "";
+  const text = `{"kind":"${message.kind}","query":${JSON.stringify(message.query)},"version":${message.version}${stamp},${shared.body}}`;
   shared.encoded.set(message.query, text);
   return text;
 }

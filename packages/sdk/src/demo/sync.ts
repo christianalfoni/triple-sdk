@@ -17,6 +17,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { TripleServer, Sync } from "../sdk/server/server.ts";
 import { encodeStreamMessage } from "../sdk/server/sync.ts";
+import { reconnectDelay } from "../sdk/client/transport.ts";
 import { createSocketSync, type SyncSocket } from "../sdk/server/socket-sync.ts";
 import { toSyncSubscribe, type SyncSchema } from "../sdk/shared/sync.ts";
 import type { SyncSubscribe } from "../sdk/shared/protocol.ts";
@@ -825,6 +826,59 @@ async function runSocketSync(storage: StorageAdapter): Promise<void> {
   assert(diffA !== diffD, "the envelope still names each socket's query");
 }
 
+function runReconnectPolicy(): void {
+  assert(reconnectDelay(0, { jitterMs: 1_000 }, 0, () => 0) === 0, "jitter can land on zero");
+  assert(reconnectDelay(0, { jitterMs: 1_000 }, 0, () => 1) === 1_000, "the first retry spreads across 0..jitter");
+  assert(reconnectDelay(3, { jitterMs: 1_000, maxMs: 30_000 }, 0, () => 1) === 8_000, "the window doubles on each failed attempt");
+  assert(reconnectDelay(10, { jitterMs: 1_000, maxMs: 5_000 }, 0, () => 1) === 5_000, "backoff stops at the cap");
+  assert(reconnectDelay(0, { jitterMs: 100 }, 2_500, () => 0) === 2_500, "a server retry-after is a floor");
+}
+
+function runFastAttach(storage: StorageAdapter): void {
+  const server = new TripleServer({ schema, storage });
+  seed(server);
+  const extra = server.transaction();
+  extra.edit(User, "user_d").name = "D";
+  extra.edit(Member, "member_d1").user = { id: "user_d" };
+  extra.edit(Member, "member_d1").team = { id: "team_1" };
+  server.commit(extra);
+  const board = Sync.build({
+    board: Sync.from(Issue).where("status", "open").where("team", { id: "team_1" }),
+  });
+  open(server, "user_a", board, { board: null });
+  open(server, "user_d", board, { board: null });
+  const head = server.storage.version;
+  const computes = server.syncStats().computes;
+  const again = open(server, "user_a", board, { board: head });
+  assert(has(again, "synced") && !has(again, "reset") && !has(again, "diff"), "a cursor at the head is an ack");
+  assert(server.syncStats().computes === computes, "attaching at the head does not re-run the query");
+
+  const edit = server.transaction();
+  edit.edit(Issue, "issue_1").title = "Shared-2";
+  server.commit(edit);
+  const behindA = open(server, "user_a", board, { board: head });
+  const afterOne = server.syncStats().computes;
+  const behindD = open(server, "user_d", board, { board: head });
+  assert(has(behindA, "diff") && has(behindD, "diff"), "a cursor a version behind is a diff");
+  const diffA = behindA.find((message) => message.kind === "diff");
+  const diffD = behindD.find((message) => message.kind === "diff");
+  assert(diffA?.kind === "diff" && diffD?.kind === "diff" && diffA.added === diffD.added, "clients at the same cursor share one encoded catch-up");
+  assert(server.syncStats().computes === afterOne, "the second client does not recompute that catch-up");
+}
+
+function runBusy(storage: StorageAdapter): void {
+  const server = new TripleServer({ schema, storage });
+  seed(server);
+  const sockets = createSocketSync(server, () => [], 8, 1);
+  const first = new FakeSocket();
+  const second = new FakeSocket();
+  const query = toSyncSubscribe(sync, schema.hash, { teamIssues: null, myDrafts: null });
+  sockets.accept(first, "user_a", query);
+  sockets.accept(second, "user_a", query);
+  assert(second.sent.some((line) => line.includes('"kind":"retry"')), "a full accept queue tells the socket to retry");
+  assert(!first.sent.some((line) => line.includes('"kind":"retry"')), "the socket that fit is not asked to retry");
+}
+
 function runScale(storage: StorageAdapter): void {
   const server = new TripleServer({ schema, storage });
   const tx = server.transaction();
@@ -971,6 +1025,7 @@ function runExpiry(storage: StorageAdapter): Promise<void> {
 
 async function main(): Promise<void> {
   const memory = () => new MemoryStorage();
+  runReconnectPolicy();
   runCatchUp(memory());
   runFreshness(memory());
   runGuardrails(memory());
@@ -978,6 +1033,8 @@ async function main(): Promise<void> {
   runLargeResult(memory());
   runSharedBytes(memory());
   await runSocketSync(memory());
+  runFastAttach(memory());
+  runBusy(memory());
   runScale(memory());
   await runExpiry(memory());
   runWindow(memory());
@@ -1001,6 +1058,8 @@ async function main(): Promise<void> {
   runLargeResult(sqlite());
   runSharedBytes(sqlite());
   await runSocketSync(sqlite());
+  runFastAttach(sqlite());
+  runBusy(sqlite());
   runScale(sqlite());
   await runExpiry(sqlite());
   runWindow(sqlite());
