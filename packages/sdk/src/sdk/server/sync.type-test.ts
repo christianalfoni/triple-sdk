@@ -35,8 +35,11 @@ const Comment = Schema.from({
   issue: Schema.ref(Issue),
 });
 
-const teamIssues = Sync.from(Issue).include(Comment, "issue").budget({ rows: 100 });
-const latest = Sync.from(Issue).orderBy("rank", "desc").limit(50).budget({ rows: 50, bytes: 64_000 });
+const teamIssues = Sync.from(Issue)
+  .include(Comment, "issue")
+  .freshWhile("status", ["open", "draft"])
+  .freshFor("rank", "30d");
+const latest = Sync.from(Issue).orderBy("rank", "desc").limit(50).freshFor("rank", "12h");
 const sync = Sync.build({ teamIssues, latest });
 
 type Models = typeof sync extends SyncContract<infer M> ? M : never;
@@ -86,6 +89,21 @@ Sync.from(Issue).orderBy("owner", "asc");
 
 // @ts-expect-error — nope is not a field
 Sync.from(Issue).orderBy("nope", "asc");
+
+// @ts-expect-error — nope is not a field
+Sync.from(Issue).freshWhile("nope", "open");
+
+// @ts-expect-error — status is a string
+Sync.from(Issue).freshWhile("status", [1]);
+
+// @ts-expect-error — title is not a timestamp
+Sync.from(Issue).freshFor("title", "30d");
+
+// @ts-expect-error — tags is a list, not a timestamp
+Sync.from(Issue).freshFor("tags", "1d");
+
+// @ts-expect-error — a duration is 30d, 12h, 45m, or 10s
+Sync.from(Issue).freshFor("rank", "nope");
 
 Schema.from({
   title: Schema.string(),

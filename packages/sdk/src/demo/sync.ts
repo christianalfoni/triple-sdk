@@ -5,9 +5,11 @@
  *
  * The database is facts plus one log. Each sync query has a version cursor.
  * Catch-up is a diff since that cursor, or a reset when the cursor is unknown
- * or below the log floor. A budget overrun is an error. A limit is a window:
- * the row that falls out is a removal. Access rules are a per-actor filter, so
- * a membership change moves entities in and out without those entities changing.
+ * or below the log floor. Freshness rules decide what stays on the stream: a
+ * stale row leaves as a removal, and `client.query` can still read it. A limit
+ * is a window. A large result warns and is still sent. Access rules are a
+ * per-actor filter, so a membership change moves entities in and out without
+ * those entities changing.
  */
 
 import { tmpdir } from "node:os";
@@ -35,6 +37,7 @@ const Issue = Schema.from({
   team: Schema.ref(Team).optional(),
   status: Schema.string(),
   rank: Schema.number().optional(),
+  updatedAt: Schema.number().optional(),
   closedAt: Schema.number().optional(),
 }).access((r) => [
   r.me("owner").when("status", "draft"),
@@ -55,8 +58,8 @@ const schema = Schema.build({
 const DAY = 86_400_000;
 
 const sync = Sync.build({
-  teamIssues: Sync.from(Issue).include(Comment, "issue").budget({ rows: 100 }),
-  myDrafts: Sync.from(Issue).where("status", "draft").budget({ rows: 50 }),
+  teamIssues: Sync.from(Issue).include(Comment, "issue"),
+  myDrafts: Sync.from(Issue).where("status", "draft"),
 }).retain({
   issue: (issue, ctx) => issue.status !== "closed" || Number(issue.closedAt) > ctx.daysAgo(90),
   comment: (comment, ctx) => ctx.isRetained(comment.issue as { id: string } | undefined),
@@ -196,41 +199,137 @@ function runCatchUp(storage: StorageAdapter): void {
   assert(has(unknown, "reset"), "a cursor the log never issued is a reset");
 }
 
-function runBudget(storage: StorageAdapter): void {
-  const tight = Sync.build({
-    all: Sync.from(Issue).budget({ rows: 1 }),
+function runFreshness(storage: StorageAdapter): void {
+  const NOW = Date.UTC(2026, 0, 1);
+  const fresh = Sync.build({
+    issues: Sync.from(Issue)
+      .include(Comment, "issue")
+      .freshWhile("status", ["open", "in_progress"])
+      .freshFor("updatedAt", "30d"),
   });
-  const server = new TripleServer({ schema, storage, sync: tight });
-  seed(server);
-  const messages = open(server, "user_b", { all: null });
-  const budget = messages.find((message) => message.kind === "budget");
-  if (budget?.kind !== "budget") fail("two visible issues over rows: 1 is an error");
-  assert(budget.rows > 1, "the budget error reports how many rows were produced");
-  assert(!has(messages, "reset"), "an over-budget query sends no partial result");
-  assert(budget.reason.includes("over its budget"), "the reason names the budget");
+  const server = new TripleServer({ schema, storage, sync: fresh });
+  const tx = server.transaction();
+  tx.edit(User, "user_a").name = "A";
+  tx.edit(Team, "team_1").name = "One";
+  tx.edit(Member, "member_a1").user = { id: "user_a" };
+  tx.edit(Member, "member_a1").team = { id: "team_1" };
+  const issue = (id: string, title: string, status: string, updatedAt: number, body: string) => {
+    tx.edit(Issue, id).title = title;
+    tx.edit(Issue, id).owner = { id: "user_a" };
+    tx.edit(Issue, id).team = { id: "team_1" };
+    tx.edit(Issue, id).status = status;
+    tx.edit(Issue, id).updatedAt = updatedAt;
+    tx.edit(Comment, `comment_${id}`).body = body;
+    tx.edit(Comment, `comment_${id}`).issue = { id };
+  };
+  issue("issue_open", "Open", "open", NOW - 100 * DAY, "on-open");
+  issue("issue_recent", "Recent", "closed", NOW - DAY, "on-recent");
+  issue("issue_stale", "Stale", "closed", NOW - 100 * DAY, "on-stale");
+  server.commit(tx);
+  server.sweepRetention(NOW);
+
+  const first = open(server, "user_a", { issues: null });
+  const shown = texts(first, "reset");
+  assert(shown.includes("Open") && shown.includes("on-open"), "an open issue is fresh by state, however old");
+  assert(shown.includes("Recent") && shown.includes("on-recent"), "a closed issue stays fresh while its timestamp is inside 30d");
+  assert(!shown.includes("Stale") && !shown.includes("on-stale"), "closed and old is stale, comment included");
+
+  const messages: StreamMessage[] = [];
+  const stop = server.subscribe("user_a", (message) => messages.push(message), { issues: server.storage.version });
+  const mark = () => messages.length;
+
+  let from = mark();
+  const close = server.transaction();
+  close.edit(Issue, "issue_open").status = "closed";
+  server.commit(close);
+  const left = texts(messages.slice(from), "removed");
+  assert(left.includes("Open") && left.includes("on-open"), "leaving the fresh states removes the issue and its comment");
+
+  from = mark();
+  const reopen = server.transaction();
+  reopen.edit(Issue, "issue_open").status = "open";
+  server.commit(reopen);
+  const back = texts(messages.slice(from), "added");
+  assert(back.includes("Open") && back.includes("on-open"), "becoming fresh again puts the issue and its comment back");
+
+  from = mark();
+  server.sweepRetention(NOW + 40 * DAY);
+  const aged = texts(messages.slice(from), "removed");
+  assert(aged.includes("Recent") && aged.includes("on-recent"), "the clock, with no write, ages a freshFor row out");
+  assert(!aged.includes("Open"), "an open issue is not aged out");
+
+  from = mark();
+  const touch = server.transaction();
+  touch.edit(Issue, "issue_recent").updatedAt = NOW + 40 * DAY;
+  server.commit(touch);
+  const revived = texts(messages.slice(from), "added");
+  assert(revived.includes("Recent") && revived.includes("on-recent"), "a new timestamp makes the closed issue fresh again");
+  stop();
+
+  const stale = server.query(
+    {
+      kind: "query",
+      schema: schema.hash,
+      payload: toPayload(Query.from(Issue).whereId("issue_stale").select({ title: true })),
+    },
+    "user_a",
+  );
+  assert(
+    stale.triples.some((triple) => triple[2] === "Stale"),
+    "a stale row stays readable through client.query",
+  );
 
   try {
-    Sync.build({ bare: Sync.from(Issue) });
-    fail("a query without a budget must not build");
+    Sync.from(Issue).freshFor("updatedAt", "0d");
+    fail("a zero duration must be rejected");
   } catch (error) {
-    assert(error instanceof Error && error.message.includes("budget"), "missing budget explains itself");
+    assert(error instanceof Error && error.message.includes("at least 1"), "zero duration explains itself");
   }
   try {
-    Sync.build({ window: Sync.from(Issue).limit(5).budget({ rows: 5 }) });
+    Sync.from(Issue).freshFor("updatedAt", "30" as "30d");
+    fail("a bare number is not a duration");
+  } catch (error) {
+    assert(error instanceof Error && error.message.includes("30d"), "a bad duration names the shape");
+  }
+}
+
+function runLargeResult(storage: StorageAdapter): void {
+  const seen: { query: string; rows: number }[] = [];
+  const server = new TripleServer({
+    schema,
+    storage,
+    sync: Sync.build({ all: Sync.from(Issue) }),
+    largeResult: { rows: 1 },
+    onLargeResult: (event) => seen.push({ query: event.query, rows: event.rows }),
+  });
+  seed(server);
+  const messages = open(server, "user_b", { all: null });
+  const shown = texts(messages, "reset");
+  assert(seen.length >= 1 && seen[0]!.query === "all" && seen[0]!.rows > 1, "crossing the soft threshold warns");
+  assert(shown.includes("Shared") && shown.includes("Other team"), "the warning does not truncate the result");
+
+  const quiet: unknown[] = [];
+  const roomy = new TripleServer({
+    schema,
+    storage,
+    sync: Sync.build({ all: Sync.from(Issue) }),
+    largeResult: { rows: 10_000 },
+    onLargeResult: (event) => quiet.push(event),
+  });
+  open(roomy, "user_b", { all: null });
+  assert(quiet.length === 0, "under the threshold is silent");
+
+  try {
+    Sync.build({ window: Sync.from(Issue).limit(5) });
     fail("limit without orderBy must not build");
   } catch (error) {
     assert(error instanceof Error && error.message.includes("orderBy"), "a window requires an order");
   }
-
-  const tiny = Sync.build({ all: Sync.from(Issue).where("status", "draft").budget({ bytes: 1 }) });
-  const byteServer = new TripleServer({ schema, storage, sync: tiny });
-  const byteMessages = open(byteServer, "user_a", { all: null });
-  assert(has(byteMessages, "budget") && !has(byteMessages, "reset"), "a 1-byte budget errors instead of truncating");
 }
 
 function runWindow(storage: StorageAdapter): void {
   const latest = Sync.build({
-    latest: Sync.from(Issue).include(Comment, "issue").orderBy("rank", "desc").limit(2).budget({ rows: 20 }),
+    latest: Sync.from(Issue).include(Comment, "issue").orderBy("rank", "desc").limit(2),
   });
   const server = new TripleServer({ schema, storage, sync: latest });
   const tx = server.transaction();
@@ -482,7 +581,8 @@ function runRetention(storage: StorageAdapter): void {
 async function main(): Promise<void> {
   const memory = () => new MemoryStorage();
   runCatchUp(memory());
-  runBudget(memory());
+  runFreshness(memory());
+  runLargeResult(memory());
   runWindow(memory());
   runMembership(memory());
   runMove(memory());
@@ -498,7 +598,8 @@ async function main(): Promise<void> {
     return new SqliteStorage(path);
   };
   runCatchUp(sqlite());
-  runBudget(sqlite());
+  runFreshness(sqlite());
+  runLargeResult(sqlite());
   runWindow(sqlite());
   runMembership(sqlite());
   runMove(sqlite());

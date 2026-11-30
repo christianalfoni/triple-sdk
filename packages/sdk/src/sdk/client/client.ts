@@ -110,7 +110,6 @@ export class TripleClient<M extends EntityDef = EntityDef> {
   /** §7.8 — one triple set per sync query. The confirmed store is their union. */
   #sync?: SyncSchema<M>;
   #queries = new Map<string, { version: number; triples: Map<string, Triple> }>();
-  #budget = new Map<string, string>();
   #syncWait: Promise<void> = Promise.resolve();
   #releaseSync?: () => void;
 
@@ -132,11 +131,6 @@ export class TripleClient<M extends EntityDef = EntityDef> {
   /** Resolves when the latest catch-up has finished, or immediately if it has. */
   get readySync(): Promise<void> {
     return this.#syncWait;
-  }
-
-  /** Budget errors from the server, keyed by query name. Cleared when a result fits. */
-  budgetError(query: string): string | undefined {
-    return this.#budget.get(query);
   }
 
   /** Boot from the last saved state, if it was written by this schema generation. */
@@ -407,7 +401,6 @@ export class TripleClient<M extends EntityDef = EntityDef> {
         version: message.version,
         triples: new Map(message.triples.map((triple) => [tripleKey(triple), triple])),
       });
-      this.#budget.delete(message.query);
       this.#version = Math.max(this.#version, message.version);
       this.#reconcile();
       return;
@@ -422,13 +415,8 @@ export class TripleClient<M extends EntityDef = EntityDef> {
       for (const triple of message.added) slot.triples.set(tripleKey(triple), triple);
       slot.version = message.version;
       this.#queries.set(message.query, slot);
-      this.#budget.delete(message.query);
       this.#version = Math.max(this.#version, message.version);
       this.#reconcile();
-      return;
-    }
-    if (message.kind === "budget") {
-      this.#budget.set(message.query, message.reason);
       return;
     }
     if (message.kind === "synced") {

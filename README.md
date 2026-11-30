@@ -939,8 +939,9 @@ these numbers (revocation 2552→22ms, sqlite windows 62→12ms, queries 42→7m
 ## Sync queries
 
 The cell can sync from **named queries** instead of from the whole log. There
-is no snapshot and no key. Each query has a version cursor, a budget, and —
-if you want a window — an order and a limit. Access stays on the model.
+is no snapshot and no key. Each query has a version cursor, freshness rules
+that say what is still worth showing, and — if you want a window — an order
+and a limit. Access stays on the model.
 
 ```ts
 export const Issue = Schema.from({
@@ -948,7 +949,7 @@ export const Issue = Schema.from({
   owner: Schema.ref(User),
   team: Schema.ref(Team).optional(),
   status: Schema.string(),
-  rank: Schema.number().optional(),
+  updatedAt: Schema.number().optional(),
 }).access((r) => [
   r.me("owner").when("status", "draft"),                 // drafts are the owner's
   r.via("team", Member, "user").whenNot("status", "draft"), // everything else is the team's
@@ -956,12 +957,12 @@ export const Issue = Schema.from({
 
 const teamIssues = Sync.from(Issue)
   .include(Comment, "issue")
-  .budget({ rows: 500 });
+  .freshWhile("status", ["open", "in_progress"]) // still relevant by state
+  .freshFor("updatedAt", "30d");                 // or touched in the last 30 days
 
 const latest = Sync.from(Issue)
-  .orderBy("rank", "desc")
-  .limit(50)                       // a window: the row that falls off is a removal
-  .budget({ rows: 200, bytes: 64_000 }); // a ceiling: over it, the server errors
+  .orderBy("updatedAt", "desc")
+  .limit(50); // a window: the row that falls off is a removal
 
 const sync = Sync.build({ teamIssues, latest });
 
@@ -976,21 +977,27 @@ const found = await client.query(                         // one shot, not store
 On connect the client sends, per query, the last version it applied (`null`
 the first time). The server replies with a **diff** since that cursor, or a
 **reset** of the current result when the cursor is unknown or older than the
-log's compaction floor. A reset stays cheap because the budget bounds it.
+log's compaction floor.
 
-`.limit(50)` keeps the top 50 after access and retention, and emits a removal
-when a row falls out (included comments leave with it). `.budget()` does not
-drop rows to fit: the query errors with `budget` until it is narrowed. A
-`Member` row added or removed re-evaluates the connection, so an issue enters
-or leaves without itself changing. `client.query` uses the same rules and
-does not fill the store. Field names, refs, and values are checked: a wrong
-name or a wrong ref is a compile error.
+Several freshness rules are OR: a row stays on the stream while any of them
+holds. A status change that fails all of them, or the clock moving past
+`.freshFor`, removes the row and its included comments. `sweepRetention(now)`
+is the clock — no write is required. The facts stay stored, so `client.query`
+still returns a stale row. `.limit(50)` keeps the top 50 of what is fresh.
+A result past `largeResult` warns through `onLargeResult` (or a log line) and
+is sent whole.
+
+A `Member` row added or removed re-evaluates the connection, so an issue
+enters or leaves without itself changing. Field names, values, and durations
+are checked: a wrong name, a wrong value, or `"nope"` where `"30d"` belongs
+is a compile error.
 
 The cost moves to the server. Every commit re-runs each query for each
-connected actor. There is no shared snapshot to amortize that, and a client
-only holds the rows inside its queries — offline is that window, not the
-whole team. The log floor is unchanged: one global compaction, and a cursor
-behind it resets.
+connected actor. Freshness is what keeps that result small — if the rules
+match too much, the screen was going to be too big anyway. There is no shared
+snapshot, and a client only holds the fresh rows — offline is that set, not
+the whole team. The log floor is unchanged: one global compaction, and a
+cursor behind it resets.
 
 ---
 

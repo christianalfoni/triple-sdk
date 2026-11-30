@@ -128,20 +128,6 @@ export type DiffMessage = {
   removed: Triple[];
 };
 
-/**
- * The query's result is over its budget (§7.8). Nothing is sent for it.
- * The previous result, if the client has one, stays until a later result fits.
- */
-export type BudgetMessage = {
-  kind: "budget";
-  query: string;
-  version: number;
-  rows: number;
-  bytes: number;
-  budget: { rows?: number; bytes?: number };
-  reason: string;
-};
-
 /** Catch-up for every sync query on this stream is done; live diffs follow. */
 export type SyncedMessage = {
   kind: "synced";
@@ -213,7 +199,6 @@ export type StreamMessage =
   | DeltaMessage
   | ResetMessage
   | DiffMessage
-  | BudgetMessage
   | SyncedMessage
   | ResyncMessage
   | RepairMessage

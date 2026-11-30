@@ -2,21 +2,23 @@
  * SPEC §7.8 — snapshotless sync.
  *
  * A connection subscribes to the named queries in a `SyncSchema`. For each
- * one the server keeps the triple set it last sent (bounded by that query's
- * budget) and, on every commit, evaluates the query again for that actor.
+ * one the server keeps the triple set it last sent and, on every commit,
+ * evaluates the query again for that actor.
  *
- * Evaluation order: where → access → retention → order → limit → includes →
- * budget. Access is the model's `me` / `via` rules. A link row changing
- * (a member joins) re-evaluates every query, so an issue can enter a
- * connection without itself changing. A `.limit()` window emits removals
- * when a root falls out; included rows leave with it.
+ * Evaluation order: where → access → retention → freshness → order → limit →
+ * includes. Access is the model's `me` / `via` rules. Freshness is the
+ * query's own send-time filter, OR across its rules, on the same clock as
+ * retention. A link row changing (a member joins), a state change, or
+ * `sweepRetention` re-evaluates every query, so an issue can enter or leave
+ * without a write of its own. A `.limit()` window emits removals when a
+ * root falls out; included rows leave with it. A stale root does too.
  *
  * Catch-up replays nothing below the log floor. The cursor is a version in
  * the one global log. At or above the floor, the result at that version is
  * rebuilt by undoing the tail onto the current store, then diffed against
- * now. Below the floor, or an unknown cursor, the answer is a reset: the
- * current result, which the budget keeps small. There is no snapshot blob
- * and no shared key.
+ * now. Below the floor, or an unknown cursor, the answer is a reset. There
+ * is no snapshot blob and no shared key. A result over the soft threshold
+ * is still sent; the server only reports it.
  */
 
 import { materializeEntity, type RuntimeSelection } from "../shared/query.ts";
@@ -33,9 +35,9 @@ import {
   type Schema,
 } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
-import type { SyncQuerySpec, SyncRow, SyncSchema, WhereClause } from "../shared/sync.ts";
+import type { FreshRule, SyncQuerySpec, SyncRow, SyncSchema, WhereClause } from "../shared/sync.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
-import type { BudgetMessage, DiffMessage, QueryCursors, ResetMessage, StreamMessage } from "../shared/protocol.ts";
+import type { DiffMessage, QueryCursors, ResetMessage, StreamMessage } from "../shared/protocol.ts";
 import type { Delta, Id, Readable, Triple, Value } from "../shared/types.ts";
 import { isEmptyDelta } from "../shared/types.ts";
 import { isRef, tripleKey } from "../shared/value.ts";
@@ -56,22 +58,42 @@ type EvalResult = {
   triples: Map<string, Triple>;
   rows: number;
   bytes: number;
-  exceeded: boolean;
-  reason: string;
+};
+
+/** Soft size signal. The result is still sent. */
+export type LargeResult = {
+  query: string;
+  actor: Id;
+  rows: number;
+  bytes: number;
+  threshold: { rows?: number; bytes?: number };
+};
+
+export type SyncEngineOptions = {
+  /** Warn when a result is larger than this. Never truncates. */
+  largeResult?: { rows?: number; bytes?: number };
+  /** Called instead of `console.warn` when a result crosses `largeResult`. */
+  onLargeResult?: (event: LargeResult) => void;
 };
 
 const encoder = new TextEncoder();
 
 export class SyncEngine {
-  /** Clock for retention. `sweepRetention` moves it; writes do not. */
+  /** Clock for retention and `.freshFor`. `sweepRetention` moves it; writes do not. */
   #now = Date.now();
+  readonly #largeResult: { rows?: number; bytes?: number } | undefined;
+  readonly #onLargeResult: ((event: LargeResult) => void) | undefined;
 
   constructor(
     readonly definition: SyncSchema,
     readonly storage: StorageAdapter,
     readonly flat: Schema,
     readonly entities: Entities,
-  ) {}
+    options: SyncEngineOptions = {},
+  ) {
+    this.#largeResult = options.largeResult;
+    this.#onLargeResult = options.onLargeResult;
+  }
 
   get now(): number {
     return this.#now;
@@ -113,16 +135,12 @@ export class SyncEngine {
     for (const spec of this.definition.queries) {
       const cursor = cursors?.[spec.name];
       const past = this.#past(cursor);
-      const now = this.#evaluate(spec, sub.actor, this.storage);
-      if (past === null || now.exceeded) {
-        this.#install(sub, spec, head, now, past === null || !sub.held.has(spec.name));
-        continue;
-      }
-      const previous = this.#evaluate(spec, sub.actor, past);
-      if (previous.exceeded) {
+      const now = this.#evaluate(spec, sub.actor, this.storage, true);
+      if (past === null) {
         this.#install(sub, spec, head, now, true);
         continue;
       }
+      const previous = this.#evaluate(spec, sub.actor, past, false);
       this.#emitDiff(sub, spec, head, previous.triples, now);
     }
     sub.send({ kind: "synced" });
@@ -130,9 +148,8 @@ export class SyncEngine {
 
   /**
    * Re-evaluate every query for every live connection and send the diffs.
-   * One evaluation per distinct actor. Results are bounded, so the cost is
-   * the number of connections times a cheap query — the trade for having no
-   * shared snapshot.
+   * One evaluation per distinct actor. Freshness rules are what keep each
+   * result small — the trade for having no shared snapshot.
    */
   fanout(subs: readonly SyncSubscription[]): void {
     if (subs.length === 0) return;
@@ -143,7 +160,7 @@ export class SyncEngine {
       if (!results) {
         results = new Map();
         for (const spec of this.definition.queries) {
-          results.set(spec.name, this.#evaluate(spec, sub.actor, this.storage));
+          results.set(spec.name, this.#evaluate(spec, sub.actor, this.storage, true));
         }
         byActor.set(sub.actor, results);
       }
@@ -152,10 +169,6 @@ export class SyncEngine {
         const held = sub.held.get(spec.name);
         if (!held) {
           this.#install(sub, spec, head, now, true);
-          continue;
-        }
-        if (now.exceeded) {
-          sub.send(budgetMessage(spec, head, now));
           continue;
         }
         this.#emitDiff(sub, spec, head, held.triples, now);
@@ -183,11 +196,6 @@ export class SyncEngine {
   }
 
   #install(sub: SyncSubscription, spec: SyncQuerySpec, version: number, now: EvalResult, replace: boolean): void {
-    if (now.exceeded) {
-      sub.send(budgetMessage(spec, version, now));
-      if (!sub.held.has(spec.name)) sub.held.set(spec.name, { version, triples: new Map() });
-      return;
-    }
     const previous = sub.held.get(spec.name)?.triples ?? new Map<string, Triple>();
     sub.held.set(spec.name, { version, triples: now.triples });
     if (!replace && sameTriples(previous, now.triples)) return;
@@ -210,10 +218,6 @@ export class SyncEngine {
     previous: Map<string, Triple>,
     now: EvalResult,
   ): void {
-    if (now.exceeded) {
-      sub.send(budgetMessage(spec, version, now));
-      return;
-    }
     sub.held.set(spec.name, { version, triples: now.triples });
     const delta = diffTriples(previous, now.triples);
     if (isEmptyDelta(delta)) return;
@@ -226,7 +230,7 @@ export class SyncEngine {
     } satisfies DiffMessage);
   }
 
-  #evaluate(spec: SyncQuerySpec, actor: Id, store: Readable): EvalResult {
+  #evaluate(spec: SyncQuerySpec, actor: Id, store: Readable, report: boolean): EvalResult {
     const retained = new RetentionPass(store, this.flat, this.definition.retention, this.#now);
     const allowed = new Map<Id, boolean>();
     const can = (entity: EntityDef, subject: Id): boolean => {
@@ -239,6 +243,11 @@ export class SyncEngine {
     };
 
     let roots = matchWhere(store, spec.entity, spec.wheres).filter((id) => can(spec.entity, id));
+    if (spec.fresh.length > 0) {
+      roots = roots.filter((id) =>
+        isFresh(materializeRow(store, this.flat, spec.entity, id), spec.fresh, this.#now),
+      );
+    }
     roots = orderRoots(store, spec, roots);
 
     const triples = new Map<string, Triple>();
@@ -259,33 +268,33 @@ export class SyncEngine {
       }
     }
 
-    const rows = new Set<Id>();
-    for (const triple of triples.values()) rows.add(triple[0]);
+    const subjects = new Set<Id>();
+    for (const triple of triples.values()) subjects.add(triple[0]);
     const list = [...triples.values()].sort((a, b) => (tripleKey(a) < tripleKey(b) ? -1 : 1));
+    const rows = subjects.size;
     const bytes = encoder.encode(JSON.stringify(list)).length;
-    const budget = spec.budget;
-    const overRows = budget.rows !== undefined && rows.size > budget.rows;
-    const overBytes = budget.bytes !== undefined && bytes > budget.bytes;
-    const exceeded = overRows || overBytes;
-    const reason = exceeded
-      ? `Sync query "${spec.name}" is ${rows.size} rows / ${bytes} bytes, over its budget` +
-        ` (${budget.rows ?? "∞"} rows, ${budget.bytes ?? "∞"} bytes). ` +
-        `Narrow the query — the server will not drop rows to fit.`
-      : "";
-    return { triples, rows: rows.size, bytes, exceeded, reason };
+    if (report) this.#reportSize(spec.name, actor, rows, bytes);
+    return { triples, rows, bytes };
   }
-}
 
-function budgetMessage(spec: SyncQuerySpec, version: number, now: EvalResult): BudgetMessage {
-  return {
-    kind: "budget",
-    query: spec.name,
-    version,
-    rows: now.rows,
-    bytes: now.bytes,
-    budget: spec.budget,
-    reason: now.reason,
-  };
+  /** A size signal only. The triples are already the result that will be sent. */
+  #reportSize(query: string, actor: Id, rows: number, bytes: number): void {
+    const threshold = this.#largeResult;
+    if (!threshold) return;
+    const overRows = threshold.rows !== undefined && rows > threshold.rows;
+    const overBytes = threshold.bytes !== undefined && bytes > threshold.bytes;
+    if (!overRows && !overBytes) return;
+    const event: LargeResult = { query, actor, rows, bytes, threshold };
+    if (this.#onLargeResult) {
+      this.#onLargeResult(event);
+      return;
+    }
+    console.warn(
+      `Sync query "${query}" for ${actor} is ${rows} rows / ${bytes} bytes, ` +
+        `over the soft threshold (${threshold.rows ?? "∞"} rows, ${threshold.bytes ?? "∞"} bytes). ` +
+        `The result was still sent.`,
+    );
+  }
 }
 
 function sameTriples(a: Map<string, Triple>, b: Map<string, Triple>): boolean {
@@ -358,6 +367,15 @@ function matchesWhen(row: SyncRow, when: readonly AccessWhen[]): boolean {
     }
   }
   return true;
+}
+
+/** True when any freshness rule holds. No rules means every row is fresh. */
+function isFresh(row: SyncRow, rules: readonly FreshRule[], now: number): boolean {
+  return rules.some((rule) => {
+    if (rule.kind === "while") return rule.values.some((value) => holds(row[rule.field], value));
+    const at = row[rule.field];
+    return typeof at === "number" && at >= now - rule.ms;
+  });
 }
 
 function holds(actual: unknown, expected: Value): boolean {

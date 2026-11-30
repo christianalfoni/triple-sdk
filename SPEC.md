@@ -966,19 +966,32 @@ connection receives is one **diff per named query**, not a slice of the log
 and not a shared snapshot.
 
 ```
-Sync.from(Issue).where("status", "open").include(Comment, "issue").budget({ rows: 500 })
-Sync.from(Issue).orderBy("rank", "desc").limit(50).budget({ rows: 200 })
+Sync.from(Issue).include(Comment, "issue")
+  .freshWhile("status", ["open", "in_progress"])
+  .freshFor("updatedAt", "30d")
+Sync.from(Issue).orderBy("updatedAt", "desc").limit(50)
 ```
 
 A query names its roots, its `where` (AND, literal), the rows that travel with
-each root (`include`), an optional ordered window (`orderBy` + `limit`), and a
-**budget**. The budget is required. `.limit()` is truncation: it keeps the
-first N roots after access and retention, and a root that falls out of the
-window is a removal, together with the rows included from it. `.budget()` is
-not truncation. If the result — roots plus included rows, or the JSON size of
-their triples — is over the ceiling, the server sends `budget` and sends no
-partial result. The previous result, if the client has one, stays until a
-later result fits.
+each root (`include`), optional freshness rules, and an optional ordered
+window (`orderBy` + `limit`). `.limit()` is truncation: it keeps the first N
+roots after access, retention, and freshness, and a root that falls out of
+the window is a removal, together with the rows included from it.
+
+**Freshness.** `.freshWhile(field, values)` holds while the field equals one
+of the values. `.freshFor(field, duration)` holds while that numeric
+timestamp is within `"30d"` / `"12h"` / `"45m"` / `"10s"` of the retention
+clock. Several rules are OR. No rules means every matching row is fresh.
+This is the same send-time filter as `.retain()`: it does not delete facts,
+it runs before the window, and `sweepRetention(now)` re-evaluates it with no
+write. A row that fails every rule leaves the stream, included rows with it.
+A row that holds again enters. `client.query` does not apply freshness, so a
+stale row stays readable.
+
+**Soft size.** `largeResult: { rows, bytes }` on the server is a signal.
+Crossing it calls `onLargeResult`, or logs when no callback is set. The
+result is sent whole. Freshness is what keeps a query small: a rule that
+matches everything was going to be a bad screen anyway.
 
 **Cursors.** Each query has a version: the log version of the result the
 client has applied. On connect the client sends that map (`null` if it has
@@ -1007,12 +1020,11 @@ only collected for roots that passed; a direct `client.query` of an unruled
 entity is not narrowed by a parent.
 
 **Entering without a self-change.** Evaluation is repeated for each connected
-actor after every commit, and when `sweepRetention` moves the clock. The
-result is bounded, so a reset is cheap and nothing is shared across
-connections. A new `Member` row changes who passes `via`, so issues enter or
-leave that connection even though their own triples did not change. The same
-pass is what drops a comment when its issue leaves the window or the access
-filter.
+actor after every commit, and when `sweepRetention` moves the clock. Nothing
+is shared across connections. A new `Member` row changes who passes `via`, so
+issues enter or leave that connection even though their own triples did not
+change. The same pass drops a comment when its issue leaves the window, the
+access filter, or freshness.
 
 **Client.** The stream fills one local store, the union of the query results.
 `read` and `watch` run there and do not post a query. `query` posts one

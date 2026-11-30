@@ -11,7 +11,7 @@ import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples, type ReadFilter } from "../shared/query.ts";
 import type { SyncSchema } from "../shared/sync.ts";
 import type { QueryCursors } from "../shared/protocol.ts";
-import { accessAllows, SyncEngine, type SyncSubscription } from "./sync.ts";
+import { accessAllows, SyncEngine, type LargeResult, type SyncSubscription } from "./sync.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
 import {
   canSeeSubject,
@@ -77,6 +77,13 @@ export type TripleServerOptions = {
    * those results, writes, and `query`.
    */
   sync?: SyncSchema;
+  /**
+   * §7.8 — soft size signal for a sync result. Crossing it calls
+   * `onLargeResult` (or logs, when no callback is set). The result is still
+   * sent in full. Freshness rules are what keep a query small.
+   */
+  largeResult?: { rows?: number; bytes?: number };
+  onLargeResult?: (event: LargeResult) => void;
 };
 
 type Subscriber = {
@@ -104,15 +111,26 @@ export class TripleServer {
   readonly #retainLog: number | undefined;
   #entities: Entities = {};
   #engine?: SyncEngine;
+  readonly #largeResult: { rows?: number; bytes?: number } | undefined;
+  readonly #onLargeResult: ((event: LargeResult) => void) | undefined;
 
   constructor(options: TripleServerOptions) {
     this.storage = options.storage ?? new MemoryStorage();
     this.#retainLog = options.retainLog;
+    this.#largeResult = options.largeResult;
+    this.#onLargeResult = options.onLargeResult;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
-    if (options.sync) {
-      this.#engine = new SyncEngine(options.sync, this.storage, this.schema, this.#entities);
-    }
+    if (options.sync) this.#engine = this.#engineFor(options.sync);
+  }
+
+  #engineFor(sync: SyncSchema, now?: number): SyncEngine {
+    const engine = new SyncEngine(sync, this.storage, this.schema, this.#entities, {
+      largeResult: this.#largeResult,
+      onLargeResult: this.#onLargeResult,
+    });
+    if (now !== undefined) engine.setNow(now);
+    return engine;
   }
 
   /**
@@ -149,10 +167,7 @@ export class TripleServer {
     this.acceptedSchemas = new Set([this.schemaHash, ...(options.compatibleSchemas ?? [])]);
     this.#entities = app.entities;
     if (this.#engine) {
-      const now = this.#engine.now;
-      const definition = this.#engine.definition;
-      this.#engine = new SyncEngine(definition, this.storage, this.schema, this.#entities);
-      this.#engine.setNow(now);
+      this.#engine = this.#engineFor(this.#engine.definition, this.#engine.now);
     }
     this.#required.clear();
     for (const [name, entity] of Object.entries(app.entities)) {
