@@ -960,10 +960,9 @@ cache entirely.
 
 ### 7.8 Sync queries — no snapshots
 
-When a server is constructed with a `Sync.build` schema, the stream above is
-replaced for that cell. The log is still the one append-only log. What a
-connection receives is one **diff per named query**, not a slice of the log
-and not a shared snapshot.
+A connection that sends client sync queries replaces the legacy stream. The
+log is still the one append-only log. What a connection receives is one
+**diff per named query**, not a slice of the log and not a shared snapshot.
 
 ```
 Issue = Schema.from({ ... })
@@ -987,8 +986,11 @@ level deep: a single ref back to the root.
 the values. `.for(field, duration)` holds while that numeric timestamp is
 within `"30d"` / `"12h"` / `"45m"` / `"10s"` of the retention clock. Several
 rules are OR. No rules means always relevant. It does not delete facts. It
-runs before the window, and `sweepRetention(now)` re-evaluates it with no
-write. A row that fails every rule leaves the stream, included rows with it.
+runs before the window. A row that fails every rule leaves the stream,
+included rows with it. Time-based `.for` rules are armed on a min-heap: the
+server (and a Durable Object storage alarm, when the cell is one) removes the
+row at the first millisecond it is stale, with no caller. `sweepRetention(now)`
+does that same pass for tests and for a manual clock.
 A row that holds again enters. `client.query` applies access and does **not**
 apply relevance, so a stale row stays readable.
 
@@ -1003,7 +1005,8 @@ name the new field; removing a field fails only the queries that still use it.
 
 **Soft size.** `largeResult: { rows, bytes }` is a signal. Crossing it calls
 `onLargeResult`, or logs when no callback is set. The result is sent whole.
-Identical query shapes for one actor share one evaluation at a given version.
+Identical query shapes share one result across actors whose access bindings
+match (see Scaling). One actor with the same shape twice is the trivial case.
 
 **Cursors.** Each query has a version: the log version of the result the
 client has applied. On connect the client sends that map (`null` if it has
@@ -1031,21 +1034,40 @@ entity with no rules is public, which is how a selection can still return
 only collected for roots that passed; a direct `client.query` of an unruled
 entity is not narrowed by a parent.
 
-**Entering without a self-change.** Evaluation is repeated for each installed
-query after every commit, and when `sweepRetention` moves the clock. The same
-shape for the same actor is evaluated once. A new `Member` row changes who
-passes `via`, so issues enter or leave that connection even though their own
-triples did not change. The same pass drops a comment when its issue leaves
-the window, access, or relevance.
+**Entering without a self-change.** A write re-checks only the shapes its
+topics can affect, and patches those results. A new `Member` row changes who
+passes `via`. That is not a patch of the old result: the next read recomputes
+the actor's access key and diffs onto the other shared result, so issues
+enter or leave even though their own triples did not change. The same pass
+drops a comment when its issue leaves the window, access, or relevance.
+
+**Scaling.** Access equivalence is the sorted list of actor-dependent
+bindings a query can still match. `me(field)` binds the actor id, unless a
+`where` contradicts that rule's `.when` — the open board drops the draft
+rule, so teammates share, and a draft query does not. `via(field, Link, user)`
+binds the sorted link keys for that actor. Relevance is not in the key.
+Topics are the entity, each predicate the shape reads (root, includes, and
+the via link), and `value:predicate=json` for equality wheres. A write unions
+the shapes on the predicates it touched, then skips a shape whose equality
+`where` cannot see those subjects. Incremental maintenance inserts, removes,
+or reorders the touched root and rebuilds the window, including the row that
+fell out and the one that backfills. A custom retention rule falls back to a
+full re-run and is logged once (`sync ivm fallback: retention`). The shared
+result is the reset cache: later connections with the same shape and access
+key do not re-run the query, and the patch advances the cached version. A
+catch-up below the head still rebuilds the result at the old cursor. Each
+subscriber still receives their own diff, so message cost follows the number
+of connections the write actually matches.
 
 **Client.** The stream fills one local store, the union of the query results.
 `read` and `watch` run there and do not post a query. `query` posts one
 access-checked read; the triples are not merged, not watched, and not writable.
 
 **Retention.** `.retain({ issue: (row, ctx) => ... })` runs before the window,
-as a send-time filter. It does not delete facts. `ctx.daysAgo` reads the clock
-`sweepRetention` last set, so a row can age out with no write; the next
-retained row enters the window.
+as a send-time filter, AND with relevance. It cannot widen. It does not
+delete facts. A custom rule is not patchable, so a write that touches such a
+shape rebuilds it and logs the fallback. `ctx.daysAgo` reads the clock
+`sweepRetention` last set.
 
 ---
 

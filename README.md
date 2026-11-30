@@ -981,21 +981,64 @@ The connection stays up.
 
 Relevance rules are OR. A row stays on the stream while any of them holds,
 and the client's `where` can only remove more. A status change that fails
-every rule, or `sweepRetention(now)` moving the clock, removes the row and
-its included comments. The facts stay stored, so `client.query` still returns
-a stale row. `.limit(50)` is a window of what remains. A result past
-`largeResult` warns through `onLargeResult` (or a log line) and is sent whole.
-Identical query shapes for the same actor share one evaluation.
+every rule removes the row and its included comments. The facts stay stored,
+so `client.query` still returns a stale row. `.limit(50)` is a window of what
+remains. A result past `largeResult` warns through `onLargeResult` (or a log
+line) and is sent whole.
 
-A `Member` row added or removed re-evaluates the connection, so an issue
-enters or leaves without itself changing. Field names, values, and durations
-are checked: a wrong name, a wrong value, or `"nope"` where `"30d"` belongs
-is a compile error.
+Field names, values, and durations are checked: a wrong name, a wrong value,
+or `"nope"` where `"30d"` belongs is a compile error. The server runs queries
+it did not deploy, so each connection is capped (`syncLimits`: how many
+queries, wheres, and includes). A client only holds the rows its queries
+still match — offline is that set, not the whole team. The log floor is
+unchanged.
 
-The server runs queries it did not deploy, so each connection is capped
-(how many queries, wheres, and includes). The cost is CPU per connected
-query, not a copy of the data. A client only holds the rows its queries still
-match — offline is that set, not the whole team. The log floor is unchanged.
+### How a write reaches many connections
+
+A write does not re-run every live query.
+
+**Access equivalence.** Actors with the same query shape share one result
+when their access bindings match. `me(field)` binds the actor id, so two
+people do not share a result while that rule can still match — a draft owned
+by one of them would leak. A `where` that contradicts the rule's `.when`
+(the board asks for `status = open`, and `me("owner")` only applies to
+drafts) drops that binding, and teammates share. `via(field, Link, user)`
+binds the sorted set of link keys for that actor (the team ids). Same
+membership, same binding. Relevance does not mention the actor, so it is not
+part of the key. Included entities add their own rules. The key is those
+bindings, sorted.
+
+**Topics.** Each shape is indexed by the entities and predicates it reads,
+plus equality values (`issue/team = team_1`). A write only re-checks shapes
+that name a predicate in the delta, and then only the ones whose `where` can
+see the touched subjects. A title edit on team 0 does not touch team 1's
+board.
+
+**Incremental maintenance.** The shared result keeps every matching root, in
+order, and the triples of the window. A touched root is re-checked and
+inserted, removed, or updated. A window emits the row that fell out and
+pulls the next one in, with its includes. A case the patch cannot see — a
+custom `.retain()` rule, which may read rows the delta did not name —
+rebuilds that result and logs `sync ivm fallback: retention`.
+
+**Reset cache.** The shared result is the cache. A later connection with the
+same shape and the same access key is handed that result, with its version,
+instead of running the query. The patch advances it, so a reset does not
+rebuild it.
+
+**Relevance timers.** Each root with a `.for` rule and no `.while` currently
+holding records the first millisecond it goes stale, on a min-heap. The
+server arms a timer (and a Durable Object storage alarm, when the cell is
+one) and removes the row when it fires. `sweepRetention(now)` still does the
+same pass for tests and for a manual clock. A membership change is not a
+patch of the old group: the next read recomputes that actor's access key and
+diffs onto the other result.
+
+The limit that remains is the fan-out itself. Actors who share a result
+still each receive their own diff, and a catch-up below the head still
+rebuilds the result at the old cursor. CPU follows distinct shapes a write
+can touch, not the number of connections. `pnpm --filter triple-sdk sync:bench`
+measures that (1k actors, 20 teams, 40 title writes on the hot team).
 
 ---
 

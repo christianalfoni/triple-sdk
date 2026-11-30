@@ -48,6 +48,7 @@ import type { Delta, Id, Readable, Triple, Value } from "../shared/types.ts";
 import { isEmptyDelta } from "../shared/types.ts";
 import { isRef, tripleKey } from "../shared/value.ts";
 import { RetentionPass } from "./retention.ts";
+import { bindingsFor, relevanceExpiry, SyncMaintainer, holdsWhere } from "./sync-maintain.ts";
 
 export type HeldQuery = {
   version: number;
@@ -93,6 +94,16 @@ type EvalResult = {
   triples: Map<string, Triple>;
   rows: number;
   bytes: number;
+  allRoots: Id[];
+};
+
+export type SyncStats = {
+  /** Full query evaluations. A shared shape does this once per access class. */
+  computes: number;
+  /** Results patched from a write instead of re-queried. */
+  ivm: number;
+  /** Reasons incremental maintenance rebuilt a result, each logged once. */
+  fallbacks: readonly string[];
 };
 
 /** Soft size signal. The result is still sent. */
@@ -123,9 +134,10 @@ export class SyncEngine {
   readonly #onLargeResult: ((event: LargeResult) => void) | undefined;
   readonly #limits: SyncLimits;
   readonly #retention: Retention | undefined;
-  /** Live evaluations at the current version, keyed by actor and query shape. */
-  #cache = new Map<string, EvalResult>();
-  #cacheVersion = -1;
+  #views!: SyncMaintainer;
+  #computes = 0;
+  #ivm = 0;
+  readonly #fallbackReasons = new Set<string>();
 
   constructor(
     readonly storage: StorageAdapter,
@@ -137,6 +149,33 @@ export class SyncEngine {
     this.#onLargeResult = options.onLargeResult;
     this.#limits = { ...DEFAULT_SYNC_LIMITS, ...options.limits };
     this.#retention = options.retention;
+    this.#views = new SyncMaintainer({
+      now: () => this.#now,
+      storage: () => this.storage,
+      compute: (spec, actor) => {
+        const result = this.#compute(spec as AcceptedQuery, actor, this.storage, true);
+        return { triples: result.triples, allRoots: result.allRoots };
+      },
+      accessKey: (spec, actor) => this.#accessKey(spec as AcceptedQuery, actor),
+      visible: (spec, actor, subject) => this.#visible(spec as AcceptedQuery, actor, subject),
+      triplesFor: (spec, actor, roots) => this.#triplesFor(spec as AcceptedQuery, actor, roots),
+      expiry: (spec, subject) => this.#expiry(spec as AcceptedQuery, subject),
+      fallback: (reason) => this.#fallback(reason),
+      onIvm: () => {
+        this.#ivm++;
+      },
+      retention: () => this.#retention !== undefined,
+    });
+  }
+
+  /** How the live path is spending its work. Tests and the scale bench read this. */
+  stats(): SyncStats {
+    return { computes: this.#computes, ivm: this.#ivm, fallbacks: [...this.#fallbackReasons] };
+  }
+
+  /** Next time a synced row's `.for` rule lapses, or null if none are scheduled. */
+  nextExpiry(): number | null {
+    return this.#views.nextExpiry();
   }
 
   get now(): number {
@@ -146,9 +185,7 @@ export class SyncEngine {
   /** Move the retention clock. The caller re-evaluates live connections. */
   setNow(now: number): void {
     this.#now = now;
-    // The clock is not a log version. A sweep must not reuse the previous result.
-    this.#cache.clear();
-    this.#cacheVersion = -1;
+    this.#views.expire(now);
   }
 
   /**
@@ -235,7 +272,10 @@ export class SyncEngine {
    * Re-evaluate every installed query and send the diffs. Identical shapes
    * for the same actor share one evaluation for this version.
    */
-  fanout(subs: readonly SyncSubscription[]): void {
+  fanout(subs: readonly SyncSubscription[], delta?: Delta): void {
+    // Keep shared results current even when nobody is listening, so the next
+    // reset does not revive a row a write already changed.
+    if (delta && !isEmptyDelta(delta)) this.#views.apply(delta);
     if (subs.length === 0) return;
     const head = this.storage.version;
     for (const sub of subs) {
@@ -306,18 +346,11 @@ export class SyncEngine {
   }
 
   #evaluate(spec: AcceptedQuery, actor: Id, store: Readable, report: boolean): EvalResult {
-    const live = store === this.storage;
-    if (live) {
-      if (this.#cacheVersion !== this.storage.version) {
-        this.#cache.clear();
-        this.#cacheVersion = this.storage.version;
-      }
-      const cached = this.#cache.get(`${actor}\0${spec.shape}`);
-      if (cached) return cached;
+    if (store === this.storage) {
+      const triples = this.#views.result(spec, actor);
+      return { triples, rows: 0, bytes: 0, allRoots: [] };
     }
-    const result = this.#compute(spec, actor, store, report && live);
-    if (live) this.#cache.set(`${actor}\0${spec.shape}`, result);
-    return result;
+    return this.#compute(spec, actor, store, report);
   }
 
   #compute(spec: AcceptedQuery, actor: Id, store: Readable, report: boolean): EvalResult {
@@ -334,8 +367,10 @@ export class SyncEngine {
       return ok;
     };
 
+    this.#computes++;
     let roots = matchWhere(store, spec.entity, spec.wheres).filter((id) => can(spec.entity, id));
-    roots = orderRoots(store, spec, roots);
+    const allRoots = orderRoots(store, spec, roots);
+    roots = spec.limit !== undefined ? allRoots.slice(0, spec.limit) : allRoots;
 
     const triples = new Map<string, Triple>();
     const take = (subject: Id) => {
@@ -361,7 +396,64 @@ export class SyncEngine {
     const rows = subjects.size;
     const bytes = encoder.encode(JSON.stringify(list)).length;
     if (report) this.#reportSize(spec.name, actor, rows, bytes);
-    return { triples, rows, bytes };
+    return { triples, rows, bytes, allRoots };
+  }
+
+  #accessKey(spec: AcceptedQuery, actor: Id): string {
+    const parts = [
+      ...bindingsFor(this.storage, actor, spec.entity, spec.wheres),
+      ...spec.includes.flatMap((include) => bindingsFor(this.storage, actor, include.entity, [])),
+    ];
+    parts.sort();
+    return parts.join("|") || "public";
+  }
+
+  #visible(spec: AcceptedQuery, actor: Id, subject: Id): boolean {
+    if (!holdsWhere(this.storage, spec, subject)) return false;
+    if (!accessAllows(this.storage, this.flat, spec.entity, actor, subject)) return false;
+    const row = materializeRow(this.storage, this.flat, spec.entity, subject);
+    if (!isRelevant(row, modelRelevance(spec.entity), this.#now)) return false;
+    if (this.#retention && !new RetentionPass(this.storage, this.flat, this.#retention, this.#now).isRetained(subject)) {
+      return false;
+    }
+    return true;
+  }
+
+  #triplesFor(spec: AcceptedQuery, actor: Id, roots: readonly Id[]): Map<string, Triple> {
+    const store = this.storage;
+    const triples = new Map<string, Triple>();
+    const take = (subject: Id) => {
+      for (const triple of store.match([subject, undefined, undefined])) triples.set(tripleKey(triple), triple);
+    };
+    for (const root of roots) take(root);
+    for (const include of spec.includes) {
+      const predicate = predicateOf(include.entity, include.ref);
+      for (const root of roots) {
+        for (const [subject] of store.match([undefined, predicate, { id: root }])) {
+          if (subjectEntityName(subject) !== entityName(include.entity)) continue;
+          if (!accessAllows(store, this.flat, include.entity, actor, subject)) continue;
+          if (!isRelevant(materializeRow(store, this.flat, include.entity, subject), modelRelevance(include.entity), this.#now)) {
+            continue;
+          }
+          if (this.#retention && !new RetentionPass(store, this.flat, this.#retention, this.#now).isRetained(subject)) continue;
+          take(subject);
+        }
+      }
+    }
+    return triples;
+  }
+
+  #expiry(spec: AcceptedQuery, subject: Id): number | null {
+    if (this.storage.match([subject, undefined, undefined]).length === 0) return null;
+    const row = materializeRow(this.storage, this.flat, spec.entity, subject);
+    return relevanceExpiry(row, modelRelevance(spec.entity), this.#now);
+  }
+
+  #fallback(reason: string): void {
+    if (!this.#fallbackReasons.has(reason)) {
+      this.#fallbackReasons.add(reason);
+      console.warn(`sync ivm fallback: ${reason}`);
+    }
   }
 
   #one(name: string, raw: SyncWireQuery): { query: AcceptedQuery } | { error: SyncErrorMessage } {
@@ -684,7 +776,7 @@ function orderRoots(store: Readable, spec: AcceptedQuery, roots: Id[]): Id[] {
   } else {
     sorted.sort();
   }
-  return spec.limit !== undefined ? sorted.slice(0, spec.limit) : sorted;
+  return sorted;
 }
 
 function compareValues(a: Value | undefined, b: Value | undefined): number {

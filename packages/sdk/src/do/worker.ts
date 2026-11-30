@@ -23,21 +23,30 @@ const resolveActor = (request: Request): string =>
   request.headers.get("x-actor") ?? DEMO_USER;
 
 export class WorkspaceCell {
+  readonly #server: TripleServer;
   readonly #handle: (request: Request) => Promise<Response>;
 
   constructor(state: DurableObjectState) {
-    const server = new TripleServer({
+    this.#server = new TripleServer({
       schema,
       policy,
       storage: new DurableStorage(state.storage),
       retainLog: 10_000,
+      onRelevanceAlarm: (at) => {
+        void state.storage.setAlarm(at);
+      },
     });
-    if (server.storage.version === 0) seed(server);
-    this.#handle = createFetchHandler(server, resolveActor);
+    if (this.#server.storage.version === 0) seed(this.#server);
+    this.#handle = createFetchHandler(this.#server, resolveActor);
   }
 
   fetch(request: Request): Promise<Response> {
     return this.#handle(request);
+  }
+
+  /** Storage alarm for time-based relevance. Node uses its own timer. */
+  alarm(): void {
+    this.#server.sweepRetention(Date.now());
   }
 }
 

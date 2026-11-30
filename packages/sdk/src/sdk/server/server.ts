@@ -79,6 +79,12 @@ export type TripleServerOptions = {
   largeResult?: { rows?: number; bytes?: number };
   onLargeResult?: (event: LargeResult) => void;
   /**
+   * Fired with the next time a relevance `.for` rule lapses. A Durable
+   * Object sets a storage alarm from this and calls `sweepRetention` from
+   * `alarm()`. Node arms its own timer either way.
+   */
+  onRelevanceAlarm?: (at: number) => void;
+  /**
    * §7.8 — caps on client sync queries. A query past a cap is refused on its
    * own; the connection stays up. Defaults: 32 queries, 8 includes, 16 wheres.
    */
@@ -120,6 +126,8 @@ export class TripleServer {
   readonly #onLargeResult: ((event: LargeResult) => void) | undefined;
   readonly #syncLimits: Partial<SyncLimits> | undefined;
   readonly #retain: Retention | undefined;
+  readonly #onRelevanceAlarm: ((at: number) => void) | undefined;
+  #relevanceTimer?: ReturnType<typeof setTimeout>;
 
   constructor(options: TripleServerOptions) {
     this.storage = options.storage ?? new MemoryStorage();
@@ -128,6 +136,7 @@ export class TripleServer {
     this.#onLargeResult = options.onLargeResult;
     this.#syncLimits = options.syncLimits;
     this.#retain = options.retain;
+    this.#onRelevanceAlarm = options.onRelevanceAlarm;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
     this.#engine = this.#engineFor();
@@ -285,8 +294,9 @@ export class TripleServer {
     const entry = this.storage.apply(delta, actor);
     if (entry) {
       this.#compactIfDue(entry.version);
-      this.#engine?.fanout(this.#syncSubscribers());
+      this.#engine?.fanout(this.#syncSubscribers(), entry.delta);
       if (fanOut) this.#send(fanOut.subscribers.filter(([subscriber]) => !subscriber.sync), entry.version, actor);
+      this.#armRelevance();
     }
 
     if (!entry) {
@@ -354,6 +364,7 @@ export class TripleServer {
 
     if (this.#engine && subscriber.sync) {
       this.#engine.catchUp(subscriber.sync, subscriber.syncErrors ?? []);
+      this.#armRelevance();
       return () => this.#unsubscribe(subscriber);
     }
 
@@ -621,8 +632,9 @@ export class TripleServer {
     const entry = this.storage.apply(delta, actor);
     if (entry) {
       this.#compactIfDue(entry.version);
-      this.#engine?.fanout(this.#syncSubscribers());
+      this.#engine?.fanout(this.#syncSubscribers(), entry.delta);
       if (fanOut) this.#send(fanOut.subscribers.filter(([subscriber]) => !subscriber.sync), entry.version, actor);
+      this.#armRelevance();
     }
     return entry;
   }
@@ -636,6 +648,12 @@ export class TripleServer {
     if (!this.#engine) return;
     this.#engine.setNow(now);
     this.#engine.fanout(this.#syncSubscribers());
+    this.#armRelevance();
+  }
+
+  /** Counters for the scale path: full evaluations, incremental patches, fallbacks. */
+  syncStats(): { computes: number; ivm: number; fallbacks: readonly string[] } {
+    return this.#engine?.stats() ?? { computes: 0, ivm: 0, fallbacks: [] };
   }
 
   #syncSubscribers(): SyncSubscription[] {
@@ -646,6 +664,16 @@ export class TripleServer {
 
   #legacySubscribers(): Subscriber[] {
     return [...this.#subscribers].filter((subscriber) => !subscriber.sync);
+  }
+
+  #armRelevance(): void {
+    if (this.#relevanceTimer) clearTimeout(this.#relevanceTimer);
+    const at = this.#engine?.nextExpiry() ?? null;
+    if (at === null) return;
+    const delay = Math.max(0, Math.min(at - Date.now(), 2_147_483_647));
+    this.#relevanceTimer = setTimeout(() => this.sweepRetention(Date.now()), delay);
+    this.#relevanceTimer.unref?.();
+    this.#onRelevanceAlarm?.(at);
   }
 
   /**

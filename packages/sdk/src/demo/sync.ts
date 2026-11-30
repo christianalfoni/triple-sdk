@@ -703,6 +703,150 @@ function runRetention(storage: StorageAdapter): void {
   stop();
 }
 
+function runScale(storage: StorageAdapter): void {
+  const server = new TripleServer({ schema, storage });
+  const tx = server.transaction();
+  tx.edit(User, "user_a").name = "A";
+  tx.edit(User, "user_b").name = "B";
+  tx.edit(User, "user_c").name = "C";
+  tx.edit(Team, "team_1").name = "One";
+  tx.edit(Team, "team_2").name = "Two";
+  tx.edit(Member, "member_a").user = { id: "user_a" };
+  tx.edit(Member, "member_a").team = { id: "team_1" };
+  tx.edit(Member, "member_b").user = { id: "user_b" };
+  tx.edit(Member, "member_b").team = { id: "team_1" };
+  tx.edit(Member, "member_c").user = { id: "user_c" };
+  tx.edit(Member, "member_c").team = { id: "team_2" };
+  for (const [id, rank, team] of [
+    ["issue_a", 1, "team_1"],
+    ["issue_b", 2, "team_1"],
+    ["issue_c", 3, "team_1"],
+    ["issue_d", 1, "team_2"],
+  ] as const) {
+    tx.edit(Issue, id).title = id;
+    tx.edit(Issue, id).owner = { id: "user_a" };
+    tx.edit(Issue, id).team = { id: team };
+    tx.edit(Issue, id).status = "open";
+    tx.edit(Issue, id).rank = rank;
+    tx.edit(Issue, id).updatedAt = Date.now();
+  }
+  tx.edit(Issue, "issue_draft").title = "Secret";
+  tx.edit(Issue, "issue_draft").owner = { id: "user_a" };
+  tx.edit(Issue, "issue_draft").team = { id: "team_1" };
+  tx.edit(Issue, "issue_draft").status = "draft";
+  tx.edit(Issue, "issue_draft").updatedAt = Date.now();
+  server.commit(tx);
+
+  const board = Sync.build({
+    board: Sync.from(Issue).where("status", "open").where("team", { id: "team_1" }),
+  });
+  const before = server.syncStats().computes;
+  const stopA = server.subscribe("user_a", () => {}, payload(board, { board: null }));
+  const stopB = server.subscribe("user_b", () => {}, payload(board, { board: null }));
+  assert(server.syncStats().computes === before + 1, "two teammates with the same membership share one evaluation");
+
+  const everything = Sync.build({ all: Sync.from(Issue).where("team", { id: "team_1" }) });
+  const ada = texts(open(server, "user_a", everything, { all: null }), "reset");
+  const bee = texts(open(server, "user_b", everything, { all: null }), "reset");
+  assert(ada.includes("Secret"), "the owner still receives their draft");
+  assert(!bee.includes("Secret"), "a teammate does not receive that draft — me() is not shared");
+
+  const computes = server.syncStats().computes;
+  const ivm = server.syncStats().ivm;
+  const edit = server.transaction();
+  edit.edit(Issue, "issue_a").title = "renamed";
+  server.commit(edit);
+  assert(server.syncStats().computes === computes, "a title edit patches the result instead of re-querying");
+  assert(server.syncStats().ivm > ivm, "the patch is counted as incremental maintenance");
+
+  const other: StreamMessage[] = [];
+  const stopOther = server.subscribe("user_c", (message) => other.push(message), payload(board, { board: null }));
+  const mark = other.length;
+  const noise = server.transaction();
+  noise.edit(Issue, "issue_d").title = "elsewhere";
+  server.commit(noise);
+  assert(texts(other.slice(mark), "added").length === 0, "a write on another team does not fan out to this board");
+  stopA();
+  stopB();
+  stopOther();
+
+  const window = Sync.build({
+    window: Sync.from(Issue).where("team", { id: "team_1" }).where("status", "open").orderBy("rank", "desc").limit(2),
+  });
+  const messages: StreamMessage[] = [];
+  const stopW = server.subscribe("user_a", (message) => messages.push(message), payload(window, { window: null }));
+  const shown = texts(messages, "reset");
+  assert(shown.includes("issue_c") && shown.includes("issue_b") && !shown.includes("issue_a"), "the window is the top two ranks");
+  const at = messages.length;
+  const beforeWindow = server.syncStats().computes;
+  const add = server.transaction();
+  add.edit(Issue, "issue_top").title = "issue_top";
+  add.edit(Issue, "issue_top").owner = { id: "user_a" };
+  add.edit(Issue, "issue_top").team = { id: "team_1" };
+  add.edit(Issue, "issue_top").status = "open";
+  add.edit(Issue, "issue_top").rank = 9;
+  add.edit(Issue, "issue_top").updatedAt = Date.now();
+  server.commit(add);
+  assert(texts(messages.slice(at), "added").includes("issue_top"), "the new top row is added");
+  assert(texts(messages.slice(at), "removed").includes("issue_b"), "the row that fell out of the window is removed");
+  assert(server.syncStats().computes === beforeWindow, "the window backfill does not re-run the query");
+  stopW();
+
+  const retained = new TripleServer({
+    schema,
+    storage,
+    retain: { rules: new Map([["issue", () => true]]) },
+  });
+  const stopR = retained.subscribe("user_a", () => {}, payload(board, { board: null }));
+  const keep = retained.transaction();
+  keep.edit(Issue, "issue_a").title = "still";
+  retained.commit(keep);
+  assert(retained.syncStats().fallbacks.includes("retention"), "a custom retention rule falls back to a re-run and is logged");
+  stopR();
+}
+
+function runExpiry(storage: StorageAdapter): Promise<void> {
+  const UserE = Schema.from({ name: Schema.string() });
+  const TeamE = Schema.from({ name: Schema.string() });
+  const MemberE = Schema.from({ user: Schema.ref(UserE), team: Schema.ref(TeamE) });
+  const IssueE = Schema.from({
+    title: Schema.string(),
+    owner: Schema.ref(UserE),
+    team: Schema.ref(TeamE),
+    status: Schema.string(),
+    updatedAt: Schema.number(),
+  }).access((r) => [r.via("team", MemberE, "user")]).relevance((r) => [r.for("updatedAt", "1s")]);
+  const schemaE = Schema.build({ user: UserE, team: TeamE, member: MemberE, issue: IssueE });
+  const server = new TripleServer({ schema: schemaE, storage });
+  const tx = server.transaction();
+  tx.edit(UserE, "user_a").name = "A";
+  tx.edit(TeamE, "team_1").name = "One";
+  tx.edit(MemberE, "member_a").user = { id: "user_a" };
+  tx.edit(MemberE, "member_a").team = { id: "team_1" };
+  tx.edit(IssueE, "issue_soon").title = "Soon";
+  tx.edit(IssueE, "issue_soon").owner = { id: "user_a" };
+  tx.edit(IssueE, "issue_soon").team = { id: "team_1" };
+  tx.edit(IssueE, "issue_soon").status = "closed";
+  tx.edit(IssueE, "issue_soon").updatedAt = Date.now() - 1000 + 80;
+  server.commit(tx);
+  const query = Sync.build({ board: Sync.from(IssueE).where("team", { id: "team_1" }) });
+  const messages: StreamMessage[] = [];
+  const stop = server.subscribe(
+    "user_a",
+    (message) => messages.push(message),
+    toSyncSubscribe(query, schemaE.hash, { board: null }),
+  );
+  assert(texts(messages, "reset").includes("Soon"), "a row inside its .for window is synced");
+  const mark = messages.length;
+  return new Promise((resolve) => {
+    setTimeout(() => {
+      assert(texts(messages.slice(mark), "removed").includes("Soon"), "the server drops it when the .for rule lapses, with no sweepRetention call");
+      stop();
+      resolve();
+    }, 250);
+  });
+}
+
 async function main(): Promise<void> {
   const memory = () => new MemoryStorage();
   runCatchUp(memory());
@@ -710,6 +854,8 @@ async function main(): Promise<void> {
   runGuardrails(memory());
   runDedupe(memory());
   runLargeResult(memory());
+  runScale(memory());
+  await runExpiry(memory());
   runWindow(memory());
   runMembership(memory());
   runMove(memory());
@@ -729,6 +875,8 @@ async function main(): Promise<void> {
   runGuardrails(sqlite());
   runDedupe(sqlite());
   runLargeResult(sqlite());
+  runScale(sqlite());
+  await runExpiry(sqlite());
   runWindow(sqlite());
   runMembership(sqlite());
   runMove(sqlite());
