@@ -21,13 +21,11 @@
  * rows that fall out are removals.
  */
 
-import type { ValueOfField } from "./query.ts";
+import { Query, QueryBuilder } from "./query.ts";
 import {
   entityName,
-  FieldBuilder,
+  predicateOf,
   type EntityDef,
-  type FieldKey,
-  type RefTo,
   type SyncContract,
 } from "./schema.ts";
 import type { SyncSubscribe, SyncWireQuery } from "./protocol.ts";
@@ -55,7 +53,8 @@ export type Retention = {
 
 export type WhereClause =
   | { field: string; value: Value }
-  | { field: string; anyOf: readonly Value[] };
+  | { field: string; anyOf: readonly Value[] }
+  | { field: string; withinMs: number };
 
 export type IncludeClause = { entity: EntityDef; ref: string };
 
@@ -71,112 +70,20 @@ export type SyncQuerySpec = {
   limit?: number;
 };
 
-type OrderKey<E> = {
-  [K in keyof E]-?: E[K] extends FieldBuilder<
-    "string" | "number" | "boolean",
-    false,
-    boolean,
-    unknown
-  >
-    ? K
-    : never;
-}[keyof E] &
-  string;
-
-/** What `Sync.build` accepts. Methods stay on the class; this is only the shape. */
+/** What `Sync.build` accepts: a `Query.from` chain, checked by its one method. */
 export interface SyncQuery {
-  toSpec(name: string): SyncQuerySpec;
+  toSyncSpec(name: string): SyncQuerySpec;
 }
 
-type BuilderState<E extends EntityDef> = {
-  entity: E;
-  wheres: readonly WhereClause[];
-  includes: readonly IncludeClause[];
-  order?: SyncOrder;
-  limit?: number;
+type ModelsOf<F> = F extends QueryBuilder<infer E, any, any, infer I> ? E | I[number] : never;
+
+/** The fields coverage reads. A method-bearing builder is not used as a constraint. */
+type CoverQuery = {
+  entity: EntityDef;
+  constraints: readonly any[];
+  window: { order?: { predicate: string; direction: "asc" | "desc" }; limit?: number };
+  syncIncludes: readonly { entity: EntityDef; ref: string }[];
 };
-
-/**
- * One sync query in progress. Immutable: each call returns a new builder.
- * This says what the client wants to see. Access and relevance on the model
- * still apply — a where can narrow them and cannot turn them off.
- */
-export class SyncBuilder<E extends EntityDef, I extends readonly EntityDef[] = []> implements SyncQuery {
-  private readonly state: BuilderState<E>;
-
-  constructor(state: BuilderState<E>) {
-    this.state = state;
-  }
-
-  /**
-   * Keep roots whose field equals this value, or — given an array — any of
-   * them. Chained wheres are ANDs. A literal filter, not a partition.
-   */
-  where<K extends FieldKey<E>>(
-    field: K,
-    value: ValueOfField<E[K]> | readonly ValueOfField<E[K]>[],
-  ): SyncBuilder<E, I> {
-    const clause: WhereClause = Array.isArray(value)
-      ? { field, anyOf: value as readonly Value[] }
-      : { field, value: value as Value };
-    return new SyncBuilder({ ...this.state, wheres: [...this.state.wheres, clause] });
-  }
-
-  /**
-   * Rows that travel with each root. `ref` is a single ref on `entity`
-   * pointing at this query's root — `include(Comment, "issue")`.
-   */
-  include<F extends EntityDef>(entity: F, ref: RefTo<F, E>): SyncBuilder<E, [...I, F]> {
-    const builder = (entity as EntityDef)[ref as string];
-    if (!(builder instanceof FieldBuilder)) {
-      throw new Error(`include() ref "${String(ref)}" is not a field.`);
-    }
-    return new SyncBuilder<E, [...I, F]>({
-      ...this.state,
-      includes: [...this.state.includes, { entity, ref: ref as string }],
-    });
-  }
-
-  /**
-   * Total order for `.limit()`. Missing values sort last. Ties break on id,
-   * so a row that falls out of the window is a determined removal.
-   */
-  orderBy<K extends OrderKey<E>>(field: K, direction: "asc" | "desc" = "asc"): SyncBuilder<E, I> {
-    return new SyncBuilder({ ...this.state, order: { field, direction } });
-  }
-
-  /**
-   * Window of this many root rows, after access, retention, and relevance.
-   * The row that falls off the end is removed from the connection. A window
-   * is truncation by design. Requires `.orderBy()`.
-   */
-  limit(count: number): SyncBuilder<E, I> {
-    if (!Number.isInteger(count) || count < 1) {
-      throw new Error("limit() wants a positive integer — the window size.");
-    }
-    return new SyncBuilder({ ...this.state, limit: count });
-  }
-
-  /** @internal */
-  toSpec(name: string): SyncQuerySpec {
-    if (this.state.limit !== undefined && !this.state.order) {
-      throw new Error(
-        `Sync query "${name}" uses .limit() without .orderBy(). ` +
-          `A window needs an order so the row that falls out is well-defined.`,
-      );
-    }
-    return {
-      name,
-      entity: this.state.entity,
-      wheres: this.state.wheres,
-      includes: this.state.includes,
-      ...(this.state.order ? { order: this.state.order } : {}),
-      ...(this.state.limit !== undefined ? { limit: this.state.limit } : {}),
-    };
-  }
-}
-
-type ModelsOf<F> = F extends SyncBuilder<infer E, infer I> ? E | I[number] : never;
 
 /**
  * The client's sync definition. Pass it to `new TripleClient({ sync })`.
@@ -205,9 +112,11 @@ export function toSyncSubscribe(
       name: spec.name,
       entity: entityName(spec.entity),
       where: spec.wheres.map((clause) =>
-        "anyOf" in clause
-          ? { field: clause.field, anyOf: [...clause.anyOf] }
-          : { field: clause.field, value: clause.value },
+        "withinMs" in clause
+          ? { field: clause.field, withinMs: clause.withinMs }
+          : "anyOf" in clause
+            ? { field: clause.field, anyOf: [...clause.anyOf] }
+            : { field: clause.field, value: clause.value },
       ),
       include: spec.includes.map((include) => ({
         entity: entityName(include.entity),
@@ -222,29 +131,25 @@ export function toSyncSubscribe(
 }
 
 export const Sync = {
-  /** Start one sync query, the way `Query.from` starts one read. */
-  from<E extends EntityDef>(entity: E): SyncBuilder<E, []> {
-    return new SyncBuilder({
-      entity,
-      wheres: [],
-      includes: [],
-    });
-  },
+  /**
+   * @deprecated Use `Query.from`. A sync is a set of queries, not a second builder.
+   */
+  from: Query.from,
 
   /**
-   * Name the queries. The key is the query's name, stated once — the same
-   * rule as `Schema.build`. Register entities with `Schema.build` first, so
-   * each has its name.
+   * Name the queries this client keeps up to date. Each value is a
+   * `Query.from(...)` chain. The key is the query's name, stated once.
+   * Register entities with `Schema.build` first, so each has its name.
    */
   build<S extends Record<string, SyncQuery>>(
     queries: S,
   ): SyncSchema<ModelsOf<S[keyof S]>> {
     const specs: SyncQuerySpec[] = [];
     for (const [name, builder] of Object.entries(queries)) {
-      if (!(builder instanceof SyncBuilder)) {
-        throw new Error(`"${name}" is not a Sync query. Start it with Sync.from(...).`);
+      if (!builder || typeof builder.toSyncSpec !== "function") {
+        throw new Error(`"${name}" is not a query. Start it with Query.from(...).`);
       }
-      const spec = builder.toSpec(name);
+      const spec = builder.toSyncSpec(name);
       try {
         entityName(spec.entity);
       } catch {
@@ -267,3 +172,61 @@ export const Sync = {
     return new SyncSchema<ModelsOf<S[keyof S]>>(specs);
   },
 };
+
+/**
+ * A local query is covered when some synced query is the same shape, or a
+ * wider one: the local query adds where clauses, uses a shorter rolling
+ * window, asks for fewer included entities, or a smaller limit in the same
+ * order. `whereEither` cannot be proved to be a narrowing.
+ */
+export function queryCovered(specs: readonly SyncQuerySpec[], query: CoverQuery): boolean {
+  return specs.some((spec) => specCovers(spec, query));
+}
+
+function specCovers(spec: SyncQuerySpec, query: CoverQuery): boolean {
+  if (entityName(spec.entity) !== entityName(query.entity)) return false;
+  for (const included of query.syncIncludes) {
+    const found = spec.includes.some(
+      (item) => entityName(item.entity) === entityName(included.entity) && item.ref === included.ref,
+    );
+    if (!found) return false;
+  }
+  for (const clause of spec.wheres) {
+    if (!clauseImplied(spec, clause, query)) return false;
+  }
+  for (const constraint of query.constraints) {
+    if ("either" in constraint || "parent" in constraint) return false;
+  }
+  if (spec.limit === undefined) return true;
+  const limit = query.window.limit;
+  const order = query.window.order;
+  if (limit === undefined || !spec.order || !order) return false;
+  if (predicateOf(spec.entity, spec.order.field) !== order.predicate) return false;
+  if (spec.order.direction !== order.direction) return false;
+  return limit <= spec.limit;
+}
+
+function clauseImplied(spec: SyncQuerySpec, clause: WhereClause, query: CoverQuery): boolean {
+  const predicate = predicateOf(spec.entity, clause.field);
+  if ("withinMs" in clause) {
+    const match = query.constraints.find(
+      (constraint) => "withinMs" in constraint && constraint.predicate === predicate,
+    );
+    return match !== undefined && "withinMs" in match && match.withinMs <= clause.withinMs;
+  }
+  const allowed = "anyOf" in clause ? clause.anyOf : [clause.value];
+  const match = query.constraints.find(
+    (constraint) =>
+      "predicate" in constraint &&
+      constraint.predicate === predicate &&
+      ("value" in constraint || "anyOf" in constraint) &&
+      !("withinMs" in constraint) &&
+      !("not" in constraint) &&
+      !("range" in constraint) &&
+      !("absent" in constraint) &&
+      !("parent" in constraint),
+  );
+  if (!match || !("predicate" in match)) return false;
+  const asked = "anyOf" in match ? match.anyOf : "value" in match ? [match.value] : [];
+  return asked.every((value: unknown) => allowed.some((item) => JSON.stringify(item) === JSON.stringify(value)));
+}

@@ -38,8 +38,8 @@ const Comment = Schema.from({
   issue: Schema.ref(Issue),
 });
 
-const teamIssues = Sync.from(Issue).include(Comment, "issue");
-const latest = Sync.from(Issue).orderBy("rank", "desc").limit(50);
+const teamIssues = Query.from(Issue).include(Comment, "issue");
+const latest = Query.from(Issue).where("rank", "within", "7d").orderBy("rank", "desc").limit(50);
 const sync = Sync.build({ teamIssues, latest });
 
 type Models = typeof sync extends SyncContract<infer M> ? M : never;
@@ -70,7 +70,13 @@ export type _syncAssertions = [
 client.read(Query.from(User).select({ name: true }));
 
 // @ts-expect-error — "nope" is not a field
-Sync.from(Issue).where("nope", "x");
+Query.from(Issue).where("nope", "x");
+
+// @ts-expect-error — status is a string, not a timestamp
+Query.from(Issue).where("status", "within", "30d");
+
+// @ts-expect-error — a duration is 30d, 12h, 45m, or 10s
+Query.from(Issue).where("rank", "within", "nope");
 
 // @ts-expect-error — status is a string
 Sync.from(Issue).where("status", 1);

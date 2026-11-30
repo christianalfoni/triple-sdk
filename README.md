@@ -939,9 +939,10 @@ these numbers (revocation 2552→22ms, sqlite windows 62→12ms, queries 42→7m
 ## Sync queries
 
 The cell can sync from **named queries the client defines**. The server does
-not deploy them. The model decides the limits: who may see a row, and which
-rows are still relevant. A client query can only narrow those. There is no
-snapshot and no key.
+not deploy them. A sync is one global set of those queries, kept up to date
+automatically. A query is also how you ask for one fetch. The model decides
+the limits: who may see a row, and the widest set a sync may hold. A client
+query can only narrow those. There is no snapshot and no key.
 
 ```ts
 export const Issue = Schema.from({
@@ -958,8 +959,8 @@ export const Issue = Schema.from({
   r.for("updatedAt", "30d"),                  // or touched in the last 30 days
 ]);
 
-const teamIssues = Sync.from(Issue).where("team", team).include(Comment, "issue");
-const latest = Sync.from(Issue).orderBy("updatedAt", "desc").limit(50);
+const teamIssues = Query.from(Issue).where("team", team).include(Comment, "issue");
+const latest = Query.from(Issue).where("updatedAt", "within", "7d").orderBy("updatedAt", "desc").limit(50);
 
 const client = new TripleClient({
   schema,
@@ -967,11 +968,20 @@ const client = new TripleClient({
   sync: Sync.build({ teamIssues, latest }),
 });
 client.connect(); // sends the queries, with a cursor for each
-const local = client.read(Query.from(Issue).select({ title: true }));
+const local = client.read(Query.from(Issue).where("team", team).select({ title: true }));
 const found = await client.query( // one shot, not stored, not live, ignores relevance
   Query.from(Issue).where("title", "Ship it").select({ title: true }),
 );
 ```
+
+`Sync.build` takes `Query.from` values. `Sync.from` is the same function, kept
+so older call sites still compile. `read` and `watch` run against the local
+store, and only when the query is covered: it is one of the synced queries, or
+a narrowing of one (extra `where` clauses, a shorter `within`, fewer includes,
+a smaller `limit` in the same `orderBy`). `client.isCovered(query)` says which.
+An uncovered `read` or `watch` throws `UncoveredQueryError` and names
+`client.query`. That fetch is access-checked, ignores relevance, and is not
+stored.
 
 On connect the client sends its schema hash and each query. The server
 replies with a **diff** since that query's cursor, or a **reset** when the
@@ -979,10 +989,14 @@ cursor is unknown or older than the log floor. A query that names a field
 this server schema no longer has gets `schema_mismatch` for that query only.
 The connection stays up.
 
-Relevance rules are OR. A row stays on the stream while any of them holds,
-and the client's `where` can only remove more. A status change that fails
-every rule removes the row and its included comments. The facts stay stored,
-so `client.query` still returns a stale row. `.limit(50)` is a window of what
+Relevance is the max scope of every sync query on that model. The rules are
+OR. A row stays on the stream while any of them holds, and the client's
+`where` can only remove more. `.where("updatedAt", "within", "30d")` is that
+same rolling window written on the query, so an app can name a time range
+without a relevance rule. It uses the same timer: the row leaves at the first
+millisecond it falls outside. A status change that fails every relevance rule
+removes the row and its included comments. The facts stay stored, so
+`client.query` still returns a stale row. `.limit(50)` is a window of what
 remains. A result past `largeResult` warns through `onLargeResult` (or a log
 line) and is sent whole.
 

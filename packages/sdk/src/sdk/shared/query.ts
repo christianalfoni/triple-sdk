@@ -22,15 +22,18 @@
  */
 
 import {
+  durationMs,
   entityName,
   fieldOf,
   predicateOf,
   refTarget,
   subjectEntityName,
+  FieldBuilder,
   type AnyFieldBuilder,
+  type Duration,
   type EntityDef,
-  type FieldBuilder,
   type FieldType,
+  type RefTo,
   type Schema,
 } from "./schema.ts";
 import type { Id, ObjectValue, Pattern, Readable, Ref, Triple, Value } from "./types.ts";
@@ -75,6 +78,11 @@ export type ValueOfField<B> =
     : never;
 
 /** Fields a window may order by: single-valued scalars (refs and lists cannot rank). */
+/** Number fields a rolling `.where(field, "within", "30d")` can use. */
+type TimestampKeys<F> = {
+  [K in keyof F]: F[K] extends FieldBuilder<"number", false, boolean, unknown> ? K : never;
+}[keyof F];
+
 type OrderableKeys<F> = {
   [K in keyof F]: F[K] extends FieldBuilder<
     "string" | "number" | "boolean",
@@ -203,6 +211,11 @@ export type Constraint =
       predicate: string;
       /** §6.8 — "the value is the PARENT row's ref". Substituted per root. */
       parent: true;
+    }
+  | {
+      predicate: string;
+      /** Rolling window: the numeric timestamp is within this many ms of now. */
+      withinMs: number;
     };
 
 /** Narrow a constraint to the set form of `where` (§6.2). */
@@ -412,6 +425,7 @@ export class QueryBuilder<
   E extends EntityDef,
   Sel,
   OrderK extends (keyof E & string) | undefined = undefined,
+  Inc extends readonly EntityDef[] = [],
 > {
   constructor(
     readonly entity: E,
@@ -420,6 +434,8 @@ export class QueryBuilder<
     readonly window: QueryWindow = {},
     readonly subject?: Id,
     readonly subqueries: readonly SubqueryEntry[] = [],
+    /** Rows that travel with each root when this query is synced. `include(Comment, "issue")`. */
+    readonly syncIncludes: readonly { entity: EntityDef; ref: string }[] = [],
   ) {}
 
   /**
@@ -429,13 +445,34 @@ export class QueryBuilder<
    * result has at most one row. An invisible or absent subject yields zero rows —
    * indistinguishable, by design (§0.3, §10.5).
    */
-  whereId(id: Id): QueryBuilder<E, Sel, OrderK> {
+  whereId(id: Id): QueryBuilder<E, Sel, OrderK, Inc> {
     if (subjectEntityName(id) !== entityName(this.entity)) {
       throw new Error(
         `Subject "${id}" is a ${subjectEntityName(id)} — Query.from(${entityName(this.entity)}) cannot load it.`,
       );
     }
-    return new QueryBuilder(this.entity, this.constraints, this.selection, this.window, id, this.subqueries);
+    return new QueryBuilder(this.entity, this.constraints, this.selection, this.window, id, this.subqueries, this.syncIncludes);
+  }
+
+  /**
+   * Rows that travel with each root on a sync. `ref` is a single ref on
+   * `entity` pointing at this query's root — `include(Comment, "issue")`.
+   * A local `read` does not fetch them; the sync has already stored them.
+   */
+  include<F extends EntityDef>(entity: F, ref: RefTo<F, E>): QueryBuilder<E, Sel, OrderK, [...Inc, F]> {
+    const builder = (entity as EntityDef)[ref as string];
+    if (!(builder instanceof FieldBuilder)) {
+      throw new Error(`include() ref "${String(ref)}" is not a field.`);
+    }
+    return new QueryBuilder(
+      this.entity,
+      this.constraints,
+      this.selection,
+      this.window,
+      this.subject,
+      this.subqueries,
+      [...this.syncIncludes, { entity, ref: ref as string }],
+    );
   }
 
   /**
@@ -449,11 +486,35 @@ export class QueryBuilder<
    * each filtering what survived the last, so the most selective belongs first.
    * There is no query planner — you are the planner (SPEC §6.2).
    */
+  where<K extends TimestampKeys<E> & string>(
+    field: K,
+    op: "within",
+    duration: Duration,
+  ): QueryBuilder<E, Sel, OrderK, Inc>;
   where<K extends keyof E & string>(
     field: K,
     value: ValueOfField<E[K]> | readonly ValueOfField<E[K]>[],
-  ): QueryBuilder<E, Sel, OrderK> {
+  ): QueryBuilder<E, Sel, OrderK, Inc>;
+  where(
+    field: string,
+    value: unknown,
+    duration?: string,
+  ): QueryBuilder<E, Sel, OrderK, Inc> {
     const predicate = predicateOf(this.entity, field);
+    if (value === "within") {
+      if (typeof duration !== "string") {
+        throw new Error(`where(${field}, "within", duration) needs a duration such as "30d".`);
+      }
+      return new QueryBuilder(
+        this.entity,
+        [...this.constraints, { predicate, withinMs: durationMs(duration) }],
+        this.selection,
+        this.window,
+        this.subject,
+        this.subqueries,
+        this.syncIncludes,
+      );
+    }
     return new QueryBuilder(
       this.entity,
       [
@@ -466,6 +527,7 @@ export class QueryBuilder<
       this.window,
       this.subject,
       this.subqueries,
+      this.syncIncludes,
     );
   }
 
@@ -477,7 +539,7 @@ export class QueryBuilder<
   orderBy<K extends OrderableKeys<E> & string>(
     field: K,
     direction: "asc" | "desc" = "asc",
-  ): QueryBuilder<E, Sel, K> {
+  ): QueryBuilder<E, Sel, K, Inc> {
     return new QueryBuilder(
       this.entity,
       this.constraints,
@@ -485,11 +547,12 @@ export class QueryBuilder<
       { ...this.window, order: { predicate: predicateOf(this.entity, field), direction } },
       this.subject,
       this.subqueries,
+      this.syncIncludes,
     );
   }
 
   /** §6.6 — window size. The server collects triples for the window ONLY. */
-  limit(count: number): QueryBuilder<E, Sel, OrderK> {
+  limit(count: number): QueryBuilder<E, Sel, OrderK, Inc> {
     return new QueryBuilder(
       this.entity,
       this.constraints,
@@ -497,6 +560,7 @@ export class QueryBuilder<
       { ...this.window, limit: count },
       this.subject,
       this.subqueries,
+      this.syncIncludes,
     );
   }
 
@@ -509,13 +573,13 @@ export class QueryBuilder<
   whereNot<K extends keyof E & string>(
     field: K,
     value: ValueOfField<E[K]> | readonly ValueOfField<E[K]>[],
-  ): QueryBuilder<E, Sel, OrderK> {
+  ): QueryBuilder<E, Sel, OrderK, Inc> {
     const values = (Array.isArray(value) ? value : [value]) as Value[];
     return this.#withConstraint({ predicate: predicateOf(this.entity, field), not: values });
   }
 
   /** §6.9 — drop subjects holding ANY value for this field. Refinement, never a seed. */
-  whereAbsent<K extends keyof E & string>(field: K): QueryBuilder<E, Sel, OrderK> {
+  whereAbsent<K extends keyof E & string>(field: K): QueryBuilder<E, Sel, OrderK, Inc> {
     return this.#withConstraint({ predicate: predicateOf(this.entity, field), absent: true });
   }
 
@@ -528,7 +592,7 @@ export class QueryBuilder<
   whereGreater<K extends OrderableKeys<E> & string>(
     field: K,
     value: ValueOfField<E[K]>,
-  ): QueryBuilder<E, Sel, OrderK> {
+  ): QueryBuilder<E, Sel, OrderK, Inc> {
     return this.#withConstraint({
       predicate: predicateOf(this.entity, field),
       range: { gt: value as Value },
@@ -539,7 +603,7 @@ export class QueryBuilder<
   whereGreaterOrEqual<K extends OrderableKeys<E> & string>(
     field: K,
     value: ValueOfField<E[K]>,
-  ): QueryBuilder<E, Sel, OrderK> {
+  ): QueryBuilder<E, Sel, OrderK, Inc> {
     return this.#withConstraint({
       predicate: predicateOf(this.entity, field),
       range: { gte: value as Value },
@@ -550,7 +614,7 @@ export class QueryBuilder<
   whereLesser<K extends OrderableKeys<E> & string>(
     field: K,
     value: ValueOfField<E[K]>,
-  ): QueryBuilder<E, Sel, OrderK> {
+  ): QueryBuilder<E, Sel, OrderK, Inc> {
     return this.#withConstraint({
       predicate: predicateOf(this.entity, field),
       range: { lt: value as Value },
@@ -561,7 +625,7 @@ export class QueryBuilder<
   whereLesserOrEqual<K extends OrderableKeys<E> & string>(
     field: K,
     value: ValueOfField<E[K]>,
-  ): QueryBuilder<E, Sel, OrderK> {
+  ): QueryBuilder<E, Sel, OrderK, Inc> {
     return this.#withConstraint({
       predicate: predicateOf(this.entity, field),
       range: { lte: value as Value },
@@ -573,7 +637,7 @@ export class QueryBuilder<
     field: K,
     from: ValueOfField<E[K]>,
     to: ValueOfField<E[K]>,
-  ): QueryBuilder<E, Sel, OrderK> {
+  ): QueryBuilder<E, Sel, OrderK, Inc> {
     return this.#withConstraint({
       predicate: predicateOf(this.entity, field),
       range: { gte: from as Value, lte: to as Value },
@@ -592,7 +656,7 @@ export class QueryBuilder<
       branch: QueryBuilder<E, Record<string, never>>,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     ) => QueryBuilder<E, unknown, any>)[]
-  ): QueryBuilder<E, Sel, OrderK> {
+  ): QueryBuilder<E, Sel, OrderK, Inc> {
     if (branches.length < 2) {
       throw new Error("whereEither needs at least two branches — one branch is just .where().");
     }
@@ -610,7 +674,7 @@ export class QueryBuilder<
   }
 
   /** Append one constraint, preserving everything else. */
-  #withConstraint(constraint: Constraint): QueryBuilder<E, Sel, OrderK> {
+  #withConstraint(constraint: Constraint): QueryBuilder<E, Sel, OrderK, Inc> {
     return new QueryBuilder(
       this.entity,
       [...this.constraints, constraint],
@@ -618,6 +682,7 @@ export class QueryBuilder<
       this.window,
       this.subject,
       this.subqueries,
+      this.syncIncludes,
     );
   }
 
@@ -632,7 +697,7 @@ export class QueryBuilder<
     cursor: OrderK extends keyof E & string
       ? { value: ValueOfField<E[OrderK]> | null; id: Id }
       : never,
-  ): QueryBuilder<E, Sel, OrderK> {
+  ): QueryBuilder<E, Sel, OrderK, Inc> {
     return new QueryBuilder(
       this.entity,
       this.constraints,
@@ -640,6 +705,7 @@ export class QueryBuilder<
       { ...this.window, after: { value: cursor.value as Value | null, id: cursor.id } },
       this.subject,
       this.subqueries,
+      this.syncIncludes,
     );
   }
 
@@ -656,7 +722,7 @@ export class QueryBuilder<
     // annotate its handle — `owner: (owner: Ref) => ({ … })` — because inside an
     // inferred literal TypeScript has no non-circular contextual type for it.
     selection: NewSel | ((row: Ref) => NewSel),
-  ): QueryBuilder<E, NewSel, OrderK> {
+  ): QueryBuilder<E, NewSel, OrderK, Inc> {
     // Runtime selection = the plain fields tree; subqueries — at any depth — are
     // lifted out with the PATH to their attachment level and the handle of that
     // level. The markers live on in the TYPE (for EntityResult).
@@ -668,7 +734,64 @@ export class QueryBuilder<
       this.window,
       this.subject,
       subqueries,
+      this.syncIncludes,
     );
+  }
+
+  /**
+   * The shape a sync keeps: equality wheres, rolling windows, includes, and
+   * an optional ordered window. Anything else belongs on `client.query()`.
+   */
+  toSyncSpec(name: string): {
+    name: string;
+    entity: E;
+    wheres: ({ field: string; value: Value } | { field: string; anyOf: readonly Value[] } | { field: string; withinMs: number })[];
+    includes: { entity: EntityDef; ref: string }[];
+    order?: { field: string; direction: "asc" | "desc" };
+    limit?: number;
+  } {
+    const wheres: ({ field: string; value: Value } | { field: string; anyOf: readonly Value[] } | { field: string; withinMs: number })[] = [];
+    for (const constraint of this.constraints) {
+      if (!("predicate" in constraint)) {
+        throw new Error(`Sync query "${name}" can only use where, include, orderBy, and limit. Use client.query() for the rest.`);
+      }
+      const slash = constraint.predicate.indexOf("/");
+      const field = slash === -1 ? constraint.predicate : constraint.predicate.slice(slash + 1);
+      if ("withinMs" in constraint) {
+        wheres.push({ field, withinMs: constraint.withinMs });
+        continue;
+      }
+      if ("anyOf" in constraint) {
+        wheres.push({ field, anyOf: constraint.anyOf });
+        continue;
+      }
+      if ("value" in constraint) {
+        wheres.push({ field, value: constraint.value });
+        continue;
+      }
+      throw new Error(
+        `Sync query "${name}" can only use where, where(field, "within", duration), include, orderBy, and limit. Use client.query() for the rest.`,
+      );
+    }
+    const order = this.window.order
+      ? {
+          field: this.window.order.predicate.slice(this.window.order.predicate.indexOf("/") + 1),
+          direction: this.window.order.direction,
+        }
+      : undefined;
+    if (this.window.limit !== undefined && !order) {
+      throw new Error(
+        `Sync query "${name}" uses .limit() without .orderBy(). A window needs an order so the row that falls out is well-defined.`,
+      );
+    }
+    return {
+      name,
+      entity: this.entity,
+      wheres,
+      includes: [...this.syncIncludes],
+      ...(order ? { order } : {}),
+      ...(this.window.limit !== undefined ? { limit: this.window.limit } : {}),
+    };
   }
 }
 
@@ -762,6 +885,7 @@ function markCorrelated(entry: SubqueryEntry): AnySubquery {
     builder.window,
     builder.subject,
     builder.subqueries,
+    builder.syncIncludes,
   );
 }
 
@@ -1137,6 +1261,12 @@ export function collectPayloadTriples(
     }
     if (isCorrelated(constraint)) throw new Error("Correlated constraint outside a subquery.");
     if ("not" in constraint || "absent" in constraint) return;
+    if ("withinMs" in constraint) {
+      for (const triple of matchAll(store, roots, constraint.predicate)) {
+        if (canRead(triple)) keep(triple);
+      }
+      return;
+    }
     for (const triple of matchAll(store, roots, constraint.predicate)) {
       if (tripleMatches(constraint, triple) && canRead(triple)) keep(triple);
     }
@@ -1373,7 +1503,15 @@ function resolveRoots(
     // Positive forms AND negations batch one read per constraint (§11.4); only
     // `whereEither` refinements evaluate per surviving subject — the seed has
     // already made that set small.
-    if ("value" in constraint || "anyOf" in constraint || "range" in constraint) {
+    if ("withinMs" in constraint) {
+      const now = Date.now();
+      const held = new Set<Id>();
+      for (const triple of matchAll(store, subjects, constraint.predicate)) {
+        if (!canRead(triple)) continue;
+        if (typeof triple[2] === "number" && triple[2] >= now - constraint.withinMs) held.add(triple[0]);
+      }
+      subjects = subjects.filter((subject) => held.has(subject));
+    } else if ("value" in constraint || "anyOf" in constraint || "range" in constraint) {
       const surviving = new Set<Id>();
       for (const triple of matchAll(store, subjects, constraint.predicate)) {
         if (tripleMatches(constraint, triple) && canRead(triple)) surviving.add(triple[0]);
@@ -1434,7 +1572,7 @@ function seedRoots(
     }
     return union;
   }
-  if (isCorrelated(first) || "not" in first || "absent" in first) {
+  if (isCorrelated(first) || "not" in first || "absent" in first || "withinMs" in first) {
     throw new Error("seedRoots needs a seeding constraint — resolveRoots handles the rest.");
   }
   const matches =
@@ -1495,6 +1633,10 @@ function subjectPasses(
   }
   if (isCorrelated(constraint)) throw new Error("Correlated constraint outside a subquery.");
   const triples = store.match([subject, constraint.predicate, undefined]).filter(canRead);
+  if ("withinMs" in constraint) {
+    const now = Date.now();
+    return triples.some((triple) => typeof triple[2] === "number" && triple[2] >= now - constraint.withinMs);
+  }
   if ("absent" in constraint) return triples.length === 0;
   if ("not" in constraint) {
     const banned = new Set(constraint.not.map(encodeValue));

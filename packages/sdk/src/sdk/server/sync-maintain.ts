@@ -367,7 +367,7 @@ export class SyncMaintainer {
     if (group.spec.wheres.length === 0) return true;
     for (const id of roots) {
       if (group.allRoots.includes(id)) return true;
-      if (holdsWhere(store, group.spec, id)) return true;
+      if (holdsWhere(store, group.spec, id, this.host.now())) return true;
     }
     return false;
   }
@@ -441,6 +441,7 @@ export function topicsOf(spec: MaintainQuery): string[] {
   watch(spec.entity);
   for (const include of spec.includes) watch(include.entity);
   for (const where of spec.wheres) {
+    if ("withinMs" in where) continue;
     const predicate = predicateOf(spec.entity, where.field);
     const values = "anyOf" in where ? where.anyOf : [where.value];
     for (const value of values) topics.add(`value:${predicate}=${JSON.stringify(value)}`);
@@ -448,11 +449,15 @@ export function topicsOf(spec: MaintainQuery): string[] {
   return [...topics];
 }
 
-export function holdsWhere(store: Readable, spec: MaintainQuery, subject: Id): boolean {
+export function holdsWhere(store: Readable, spec: MaintainQuery, subject: Id, now = Date.now()): boolean {
   if (store.match([subject, undefined, undefined]).length === 0) return false;
   for (const where of spec.wheres) {
     const predicate = predicateOf(spec.entity, where.field);
     const actual = store.match([subject, predicate, undefined]).map((triple) => triple[2]);
+    if ("withinMs" in where) {
+      if (!actual.some((held) => typeof held === "number" && held >= now - where.withinMs)) return false;
+      continue;
+    }
     const expected = "anyOf" in where ? where.anyOf : [where.value];
     if (!expected.some((value) => actual.some((held) => sameValue(held, value)))) return false;
   }
@@ -513,7 +518,7 @@ export function bindingsFor(
 function ruleCanMatch(rule: AccessRule, wheres: readonly WhereClause[]): boolean {
   for (const cond of rule.when) {
     const where = wheres.find((clause) => clause.field === cond.field);
-    if (!where) continue;
+    if (!where || "withinMs" in where) continue;
     const have = "anyOf" in where ? where.anyOf : [where.value];
     if ("equals" in cond) {
       const allowed = Array.isArray(cond.equals) ? cond.equals : [cond.equals];

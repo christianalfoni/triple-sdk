@@ -24,7 +24,7 @@ import {
   type ValueOfField,
 } from "../shared/query.ts";
 import type { AppSchema, EntityDef, Schema } from "../shared/schema.ts";
-import { toSyncSubscribe, type SyncSchema } from "../shared/sync.ts";
+import { queryCovered, toSyncSubscribe, type SyncSchema } from "../shared/sync.ts";
 import { Store, withDelta } from "../shared/store.ts";
 import { tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
@@ -61,6 +61,20 @@ export type TripleClientOptions<M extends EntityDef = EntityDef> = {
  * Note what this does NOT take: an identity. The client does not tell the server who
  * it is — the server derives that from the authenticated connection (SPEC §7.4).
  */
+/**
+ * `read` and `watch` were asked for a query the sync does not hold.
+ * The query is not a synced query and not a narrowing of one.
+ * `client.query()` fetches it from the server once; the result is not stored.
+ */
+export class UncoveredQueryError extends Error {
+  constructor() {
+    super(
+      "This query is not covered by the sync. read() and watch() only see rows the sync already stores. Fetch it once with client.query().",
+    );
+    this.name = "UncoveredQueryError";
+  }
+}
+
 export class TripleClient<M extends EntityDef = EntityDef> {
   /** The flat predicate map. The triple layer speaks predicates, not entities. */
   readonly schema: Schema;
@@ -540,10 +554,26 @@ export class TripleClient<M extends EntityDef = EntityDef> {
    * Start watching a query: fetch what it needs, then keep its results current as
    * local writes land. Returns immediately with `status: "loading"`.
    */
+  /**
+   * True when this query is one the sync already keeps, or a narrowing of one
+   * (extra where clauses, a shorter rolling window, fewer includes, a smaller
+   * limit in the same order). False when no sync is installed.
+   */
+  isCovered<E extends EntityDef, Sel>(query: QueryBuilder<E, Sel, any>): boolean {
+    if (!this.#sync) return false;
+    return queryCovered(this.#sync.queries, query);
+  }
+
+  #requireCovered(query: QueryBuilder<any, any, any, any>): void {
+    if (!this.#sync || this.isCovered(query)) return;
+    throw new UncoveredQueryError();
+  }
+
   watch<E extends M, Sel, K extends (keyof E & string) | undefined>(
     query: QueryBuilder<E, Sel, K>,
   ): LiveQuery<E, Sel, K> {
     this.#assertCurrent();
+    this.#requireCovered(query);
     const live = new LiveQuery(this, query);
     this.#live.add(live as AnyLiveQuery);
     return live;
@@ -643,6 +673,7 @@ export class TripleClient<M extends EntityDef = EntityDef> {
     query: QueryBuilder<E, Sel, any>,
   ): EntityResult<E, Sel>[] {
     this.#assertCurrent();
+    this.#requireCovered(query);
     return runQuery(this.#view(), this.schema, query);
   }
 

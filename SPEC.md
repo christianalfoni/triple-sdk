@@ -969,14 +969,22 @@ Issue = Schema.from({ ... })
   .access((r) => [r.me("owner").when("status", "draft"), r.via(...)])
   .relevance((r) => [r.while("status", ["open", "in_progress"]), r.for("updatedAt", "30d")])
 
-Sync.from(Issue).where(...).include(Comment, "issue")
-Sync.from(Issue).orderBy("updatedAt", "desc").limit(50)
+Query.from(Issue).where(...).include(Comment, "issue")
+Query.from(Issue).where("updatedAt", "within", "7d").orderBy("updatedAt", "desc").limit(50)
+Sync.build({ teamIssues, latest })
 ```
 
-The **client** names the queries (`where`, `include`, optional `orderBy` +
-`limit`) and sends them on connect, with its schema hash and a cursor per
-query. The **server** does not deploy a sync definition. It intersects each
-query with model access and model relevance, so a `where` can only narrow.
+The **client** names the queries (`Query.from`, then `where`, `include`,
+optional `orderBy` + `limit`) and sends them on connect, with its schema hash
+and a cursor per query. `Sync.build` takes those queries. The **server** does
+not deploy a sync definition. It intersects each query with model access and
+model relevance, so a `where` can only narrow. Relevance is the max scope of
+every sync query on that model.
+
+`read` and `watch` answer from the local store when the query is covered: it
+is a synced query, or a narrowing (extra `where` clauses, a shorter `within`,
+fewer includes, a smaller `limit` in the same order). Otherwise they throw
+`UncoveredQueryError`. `client.query` is the one-shot fetch.
 
 `.limit()` keeps the first N roots after that intersection. A root that falls
 out is a removal, together with the rows included from it. Includes are one
@@ -986,11 +994,13 @@ level deep: a single ref back to the root.
 the values. `.for(field, duration)` holds while that numeric timestamp is
 within `"30d"` / `"12h"` / `"45m"` / `"10s"` of the retention clock. Several
 rules are OR. No rules means always relevant. It does not delete facts. It
-runs before the window. A row that fails every rule leaves the stream,
-included rows with it. Time-based `.for` rules are armed on a min-heap: the
-server (and a Durable Object storage alarm, when the cell is one) removes the
-row at the first millisecond it is stale, with no caller. `sweepRetention(now)`
-does that same pass for tests and for a manual clock.
+runs before the window, and it is the widest set a sync of that model can
+hold. A row that fails every rule leaves the stream, included rows with it.
+Time-based `.for` rules, and a query `.where(field, "within", duration)`, are
+armed on the same min-heap: the server (and a Durable Object storage alarm,
+when the cell is one) removes the row at the first millisecond it is stale,
+with no caller. `sweepRetention(now)` does that same pass for tests and for a
+manual clock.
 A row that holds again enters. `client.query` applies access and does **not**
 apply relevance, so a stale row stays readable.
 

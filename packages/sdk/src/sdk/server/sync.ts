@@ -761,7 +761,7 @@ export class SyncEngine {
     };
 
     this.#computes++;
-    let roots = matchWhere(store, spec.entity, spec.wheres).filter((id) => can(spec.entity, id));
+    let roots = matchWhere(store, spec.entity, spec.wheres, this.#now).filter((id) => can(spec.entity, id));
     const allRoots = orderRoots(store, spec, roots);
     roots = spec.limit !== undefined ? allRoots.slice(0, spec.limit) : allRoots;
 
@@ -807,7 +807,7 @@ export class SyncEngine {
   }
 
   #visible(spec: AcceptedQuery, actor: Id, subject: Id): boolean {
-    if (!holdsWhere(this.storage, spec, subject)) return false;
+    if (!holdsWhere(this.storage, spec, subject, this.#now)) return false;
     if (!accessAllows(this.storage, this.flat, spec.entity, actor, subject)) return false;
     const row = materializeRow(this.storage, this.flat, spec.entity, subject);
     if (!isRelevant(row, modelRelevance(spec.entity), this.#now)) return false;
@@ -844,7 +844,15 @@ export class SyncEngine {
   #expiry(spec: AcceptedQuery, subject: Id): number | null {
     if (this.storage.match([subject, undefined, undefined]).length === 0) return null;
     const row = materializeRow(this.storage, this.flat, spec.entity, subject);
-    return relevanceExpiry(row, modelRelevance(spec.entity), this.#now);
+    let at = relevanceExpiry(row, modelRelevance(spec.entity), this.#now);
+    for (const where of spec.wheres) {
+      if (!("withinMs" in where)) continue;
+      const stamp = row[where.field];
+      if (typeof stamp !== "number") continue;
+      const end = stamp + where.withinMs + 1;
+      if (at === null || end < at) at = end;
+    }
+    return at;
   }
 
   #fallback(reason: string): void {
@@ -908,6 +916,16 @@ export class SyncEngine {
           "schema_mismatch",
           `Sync query "${name}" filters "${raw.entity}.${clause.field}", which this server schema does not have.`,
         );
+      }
+      if (typeof clause.withinMs === "number") {
+        if (field.field.type !== "number" || !Number.isFinite(clause.withinMs) || clause.withinMs < 1) {
+          return fail(
+            "invalid_query",
+            `Sync query "${name}" filters "${clause.field}" with a rolling window that field does not hold.`,
+          );
+        }
+        parsedWheres.push({ field: clause.field, withinMs: clause.withinMs });
+        continue;
       }
       const values = "anyOf" in clause && Array.isArray(clause.anyOf) ? clause.anyOf : [clause.value];
       if (values.length === 0 || values.some((value) => !valueMatches(field.field, value))) {
@@ -1162,9 +1180,13 @@ function isValue(value: unknown): value is Value {
   );
 }
 
-function matchWhere(store: Readable, entity: EntityDef, wheres: readonly WhereClause[]): Id[] {
+function matchWhere(store: Readable, entity: EntityDef, wheres: readonly WhereClause[], now: number): Id[] {
   const name = entityName(entity);
-  if (wheres.length === 0) {
+  const equality = wheres.filter(
+    (where): where is Exclude<WhereClause, { field: string; withinMs: number }> => !("withinMs" in where),
+  );
+  const windows = wheres.filter((where): where is { field: string; withinMs: number } => "withinMs" in where);
+  const everyInstance = (): Id[] => {
     const ids = new Set<Id>();
     const fields = eachField(entity);
     const required = fields.filter(([, builder]) => !builder.field.multiple && !builder.field.optional);
@@ -1175,21 +1197,34 @@ function matchWhere(store: Readable, entity: EntityDef, wheres: readonly WhereCl
       }
     }
     return [...ids];
-  }
-  let ids: Set<Id> | undefined;
-  for (const where of wheres) {
-    const predicate = predicateOf(entity, where.field);
-    const values = "anyOf" in where ? where.anyOf : [where.value];
-    const found = new Set<Id>();
-    for (const value of values) {
-      for (const [subject] of store.match([undefined, predicate, value])) {
-        if (subjectEntityName(subject) === name) found.add(subject);
+  };
+  let ids: Id[];
+  if (equality.length === 0) ids = everyInstance();
+  else {
+    let found: Set<Id> | undefined;
+    for (const where of equality) {
+      const predicate = predicateOf(entity, where.field);
+      const values = "anyOf" in where ? where.anyOf : [where.value];
+      const hits = new Set<Id>();
+      for (const value of values) {
+        for (const [subject] of store.match([undefined, predicate, value])) {
+          if (subjectEntityName(subject) === name) hits.add(subject);
+        }
       }
+      if (!found) found = hits;
+      else for (const id of [...found]) if (!hits.has(id)) found.delete(id);
     }
-    if (!ids) ids = found;
-    else for (const id of [...ids]) if (!found.has(id)) ids.delete(id);
+    ids = [...(found ?? [])];
   }
-  return [...(ids ?? [])];
+  if (windows.length === 0) return ids;
+  return ids.filter((id) =>
+    windows.every((where) => {
+      const predicate = predicateOf(entity, where.field);
+      return store
+        .match([id, predicate, undefined])
+        .some((triple) => typeof triple[2] === "number" && triple[2] >= now - where.withinMs);
+    }),
+  );
 }
 
 function orderRoots(store: Readable, spec: AcceptedQuery, roots: Id[]): Id[] {

@@ -104,7 +104,7 @@ export type DeltaMessage = {
 export type SyncWireQuery = {
   name: string;
   entity: string;
-  where: { field: string; value?: Value; anyOf?: Value[] }[];
+  where: { field: string; value?: Value; anyOf?: Value[]; withinMs?: number }[];
   include: { entity: string; ref: string }[];
   order?: { field: string; direction: "asc" | "desc" };
   limit?: number;

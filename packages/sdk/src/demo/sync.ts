@@ -25,7 +25,7 @@ import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import { Schema } from "../sdk/shared/schema.ts";
 import { Query, toPayload } from "../sdk/shared/query.ts";
-import { TripleClient } from "../sdk/client/client.ts";
+import { TripleClient, UncoveredQueryError } from "../sdk/client/client.ts";
 import type { Transport } from "../sdk/client/transport.ts";
 import type { StreamMessage } from "../sdk/shared/protocol.ts";
 import type { Triple } from "../sdk/shared/types.ts";
@@ -1029,6 +1029,188 @@ function runExpiry(storage: StorageAdapter): Promise<void> {
   });
 }
 
+function runCoverage(storage: StorageAdapter): void {
+  const server = new TripleServer({ schema, storage });
+  seed(server);
+  const loopback = (actor: string): Transport => ({
+    query: (message) => Promise.resolve(server.query(message, actor)),
+    transact: (message) => Promise.resolve(server.transact(message, actor)),
+    broadcast: () => Promise.resolve(),
+    deltas: (_since, onMessage, getSync) => server.subscribe(actor, onMessage, getSync?.() ?? undefined),
+  });
+  const windowed = Sync.build({
+    top: Query.from(Issue).where("status", "open").include(Comment, "issue").orderBy("rank", "desc").limit(2),
+  });
+  const ada = new TripleClient({ schema, transport: loopback("user_a"), sync: windowed });
+  ada.connect();
+  const open = Query.from(Issue).where("status", "open").orderBy("rank", "desc").limit(2);
+  assert(ada.isCovered(open), "the synced query is covered");
+  assert(
+    ada.isCovered(open.where("team", { id: "team_1" }).limit(1)),
+    "an extra where and a smaller limit are a narrowing",
+  );
+  assert(
+    ada.isCovered(Query.from(Issue).where("status", "open").include(Comment, "issue").orderBy("rank", "desc").limit(1)),
+    "the same includes and a smaller limit are covered",
+  );
+  assert(!ada.isCovered(Query.from(Issue).where("status", "open").orderBy("rank", "desc").limit(3)), "a larger limit is not covered");
+  assert(!ada.isCovered(Query.from(Issue).where("status", "open").orderBy("rank", "asc").limit(1)), "a different order is not covered");
+  assert(!ada.isCovered(Query.from(Issue).where("status", "open")), "dropping the limit asks for rows the window does not hold");
+  assert(!ada.isCovered(Query.from(Issue).orderBy("rank", "desc").limit(2)), "dropping a where asks for rows the sync filtered out");
+  assert(!ada.isCovered(Query.from(Comment).select({ body: true })), "an included entity is not a query root");
+  assert(
+    !ada.isCovered(
+      Query.from(Issue)
+        .where("status", "open")
+        .whereEither(
+          (branch) => branch.where("title", "Shared"),
+          (branch) => branch.where("title", "Other"),
+        )
+        .orderBy("rank", "desc")
+        .limit(1),
+    ),
+    "whereEither is not a proved narrowing",
+  );
+  let readThrew = false;
+  try {
+    ada.read(Query.from(Issue).select({ title: true }));
+  } catch (error) {
+    readThrew = error instanceof UncoveredQueryError && error.message.includes("client.query");
+  }
+  assert(readThrew, "an uncovered read throws and points at client.query");
+  let watchThrew = false;
+  try {
+    ada.watch(Query.from(Comment).select({ body: true }));
+  } catch (error) {
+    watchThrew = error instanceof UncoveredQueryError;
+  }
+  assert(watchThrew, "an uncovered watch throws the same error");
+  const rows = ada.read(
+    Query.from(Issue).where("status", "open").where("title", "Shared").orderBy("rank", "desc").limit(1).select({ title: true }),
+  );
+  assert(rows.length === 1 && rows[0]!.title === "Shared", "a covered narrowing reads the local store");
+  ada.disconnect();
+
+  const recent = Sync.build({ recent: Query.from(Issue).where("updatedAt", "within", "30d") });
+  const bee = new TripleClient({ schema, transport: loopback("user_a"), sync: recent });
+  bee.connect();
+  assert(bee.isCovered(Query.from(Issue).where("updatedAt", "within", "7d")), "a shorter rolling window is a narrowing");
+  assert(
+    bee.isCovered(Query.from(Issue).where("updatedAt", "within", "7d").where("status", "open")),
+    "a rolling window plus a where is a narrowing",
+  );
+  assert(!bee.isCovered(Query.from(Issue).where("updatedAt", "within", "90d")), "a longer rolling window is not covered");
+  assert(!bee.isCovered(Query.from(Issue)), "a query with no time bound is wider than the sync");
+  bee.disconnect();
+
+  const whole = new TripleClient({ schema, transport: loopback("user_a"), sync });
+  whole.connect();
+  assert(
+    whole.isCovered(Query.from(Issue).orderBy("title", "asc").limit(1)),
+    "a sync with no window covers a local window",
+  );
+  whole.disconnect();
+
+  let refused = false;
+  try {
+    Sync.build({
+      bad: Query.from(Issue).whereEither(
+        (branch) => branch.where("title", "Shared"),
+        (branch) => branch.where("title", "Other"),
+      ),
+    });
+  } catch (error) {
+    refused = error instanceof Error && error.message.includes("client.query");
+  }
+  assert(refused, "a sync query cannot use whereEither");
+}
+
+function runRelevanceGuard(storage: StorageAdapter): void {
+  const IssueR = Schema.from({
+    title: Schema.string(),
+    status: Schema.string(),
+  }).relevance((r) => [r.while("status", "open")]);
+  const schemaR = Schema.build({ issue: IssueR });
+  const server = new TripleServer({ schema: schemaR, storage });
+  const tx = server.transaction();
+  tx.edit(IssueR, "issue_open").title = "Open";
+  tx.edit(IssueR, "issue_open").status = "open";
+  tx.edit(IssueR, "issue_closed").title = "Closed";
+  tx.edit(IssueR, "issue_closed").status = "closed";
+  server.commit(tx);
+  const definition = Sync.build({ all: Query.from(IssueR) });
+  const messages = openOn(server, schemaR, definition);
+  const shown = texts(messages, "reset");
+  assert(shown.includes("Open") && !shown.includes("Closed"), "relevance is the max sync scope, even with no where");
+  const fetched = server.query(
+    {
+      kind: "query",
+      schema: schemaR.hash,
+      payload: toPayload(Query.from(IssueR).where("status", "closed").select({ title: true })),
+    },
+    "user_a",
+  );
+  assert(
+    fetched.triples.some((triple) => triple[2] === "Closed"),
+    "client.query ignores relevance and still returns the closed row",
+  );
+}
+
+function openOn(
+  server: TripleServer,
+  built: { hash: string },
+  definition: SyncSchema,
+): StreamMessage[] {
+  const messages: StreamMessage[] = [];
+  const stop = server.subscribe(
+    "user_a",
+    (message) => messages.push(message),
+    toSyncSubscribe(definition, built.hash, { all: null }),
+  );
+  stop();
+  return messages;
+}
+
+function runWithin(storage: StorageAdapter): Promise<void> {
+  const IssueW = Schema.from({
+    title: Schema.string(),
+    updatedAt: Schema.number(),
+  });
+  const schemaW = Schema.build({ issue: IssueW });
+  const server = new TripleServer({ schema: schemaW, storage });
+  const tx = server.transaction();
+  tx.edit(IssueW, "issue_fresh").title = "Fresh";
+  tx.edit(IssueW, "issue_fresh").updatedAt = Date.now();
+  tx.edit(IssueW, "issue_stale").title = "Stale";
+  tx.edit(IssueW, "issue_stale").updatedAt = Date.now() - 5_000;
+  server.commit(tx);
+  const definition = Sync.build({
+    recent: Query.from(IssueW).where("updatedAt", "within", "1s"),
+  });
+  const messages: StreamMessage[] = [];
+  const stop = server.subscribe(
+    "user_a",
+    (message) => messages.push(message),
+    toSyncSubscribe(definition, schemaW.hash, { recent: null }),
+  );
+  const shown = texts(messages, "reset");
+  assert(shown.includes("Fresh") && !shown.includes("Stale"), "a rolling where keeps rows inside the window");
+  const edit = server.transaction();
+  edit.edit(IssueW, "issue_fresh").updatedAt = Date.now() - 1000 + 80;
+  server.commit(edit);
+  const mark = messages.length;
+  return new Promise((resolve) => {
+    setTimeout(() => {
+      assert(
+        texts(messages.slice(mark), "removed").includes("Fresh"),
+        "a rolling where leaves on the same timer as relevance",
+      );
+      stop();
+      resolve();
+    }, 250);
+  });
+}
+
 async function main(): Promise<void> {
   const memory = () => new MemoryStorage();
   runReconnectPolicy();
@@ -1048,6 +1230,9 @@ async function main(): Promise<void> {
   runMove(memory());
   runWriteAndQuery(memory());
   await runClient(memory());
+  runCoverage(memory());
+  runRelevanceGuard(memory());
+  await runWithin(memory());
   runRetention(memory());
 
   const dir = tmpdir();
@@ -1073,6 +1258,9 @@ async function main(): Promise<void> {
   runMove(sqlite());
   runWriteAndQuery(sqlite());
   await runClient(sqlite());
+  runCoverage(sqlite());
+  runRelevanceGuard(sqlite());
+  await runWithin(sqlite());
   runRetention(sqlite());
   for (const path of files) rmSync(path, { force: true });
 
