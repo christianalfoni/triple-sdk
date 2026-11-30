@@ -958,6 +958,73 @@ cache entirely.
 
 ---
 
+### 7.8 Sync queries — no snapshots
+
+When a server is constructed with a `Sync.build` schema, the stream above is
+replaced for that cell. The log is still the one append-only log. What a
+connection receives is one **diff per named query**, not a slice of the log
+and not a shared snapshot.
+
+```
+Sync.from(Issue).where("status", "open").include(Comment, "issue").budget({ rows: 500 })
+Sync.from(Issue).orderBy("rank", "desc").limit(50).budget({ rows: 200 })
+```
+
+A query names its roots, its `where` (AND, literal), the rows that travel with
+each root (`include`), an optional ordered window (`orderBy` + `limit`), and a
+**budget**. The budget is required. `.limit()` is truncation: it keeps the
+first N roots after access and retention, and a root that falls out of the
+window is a removal, together with the rows included from it. `.budget()` is
+not truncation. If the result — roots plus included rows, or the JSON size of
+their triples — is over the ceiling, the server sends `budget` and sends no
+partial result. The previous result, if the client has one, stays until a
+later result fits.
+
+**Cursors.** Each query has a version: the log version of the result the
+client has applied. On connect the client sends that map (`null` if it has
+never applied the query). The server's answer is:
+
+| Cursor | Answer |
+|---|---|
+| `null`, or not a version this log has issued | `reset` — the current result |
+| older than the compaction floor (`entriesSince` is null) | `reset` |
+| at or above the floor | `diff` — triples added and removed since that version |
+
+A diff is computed by rebuilding the result *at the cursor* (undo the tail
+onto the current store) and at the head, then subtracting the triple sets. An
+update is a removed triple plus an added one. There is no snapshot blob, no
+snapshot key, and no routing between keys. The floor is the storage adapter's
+one log floor (`retainLog` / `compact`).
+
+**Access.** Rules stay on the model: `Schema.from({...}).access((r) => [r.me(...), r.via(...)])`.
+Several rules are OR; `.when` / `.whenNot` on one rule are AND. The server
+applies them as a filter on each sync result, on `client.query`, and on
+client writes (the subject must pass before the write if it existed, and
+after it if it survives). `commit()` is the server and skips the check. An
+entity with no rules is public, which is how a selection can still return
+`owner.name` for a `User` the sync schema never delivers. Included rows are
+only collected for roots that passed; a direct `client.query` of an unruled
+entity is not narrowed by a parent.
+
+**Entering without a self-change.** Evaluation is repeated for each connected
+actor after every commit, and when `sweepRetention` moves the clock. The
+result is bounded, so a reset is cheap and nothing is shared across
+connections. A new `Member` row changes who passes `via`, so issues enter or
+leave that connection even though their own triples did not change. The same
+pass is what drops a comment when its issue leaves the window or the access
+filter.
+
+**Client.** The stream fills one local store, the union of the query results.
+`read` and `watch` run there and do not post a query. `query` posts one
+access-checked read; the triples are not merged, not watched, and not writable.
+
+**Retention.** `.retain({ issue: (row, ctx) => ... })` runs before the window,
+as a send-time filter. It does not delete facts. `ctx.daysAgo` reads the clock
+`sweepRetention` last set, so a row can age out with no write; the next
+retained row enters the window.
+
+---
+
 ## 8. Optimistic client
 
 ### 8.1 Two layers, never merged

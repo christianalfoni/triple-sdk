@@ -18,7 +18,7 @@
  * operand means "any element". Every verb is denied unless its rule says
  * true, and an actor with no row reads as nothing — so rules are positive.
  */
-import { refTarget, type EntityDef } from "triple-sdk/schema";
+import { FieldBuilder, refTarget, type EntityDef } from "triple-sdk/schema";
 import type { definePolicy, EntityPolicyFor } from "triple-sdk/server/policy";
 
 export type Rule =
@@ -91,7 +91,9 @@ export function compileRules(
     for (let i = 0; i < rest.length; i++) {
       const field = rest[i]!;
       const builder = target[field];
-      if (!builder) throw new Error(`${name} rules: "${path}" — ${where} has no field "${field}".`);
+      if (!(builder instanceof FieldBuilder)) {
+        throw new Error(`${name} rules: "${path}" — ${where} has no field "${field}".`);
+      }
       if (i === rest.length - 1) {
         if (current[field] === undefined) current[field] = true;
         break;

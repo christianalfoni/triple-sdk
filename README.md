@@ -936,6 +936,64 @@ on open), **one process serves ~5,000 concurrent users on millions of triples**
 fixes live in SPEC §11; `GOALS.md` records the three burn-downs that produced
 these numbers (revocation 2552→22ms, sqlite windows 62→12ms, queries 42→7ms).
 
+## Sync queries
+
+The cell can sync from **named queries** instead of from the whole log. There
+is no snapshot and no key. Each query has a version cursor, a budget, and —
+if you want a window — an order and a limit. Access stays on the model.
+
+```ts
+export const Issue = Schema.from({
+  title: Schema.string(),
+  owner: Schema.ref(User),
+  team: Schema.ref(Team).optional(),
+  status: Schema.string(),
+  rank: Schema.number().optional(),
+}).access((r) => [
+  r.me("owner").when("status", "draft"),                 // drafts are the owner's
+  r.via("team", Member, "user").whenNot("status", "draft"), // everything else is the team's
+]);
+
+const teamIssues = Sync.from(Issue)
+  .include(Comment, "issue")
+  .budget({ rows: 500 });
+
+const latest = Sync.from(Issue)
+  .orderBy("rank", "desc")
+  .limit(50)                       // a window: the row that falls off is a removal
+  .budget({ rows: 200, bytes: 64_000 }); // a ceiling: over it, the server errors
+
+const sync = Sync.build({ teamIssues, latest });
+
+const client = new TripleClient({ schema, transport, sync });
+client.connect();
+const local = client.read(Query.from(Issue).select({ title: true })); // the store
+const found = await client.query(                         // one shot, not stored, not live
+  Query.from(Issue).where("title", "Ship it").select({ title: true }),
+);
+```
+
+On connect the client sends, per query, the last version it applied (`null`
+the first time). The server replies with a **diff** since that cursor, or a
+**reset** of the current result when the cursor is unknown or older than the
+log's compaction floor. A reset stays cheap because the budget bounds it.
+
+`.limit(50)` keeps the top 50 after access and retention, and emits a removal
+when a row falls out (included comments leave with it). `.budget()` does not
+drop rows to fit: the query errors with `budget` until it is narrowed. A
+`Member` row added or removed re-evaluates the connection, so an issue enters
+or leaves without itself changing. `client.query` uses the same rules and
+does not fill the store. Field names, refs, and values are checked: a wrong
+name or a wrong ref is a compile error.
+
+The cost moves to the server. Every commit re-runs each query for each
+connected actor. There is no shared snapshot to amortize that, and a client
+only holds the rows inside its queries — offline is that window, not the
+whole team. The log floor is unchanged: one global compaction, and a cursor
+behind it resets.
+
+---
+
 ## How it compares
 
 Every row is a different answer to one question: *what is the unit of fan-out?*

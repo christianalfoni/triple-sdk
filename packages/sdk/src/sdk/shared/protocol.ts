@@ -97,6 +97,57 @@ export type DeltaMessage = {
 };
 
 /**
+ * §7.8 — per-query cursors for `GET /api/subscribe?queries=`. `null` means
+ * this connection has never applied that query: send a reset.
+ */
+export type QueryCursors = Record<string, number | null>;
+
+/**
+ * Full current result of one sync query, at `version` (§7.8). Sent when the
+ * client has no cursor, or the cursor is unknown, or it fell below the log
+ * floor. The client replaces its copy of that query.
+ */
+export type ResetMessage = {
+  kind: "reset";
+  query: string;
+  version: number;
+  triples: Triple[];
+};
+
+/**
+ * What changed in one sync query since the client's cursor (§7.8). An update
+ * is a removed triple plus an added one — there is no third shape. A row
+ * that falls out of a window, fails access, or fails retention is a removal
+ * of its triples.
+ */
+export type DiffMessage = {
+  kind: "diff";
+  query: string;
+  version: number;
+  added: Triple[];
+  removed: Triple[];
+};
+
+/**
+ * The query's result is over its budget (§7.8). Nothing is sent for it.
+ * The previous result, if the client has one, stays until a later result fits.
+ */
+export type BudgetMessage = {
+  kind: "budget";
+  query: string;
+  version: number;
+  rows: number;
+  bytes: number;
+  budget: { rows?: number; bytes?: number };
+  reason: string;
+};
+
+/** Catch-up for every sync query on this stream is done; live diffs follow. */
+export type SyncedMessage = {
+  kind: "synced";
+};
+
+/**
  * First message on every stream (SPEC §7.3). `epoch` identifies the server's
  * history+policy generation: a client that reconnects and sees a different epoch
  * cannot trust its cache — the store may have been reseeded or the policy
@@ -160,6 +211,10 @@ export type BroadcastMessage = {
 export type StreamMessage =
   | HelloMessage
   | DeltaMessage
+  | ResetMessage
+  | DiffMessage
+  | BudgetMessage
+  | SyncedMessage
   | ResyncMessage
   | RepairMessage
   | EphemeralMessage

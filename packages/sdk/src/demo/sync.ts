@@ -1,0 +1,516 @@
+/**
+ * Snapshotless sync (SPEC §7.8).
+ *
+ *   pnpm --filter triple-sdk sync
+ *
+ * The database is facts plus one log. Each sync query has a version cursor.
+ * Catch-up is a diff since that cursor, or a reset when the cursor is unknown
+ * or below the log floor. A budget overrun is an error. A limit is a window:
+ * the row that falls out is a removal. Access rules are a per-actor filter, so
+ * a membership change moves entities in and out without those entities changing.
+ */
+
+import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import { TripleServer, Sync } from "../sdk/server/server.ts";
+import { SqliteStorage } from "../sdk/server/sqlite.ts";
+import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
+import { Schema } from "../sdk/shared/schema.ts";
+import { Query, toPayload } from "../sdk/shared/query.ts";
+import { TripleClient } from "../sdk/client/client.ts";
+import type { Transport } from "../sdk/client/transport.ts";
+import type { QueryCursors, StreamMessage } from "../sdk/shared/protocol.ts";
+import type { Triple } from "../sdk/shared/types.ts";
+
+const User = Schema.from({ name: Schema.string() });
+const Team = Schema.from({ name: Schema.string() });
+const Member = Schema.from({
+  user: Schema.ref(User),
+  team: Schema.ref(Team),
+});
+const Issue = Schema.from({
+  title: Schema.string(),
+  owner: Schema.ref(User),
+  team: Schema.ref(Team).optional(),
+  status: Schema.string(),
+  rank: Schema.number().optional(),
+  closedAt: Schema.number().optional(),
+}).access((r) => [
+  r.me("owner").when("status", "draft"),
+  r.via("team", Member, "user").whenNot("status", "draft"),
+]);
+const Comment = Schema.from({
+  body: Schema.string(),
+  issue: Schema.ref(Issue),
+});
+const schema = Schema.build({
+  user: User,
+  team: Team,
+  member: Member,
+  issue: Issue,
+  comment: Comment,
+});
+
+const DAY = 86_400_000;
+
+const sync = Sync.build({
+  teamIssues: Sync.from(Issue).include(Comment, "issue").budget({ rows: 100 }),
+  myDrafts: Sync.from(Issue).where("status", "draft").budget({ rows: 50 }),
+}).retain({
+  issue: (issue, ctx) => issue.status !== "closed" || Number(issue.closedAt) > ctx.daysAgo(90),
+  comment: (comment, ctx) => ctx.isRetained(comment.issue as { id: string } | undefined),
+});
+
+let checks = 0;
+
+function fail(message: string): never {
+  throw new Error(`sync: ${message}`);
+}
+
+function assert(cond: unknown, message: string): void {
+  checks++;
+  if (!cond) fail(message);
+}
+
+function open(server: TripleServer, actor: string, cursors?: QueryCursors): StreamMessage[] {
+  const messages: StreamMessage[] = [];
+  const stop = server.subscribe(actor, (message) => messages.push(message), cursors);
+  stop();
+  return messages;
+}
+
+function texts(messages: StreamMessage[], which: "added" | "removed" | "reset"): string[] {
+  const out: string[] = [];
+  for (const message of messages) {
+    const triples: Triple[] =
+      which === "reset" && message.kind === "reset"
+        ? message.triples
+        : which === "added" && message.kind === "diff"
+          ? message.added
+          : which === "removed" && message.kind === "diff"
+            ? message.removed
+            : [];
+    for (const triple of triples) {
+      if (triple[1].endsWith("/title") || triple[1].endsWith("/body")) out.push(String(triple[2]));
+    }
+  }
+  return out;
+}
+
+function has(messages: StreamMessage[], kind: StreamMessage["kind"]): boolean {
+  return messages.some((message) => message.kind === kind);
+}
+
+function seed(server: TripleServer): void {
+  const tx = server.transaction();
+  tx.edit(User, "user_a").name = "A";
+  tx.edit(User, "user_b").name = "B";
+  tx.edit(User, "user_c").name = "C";
+  tx.edit(Team, "team_1").name = "One";
+  tx.edit(Team, "team_2").name = "Two";
+  tx.edit(Member, "member_a1").user = { id: "user_a" };
+  tx.edit(Member, "member_a1").team = { id: "team_1" };
+  tx.edit(Member, "member_b1").user = { id: "user_b" };
+  tx.edit(Member, "member_b1").team = { id: "team_1" };
+  tx.edit(Member, "member_b2").user = { id: "user_b" };
+  tx.edit(Member, "member_b2").team = { id: "team_2" };
+  tx.edit(Issue, "issue_1").title = "Shared";
+  tx.edit(Issue, "issue_1").owner = { id: "user_a" };
+  tx.edit(Issue, "issue_1").team = { id: "team_1" };
+  tx.edit(Issue, "issue_1").status = "open";
+  tx.edit(Comment, "comment_1").body = "Noted";
+  tx.edit(Comment, "comment_1").issue = { id: "issue_1" };
+  tx.edit(Issue, "issue_2").title = "Other team";
+  tx.edit(Issue, "issue_2").owner = { id: "user_b" };
+  tx.edit(Issue, "issue_2").team = { id: "team_2" };
+  tx.edit(Issue, "issue_2").status = "open";
+  tx.edit(Issue, "issue_draft").title = "Secret draft";
+  tx.edit(Issue, "issue_draft").owner = { id: "user_a" };
+  tx.edit(Issue, "issue_draft").status = "draft";
+  tx.edit(Issue, "issue_teamdraft").title = "Team draft";
+  tx.edit(Issue, "issue_teamdraft").owner = { id: "user_a" };
+  tx.edit(Issue, "issue_teamdraft").team = { id: "team_1" };
+  tx.edit(Issue, "issue_teamdraft").status = "draft";
+  server.commit(tx);
+}
+
+function propose(
+  server: TripleServer,
+  actor: string,
+  build: (tx: ReturnType<TripleServer["transaction"]>) => void,
+) {
+  const tx = server.transaction();
+  build(tx);
+  return server.transact(
+    {
+      kind: "transact",
+      schema: schema.hash,
+      mutationId: `m_${actor}_${server.storage.version}`,
+      operations: tx.build().operations,
+    },
+    actor,
+  );
+}
+
+function cursorsAt(version: number): QueryCursors {
+  return { teamIssues: version, myDrafts: version };
+}
+
+function runCatchUp(storage: StorageAdapter): void {
+  const server = new TripleServer({ schema, storage, sync });
+  seed(server);
+
+  const ada = open(server, "user_a");
+  assert(has(ada, "reset") && has(ada, "synced") && !has(ada, "diff"), "first connect is a reset");
+  const adaTexts = texts(ada, "reset");
+  assert(adaTexts.includes("Shared") && adaTexts.includes("Noted"), "owner sees the team issue and its comment");
+  assert(adaTexts.includes("Secret draft") && adaTexts.includes("Team draft"), "owner sees their drafts");
+  assert(!adaTexts.includes("Other team"), "team 2 is not ada's");
+
+  const bee = open(server, "user_b");
+  const beeTexts = texts(bee, "reset");
+  assert(beeTexts.includes("Shared") && beeTexts.includes("Other team") && beeTexts.includes("Noted"), "teammate sees both open issues");
+  assert(!beeTexts.includes("Secret draft") && !beeTexts.includes("Team draft"), "drafts stay out of the team filter");
+
+  const stranger = open(server, "user_c");
+  assert(texts(stranger, "reset").length === 0, "a non-member sees no issues");
+
+  const seen = server.storage.version;
+  const edit = server.transaction();
+  edit.edit(Issue, "issue_1").title = "Shared-2";
+  server.commit(edit);
+  const resumed = open(server, "user_a", cursorsAt(seen));
+  assert(!has(resumed, "reset") && has(resumed, "diff"), "a cursor inside the log is a diff");
+  assert(texts(resumed, "added").includes("Shared-2"), "diff adds the new title");
+  assert(texts(resumed, "removed").includes("Shared"), "diff removes the old title");
+  assert(!texts(resumed, "added").includes("Noted"), "an untouched comment is not resent");
+
+  const behind = seen;
+  server.storage.compact?.(server.storage.version);
+  const reset = open(server, "user_a", cursorsAt(behind));
+  assert(has(reset, "reset") && !has(reset, "diff"), "a cursor below the log floor is a reset");
+  assert(texts(reset, "reset").includes("Shared-2"), "the reset is the current result");
+
+  const unknown = open(server, "user_a", { teamIssues: 99_999, myDrafts: 99_999 });
+  assert(has(unknown, "reset"), "a cursor the log never issued is a reset");
+}
+
+function runBudget(storage: StorageAdapter): void {
+  const tight = Sync.build({
+    all: Sync.from(Issue).budget({ rows: 1 }),
+  });
+  const server = new TripleServer({ schema, storage, sync: tight });
+  seed(server);
+  const messages = open(server, "user_b", { all: null });
+  const budget = messages.find((message) => message.kind === "budget");
+  if (budget?.kind !== "budget") fail("two visible issues over rows: 1 is an error");
+  assert(budget.rows > 1, "the budget error reports how many rows were produced");
+  assert(!has(messages, "reset"), "an over-budget query sends no partial result");
+  assert(budget.reason.includes("over its budget"), "the reason names the budget");
+
+  try {
+    Sync.build({ bare: Sync.from(Issue) });
+    fail("a query without a budget must not build");
+  } catch (error) {
+    assert(error instanceof Error && error.message.includes("budget"), "missing budget explains itself");
+  }
+  try {
+    Sync.build({ window: Sync.from(Issue).limit(5).budget({ rows: 5 }) });
+    fail("limit without orderBy must not build");
+  } catch (error) {
+    assert(error instanceof Error && error.message.includes("orderBy"), "a window requires an order");
+  }
+
+  const tiny = Sync.build({ all: Sync.from(Issue).where("status", "draft").budget({ bytes: 1 }) });
+  const byteServer = new TripleServer({ schema, storage, sync: tiny });
+  const byteMessages = open(byteServer, "user_a", { all: null });
+  assert(has(byteMessages, "budget") && !has(byteMessages, "reset"), "a 1-byte budget errors instead of truncating");
+}
+
+function runWindow(storage: StorageAdapter): void {
+  const latest = Sync.build({
+    latest: Sync.from(Issue).include(Comment, "issue").orderBy("rank", "desc").limit(2).budget({ rows: 20 }),
+  });
+  const server = new TripleServer({ schema, storage, sync: latest });
+  const tx = server.transaction();
+  tx.edit(User, "user_a").name = "A";
+  tx.edit(Team, "team_1").name = "One";
+  tx.edit(Member, "member_a1").user = { id: "user_a" };
+  tx.edit(Member, "member_a1").team = { id: "team_1" };
+  for (const rank of [1, 2, 3]) {
+    const id = `issue_r${rank}`;
+    tx.edit(Issue, id).title = `r${rank}`;
+    tx.edit(Issue, id).owner = { id: "user_a" };
+    tx.edit(Issue, id).team = { id: "team_1" };
+    tx.edit(Issue, id).status = "open";
+    tx.edit(Issue, id).rank = rank;
+  }
+  tx.edit(Comment, "comment_r2").body = "on-r2";
+  tx.edit(Comment, "comment_r2").issue = { id: "issue_r2" };
+  server.commit(tx);
+
+  const first = open(server, "user_a", { latest: null });
+  const shown = texts(first, "reset");
+  assert(shown.includes("r3") && shown.includes("r2") && shown.includes("on-r2"), "the window is the top two, with their comments");
+  assert(!shown.includes("r1"), "r1 is outside the window");
+
+  const seen = server.storage.version;
+  const add = server.transaction();
+  add.edit(Issue, "issue_r4").title = "r4";
+  add.edit(Issue, "issue_r4").owner = { id: "user_a" };
+  add.edit(Issue, "issue_r4").team = { id: "team_1" };
+  add.edit(Issue, "issue_r4").status = "open";
+  add.edit(Issue, "issue_r4").rank = 4;
+  server.commit(add);
+  const next = open(server, "user_a", { latest: seen });
+  assert(texts(next, "added").includes("r4"), "the new top row is added");
+  assert(texts(next, "removed").includes("r2") && texts(next, "removed").includes("on-r2"), "the row that fell out leaves, and its comment with it");
+  assert(!texts(next, "removed").includes("r3"), "a row that stays is not removed");
+}
+
+function runMembership(storage: StorageAdapter): void {
+  const server = new TripleServer({ schema, storage, sync });
+  seed(server);
+  const messages: StreamMessage[] = [];
+  const stop = server.subscribe("user_c", (message) => messages.push(message), cursorsAt(0));
+  assert(texts(messages, "reset").length === 0 && texts(messages, "added").length === 0, "before the join, nothing");
+
+  const from = messages.length;
+  const join = server.transaction();
+  join.edit(Member, "member_c1").user = { id: "user_c" };
+  join.edit(Member, "member_c1").team = { id: "team_1" };
+  const entry = server.commit(join);
+  const touched = new Set([...(entry?.delta.added ?? []), ...(entry?.delta.removed ?? [])].map((triple) => triple[0]));
+  assert([...touched].every((id) => id.startsWith("member_")), "the join writes only the member row");
+  const gained = texts(messages.slice(from), "added");
+  assert(gained.includes("Shared") && gained.includes("Noted"), "issues and comments enter without themselves changing");
+  assert(!gained.includes("Secret draft") && !gained.includes("Team draft"), "joining does not reveal drafts");
+
+  const mid = messages.length;
+  const leave = server.transaction();
+  leave.delete("member_c1");
+  server.commit(leave);
+  const lost = texts(messages.slice(mid), "removed");
+  assert(lost.includes("Shared") && lost.includes("Noted"), "leaving removes the issues that did not change");
+  stop();
+}
+
+function runMove(storage: StorageAdapter): void {
+  const server = new TripleServer({ schema, storage, sync });
+  seed(server);
+  const join = server.transaction();
+  join.edit(Member, "member_c2").user = { id: "user_c" };
+  join.edit(Member, "member_c2").team = { id: "team_2" };
+  server.commit(join);
+
+  const ada: StreamMessage[] = [];
+  const cee: StreamMessage[] = [];
+  const stopA = server.subscribe("user_a", (message) => ada.push(message));
+  const stopC = server.subscribe("user_c", (message) => cee.push(message));
+  const markA = ada.length;
+  const markC = cee.length;
+
+  const move = server.transaction();
+  move.edit(Issue, "issue_1").team = { id: "team_2" };
+  const entry = server.commit(move);
+  const touched = new Set([...(entry?.delta.added ?? []), ...(entry?.delta.removed ?? [])].map((triple) => triple[0]));
+  assert(touched.has("issue_1") && !touched.has("comment_1"), "the comment row itself did not change");
+  assert(texts(ada.slice(markA), "removed").includes("Shared"), "ada loses the issue when it leaves her team");
+  assert(texts(ada.slice(markA), "removed").includes("Noted"), "the comment leaves with the issue");
+  assert(texts(cee.slice(markC), "added").includes("Shared") && texts(cee.slice(markC), "added").includes("Noted"), "cee gains the issue and the unchanged comment");
+  stopA();
+  stopC();
+
+  const bee: StreamMessage[] = [];
+  const stopB = server.subscribe("user_b", (message) => bee.push(message));
+  const markB = bee.length;
+  const publish = server.transaction();
+  publish.edit(Comment, "comment_draft").body = "whisper";
+  publish.edit(Comment, "comment_draft").issue = { id: "issue_teamdraft" };
+  server.commit(publish);
+  const openIt = server.transaction();
+  openIt.edit(Issue, "issue_teamdraft").status = "open";
+  const published = server.commit(openIt);
+  const publishedSubjects = new Set(
+    [...(published?.delta.added ?? []), ...(published?.delta.removed ?? [])].map((triple) => triple[0]),
+  );
+  assert(!publishedSubjects.has("comment_draft"), "publishing touches the issue, not the comment");
+  const arrived = texts(bee.slice(markB), "added");
+  assert(arrived.includes("Team draft") && arrived.includes("whisper"), "the comment enters when the issue becomes visible");
+  stopB();
+}
+
+function runWriteAndQuery(storage: StorageAdapter): void {
+  const server = new TripleServer({ schema, storage, sync });
+  seed(server);
+
+  const denied = propose(server, "user_b", (tx) => {
+    tx.edit(Issue, "issue_draft").title = "hacked";
+  });
+  assert(denied.kind === "reject" && denied.reason.includes("Not allowed"), "a teammate cannot write someone else's draft");
+  const allowed = propose(server, "user_b", (tx) => {
+    tx.edit(Issue, "issue_1").title = "Shared-by-b";
+  });
+  assert(allowed.kind === "ack", "a teammate can write an open team issue");
+  const owner = propose(server, "user_a", (tx) => {
+    tx.edit(Issue, "issue_draft").title = "Still secret";
+  });
+  assert(owner.kind === "ack", "the owner can write their draft");
+
+  const of = (actor: string) =>
+    server
+      .query(
+        {
+          kind: "query",
+          schema: schema.hash,
+          payload: toPayload(Query.from(Issue).select({ title: true })),
+        },
+        actor,
+      )
+      .triples.filter((triple) => triple[1].endsWith("/title"))
+      .map((triple) => String(triple[2]));
+
+  const bee = of("user_b");
+  assert(bee.includes("Shared-by-b") && bee.includes("Other team"), "query returns the open issues");
+  assert(!bee.includes("Still secret") && !bee.includes("Team draft"), "query hides drafts the actor cannot access");
+  const ada = of("user_a");
+  assert(ada.includes("Still secret"), "the owner's query returns the draft");
+  const cee = of("user_c");
+  assert(!cee.includes("Shared-by-b") && !cee.includes("Other team"), "a non-member's query misses both teams");
+
+  const named = server.query(
+    {
+      kind: "query",
+      schema: schema.hash,
+      payload: toPayload(Query.from(Issue).whereId("issue_1").select({ title: true, owner: { name: true } })),
+    },
+    "user_b",
+  );
+  assert(
+    named.triples.some((triple) => triple[0] === "user_a" && triple[1] === "user/name" && triple[2] === "A"),
+    "a reference entity with no access rule still comes back",
+  );
+  const hidden = server.query(
+    {
+      kind: "query",
+      schema: schema.hash,
+      payload: toPayload(Query.from(Issue).whereId("issue_draft").select({ title: true, owner: { name: true } })),
+    },
+    "user_b",
+  );
+  assert(hidden.triples.length === 0, "a hidden draft does not leak its owner");
+}
+
+async function runClient(storage: StorageAdapter): Promise<void> {
+  const server = new TripleServer({ schema, storage, sync });
+  seed(server);
+  const loopback = (actor: string): Transport => ({
+    query: (message) => Promise.resolve(server.query(message, actor)),
+    transact: (message) => Promise.resolve(server.transact(message, actor)),
+    broadcast: () => Promise.resolve(),
+    deltas: (_since, onMessage, getQueries) => server.subscribe(actor, onMessage, getQueries?.() ?? undefined),
+  });
+  const ada = new TripleClient({ schema, transport: loopback("user_a"), sync });
+  ada.connect();
+  const local = ada.read(Query.from(Issue).select({ title: true })).map((row) => row.title);
+  assert(local.includes("Shared") && local.includes("Secret draft"), "read comes from the synced store");
+  const watched = ada.watch(Query.from(Issue).where("status", "open").select({ title: true }));
+  await watched.ready;
+  assert(watched.status === "ready" && watched.data.some((row) => row.title === "Shared"), "watch is local and already current");
+
+  const edit = server.transaction();
+  edit.edit(Issue, "issue_1").title = "Shared-live";
+  server.commit(edit);
+  assert(watched.data.some((row) => row.title === "Shared-live"), "a later commit updates the local watch");
+  watched.close();
+
+  const users = await ada.query(Query.from(User).select({ name: true }));
+  assert(users.map((row) => row.name).sort().join() === "A,B,C", "query reads users the sync schema does not deliver");
+  assert(!ada.snapshot().some((triple) => triple[1] === "user/name"), "query results are not merged into the store");
+  const bee = new TripleClient({ schema, transport: loopback("user_b"), sync });
+  bee.connect();
+  const rejected = await bee
+    .transact((tx) => {
+      tx.edit(Issue, "issue_draft").title = "nope";
+    })
+    .then(
+      () => "committed" as const,
+      (error: Error) => error,
+    );
+  assert(rejected instanceof Error && rejected.message.includes("Not allowed"), "the client surfaces the access rejection");
+  ada.disconnect();
+  bee.disconnect();
+}
+
+function runRetention(storage: StorageAdapter): void {
+  const NOW = Date.UTC(2026, 0, 1);
+  const server = new TripleServer({ schema, storage, sync });
+  const tx = server.transaction();
+  tx.edit(User, "user_a").name = "A";
+  tx.edit(Team, "team_1").name = "One";
+  tx.edit(Member, "member_a1").user = { id: "user_a" };
+  tx.edit(Member, "member_a1").team = { id: "team_1" };
+  tx.edit(Issue, "issue_old").title = "Ancient";
+  tx.edit(Issue, "issue_old").owner = { id: "user_a" };
+  tx.edit(Issue, "issue_old").team = { id: "team_1" };
+  tx.edit(Issue, "issue_old").status = "closed";
+  tx.edit(Issue, "issue_old").closedAt = NOW - 100 * DAY;
+  tx.edit(Issue, "issue_recent").title = "Recent";
+  tx.edit(Issue, "issue_recent").owner = { id: "user_a" };
+  tx.edit(Issue, "issue_recent").team = { id: "team_1" };
+  tx.edit(Issue, "issue_recent").status = "closed";
+  tx.edit(Issue, "issue_recent").closedAt = NOW - DAY;
+  tx.edit(Comment, "comment_recent").body = "still";
+  tx.edit(Comment, "comment_recent").issue = { id: "issue_recent" };
+  server.commit(tx);
+  server.sweepRetention(NOW);
+  const first = open(server, "user_a");
+  const shown = texts(first, "reset");
+  assert(shown.includes("Recent") && shown.includes("still"), "a recently closed issue is still sent");
+  assert(!shown.includes("Ancient"), "retention hides a closed issue past 90 days");
+
+  const messages: StreamMessage[] = [];
+  const stop = server.subscribe("user_a", (message) => messages.push(message), cursorsAt(server.storage.version));
+  const from = messages.length;
+  server.sweepRetention(NOW + 100 * DAY);
+  const gone = texts(messages.slice(from), "removed");
+  assert(gone.includes("Recent") && gone.includes("still"), "a sweep removes rows that age out, and the comment follows");
+  stop();
+}
+
+async function main(): Promise<void> {
+  const memory = () => new MemoryStorage();
+  runCatchUp(memory());
+  runBudget(memory());
+  runWindow(memory());
+  runMembership(memory());
+  runMove(memory());
+  runWriteAndQuery(memory());
+  await runClient(memory());
+  runRetention(memory());
+
+  const dir = tmpdir();
+  const files: string[] = [];
+  const sqlite = () => {
+    const path = join(dir, `triple-sync-${files.length}-${process.pid}.db`);
+    files.push(path);
+    return new SqliteStorage(path);
+  };
+  runCatchUp(sqlite());
+  runBudget(sqlite());
+  runWindow(sqlite());
+  runMembership(sqlite());
+  runMove(sqlite());
+  runWriteAndQuery(sqlite());
+  await runClient(sqlite());
+  runRetention(sqlite());
+  for (const path of files) rmSync(path, { force: true });
+
+  console.log(`sync: ok (${checks} checks, memory + sqlite)`);
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

@@ -10,7 +10,7 @@
 
 import type { TripleServer } from "./server.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type { BroadcastMessage, QueryCursors, QueryMessage, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
 
 export type ResolveFetchActor = (request: Request) => Id | null;
@@ -51,8 +51,18 @@ export function createFetchHandler(server: TripleServer, resolveActor: ResolveFe
 
 /** SSE over a streamed Response. The DO stays pinned while the stream is open. */
 function subscribe(server: TripleServer, actor: Id, url: URL): Response {
-  const sinceParam = url.searchParams.get("since");
-  const since = sinceParam === null ? undefined : Number(sinceParam);
+  const queriesParam = url.searchParams.get("queries");
+  let since: number | QueryCursors | undefined;
+  if (queriesParam !== null) {
+    try {
+      since = JSON.parse(queriesParam) as QueryCursors;
+    } catch {
+      return json(400, { error: "Malformed queries cursor" });
+    }
+  } else {
+    const sinceParam = url.searchParams.get("since");
+    since = sinceParam === null ? undefined : Number(sinceParam);
+  }
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | undefined;
   let ping: ReturnType<typeof setInterval> | undefined;
