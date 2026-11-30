@@ -16,8 +16,9 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type { BroadcastMessage, QueryMessage, SyncSubscribe, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
+import { encodeStreamMessage } from "./sync.ts";
 import type { TripleServer } from "./server.ts";
 
 /**
@@ -44,10 +45,19 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
       });
       res.write(":connected\n\n");
 
-      // `since` present → replay the backlog after that version first (§7.3).
-      // Absent → live only: a fresh client gets state from its queries, not history.
-      const sinceParam = url.searchParams.get("since");
-      const since = sinceParam === null ? undefined : Number(sinceParam);
+      // `sync` installs the client's queries (§7.8). `since` replays the legacy log.
+      const syncParam = url.searchParams.get("sync");
+      let since: number | SyncSubscribe | undefined;
+      if (syncParam !== null) {
+        try {
+          since = JSON.parse(syncParam) as SyncSubscribe;
+        } catch {
+          return json(res, 400, { error: "Malformed sync subscribe" });
+        }
+      } else {
+        const sinceParam = url.searchParams.get("since");
+        since = sinceParam === null ? undefined : Number(sinceParam);
+      }
 
       const unsubscribe = server.subscribe(
         actor,
@@ -59,7 +69,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
             res.destroy();
             return;
           }
-          res.write(`data: ${JSON.stringify(message)}\n\n`);
+          res.write(`data: ${encodeStreamMessage(message)}\n\n`);
         },
         since,
       );

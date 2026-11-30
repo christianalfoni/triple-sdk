@@ -24,11 +24,12 @@ import {
   type ValueOfField,
 } from "../shared/query.ts";
 import type { AppSchema, EntityDef, Schema } from "../shared/schema.ts";
+import { queryCovered, toSyncSubscribe, type SyncSchema } from "../shared/sync.ts";
 import { Store, withDelta } from "../shared/store.ts";
 import { tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
-import type { DeltaMessage, Operation, StreamMessage } from "../shared/protocol.ts";
+import type { DeltaMessage, Operation, StreamMessage, SyncErrorMessage, SyncSubscribe } from "../shared/protocol.ts";
 import { SchemaMismatchError, type Transport } from "./transport.ts";
 
 /**
@@ -43,18 +44,38 @@ export interface ClientPersistence {
   save(state: string): void;
 }
 
-export type TripleClientOptions = {
+export type TripleClientOptions<M extends EntityDef = EntityDef> = {
   /** The app's schema — the same `Schema.build({...})` the server holds (SPEC §10.1). */
   schema: AppSchema;
   transport: Transport;
   persistence?: ClientPersistence;
+  /**
+   * §7.8 — the server decides what syncs. Pass the `Sync.build` result so
+   * `read` / `watch` are typed to the entities those queries deliver and the
+   * stream fills one local store. `query` stays a separate one-shot read.
+   */
+  sync?: SyncSchema<M>;
 };
 
 /**
  * Note what this does NOT take: an identity. The client does not tell the server who
  * it is — the server derives that from the authenticated connection (SPEC §7.4).
  */
-export class TripleClient {
+/**
+ * `read` and `watch` were asked for a query the sync does not hold.
+ * The query is not a synced query and not a narrowing of one.
+ * `client.query()` fetches it from the server once; the result is not stored.
+ */
+export class UncoveredQueryError extends Error {
+  constructor() {
+    super(
+      "This query is not covered by the sync. read() and watch() only see rows the sync already stores. Fetch it once with client.query().",
+    );
+    this.name = "UncoveredQueryError";
+  }
+}
+
+export class TripleClient<M extends EntityDef = EntityDef> {
   /** The flat predicate map. The triple layer speaks predicates, not entities. */
   readonly schema: Schema;
 
@@ -100,13 +121,36 @@ export class TripleClient {
   #coalesced = new Map<string, { payload: unknown; about?: Id }>();
   #flushTimer?: ReturnType<typeof setTimeout>;
   #live = new Set<AnyLiveQuery>();
+  /** §7.8 — one triple set per sync query. The confirmed store is their union. */
+  #sync?: SyncSchema<M>;
+  #queries = new Map<string, { version: number; stamp?: number; triples: Map<string, Triple> }>();
+  #syncErrors = new Map<string, { code: SyncErrorMessage["code"]; reason: string }>();
+  #syncWait: Promise<void> = Promise.resolve();
+  #releaseSync?: () => void;
 
-  constructor(options: TripleClientOptions) {
+  constructor(options: TripleClientOptions<M>) {
     this.schema = options.schema.flat;
     this.#schemaHash = options.schema.hash;
     this.#transport = options.transport;
     this.#persistence = options.persistence;
+    this.#sync = options.sync;
+    if (this.#sync) this.#armSync();
     this.#hydrate();
+  }
+
+  /** True when a sync schema fills the store and `read` / `watch` stay local. */
+  get syncsLocally(): boolean {
+    return this.#sync !== undefined;
+  }
+
+  /** Resolves when the latest catch-up has finished, or immediately if it has. */
+  get readySync(): Promise<void> {
+    return this.#syncWait;
+  }
+
+  /** Why the server refused one sync query. The connection stays up. */
+  syncError(query: string): { code: SyncErrorMessage["code"]; reason: string } | undefined {
+    return this.#syncErrors.get(query);
   }
 
   /** Boot from the last saved state, if it was written by this schema generation. */
@@ -120,6 +164,7 @@ export class TripleClient {
         version: number;
         triples: Triple[];
         outbox: { mutationId: string; operations: Operation[]; delta: Delta }[];
+        queries?: { name: string; version: number; stamp?: number; triples: Triple[] }[];
       };
       if (saved.schema !== this.#schemaHash) {
         // The CACHE is disposable across schema generations — the user's unsent
@@ -141,6 +186,25 @@ export class TripleClient {
         }
         return;
       }
+      if (this.#sync && saved.queries) {
+        for (const query of saved.queries) {
+          this.#queries.set(query.name, {
+            version: query.version,
+            ...(typeof query.stamp === "number" ? { stamp: query.stamp } : {}),
+            triples: new Map(query.triples.map((triple) => [tripleKey(triple), triple])),
+          });
+        }
+        this.#reconcile();
+        this.#version = saved.version;
+        this.#epoch = saved.epoch;
+        this.#markSynced();
+        for (const entry of saved.outbox) {
+          this.#outbox.push(entry);
+          this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta });
+        }
+        return;
+      }
+      if (this.#sync) return;
       this.#confirmed.apply({ added: saved.triples, removed: [] });
       this.#version = saved.version;
       this.#epoch = saved.epoch;
@@ -171,6 +235,16 @@ export class TripleClient {
           version: this.#version,
           triples: this.#confirmed.snapshot(),
           outbox: this.#outbox,
+          ...(this.#sync
+            ? {
+                queries: [...this.#queries.entries()].map(([name, slot]) => ({
+                  name,
+                  version: slot.version,
+                  ...(slot.stamp !== undefined ? { stamp: slot.stamp } : {}),
+                  triples: [...slot.triples.values()],
+                })),
+              }
+            : {}),
         }),
       );
     }, 100);
@@ -260,6 +334,7 @@ export class TripleClient {
     this.#disconnect = this.#transport.deltas(
       () => this.#version,
       (message) => this.#onStream(message),
+      this.#sync ? () => this.#syncRequest() : undefined,
     );
     this.#scheduleDrain();
   }
@@ -341,14 +416,53 @@ export class TripleClient {
       this.#notify(effective);
       return;
     }
+    if (message.kind === "reset") {
+      const previous = this.#queries.get(message.query);
+      if (previous && message.version < previous.version) return;
+      this.#queries.set(message.query, {
+        version: message.version,
+        ...(message.stamp !== undefined ? { stamp: message.stamp } : {}),
+        triples: new Map(message.triples.map((triple) => [tripleKey(triple), triple])),
+      });
+      this.#version = Math.max(this.#version, message.version);
+      this.#reconcile();
+      return;
+    }
+    if (message.kind === "diff") {
+      const slot = this.#queries.get(message.query) ?? {
+        version: 0,
+        triples: new Map<string, Triple>(),
+      };
+      if (message.version < slot.version) return;
+      for (const triple of message.removed) slot.triples.delete(tripleKey(triple));
+      for (const triple of message.added) slot.triples.set(tripleKey(triple), triple);
+      slot.version = message.version;
+      if (message.stamp !== undefined) slot.stamp = message.stamp;
+      this.#queries.set(message.query, slot);
+      this.#version = Math.max(this.#version, message.version);
+      this.#reconcile();
+      return;
+    }
+    if (message.kind === "sync-error") {
+      this.#syncErrors.set(message.query, { code: message.code, reason: message.reason });
+      return;
+    }
+    if (message.kind === "synced") {
+      this.#markSynced();
+      return;
+    }
     if (message.kind === "hello") {
       // §7.3 — freeze unless this client's generation is one the server accepts.
       const accepted =
         message.schema === this.#schemaHash ||
         (message.compatible?.includes(this.#schemaHash) ?? false);
       if (!accepted) {
-        this.#outdate();
-        return;
+        // A sync client stays up. A query that names a field this server no
+        // longer has fails on its own (`sync-error` / schema_mismatch).
+        if (!this.#sync) {
+          this.#outdate();
+          return;
+        }
       }
       // A different epoch means the server's history or policy is not the
       // one this cache was built against: drop everything and re-query.
@@ -360,13 +474,68 @@ export class TripleClient {
       }
       return;
     }
-    this.#applyRemote(message);
+    if (message.kind === "delta") {
+      if (this.#sync) return;
+      this.#applyRemote(message);
+    }
   }
 
   #resync(): void {
     this.#confirmed = new Store();
     this.#version = 0;
+    this.#queries.clear();
+    if (this.#sync) this.#armSync();
     for (const live of this.#live) void live.refresh();
+  }
+
+  #armSync(): void {
+    const release = this.#releaseSync;
+    this.#syncWait = new Promise((resolve) => {
+      this.#releaseSync = resolve;
+    });
+    release?.();
+  }
+
+  /** True once every sync query has applied a result at or after `version`. */
+  #queriesCaughtUp(version: number): boolean {
+    for (const query of this.#sync?.queries ?? []) {
+      if (this.#syncErrors.has(query.name)) continue;
+      const slot = this.#queries.get(query.name);
+      if (!slot || slot.version < version) return false;
+    }
+    return this.#sync !== undefined;
+  }
+
+  #markSynced(): void {
+    this.#releaseSync?.();
+    this.#releaseSync = undefined;
+    this.#syncWait = Promise.resolve();
+  }
+
+  #syncRequest(): SyncSubscribe {
+    const cursors: Record<string, number | null> = {};
+    const stamps: Record<string, number> = {};
+    for (const query of this.#sync?.queries ?? []) {
+      const slot = this.#queries.get(query.name);
+      cursors[query.name] = slot?.version ?? null;
+      if (slot?.stamp !== undefined) stamps[query.name] = slot.stamp;
+    }
+    return toSyncSubscribe(this.#sync!, this.#schemaHash, cursors, stamps);
+  }
+
+  /** The confirmed store becomes the union of every sync query's triples. */
+  #reconcile(): void {
+    const union = new Map<string, Triple>();
+    for (const slot of this.#queries.values()) {
+      for (const [key, triple] of slot.triples) union.set(key, triple);
+    }
+    const current = this.#confirmed.snapshot();
+    const have = new Set(current.map((triple) => tripleKey(triple)));
+    const removed = current.filter((triple) => !union.has(tripleKey(triple)));
+    const added = [...union.values()].filter((triple) => !have.has(tripleKey(triple)));
+    if (added.length === 0 && removed.length === 0) return;
+    const effective = this.#confirmed.apply({ added, removed });
+    this.#notify(effective);
   }
 
   /** SPEC §8.2 — a remote delta lands in confirmed; pending stays as-is. */
@@ -385,10 +554,26 @@ export class TripleClient {
    * Start watching a query: fetch what it needs, then keep its results current as
    * local writes land. Returns immediately with `status: "loading"`.
    */
-  watch<E extends EntityDef, Sel, K extends (keyof E & string) | undefined>(
+  /**
+   * True when this query is one the sync already keeps, or a narrowing of one
+   * (extra where clauses, a shorter rolling window, fewer includes, a smaller
+   * limit in the same order). False when no sync is installed.
+   */
+  isCovered<E extends EntityDef, Sel>(query: QueryBuilder<E, Sel, any>): boolean {
+    if (!this.#sync) return false;
+    return queryCovered(this.#sync.queries, query);
+  }
+
+  #requireCovered(query: QueryBuilder<any, any, any, any>): void {
+    if (!this.#sync || this.isCovered(query)) return;
+    throw new UncoveredQueryError();
+  }
+
+  watch<E extends M, Sel, K extends (keyof E & string) | undefined>(
     query: QueryBuilder<E, Sel, K>,
   ): LiveQuery<E, Sel, K> {
     this.#assertCurrent();
+    this.#requireCovered(query);
     const live = new LiveQuery(this, query);
     this.#live.add(live as AnyLiveQuery);
     return live;
@@ -412,6 +597,9 @@ export class TripleClient {
   }
 
   #evict(): void {
+    // The sync stream owns the store. Evicting down to watched queries would
+    // drop facts a later `read` is entitled to.
+    if (this.#sync) return;
     const view = this.#view();
     const needed = new Set<string>();
     for (const live of this.#live) {
@@ -475,6 +663,42 @@ export class TripleClient {
         );
       }
     }
+  }
+
+  /**
+   * Read the local store. With a sync schema this is the synced result — it
+   * does not ask the server. Without one it is whatever `watch` has loaded.
+   */
+  read<E extends M, Sel>(
+    query: QueryBuilder<E, Sel, any>,
+  ): EntityResult<E, Sel>[] {
+    this.#assertCurrent();
+    this.#requireCovered(query);
+    return runQuery(this.#view(), this.schema, query);
+  }
+
+  /**
+   * One-shot server read (§7.8). Access-checked. The triples are not merged
+   * into the store, the result is not live, and it cannot be written through.
+   */
+  async query<E extends EntityDef, Sel>(
+    query: QueryBuilder<E, Sel, any>,
+  ): Promise<EntityResult<E, Sel>[]> {
+    this.#assertCurrent();
+    let response;
+    try {
+      response = await this.#transport.query({
+        kind: "query",
+        schema: this.#schemaHash,
+        payload: toPayload(query),
+      });
+    } catch (cause) {
+      if (cause instanceof SchemaMismatchError) this.#outdate();
+      throw cause;
+    }
+    const scratch = new Store();
+    scratch.apply({ added: response.triples, removed: [] });
+    return runQuery(scratch, this.schema, query);
   }
 
   /** Called by LiveQuery to re-run itself against the local cache. */
@@ -571,7 +795,8 @@ export class TripleClient {
     // NOT advanced here (§7.3): our own echo arrives on the stream in order, and
     // jumping past writes we have not yet received would skip their removals.
     this.#confirmed.apply(response.delta);
-    this.#notify(response.delta);
+    if (this.#sync && this.#queriesCaughtUp(response.version)) this.#reconcile();
+    else this.#notify(response.delta);
     this.#drop(mutationId);
     return "committed";
   }
@@ -612,7 +837,8 @@ export class TripleClient {
           }
         } else {
           this.#confirmed.apply(response.delta);
-          this.#notify(response.delta);
+          if (this.#sync && this.#queriesCaughtUp(response.version)) this.#reconcile();
+          else this.#notify(response.delta);
         }
         this.#drop(entry.mutationId);
         this.#persist();
@@ -719,6 +945,14 @@ export class LiveQuery<
   /** Re-fetch from the server. Called once on creation, and on epoch resync. */
   async refresh(): Promise<void> {
     if (this.status === "outdated") return;
+    if (this.#client.syncsLocally) {
+      await this.#client.readySync;
+      if ((this.status as QueryStatus) === "outdated") return;
+      this.status = "ready";
+      this.error = undefined;
+      this.rematerialize(true);
+      return;
+    }
     try {
       await this.#client.load(this.query);
       this.status = "ready";

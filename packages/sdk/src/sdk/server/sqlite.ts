@@ -114,8 +114,15 @@ export class SqliteStorage implements StorageAdapter {
     return row?.value;
   }
 
+  #floorValue: number | null = null;
+
   get #floor(): number {
-    return Number(this.#meta("floor") ?? 0);
+    if (this.#floorValue === null) this.#floorValue = Number(this.#meta("floor") ?? 0);
+    return this.#floorValue;
+  }
+
+  get logFloor(): number {
+    return this.#floor;
   }
 
   get version(): number {
@@ -190,6 +197,7 @@ export class SqliteStorage implements StorageAdapter {
     try {
       this.#stmt.logCompact!.run(floor);
       this.#stmt.metaSet!.run("floor", String(floor));
+      this.#floorValue = floor;
       this.#db.exec("COMMIT");
     } catch (cause) {
       this.#db.exec("ROLLBACK");

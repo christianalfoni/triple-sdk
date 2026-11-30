@@ -97,6 +97,95 @@ export type DeltaMessage = {
 };
 
 /**
+ * §7.8 — one client sync query on the wire. Entity and field names are
+ * strings. The server checks them against its schema. `cursor` null asks
+ * for a reset.
+ */
+export type SyncWireQuery = {
+  name: string;
+  entity: string;
+  where: { field: string; value?: Value; anyOf?: Value[]; withinMs?: number }[];
+  include: { entity: string; ref: string }[];
+  order?: { field: string; direction: "asc" | "desc" };
+  limit?: number;
+  cursor: number | null;
+  /**
+   * Shared-result stamp the client has applied. When it equals the result's
+   * current stamp, the server attaches the socket and sends only an ack.
+   */
+  stamp?: number;
+};
+
+/**
+ * What a client sends on connect (§7.8). `schema` is the client's schema
+ * hash. Queries the server schema can no longer answer fail on their own;
+ * the rest of the connection stays up.
+ */
+export type SyncSubscribe = {
+  schema: string;
+  queries: SyncWireQuery[];
+};
+
+/** @deprecated cursors now travel inside `SyncSubscribe`. */
+export type QueryCursors = Record<string, number | null>;
+
+/**
+ * One client query was refused. The connection stays open and the other
+ * queries still sync. `schema_mismatch` means this server schema has no
+ * such entity or field — the usual signal during a contract migration.
+ */
+export type SyncErrorMessage = {
+  kind: "sync-error";
+  query: string;
+  code: "schema_mismatch" | "invalid_query";
+  reason: string;
+};
+
+/**
+ * Full current result of one sync query, at `version` (§7.8). Sent when the
+ * client has no cursor, or the cursor is unknown, or it fell below the log
+ * floor. The client replaces its copy of that query.
+ */
+export type ResetMessage = {
+  kind: "reset";
+  query: string;
+  version: number;
+  /** Shared-result stamp. Send it back as `stamp` on the next handshake. */
+  stamp?: number;
+  triples: Triple[];
+};
+
+/**
+ * What changed in one sync query since the client's cursor (§7.8). An update
+ * is a removed triple plus an added one — there is no third shape. A row
+ * that falls out of a window, fails access, or fails retention is a removal
+ * of its triples.
+ */
+export type DiffMessage = {
+  kind: "diff";
+  query: string;
+  version: number;
+  /** Shared-result stamp after this diff. */
+  stamp?: number;
+  added: Triple[];
+  removed: Triple[];
+};
+
+/**
+ * The server is busy with a reconnect storm. Wait `afterMs` and try again.
+ * Clients also add their own jitter so the retries do not line up.
+ */
+export type RetryMessage = {
+  kind: "retry";
+  afterMs: number;
+};
+
+/** Catch-up for every sync query on this stream is done; live diffs follow. */
+export type SyncedMessage = {
+  kind: "synced";
+};
+
+/**
  * First message on every stream (SPEC §7.3). `epoch` identifies the server's
  * history+policy generation: a client that reconnects and sees a different epoch
  * cannot trust its cache — the store may have been reseeded or the policy
@@ -160,6 +249,11 @@ export type BroadcastMessage = {
 export type StreamMessage =
   | HelloMessage
   | DeltaMessage
+  | ResetMessage
+  | DiffMessage
+  | SyncErrorMessage
+  | SyncedMessage
+  | RetryMessage
   | ResyncMessage
   | RepairMessage
   | EphemeralMessage

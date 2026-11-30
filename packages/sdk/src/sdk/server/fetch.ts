@@ -8,9 +8,10 @@
  * identical across node and workers — HttpTransport already speaks it.
  */
 
+import { encodeStreamMessage } from "./sync.ts";
 import type { TripleServer } from "./server.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type { BroadcastMessage, QueryMessage, StreamMessage, SyncSubscribe, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
 
 export type ResolveFetchActor = (request: Request) => Id | null;
@@ -51,17 +52,27 @@ export function createFetchHandler(server: TripleServer, resolveActor: ResolveFe
 
 /** SSE over a streamed Response. The DO stays pinned while the stream is open. */
 function subscribe(server: TripleServer, actor: Id, url: URL): Response {
-  const sinceParam = url.searchParams.get("since");
-  const since = sinceParam === null ? undefined : Number(sinceParam);
+  const syncParam = url.searchParams.get("sync");
+  let since: number | SyncSubscribe | undefined;
+  if (syncParam !== null) {
+    try {
+      since = JSON.parse(syncParam) as SyncSubscribe;
+    } catch {
+      return json(400, { error: "Malformed sync subscribe" });
+    }
+  } else {
+    const sinceParam = url.searchParams.get("since");
+    since = sinceParam === null ? undefined : Number(sinceParam);
+  }
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | undefined;
   let ping: ReturnType<typeof setInterval> | undefined;
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      const send = (message: unknown): void => {
+      const send = (message: StreamMessage): void => {
         try {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(message)}\n\n`));
+          controller.enqueue(encoder.encode(`data: ${encodeStreamMessage(message)}\n\n`));
         } catch {
           unsubscribe?.();
           clearInterval(ping);

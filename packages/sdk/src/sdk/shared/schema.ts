@@ -30,6 +30,65 @@
  */
 
 import type { Id, Value } from "./types.ts";
+import type { ValueOfField } from "./query.ts";
+
+/**
+ * Declarative access on a model. Pure data — no functions — so a client that
+ * imports the schema can see who a row is for and cannot enforce it. The
+ * server applies the rules as a per-actor filter.
+ *
+ *   Schema.from({ ... }).access((r) => [
+ *     r.me("owner").when("status", "draft"),
+ *     r.via("team", Member, "user").whenNot("status", "draft"),
+ *   ])
+ *
+ * Several rules are OR. Each rule is one derivable check (`me` or `via`) plus
+ * optional conditions that must all hold. A draft therefore stays out of a
+ * teammate's results: the team rule does not apply while status is draft.
+ */
+const MODEL_ACCESS = Symbol("modelAccess");
+
+export type AccessWhen =
+  | { field: string; equals: Value | readonly Value[] }
+  | { field: string; not: Value | readonly Value[] };
+
+export type AccessRule = {
+  kind: "me" | "via";
+  field: string;
+  link?: EntityDef;
+  keyField?: string;
+  userField?: string;
+  userIsRef?: boolean;
+  when: readonly AccessWhen[];
+};
+
+export function modelAccess(entity: EntityDef): readonly AccessRule[] | undefined {
+  return (entity as { [MODEL_ACCESS]?: readonly AccessRule[] })[MODEL_ACCESS];
+}
+
+/**
+ * What stays on a sync stream. Pure data, like access. Several rules are OR:
+ * a row is relevant while any of them holds. No rules means always relevant.
+ * The server applies this on sync results only — `client.query` does not, so
+ * a stale row stays readable.
+ *
+ *   Schema.from({ ... }).relevance((r) => [
+ *     r.while("status", ["open", "in_progress"]),
+ *     r.for("updatedAt", "30d"),
+ *   ])
+ */
+const MODEL_RELEVANCE = Symbol("modelRelevance");
+
+/** `"30d"`, `"12h"`, `"45m"`, `"10s"`. A positive integer and one unit. */
+export type Duration = `${number}d` | `${number}h` | `${number}m` | `${number}s`;
+
+export type RelevanceRule =
+  | { kind: "while"; field: string; values: readonly Value[] }
+  | { kind: "for"; field: string; ms: number };
+
+export function modelRelevance(entity: EntityDef): readonly RelevanceRule[] | undefined {
+  return (entity as { [MODEL_RELEVANCE]?: readonly RelevanceRule[] })[MODEL_RELEVANCE];
+}
 
 export type FieldType = "string" | "number" | "boolean" | "ref" | "object";
 
@@ -163,11 +222,215 @@ export type ObjectShape = Record<
   FieldBuilder<Exclude<FieldType, "ref">, false, boolean, unknown>
 >;
 
-/** One entity: just its fields. The NAME is the key in `Schema.build` (§4.6). */
-export type EntityDef = Record<string, AnyFieldBuilder>;
+/**
+ * One entity: its fields, plus the optional `.access()` chain `Schema.from`
+ * attaches. The chain is a function, so the index has to allow it; it is
+ * non-enumerable and is never a field. The NAME is the key in `Schema.build`.
+ */
+export type EntityDef = Record<string, AnyFieldBuilder | Function>;
+
+/**
+ * A sync schema carries the entities it delivers. The client store infers
+ * its read types from this. The property is a type-level brand only.
+ */
+export interface SyncContract<M extends EntityDef = EntityDef> {
+  readonly __syncModels?: M;
+}
 
 /** The app's entity registry, e.g. `{ user: User, team: Team, todo: Todo }`. */
 export type Entities = Record<string, EntityDef>;
+
+/** Keys whose value is a field builder — drops `.access()`. */
+export type FieldKey<E> = {
+  [K in keyof E]-?: E[K] extends AnyFieldBuilder ? K : never;
+}[keyof E] &
+  string;
+
+/** A single string or ref: the shapes that can hold an actor id. */
+export type ActorKey<E> = {
+  [K in keyof E]-?: E[K] extends FieldBuilder<"string" | "ref", infer M, boolean, unknown>
+    ? M extends true
+      ? never
+      : K
+    : never;
+}[keyof E] &
+  string;
+
+/** A single ref field. */
+export type RefKey<E> = {
+  [K in keyof E]-?: E[K] extends FieldBuilder<"ref", infer M, boolean, unknown>
+    ? M extends true
+      ? never
+      : K
+    : never;
+}[keyof E] &
+  string;
+
+type RefTargetOf<B> = B extends FieldBuilder<"ref", boolean, boolean, infer R> ? R : never;
+
+type SameRef<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
+/**
+ * `field` on the model is a ref, and the link entity has a field of the same
+ * name whose target is that same entity.
+ */
+type ViaField<E, L, K> = K extends keyof E
+  ? K extends keyof L
+    ? SameRef<RefTargetOf<E[K]>, RefTargetOf<L[K]>> extends true
+      ? K
+      : never
+    : never
+  : never;
+
+/** A single ref on `F` whose target is exactly `Root`. */
+export type RefTo<F, Root> = {
+  [K in keyof F]-?: F[K] extends FieldBuilder<"ref", infer M, boolean, infer R>
+    ? M extends true
+      ? never
+      : SameRef<R, Root> extends true
+        ? K
+        : never
+    : never;
+}[keyof F] &
+  string;
+
+/**
+ * One access rule, typed to the model it was built against. `.when` values
+ * are that field's value type. Several conditions are AND.
+ */
+export class AccessRuleBuilder<E extends EntityDef> {
+  constructor(private readonly rule: AccessRule) {}
+
+  when<K extends FieldKey<E>>(
+    field: K,
+    value: ValueOfField<E[K]> | readonly ValueOfField<E[K]>[],
+  ): AccessRuleBuilder<E> {
+    return new AccessRuleBuilder({
+      ...this.rule,
+      when: [...this.rule.when, { field, equals: value as Value }],
+    });
+  }
+
+  whenNot<K extends FieldKey<E>>(
+    field: K,
+    value: ValueOfField<E[K]> | readonly ValueOfField<E[K]>[],
+  ): AccessRuleBuilder<E> {
+    return new AccessRuleBuilder({
+      ...this.rule,
+      when: [...this.rule.when, { field, not: value as Value }],
+    });
+  }
+
+  /** @internal */
+  data(): AccessRule {
+    return this.rule;
+  }
+}
+
+/**
+ * The `r` in `.access((r) => ...)`. Field names are this model's keys.
+ * `via` requires a ref whose target the link entity also points at, and a
+ * link field that is itself a ref (the actor).
+ */
+/** A single number: the shape that can hold a timestamp. */
+export type TimeKey<E> = {
+  [K in keyof E]-?: E[K] extends FieldBuilder<"number", false, boolean, unknown> ? K : never;
+}[keyof E] &
+  string;
+
+/** One relevance rule. `.while` and `.for` are OR when several are listed. */
+export class RelevanceRuleBuilder<E extends EntityDef> {
+  /** Ties the rule to the model it was built against. */
+  declare readonly model?: E;
+
+  constructor(private readonly rule: RelevanceRule) {}
+
+  /** @internal */
+  data(): RelevanceRule {
+    return this.rule;
+  }
+}
+
+/**
+ * The `r` in `.relevance((r) => ...)`. Field names and values are this
+ * model's. A duration is `"30d"`, `"12h"`, `"45m"`, or `"10s"`.
+ */
+export class RelevanceBuilder<E extends EntityDef> {
+  while<K extends FieldKey<E>>(
+    field: K,
+    value: ValueOfField<E[K]> | readonly ValueOfField<E[K]>[],
+  ): RelevanceRuleBuilder<E> {
+    const values = (Array.isArray(value) ? value : [value]) as readonly Value[];
+    if (values.length === 0) throw new Error("relevance while() needs at least one value.");
+    return new RelevanceRuleBuilder({ kind: "while", field, values });
+  }
+
+  for<K extends TimeKey<E>>(field: K, duration: Duration): RelevanceRuleBuilder<E> {
+    return new RelevanceRuleBuilder({ kind: "for", field, ms: durationMs(duration) });
+  }
+}
+
+const DURATION_UNIT: Record<"d" | "h" | "m" | "s", number> = {
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+  s: 1000,
+};
+
+/** `"30d"` → milliseconds. Rejects zero, bare numbers, and unknown units. */
+export function durationMs(duration: string): number {
+  const match = /^(\d+)(d|h|m|s)$/.exec(duration);
+  if (!match) {
+    throw new Error(
+      `A duration looks like "30d", "12h", "45m", or "10s". Got ${JSON.stringify(duration)}.`,
+    );
+  }
+  const count = Number(match[1]);
+  const unit = match[2] as "d" | "h" | "m" | "s";
+  if (count < 1) throw new Error(`A duration must be at least 1. Got ${JSON.stringify(duration)}.`);
+  return count * DURATION_UNIT[unit];
+}
+
+/**
+ * `Schema.from` returns the fields plus `.access()` and `.relevance()`.
+ * Either chain returns the same shape, so the two can be called in either order.
+ */
+export type Ruled<F extends EntityDef> = F & {
+  access(define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]): Ruled<F>;
+  relevance(define: (rules: RelevanceBuilder<F>) => readonly RelevanceRuleBuilder<F>[]): Ruled<F>;
+};
+
+export class RuleBuilder<E extends EntityDef> {
+  me<K extends ActorKey<E>>(field: K): AccessRuleBuilder<E> {
+    return new AccessRuleBuilder({ kind: "me", field, when: [] });
+  }
+
+  via<K extends RefKey<E>, L extends EntityDef, U extends RefKey<L>>(
+    field: K & ViaField<E, L, K>,
+    link: L,
+    userField: U,
+  ): AccessRuleBuilder<E> {
+    const entity = link as EntityDef;
+    const on = field as string;
+    const user = entity[userField as string];
+    if (!(user instanceof FieldBuilder)) {
+      throw new Error(`Rule.via user field "${String(userField)}" is not a field of the link entity.`);
+    }
+    if (!(entity[on] instanceof FieldBuilder)) {
+      throw new Error(`Rule.via key field "${on}" is not a field of the link entity.`);
+    }
+    const types = Array.isArray(user.field.type) ? user.field.type : [user.field.type];
+    return new AccessRuleBuilder({
+      kind: "via",
+      field: on,
+      link: entity,
+      keyField: on,
+      userField: userField as string,
+      userIsRef: types.includes("ref"),
+      when: [],
+    });
+  }
+}
 
 /**
  * Where a stamped entity keeps its name. A symbol, and non-enumerable, so
@@ -240,7 +503,7 @@ export const Schema = {
    * through `from` checks every value is a field builder AT THE DEFINITION, not
    * three files away where the registry assembles.
    */
-  from<F extends EntityDef>(fields: F): F {
+  from<F extends EntityDef>(fields: F): Ruled<F> {
     for (const [field, builder] of Object.entries(fields)) {
       if (!(builder instanceof FieldBuilder)) {
         throw new Error(
@@ -248,7 +511,47 @@ export const Schema = {
         );
       }
     }
-    return fields;
+    // Non-enumerable, so Schema.build / the schema hash never see these as fields.
+    // What gets stored is plain data. The callbacks only exist so the rules
+    // are typed to these fields; the client can read the data and cannot run it.
+    const checkField = (field: string, what: string) => {
+      if (!(fields[field] instanceof FieldBuilder)) {
+        throw new Error(`${what} names "${field}", which is not a field of this entity.`);
+      }
+    };
+    Object.defineProperty(fields, "access", {
+      enumerable: false,
+      configurable: true,
+      value: (define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]) => {
+        const rules = define(new RuleBuilder<F>());
+        for (const rule of rules) {
+          const data = rule.data();
+          checkField(data.field, "Access rule");
+          for (const cond of data.when) checkField(cond.field, "Access condition");
+        }
+        Object.defineProperty(fields, MODEL_ACCESS, {
+          value: rules.map((rule) => rule.data()),
+          enumerable: false,
+          configurable: true,
+        });
+        return fields;
+      },
+    });
+    Object.defineProperty(fields, "relevance", {
+      enumerable: false,
+      configurable: true,
+      value: (define: (rules: RelevanceBuilder<F>) => readonly RelevanceRuleBuilder<F>[]) => {
+        const rules = define(new RelevanceBuilder<F>());
+        for (const rule of rules) checkField(rule.data().field, "Relevance rule");
+        Object.defineProperty(fields, MODEL_RELEVANCE, {
+          value: rules.map((rule) => rule.data()),
+          enumerable: false,
+          configurable: true,
+        });
+        return fields;
+      },
+    });
+    return fields as Ruled<F>;
   },
 
   /** Assemble the app's schema: `Schema.build({ user: User, team: Team, todo: Todo })`. */
@@ -365,10 +668,19 @@ export const Schema = {
  * Collapse entity definitions into the flat predicate map the store, transaction
  * and executor layers read. Those layers never see an entity.
  */
+/** Field builders only. Skips the non-enumerable `.access()` chain. */
+export function eachField(entity: EntityDef): [string, AnyFieldBuilder][] {
+  const out: [string, AnyFieldBuilder][] = [];
+  for (const [field, builder] of Object.entries(entity)) {
+    if (builder instanceof FieldBuilder) out.push([field, builder]);
+  }
+  return out;
+}
+
 export function flattenEntities(entities: Entities): Schema {
   const flat: Schema = {};
   for (const [name, entity] of Object.entries(entities)) {
-    for (const [field, builder] of Object.entries(entity)) {
+    for (const [field, builder] of eachField(entity)) {
       flat[`${name}/${field}`] = builder.field;
     }
   }
@@ -474,7 +786,7 @@ export function schemaHash(entities: Entities): string {
   const canonical = Object.entries(entities)
     .map(([entity, fields]) => ({
       name: entity,
-      fields: Object.entries(fields)
+      fields: eachField(fields)
         .map(([name, builder]) => ({
           name,
           type: builder.field.type,
@@ -634,7 +946,7 @@ export function declarationOf(entities: Entities): SchemaDeclaration {
   const out: SchemaDeclaration = { entities: {} };
   for (const [name, entity] of Object.entries(entities)) {
     const fields: Record<string, FieldDeclaration> = {};
-    for (const [field, builder] of Object.entries(entity)) fields[field] = declarationOfField(builder);
+    for (const [field, builder] of eachField(entity)) fields[field] = declarationOfField(builder);
     out.entities[name] = { fields };
   }
   return out;

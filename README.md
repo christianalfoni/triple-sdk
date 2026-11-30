@@ -936,6 +936,190 @@ on open), **one process serves ~5,000 concurrent users on millions of triples**
 fixes live in SPEC §11; `GOALS.md` records the three burn-downs that produced
 these numbers (revocation 2552→22ms, sqlite windows 62→12ms, queries 42→7ms).
 
+## Sync queries
+
+The cell can sync from **named queries the client defines**. The server does
+not deploy them. A sync is one global set of those queries, kept up to date
+automatically. A query is also how you ask for one fetch. The model decides
+the limits: who may see a row, and the widest set a sync may hold. A client
+query can only narrow those. There is no snapshot and no key.
+
+```ts
+export const Issue = Schema.from({
+  title: Schema.string(),
+  owner: Schema.ref(User),
+  team: Schema.ref(Team).optional(),
+  status: Schema.string(),
+  updatedAt: Schema.number().optional(),
+}).access((r) => [
+  r.me("owner").when("status", "draft"),
+  r.via("team", Member, "user").whenNot("status", "draft"),
+]).relevance((r) => [
+  r.while("status", ["open", "in_progress"]), // still relevant by state
+  r.for("updatedAt", "30d"),                  // or touched in the last 30 days
+]);
+
+const teamIssues = Query.from(Issue).where("team", team).include(Comment, "issue");
+const latest = Query.from(Issue).where("updatedAt", "within", "7d").orderBy("updatedAt", "desc").limit(50);
+
+const client = new TripleClient({
+  schema,
+  transport,
+  sync: Sync.build({ teamIssues, latest }),
+});
+client.connect(); // sends the queries, with a cursor for each
+const local = client.read(Query.from(Issue).where("team", team).select({ title: true }));
+const found = await client.query( // one shot, not stored, not live, ignores relevance
+  Query.from(Issue).where("title", "Ship it").select({ title: true }),
+);
+```
+
+`Sync.build` takes `Query.from` values. `Sync.from` is the same function, kept
+so older call sites still compile. `read` and `watch` run against the local
+store, and only when the query is covered: it is one of the synced queries, or
+a narrowing of one (extra `where` clauses, a shorter `within`, fewer includes,
+a smaller `limit` in the same `orderBy`). `client.isCovered(query)` says which.
+An uncovered `read` or `watch` throws `UncoveredQueryError` and names
+`client.query`. That fetch is access-checked, ignores relevance, and is not
+stored.
+
+On connect the client sends its schema hash and each query. The server
+replies with a **diff** since that query's cursor, or a **reset** when the
+cursor is unknown or older than the log floor. A query that names a field
+this server schema no longer has gets `schema_mismatch` for that query only.
+The connection stays up.
+
+Relevance is the max scope of every sync query on that model. The rules are
+OR. A row stays on the stream while any of them holds, and the client's
+`where` can only remove more. `.where("updatedAt", "within", "30d")` is that
+same rolling window written on the query, so an app can name a time range
+without a relevance rule. It uses the same timer: the row leaves at the first
+millisecond it falls outside. A status change that fails every relevance rule
+removes the row and its included comments. The facts stay stored, so
+`client.query` still returns a stale row. `.limit(50)` is a window of what
+remains. A result past `largeResult` warns through `onLargeResult` (or a log
+line) and is sent whole.
+
+Field names, values, and durations are checked: a wrong name, a wrong value,
+or `"nope"` where `"30d"` belongs is a compile error. The server runs queries
+it did not deploy, so each connection is capped (`syncLimits`: how many
+queries, wheres, and includes). A client only holds the rows its queries
+still match — offline is that set, not the whole team. The log floor is
+unchanged.
+
+### How a write reaches many connections
+
+A write does not re-run every live query.
+
+**Access equivalence.** Actors with the same query shape share one result
+when their access bindings match. `me(field)` binds the actor id, so two
+people do not share a result while that rule can still match — a draft owned
+by one of them would leak. A `where` that contradicts the rule's `.when`
+(the board asks for `status = open`, and `me("owner")` only applies to
+drafts) drops that binding, and teammates share. `via(field, Link, user)`
+binds the sorted set of link keys for that actor (the team ids). Same
+membership, same binding. Relevance does not mention the actor, so it is not
+part of the key. Included entities add their own rules. The key is those
+bindings, sorted.
+
+**Topics.** Each shape is indexed by the entities and predicates it reads,
+plus equality values (`issue/team = team_1`). A write only re-checks shapes
+that name a predicate in the delta, and then only the ones whose `where` can
+see the touched subjects. A title edit on team 0 does not touch team 1's
+board.
+
+**Incremental maintenance.** The shared result keeps every matching root, in
+order, and the triples of the window. A touched root is re-checked and
+inserted, removed, or updated. A window emits the row that fell out and
+pulls the next one in, with its includes. A case the patch cannot see — a
+custom `.retain()` rule, which may read rows the delta did not name —
+rebuilds that result and logs `sync ivm fallback: retention`.
+
+**Reset cache.** The shared result is the cache. A later connection with the
+same shape and the same access key is handed that result, with its version,
+instead of running the query. The patch advances it, so a reset does not
+rebuild it.
+
+**Relevance timers.** Each root with a `.for` rule and no `.while` currently
+holding records the first millisecond it goes stale, on a min-heap. The
+server arms a timer (and a Durable Object storage alarm, when the cell is
+one) and removes the row when it fires. `sweepRetention(now)` still does the
+same pass for tests and for a manual clock. A membership change is not a
+patch of the old group: the next read recomputes that actor's access key and
+diffs onto the other result.
+
+The diff for a shared result is encoded once. Every connection on that
+result's previous stamp is handed the same string; the only per-connection
+bytes are the query name in the envelope (and that string is cached per
+name). A connection whose cursor is behind the result catches up — a diff
+when the cursor is still in the log, the cached reset when it is not — and
+then sits on the stamp, so the next write is the shared frame.
+`pnpm --filter triple-sdk sync:bench` measures it (1k actors, 20 teams, 40
+title writes on the hot team).
+
+## Running on Durable Objects
+
+One company is one Durable Object. The object is the cell: one thread, one
+SQLite database, every socket for that company. `WorkspaceCell` accepts
+hibernating WebSockets. The isolate does not keep a subscriber list. Each
+socket stores its actor, its queries, and the stamp of the shared result it
+has applied (the attachment, capped at 2KB by the platform). A write encodes
+the diff once and sends that string to every socket on the stamp. After the
+isolate is evicted, the next write finds no shared results in memory, so
+each socket catches up from the cursor it stored — rebuilt from SQLite, not
+from a snapshot blob — and then joins the shared stream.
+
+A reconnect that is already at the head sends its stamp (or a cursor at the
+result's log version) and gets `{"kind":"synced"}` back. The server does not
+re-run the query and does not resend the triples. A client a few versions
+behind is caught up from the retained frames of that result, not by replaying
+the log: the whole store is never copied per socket. If that folded diff is
+at least as large as the cached reset, the reset is sent instead. The first
+socket of a storm is handled alone, then accepts proceed in small batches, so
+a write is not stuck inside the opening batch. When the queue is past its
+limit the server sends `{"kind":"retry","afterMs":…}` instead of joining.
+The client waits at least that long, and otherwise `0..jitterMs`, doubled on
+each consecutive failure and capped (default 1s jitter, 30s cap). Pass
+`{ jitterMs, maxMs }` as the third argument of `HttpTransport`.
+
+One second of jitter is enough for about a thousand sockets: the queue stays
+in the hundreds and a write's tail stays under a second. At five to ten
+thousand sockets connecting together, one second still lets the queue fill
+and a write can wait several seconds. Five seconds of jitter keeps that tail
+near a second or two, at the cost of the last client waiting the full five
+seconds. Leave the default at one second, and raise it for a tenant that
+reconnects several thousand clients at once.
+
+The platform limits that matter:
+
+- **One thread.** A seed, a reconnect storm, and a write share it. Accepts
+  are drained a few at a time and the thread yields between batches, so a
+  write runs before the next batch. A queue past its limit answers
+  `retry` with `afterMs` instead of taking the socket. The storm still
+  occupies the thread while a batch is in progress.
+- **128MB of isolate memory.** Results are cached per access-equivalence
+  class, not per connection. A connection holds a stamp and a cursor. The
+  bench's process RSS is the workerd process plus the client sockets, not
+  this budget; the isolate stays small because the triple maps are shared.
+- **About 10GB of SQLite per object.** Replacing a title does not grow the
+  triple store. The log does. `retainLog` compacts it: with a floor of 1000
+  entries, 10k title edits leave about 100KB of delta text (the last 1000,
+  ~100 bytes each). Without compaction the same edits are about 1MB, and
+  10GB is on the order of 100 million such edits. A cursor behind the floor
+  resets onto the cached result.
+- **When to split a tenant.** Split before a write to the hot team is slower
+  than the product can stand, before a whole-company reconnect occupies the
+  thread for too long, or before SQLite nears 10GB. A practical cut is one
+  object per team once the company has many thousands of live sockets. The
+  access key already follows team membership, so a team object does not
+  change who can see a row.
+
+`pnpm --filter triple-sdk sync:dobench` runs the cell under Miniflare
+(workerd): cold start after eviction, reconnect storms at 1k, 5k and 10k,
+near the head and behind the log floor, and SQLite growth across 10k writes.
+
+---
+
 ## How it compares
 
 Every row is a different answer to one question: *what is the unit of fan-out?*
