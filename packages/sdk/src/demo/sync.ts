@@ -487,9 +487,14 @@ function runWindow(storage: StorageAdapter): void {
   add.edit(Issue, "issue_r4").rank = 4;
   server.commit(add);
   const next = open(server, "user_a", latest, { latest: seen });
-  assert(texts(next, "added").includes("r4"), "the new top row is added");
-  assert(texts(next, "removed").includes("r2") && texts(next, "removed").includes("on-r2"), "the row that fell out leaves, and its comment with it");
-  assert(!texts(next, "removed").includes("r3"), "a row that stays is not removed");
+  if (has(next, "reset")) {
+    const shown = texts(next, "reset");
+    assert(shown.includes("r4") && shown.includes("r3") && !shown.includes("r2") && !shown.includes("on-r2"), "when the diff is no smaller than the window, the reset is the new top two");
+  } else {
+    assert(texts(next, "added").includes("r4"), "the new top row is added");
+    assert(texts(next, "removed").includes("r2") && texts(next, "removed").includes("on-r2"), "the row that fell out leaves, and its comment with it");
+    assert(!texts(next, "removed").includes("r3"), "a row that stays is not removed");
+  }
 }
 
 function runMembership(storage: StorageAdapter): void {
@@ -864,6 +869,7 @@ function runFastAttach(storage: StorageAdapter): void {
   const diffD = behindD.find((message) => message.kind === "diff");
   assert(diffA?.kind === "diff" && diffD?.kind === "diff" && diffA.added === diffD.added, "clients at the same cursor share one encoded catch-up");
   assert(server.syncStats().computes === afterOne, "the second client does not recompute that catch-up");
+  assert(server.syncStats().replays === 0, "a few versions behind folds retained frames instead of replaying the log");
 }
 
 function runBusy(storage: StorageAdapter): void {

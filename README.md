@@ -1057,15 +1057,24 @@ from a snapshot blob — and then joins the shared stream.
 
 A reconnect that is already at the head sends its stamp (or a cursor at the
 result's log version) and gets `{"kind":"synced"}` back. The server does not
-re-run the query and does not resend the triples. Clients a few versions
-behind share one encoded catch-up per result and cursor, so the second
-connection at that cursor does not rebuild the diff. The accept queue yields
-every few sockets, and a write runs before the next batch. When the queue is
-past its limit the server sends `{"kind":"retry","afterMs":…}` instead of
-joining. The client waits at least that long, and otherwise
-`0..jitterMs`, doubled on each consecutive failure and capped (default
-1s jitter, 30s cap). Pass `{ jitterMs, maxMs }` as the third argument of
-`HttpTransport`.
+re-run the query and does not resend the triples. A client a few versions
+behind is caught up from the retained frames of that result, not by replaying
+the log: the whole store is never copied per socket. If that folded diff is
+at least as large as the cached reset, the reset is sent instead. The first
+socket of a storm is handled alone, then accepts proceed in small batches, so
+a write is not stuck inside the opening batch. When the queue is past its
+limit the server sends `{"kind":"retry","afterMs":…}` instead of joining.
+The client waits at least that long, and otherwise `0..jitterMs`, doubled on
+each consecutive failure and capped (default 1s jitter, 30s cap). Pass
+`{ jitterMs, maxMs }` as the third argument of `HttpTransport`.
+
+One second of jitter is enough for about a thousand sockets: the queue stays
+in the hundreds and a write's tail stays under a second. At five to ten
+thousand sockets connecting together, one second still lets the queue fill
+and a write can wait several seconds. Five seconds of jitter keeps that tail
+near a second or two, at the cost of the last client waiting the full five
+seconds. Leave the default at one second, and raise it for a tenant that
+reconnects several thousand clients at once.
 
 The platform limits that matter:
 

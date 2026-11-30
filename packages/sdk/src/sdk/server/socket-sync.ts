@@ -33,7 +33,7 @@ type Attachment = {
   queries: AttQuery[];
 };
 
-const YIELD_EVERY = 8;
+const YIELD_EVERY = 32;
 const BUSY_AFTER = 1024;
 
 function yieldThread(): Promise<void> {
@@ -53,6 +53,8 @@ export function createSocketSync(
   const queue: { socket: SyncSocket; actor: string; sync: SyncSubscribe }[] = [];
   let draining = false;
   let servingWrite = 0;
+  let handed = 0;
+  let peak = 0;
 
   const connect = (item: { socket: SyncSocket; actor: string; sync: SyncSubscribe }): void => {
     const sub = server.openSync(item.actor, (message) => {
@@ -69,11 +71,26 @@ export function createSocketSync(
     await yieldThread();
     try {
       while (queue.length > 0) {
-        // A commit sets this and runs to completion before the next batch.
         while (servingWrite > 0) await yieldThread();
-        const batch = queue.splice(0, yieldEvery);
-        for (const item of batch) connect(item);
-        // Yield even when more accepts are waiting, so a write can run.
+        // The first sockets of a storm are one at a time, so a write that
+        // arrives with them is not stuck behind a whole batch. After that,
+        // yield between every socket while a write is in progress, and
+        // otherwise every `yieldEvery` sockets.
+        // One socket first, so a write is not stuck inside the opening batch.
+        // After that, a write breaks the batch and the rest is put back.
+        const batch = queue.splice(0, handed === 0 || servingWrite > 0 ? 1 : yieldEvery);
+        for (let index = 0; index < batch.length; index++) {
+          if (servingWrite > 0) {
+            queue.unshift(...batch.slice(index).reverse());
+            break;
+          }
+          connect(batch[index]!);
+          handed++;
+          if (servingWrite > 0) {
+            queue.unshift(...batch.slice(index + 1).reverse());
+            break;
+          }
+        }
         if (queue.length > 0) await yieldThread();
       }
     } finally {
@@ -149,6 +166,7 @@ export function createSocketSync(
         return;
       }
       queue.push({ socket, actor, sync });
+      if (queue.length > peak) peak = queue.length;
       if (!draining) void drain();
     },
     /**
@@ -169,6 +187,13 @@ export function createSocketSync(
       } finally {
         servingWrite--;
       }
+    },
+    queueStats(): { queued: number; peak: number } {
+      return { queued: queue.length, peak };
+    },
+    resetPeak(): void {
+      peak = queue.length;
+      handed = 0;
     },
   };
 }

@@ -27,6 +27,12 @@ export interface StorageAdapter {
   /** The highest committed version. Cheap — never derived by fetching triples. */
   readonly version: number;
 
+  /**
+   * Cursors strictly below this cannot be replayed (§7.3). A memory read,
+   * so a reconnect storm can reject a stale cursor without touching the log.
+   */
+  readonly logFloor: number;
+
   match(pattern: Pattern): Triple[];
   /** Commit a delta. Returns the log entry, or null if nothing actually changed. */
   apply(delta: Delta, actor: Id): LogEntry | null;
@@ -61,6 +67,10 @@ export class MemoryStorage implements StorageAdapter {
   /** The highest version committed. 0 means "nothing ever happened". */
   get version(): number {
     return this.#floor + this.#log.length;
+  }
+
+  get logFloor(): number {
+    return this.#floor;
   }
 
   match(pattern: Pattern): Triple[] {

@@ -40,7 +40,7 @@ import {
   type RelevanceRule,
   type Schema,
 } from "../shared/schema.ts";
-import { Store, withDelta } from "../shared/store.ts";
+import { withDelta } from "../shared/store.ts";
 import type { SyncRow, WhereClause } from "../shared/sync.ts";
 import type { Retention } from "../shared/sync.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
@@ -82,6 +82,27 @@ export type SharedFrame = {
   /** Full message text keyed by query name. */
   encoded: Map<string, string>;
 };
+
+type HistFrame = {
+  fromVersion: number;
+  fromStamp: number;
+  version: number;
+  stamp: number;
+  added: Triple[];
+  removed: Triple[];
+};
+
+type GapChoice =
+  | {
+      kind: "diff";
+      added: Triple[];
+      removed: Triple[];
+      shared: string;
+      encoded: Map<string, string>;
+      version: number;
+      stamp: number;
+    }
+  | { kind: "reset"; version: number; stamp: number };
 
 /** A client query the server accepted. Relevance and access still apply. */
 export type AcceptedQuery = {
@@ -139,6 +160,14 @@ export type SyncStats = {
   ivm: number;
   /** Reasons incremental maintenance rebuilt a result, each logged once. */
   fallbacks: readonly string[];
+  /** Full-store log replays. The hot path should stay at zero. */
+  replays: number;
+  /** Catch-ups answered from a retained frame chain. */
+  folds: number;
+  /** Catch-ups that reused a frame or a reset already encoded for that cursor. */
+  gapHits: number;
+  /** Times a reset was sent because it was cheaper than a diff. */
+  resetsChosen: number;
 };
 
 /** Soft size signal. The result is still sent. */
@@ -175,6 +204,10 @@ export class SyncEngine {
   #views!: SyncMaintainer;
   #computes = 0;
   #ivm = 0;
+  #replays = 0;
+  #folds = 0;
+  #gapHits = 0;
+  #resetsChosen = 0;
   readonly #fallbackReasons = new Set<string>();
   /** Log version at which each shared result is current. */
   readonly #shapeVersion = new Map<string, number>();
@@ -194,7 +227,9 @@ export class SyncEngine {
    * Encoded catch-up from a log cursor to the current result.
    * Key is `groupKey \\0 fromCursor`. Dropped when the result changes.
    */
-  readonly #gap = new Map<string, { added: Triple[]; removed: Triple[]; shared: string; encoded: Map<string, string>; version: number; stamp: number }>();
+  readonly #gap = new Map<string, GapChoice>();
+  /** Recent result diffs per shared result, oldest first. A few versions behind fold these instead of replaying the log. */
+  readonly #hist = new Map<string, HistFrame[]>();
 
   constructor(
     readonly storage: StorageAdapter,
@@ -228,7 +263,15 @@ export class SyncEngine {
 
   /** How the live path is spending its work. Tests and the scale bench read this. */
   stats(): SyncStats {
-    return { computes: this.#computes, ivm: this.#ivm, fallbacks: [...this.#fallbackReasons] };
+    return {
+      computes: this.#computes,
+      ivm: this.#ivm,
+      fallbacks: [...this.#fallbackReasons],
+      replays: this.#replays,
+      folds: this.#folds,
+      gapHits: this.#gapHits,
+      resetsChosen: this.#resetsChosen,
+    };
   }
 
   /** Next time a synced row's `.for` rule lapses, or null if none are scheduled. */
@@ -404,35 +447,28 @@ export class SyncEngine {
     this.#onFrames?.(this.#frames, { membership: false });
   }
 
-  /**
-   * `null` when the cursor cannot be replayed: missing, not a version this
-   * log has issued, or older than the compaction floor.
-   */
-  #past(cursor: number | null | undefined): Readable | null {
-    if (cursor == null || typeof cursor !== "number" || !Number.isInteger(cursor)) return null;
-    if (cursor < 0 || cursor > this.storage.version) return null;
-    const entries = this.storage.entriesSince(cursor);
-    if (entries === null) return null;
-    if (entries.length === 0) return this.storage;
-    const store = new Store();
-    store.apply({ added: this.storage.snapshot().triples, removed: [] });
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const delta = entries[i]!.delta;
-      store.apply({ added: delta.removed, removed: delta.added });
-    }
-    return store;
-  }
-
   #note(patches: readonly MaintainPatch[], version: number): void {
     if (patches.length > 0) this.#gap.clear();
     for (const patch of patches) {
       this.#resetCache.delete(patch.key);
       const delta = diffTriples(patch.before, patch.after);
       if (isEmptyDelta(delta)) continue;
+      const fromVersion = this.#shapeVersion.get(patch.key) ?? 0;
       const fromStamp = this.#stamp.get(patch.key) ?? 0;
       const stamp = fromStamp + 1;
       this.#stamp.set(patch.key, stamp);
       this.#shapeVersion.set(patch.key, version);
+      const hist = this.#hist.get(patch.key) ?? [];
+      hist.push({
+        fromVersion,
+        fromStamp,
+        version,
+        stamp,
+        added: delta.added,
+        removed: delta.removed,
+      });
+      if (hist.length > 16) hist.shift();
+      this.#hist.set(patch.key, hist);
       const addedJson = JSON.stringify(delta.added);
       const removedJson = JSON.stringify(delta.removed);
       this.#frames.push({
@@ -476,19 +512,42 @@ export class SyncEngine {
       this.#rebind(sub, spec, head);
       return;
     }
-    const past = this.#past(cursor ?? null);
-    if (past === null) {
-      this.#sendReset(sub, spec, shapeVersion, id.key, id.triples, stamp);
-      return;
-    }
     const from = typeof cursor === "number" ? cursor : null;
-    const gap = from === null ? undefined : this.#gap.get(`${id.key}\0${from}`);
-    if (gap && gap.version === shapeVersion) {
-      this.#sendGap(sub, spec, gap, id.key);
+    if (from !== null) {
+      const cached = this.#gap.get(`${id.key}\0${from}`);
+      if (cached && cached.version === shapeVersion) {
+        this.#gapHits++;
+        if (cached.kind === "diff" && !this.#canReplay(from)) {
+          this.#chooseReset(sub, spec, shapeVersion, id.key, id.triples, stamp, from);
+          return;
+        }
+        if (cached.kind === "reset") this.#sendReset(sub, spec, shapeVersion, id.key, id.triples, stamp);
+        else this.#sendGap(sub, spec, cached, id.key);
+        return;
+      }
+    }
+    // Replaying the log copies the whole store. Do it only when the retained
+    // frames cannot cover the cursor. A cached reset is cheaper than that copy,
+    // and also cheaper than a diff that is at least as big as the reset.
+    if (from === null || !this.#canReplay(from)) {
+      this.#chooseReset(sub, spec, shapeVersion, id.key, id.triples, stamp, from);
       return;
     }
-    const previous = this.#compute(spec, sub.actor, past, false);
-    this.#sendComputedDiff(sub, spec, shapeVersion, stamp, id.key, diffTriples(previous.triples, id.triples), from);
+    const folded = this.#fold(id.key, from);
+    if (!folded) {
+      this.#chooseReset(sub, spec, shapeVersion, id.key, id.triples, stamp, from);
+      return;
+    }
+    if (isEmptyDelta(folded)) {
+      this.#bind(sub, spec, { version: shapeVersion, stamp, key: id.key });
+      return;
+    }
+    if (this.#resetCheaper(id.key, id.triples, folded)) {
+      this.#chooseReset(sub, spec, shapeVersion, id.key, id.triples, stamp, from);
+      return;
+    }
+    this.#folds++;
+    this.#sendComputedDiff(sub, spec, shapeVersion, stamp, id.key, folded, from);
   }
 
   /** Access class changed. Diff the result they held onto the one they have now. */
@@ -598,7 +657,8 @@ export class SyncEngine {
     if (isEmptyDelta(delta)) return;
     const addedJson = JSON.stringify(delta.added);
     const removedJson = JSON.stringify(delta.removed);
-    const gap = {
+    const gap: GapChoice = {
+      kind: "diff",
       added: delta.added,
       removed: delta.removed,
       shared: `"added":${addedJson},"removed":${removedJson}`,
@@ -614,6 +674,59 @@ export class SyncEngine {
       }
     }
     this.#sendGap(sub, spec, gap, key);
+  }
+
+  #canReplay(cursor: number): boolean {
+    return cursor >= this.storage.logFloor && cursor <= this.storage.version;
+  }
+
+  /** Net diff of the retained frames that start at `fromVersion`, or null if that cursor fell out of the window. */
+  #fold(key: string, fromVersion: number): Delta | null {
+    const hist = this.#hist.get(key);
+    if (!hist) return null;
+    const start = hist.findIndex((frame) => frame.fromVersion === fromVersion);
+    if (start < 0) return null;
+    const added = new Map<string, Triple>();
+    const removed = new Map<string, Triple>();
+    for (let i = start; i < hist.length; i++) {
+      const frame = hist[i]!;
+      if (i > start && frame.fromVersion !== hist[i - 1]!.version) return null;
+      for (const triple of frame.removed) {
+        const id = tripleKey(triple);
+        if (!added.delete(id)) removed.set(id, triple);
+      }
+      for (const triple of frame.added) {
+        const id = tripleKey(triple);
+        if (!removed.delete(id)) added.set(id, triple);
+      }
+    }
+    return { added: [...added.values()], removed: [...removed.values()] };
+  }
+
+  /** True when the encoded reset is no larger than this diff. Building the reset string is cached. */
+  #resetCheaper(key: string, triples: Map<string, Triple>, delta: Delta): boolean {
+    let cached = this.#resetCache.get(key);
+    if (!cached) {
+      const list = [...triples.values()];
+      cached = { triples: list, shared: `"triples":${JSON.stringify(list)}`, encoded: new Map() };
+      this.#resetCache.set(key, cached);
+    }
+    const diffBytes = JSON.stringify(delta.added).length + JSON.stringify(delta.removed).length;
+    return diffBytes >= cached.shared.length;
+  }
+
+  #chooseReset(
+    sub: SyncSubscription,
+    spec: AcceptedQuery,
+    version: number,
+    key: string,
+    triples: Map<string, Triple>,
+    stamp: number,
+    from: number | null,
+  ): void {
+    this.#resetsChosen++;
+    if (from !== null) this.#gap.set(`${key}\0${from}`, { kind: "reset", version, stamp });
+    this.#sendReset(sub, spec, version, key, triples, stamp);
   }
 
   #touchesMembership(delta: Delta): boolean {

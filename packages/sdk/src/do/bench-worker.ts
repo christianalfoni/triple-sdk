@@ -54,7 +54,7 @@ export class BenchCell {
       },
       onSyncFrames: (frames, info) => sockets.push(frames, info),
     });
-    sockets = createSocketSync(this.#server, () => this.#hibernating(), 8, 100_000);
+    sockets = createSocketSync(this.#server, () => this.#hibernating(), 32, 100_000);
     this.#sockets = sockets;
   }
 
@@ -64,6 +64,10 @@ export class BenchCell {
     if (request.method === "POST" && url.pathname.endsWith("/seed")) return this.#seed(await request.json());
     if (request.method === "POST" && url.pathname.endsWith("/write")) return this.#write();
     if (request.method === "POST" && url.pathname.endsWith("/writes")) return this.#writes(await request.json());
+    if (request.method === "POST" && url.pathname.endsWith("/reset-peak")) {
+      this.#sockets.resetPeak();
+      return Response.json({ ok: true });
+    }
     if (request.method === "POST" && url.pathname.endsWith("/compact")) {
       this.#server.storage.compact?.(this.#server.storage.version);
       return Response.json({ version: this.#server.storage.version, bytes: this.#bytes() });
@@ -173,6 +177,8 @@ export class BenchCell {
       groups: this.#server.syncGroups(),
       sockets: this.#state.getWebSockets().length,
       bytes: this.#bytes(),
+      ...this.#server.syncStats(),
+      ...this.#sockets.queueStats(),
     };
   }
 }

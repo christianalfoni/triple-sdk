@@ -59,8 +59,15 @@ export class DurableStorage implements StorageAdapter {
     );
   }
 
+  #floorValue: number | null = null;
+
   get #floor(): number {
-    return Number(this.#meta("floor") ?? 0);
+    if (this.#floorValue === null) this.#floorValue = Number(this.#meta("floor") ?? 0);
+    return this.#floorValue;
+  }
+
+  get logFloor(): number {
+    return this.#floor;
   }
 
   get version(): number {
@@ -205,6 +212,7 @@ export class DurableStorage implements StorageAdapter {
     this.#storage.transactionSync(() => {
       this.#sql.exec("DELETE FROM log WHERE version <= ?", floor);
       this.#metaSet("floor", String(floor));
+      this.#floorValue = floor;
     });
   }
 }

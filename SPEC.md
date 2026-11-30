@@ -1072,9 +1072,13 @@ between batches. `retainLog` is what keeps the log inside the storage cap.
 Split the tenant (a practical cut is one object per team) when a hot-team
 write, a whole-company reconnect, or the SQLite file outgrows the object.
 A handshake whose stamp matches the live result is an ack with no payload.
-Catch-up diffs are cached per result and cursor. The accept loop yields so
-a write runs before the next batch, and a full queue answers `retry` with
-`afterMs`. Clients add jitter and exponential backoff on top of that hint.
+A client a few versions behind is folded from the retained frames of that
+result. The log is not replayed per socket. If the folded diff is at least
+as large as the cached reset, the reset is sent. The first accept of a storm
+is handled alone so a write is not stuck in the opening batch. A full queue
+answers `retry` with `afterMs`. Clients add jitter and exponential backoff
+on top of that hint. Default jitter is one second; several thousand
+simultaneous reconnects want a larger spread.
 
 **Client.** The stream fills one local store, the union of the query results.
 `read` and `watch` run there and do not post a query. `query` posts one

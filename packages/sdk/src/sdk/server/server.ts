@@ -11,7 +11,7 @@ import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples, type ReadFilter } from "../shared/query.ts";
 import type { Retention } from "../shared/sync.ts";
 import type { SyncErrorMessage, SyncSubscribe } from "../shared/protocol.ts";
-import { accessAllows, SyncEngine, type HeldQuery, type LargeResult, type SharedFrame, type SyncLimits, type SyncSubscription } from "./sync.ts";
+import { accessAllows, SyncEngine, type HeldQuery, type LargeResult, type SharedFrame, type SyncLimits, type SyncStats, type SyncSubscription } from "./sync.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
 import {
   canSeeSubject,
@@ -713,8 +713,8 @@ export class TripleServer {
   }
 
   /** Counters for the scale path: full evaluations, incremental patches, fallbacks. */
-  syncStats(): { computes: number; ivm: number; fallbacks: readonly string[] } {
-    return this.#engine?.stats() ?? { computes: 0, ivm: 0, fallbacks: [] };
+  syncStats(): SyncStats {
+    return this.#engine?.stats() ?? { computes: 0, ivm: 0, fallbacks: [], replays: 0, folds: 0, gapHits: 0, resetsChosen: 0 };
   }
 
   #syncSubscribers(): SyncSubscription[] {
