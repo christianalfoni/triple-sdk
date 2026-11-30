@@ -9,6 +9,7 @@
  */
 
 import { TripleServer, Sync } from "../sdk/server/server.ts";
+import { encodeStreamMessage } from "../sdk/server/sync.ts";
 import { MemoryStorage } from "../sdk/shared/storage.ts";
 import { Schema } from "../sdk/shared/schema.ts";
 import { toSyncSubscribe } from "../sdk/shared/sync.ts";
@@ -69,6 +70,7 @@ server.commit(seed);
 
 const stops: (() => void)[] = [];
 const received: number[] = new Array(actorsN).fill(0);
+let wireBytes = 0;
 const connectStart = performance.now();
 const cpuConnect = process.cpuUsage();
 for (let i = 0; i < actorsN; i++) {
@@ -77,8 +79,9 @@ for (let i = 0; i < actorsN; i++) {
     board: Sync.from(Issue).where("status", "open").where("team", { id: `team_${team}` }),
   });
   stops.push(
-    server.subscribe(`user_${i}`, () => {
+    server.subscribe(`user_${i}`, (message) => {
       received[i]!++;
+      if (message.kind === "diff" || message.kind === "reset") wireBytes += encodeStreamMessage(message).length;
     }, toSyncSubscribe(query, schema.hash, { board: null })),
   );
 }
@@ -87,6 +90,7 @@ const connectCpu = process.cpuUsage(cpuConnect);
 const heapAfterConnect = process.memoryUsage().heapUsed;
 
 let messages = 0;
+wireBytes = 0;
 const writeStart = performance.now();
 const cpuWrite = process.cpuUsage();
 for (let w = 0; w < writesN; w++) {
@@ -118,6 +122,8 @@ const result = {
   ).toFixed(2),
   fanoutMessages: messages,
   messagesPerWrite: (messages / writesN).toFixed(1),
+  wireBytes,
+  bytesPerWrite: Math.round(wireBytes / writesN),
 };
 
 console.log(JSON.stringify(result, null, 2));

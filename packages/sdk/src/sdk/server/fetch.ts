@@ -8,9 +8,10 @@
  * identical across node and workers — HttpTransport already speaks it.
  */
 
+import { encodeStreamMessage } from "./sync.ts";
 import type { TripleServer } from "./server.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, QueryMessage, SyncSubscribe, TransactMessage } from "../shared/protocol.ts";
+import type { BroadcastMessage, QueryMessage, StreamMessage, SyncSubscribe, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
 
 export type ResolveFetchActor = (request: Request) => Id | null;
@@ -69,9 +70,9 @@ function subscribe(server: TripleServer, actor: Id, url: URL): Response {
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      const send = (message: unknown): void => {
+      const send = (message: StreamMessage): void => {
         try {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(message)}\n\n`));
+          controller.enqueue(encoder.encode(`data: ${encodeStreamMessage(message)}\n\n`));
         } catch {
           unsubscribe?.();
           clearInterval(ping);

@@ -11,7 +11,7 @@ import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples, type ReadFilter } from "../shared/query.ts";
 import type { Retention } from "../shared/sync.ts";
 import type { SyncErrorMessage, SyncSubscribe } from "../shared/protocol.ts";
-import { accessAllows, SyncEngine, type LargeResult, type SyncLimits, type SyncSubscription } from "./sync.ts";
+import { accessAllows, SyncEngine, type HeldQuery, type LargeResult, type SharedFrame, type SyncLimits, type SyncSubscription } from "./sync.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
 import {
   canSeeSubject,
@@ -85,6 +85,12 @@ export type TripleServerOptions = {
    */
   onRelevanceAlarm?: (at: number) => void;
   /**
+   * Shared frames for a hibernating transport. Called after the in-process
+   * subscribers have been updated. `membership` means access classes moved
+   * and each socket should rejoin from its cursor.
+   */
+  onSyncFrames?: (frames: readonly SharedFrame[], info: { membership: boolean }) => void;
+  /**
    * §7.8 — caps on client sync queries. A query past a cap is refused on its
    * own; the connection stays up. Defaults: 32 queries, 8 includes, 16 wheres.
    */
@@ -127,6 +133,7 @@ export class TripleServer {
   readonly #syncLimits: Partial<SyncLimits> | undefined;
   readonly #retain: Retention | undefined;
   readonly #onRelevanceAlarm: ((at: number) => void) | undefined;
+  readonly #onSyncFrames: ((frames: readonly SharedFrame[], info: { membership: boolean }) => void) | undefined;
   #relevanceTimer?: ReturnType<typeof setTimeout>;
 
   constructor(options: TripleServerOptions) {
@@ -137,6 +144,7 @@ export class TripleServer {
     this.#syncLimits = options.syncLimits;
     this.#retain = options.retain;
     this.#onRelevanceAlarm = options.onRelevanceAlarm;
+    this.#onSyncFrames = options.onSyncFrames;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
     this.#engine = this.#engineFor();
@@ -148,6 +156,7 @@ export class TripleServer {
       onLargeResult: this.#onLargeResult,
       limits: this.#syncLimits,
       retention: this.#retain,
+      onFrames: (frames, info) => this.#onSyncFrames?.(frames, info),
     });
     if (now !== undefined) engine.setNow(now);
     return engine;
@@ -338,7 +347,7 @@ export class TripleServer {
     const subscriber: Subscriber = { actor, send };
     if (request && this.#engine) {
       const adopted = this.#engine.adopt(request);
-      subscriber.sync = { actor, send, held: new Map(), queries: adopted.queries };
+      subscriber.sync = { actor, send, held: new Map(), queries: adopted.queries, track: true };
       subscriber.syncErrors = adopted.errors;
     }
     const firstOfActor = ![...this.#subscribers].some((s) => s.actor === actor);
@@ -430,7 +439,55 @@ export class TripleServer {
     return [...new Set([...this.#subscribers].map((s) => s.actor))];
   }
 
+  /**
+   * A sync session that is not in the in-process subscriber list. Hibernating
+   * sockets use this: the socket stores `held` and the server does not.
+   */
+  openSync(actor: Id, send: (message: StreamMessage) => void, request: SyncSubscribe): SyncSubscription {
+    if (!this.#engine) throw new Error("Sync is not available.");
+    const adopted = this.#engine.adopt(request);
+    const sub: SyncSubscription = { actor, send, held: new Map(), queries: adopted.queries, track: false };
+    send({
+      kind: "hello",
+      epoch: this.epoch,
+      version: this.storage.version,
+      schema: this.schemaHash,
+      compatible: [...this.acceptedSchemas],
+    });
+    this.#engine.catchUp(sub, adopted.errors);
+    return sub;
+  }
+
+  /**
+   * Rejoin a hibernated socket from the held cursor it stored. Sends a diff
+   * or a reset, then `synced`, and returns the held state to store again.
+   */
+  resumeSync(
+    actor: Id,
+    send: (message: StreamMessage) => void,
+    request: SyncSubscribe,
+    held: ReadonlyMap<string, HeldQuery> | readonly (readonly [string, HeldQuery])[],
+  ): SyncSubscription {
+    if (!this.#engine) throw new Error("Sync is not available.");
+    const adopted = this.#engine.adopt(request);
+    const sub: SyncSubscription = {
+      actor,
+      send,
+      held: new Map(held),
+      queries: adopted.queries,
+      track: false,
+    };
+    this.#engine.catchUp(sub, adopted.errors);
+    return sub;
+  }
+
+  /** Shared results currently built. Zero just after the isolate wakes. */
+  syncGroups(): number {
+    return this.#engine?.groups() ?? 0;
+  }
+
   #unsubscribe(subscriber: Subscriber): void {
+    if (subscriber.sync) this.#engine?.release(subscriber.sync);
     this.#subscribers.delete(subscriber);
     const lastOfActor = ![...this.#subscribers].some((s) => s.actor === subscriber.actor);
     if (lastOfActor) {

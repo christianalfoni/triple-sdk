@@ -1034,11 +1034,52 @@ same pass for tests and for a manual clock. A membership change is not a
 patch of the old group: the next read recomputes that actor's access key and
 diffs onto the other result.
 
-The limit that remains is the fan-out itself. Actors who share a result
-still each receive their own diff, and a catch-up below the head still
-rebuilds the result at the old cursor. CPU follows distinct shapes a write
-can touch, not the number of connections. `pnpm --filter triple-sdk sync:bench`
-measures that (1k actors, 20 teams, 40 title writes on the hot team).
+The diff for a shared result is encoded once. Every connection on that
+result's previous stamp is handed the same string; the only per-connection
+bytes are the query name in the envelope (and that string is cached per
+name). A connection whose cursor is behind the result catches up — a diff
+when the cursor is still in the log, the cached reset when it is not — and
+then sits on the stamp, so the next write is the shared frame.
+`pnpm --filter triple-sdk sync:bench` measures it (1k actors, 20 teams, 40
+title writes on the hot team).
+
+## Running on Durable Objects
+
+One company is one Durable Object. The object is the cell: one thread, one
+SQLite database, every socket for that company. `WorkspaceCell` accepts
+hibernating WebSockets. The isolate does not keep a subscriber list. Each
+socket stores its actor, its queries, and the stamp of the shared result it
+has applied (the attachment, capped at 2KB by the platform). A write encodes
+the diff once and sends that string to every socket on the stamp. After the
+isolate is evicted, the next write finds no shared results in memory, so
+each socket catches up from the cursor it stored — rebuilt from SQLite, not
+from a snapshot blob — and then joins the shared stream.
+
+The platform limits that matter:
+
+- **One thread.** A seed, a reconnect storm, and a write share it. Accepts
+  are drained 64 at a time and the thread yields between batches, so a storm
+  does not spin without bound, but it does stall writes until it finishes.
+- **128MB of isolate memory.** Results are cached per access-equivalence
+  class, not per connection. A connection holds a stamp and a cursor. The
+  bench's process RSS is the workerd process plus the client sockets, not
+  this budget; the isolate stays small because the triple maps are shared.
+- **About 10GB of SQLite per object.** Replacing a title does not grow the
+  triple store. The log does. `retainLog` compacts it: with a floor of 1000
+  entries, 10k title edits leave about 100KB of delta text (the last 1000,
+  ~100 bytes each). Without compaction the same edits are about 1MB, and
+  10GB is on the order of 100 million such edits. A cursor behind the floor
+  resets onto the cached result.
+- **When to split a tenant.** Split before a write to the hot team is slower
+  than the product can stand, before a whole-company reconnect occupies the
+  thread for too long, or before SQLite nears 10GB. A practical cut is one
+  object per team once the company has many thousands of live sockets. The
+  access key already follows team membership, so a team object does not
+  change who can see a row.
+
+`pnpm --filter triple-sdk sync:dobench` runs the cell under Miniflare
+(workerd): cold start after eviction, reconnect storms at 1k, 5k and 10k,
+near the head and behind the log floor, and SQLite growth across 10k writes.
 
 ---
 

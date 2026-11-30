@@ -16,6 +16,8 @@ import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { TripleServer, Sync } from "../sdk/server/server.ts";
+import { encodeStreamMessage } from "../sdk/server/sync.ts";
+import { createSocketSync, type SyncSocket } from "../sdk/server/socket-sync.ts";
 import { toSyncSubscribe, type SyncSchema } from "../sdk/shared/sync.ts";
 import type { SyncSubscribe } from "../sdk/shared/protocol.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
@@ -703,6 +705,126 @@ function runRetention(storage: StorageAdapter): void {
   stop();
 }
 
+function runSharedBytes(storage: StorageAdapter): void {
+  const server = new TripleServer({ schema, storage });
+  seed(server);
+  const extra = server.transaction();
+  extra.edit(User, "user_d").name = "D";
+  extra.edit(Member, "member_d1").user = { id: "user_d" };
+  extra.edit(Member, "member_d1").team = { id: "team_1" };
+  server.commit(extra);
+  const board = Sync.build({
+    board: Sync.from(Issue).where("status", "open").where("team", { id: "team_1" }).include(Comment, "issue"),
+  });
+  const renamed = Sync.build({
+    issues: Sync.from(Issue).where("status", "open").where("team", { id: "team_1" }).include(Comment, "issue"),
+  });
+  const ada: StreamMessage[] = [];
+  const bee: StreamMessage[] = [];
+  const stopA = server.subscribe("user_a", (message) => ada.push(message), payload(board, { board: null }));
+  const stopB = server.subscribe("user_d", (message) => bee.push(message), payload(renamed, { issues: null }));
+  const markA = ada.length;
+  const markB = bee.length;
+  const edit = server.transaction();
+  edit.edit(Issue, "issue_1").title = "Shared-2";
+  server.commit(edit);
+  const diffA = ada.slice(markA).find((message) => message.kind === "diff");
+  const diffB = bee.slice(markB).find((message) => message.kind === "diff");
+  assert(diffA?.kind === "diff" && diffB?.kind === "diff", "both teammates receive the title edit");
+  if (diffA?.kind !== "diff" || diffB?.kind !== "diff") return;
+  assert(diffA.added === diffB.added && diffA.removed === diffB.removed, "the diff arrays are the one shared frame");
+  const encodedA = encodeStreamMessage(diffA);
+  const encodedB = encodeStreamMessage(diffB);
+  assert(encodedA.includes('"query":"board"') && encodedB.includes('"query":"issues"'), "the envelope carries each connection's query name");
+  const body = (text: string) => text.slice(text.indexOf(`"added":`));
+  assert(body(encodedA) === body(encodedB), "the encoded added and removed triples are the same bytes");
+  assert(encodeStreamMessage(diffA) === encodedA, "encoding the frame again returns the cached string");
+
+  const seen = server.storage.version;
+  stopB();
+  const missed = server.transaction();
+  missed.edit(Issue, "issue_1").title = "Shared-3";
+  server.commit(missed);
+  const again = server.transaction();
+  again.edit(Issue, "issue_1").title = "Shared-4";
+  server.commit(again);
+  const resumed = open(server, "user_d", renamed, { issues: seen });
+  assert(has(resumed, "diff") && !has(resumed, "reset"), "a cursor behind the shared result catches up with a diff");
+  assert(texts(resumed, "added").includes("Shared-4"), "catch-up lands on the current title");
+  assert(!texts(resumed, "added").includes("Shared-3"), "the intermediate title is not replayed");
+
+  const liveB: StreamMessage[] = [];
+  const stopB2 = server.subscribe("user_d", (message) => liveB.push(message), payload(renamed, { issues: server.storage.version }));
+  const fromA = ada.length;
+  const fromB = liveB.length;
+  const next = server.transaction();
+  next.edit(Issue, "issue_1").title = "Shared-5";
+  server.commit(next);
+  const nextA = ada.slice(fromA).find((message) => message.kind === "diff");
+  const nextB = liveB.slice(fromB).find((message) => message.kind === "diff");
+  assert(nextA?.kind === "diff" && nextB?.kind === "diff", "after catch-up both are on the shared stream");
+  if (nextA?.kind !== "diff" || nextB?.kind !== "diff") return;
+  assert(body(encodeStreamMessage(nextA)) === body(encodeStreamMessage(nextB)), "the next write is one frame again");
+  stopA();
+  stopB2();
+}
+
+class FakeSocket implements SyncSocket {
+  readonly sent: string[] = [];
+  #attachment: unknown;
+  send(data: string): void {
+    this.sent.push(data);
+  }
+  serializeAttachment(value: unknown): void {
+    this.#attachment = value;
+  }
+  deserializeAttachment(): unknown {
+    return this.#attachment;
+  }
+}
+
+async function runSocketSync(storage: StorageAdapter): Promise<void> {
+  const open: FakeSocket[] = [];
+  let push: (frames: Parameters<ReturnType<typeof createSocketSync>["push"]>[0], info: { membership: boolean }) => void = () => {};
+  const server = new TripleServer({
+    schema,
+    storage,
+    onSyncFrames: (frames, info) => push(frames, info),
+  });
+  const sockets = createSocketSync(server, () => open);
+  push = (frames, info) => sockets.push(frames, info);
+  seed(server);
+  const extra = server.transaction();
+  extra.edit(User, "user_d").name = "D";
+  extra.edit(Member, "member_d1").user = { id: "user_d" };
+  extra.edit(Member, "member_d1").team = { id: "team_1" };
+  server.commit(extra);
+  const query = (name: string): SyncSubscribe =>
+    toSyncSubscribe(
+      Sync.build({ [name]: Sync.from(Issue).where("status", "open").where("team", { id: "team_1" }) }),
+      schema.hash,
+      { [name]: null },
+    );
+  const ada = new FakeSocket();
+  const dee = new FakeSocket();
+  open.push(ada, dee);
+  sockets.accept(ada, "user_a", query("board"));
+  sockets.accept(dee, "user_d", query("issues"));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert(ada.sent.some((line) => line.includes('"kind":"reset"')), "a socket's first frame is a reset");
+  const before = ada.sent.length;
+  const edit = server.transaction();
+  edit.edit(Issue, "issue_1").title = "Shared-2";
+  server.commit(edit);
+  const diffA = ada.sent.slice(before).find((line) => line.includes('"kind":"diff"'));
+  const diffD = dee.sent.slice(dee.sent.findIndex((line) => line.includes('"kind":"synced"')) + 1).find((line) => line.includes('"kind":"diff"'));
+  assert(typeof diffA === "string" && typeof diffD === "string", "both sockets receive the write");
+  if (typeof diffA !== "string" || typeof diffD !== "string") return;
+  const body = (text: string) => text.slice(text.indexOf('"added":'));
+  assert(body(diffA) === body(diffD), "hibernating sockets share one encoded diff");
+  assert(diffA !== diffD, "the envelope still names each socket's query");
+}
+
 function runScale(storage: StorageAdapter): void {
   const server = new TripleServer({ schema, storage });
   const tx = server.transaction();
@@ -854,6 +976,8 @@ async function main(): Promise<void> {
   runGuardrails(memory());
   runDedupe(memory());
   runLargeResult(memory());
+  runSharedBytes(memory());
+  await runSocketSync(memory());
   runScale(memory());
   await runExpiry(memory());
   runWindow(memory());
@@ -875,6 +999,8 @@ async function main(): Promise<void> {
   runGuardrails(sqlite());
   runDedupe(sqlite());
   runLargeResult(sqlite());
+  runSharedBytes(sqlite());
+  await runSocketSync(sqlite());
   runScale(sqlite());
   await runExpiry(sqlite());
   runWindow(sqlite());

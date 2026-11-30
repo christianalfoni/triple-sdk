@@ -18,6 +18,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { BroadcastMessage, QueryMessage, SyncSubscribe, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
+import { encodeStreamMessage } from "./sync.ts";
 import type { TripleServer } from "./server.ts";
 
 /**
@@ -68,7 +69,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
             res.destroy();
             return;
           }
-          res.write(`data: ${JSON.stringify(message)}\n\n`);
+          res.write(`data: ${encodeStreamMessage(message)}\n\n`);
         },
         since,
       );

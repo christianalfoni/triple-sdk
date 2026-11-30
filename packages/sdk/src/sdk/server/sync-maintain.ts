@@ -64,6 +64,13 @@ export type MaintainResult = {
   allRoots: readonly Id[];
 };
 
+/** A shared result whose triples were replaced. `before` is the previous map. */
+export type MaintainPatch = {
+  key: string;
+  before: Map<string, Triple>;
+  after: Map<string, Triple>;
+};
+
 export type MaintainHost = {
   now(): number;
   storage(): Readable;
@@ -109,8 +116,24 @@ export class SyncMaintainer {
     return this.#group(spec, actor).triples;
   }
 
+  /** The shared result, including its identity, creating it if this is the first reader. */
+  identity(spec: MaintainQuery, actor: Id): { key: string; triples: Map<string, Triple> } {
+    const group = this.#group(spec, actor);
+    return { key: group.key, triples: group.triples };
+  }
+
+  groupCount(): number {
+    return this.#groups.size;
+  }
+
+  /** Triples of a shared result, if it has been built. */
+  triplesOf(key: string): Map<string, Triple> | undefined {
+    return this.#groups.get(key)?.triples;
+  }
+
   /** Patch shared results for this commit. Call before readers diff. */
-  apply(delta: Delta): void {
+  apply(delta: Delta): MaintainPatch[] {
+    const patches: MaintainPatch[] = [];
     const store = this.host.storage();
     const predicates = new Set<string>();
     const subjects = new Set<Id>();
@@ -133,7 +156,7 @@ export class SyncMaintainer {
           const group = this.#groups.get(key);
           if (!group) continue;
           this.host.fallback("retention");
-          this.#fill(group, this.host.compute(group.spec, group.actor));
+          this.#watch(group, patches, () => this.#fill(group, this.host.compute(group.spec, group.actor)));
         }
         continue;
       }
@@ -142,18 +165,21 @@ export class SyncMaintainer {
         if (!group) continue;
         const roots = [...subjects].filter((id) => subjectEntityName(id) === entityName(group.spec.entity));
         if (roots.length === 0) {
-          if (this.#includeTouched(group.spec, predicates)) this.#refreshWindow(group);
+          if (this.#includeTouched(group.spec, predicates)) {
+            this.#watch(group, patches, () => this.#refreshWindow(group));
+          }
           continue;
         }
         if (!this.#whereCares(group, roots, store)) continue;
-        this.#ivm(group, roots);
+        this.#watch(group, patches, () => this.#ivm(group, roots));
       }
     }
+    return patches;
   }
 
-  /** Drop roots whose `.for` deadline has passed. Returns whether anything left. */
-  expire(now: number): boolean {
-    let changed = false;
+  /** Drop roots whose `.for` deadline has passed. Returns the results that changed. */
+  expire(now: number): MaintainPatch[] {
+    const patches: MaintainPatch[] = [];
     // A row that is still visible at its deadline must not be pushed back onto
     // the heap at a time this same loop would pop, or the loop never ends.
     const seen = new Set<string>();
@@ -175,10 +201,9 @@ export class SyncMaintainer {
         if (again !== null) this.#schedule(group, item.subject, again);
         continue;
       }
-      this.#ivm(group, [item.subject]);
-      changed = true;
+      this.#watch(group, patches, () => this.#ivm(group, [item.subject]));
     }
-    return changed;
+    return patches;
   }
 
   nextExpiry(): number | null {
@@ -212,6 +237,12 @@ export class SyncMaintainer {
     list.add(key);
     this.#fill(group, this.host.compute(spec, actor));
     return group;
+  }
+
+  #watch(group: Group, patches: MaintainPatch[], run: () => void): void {
+    const before = group.triples;
+    run();
+    if (group.triples !== before) patches.push({ key: group.key, before, after: group.triples });
   }
 
   #fill(group: Group, result: MaintainResult): void {

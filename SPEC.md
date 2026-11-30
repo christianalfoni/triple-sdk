@@ -1055,9 +1055,22 @@ fell out and the one that backfills. A custom retention rule falls back to a
 full re-run and is logged once (`sync ivm fallback: retention`). The shared
 result is the reset cache: later connections with the same shape and access
 key do not re-run the query, and the patch advances the cached version. A
-catch-up below the head still rebuilds the result at the old cursor. Each
-subscriber still receives their own diff, so message cost follows the number
-of connections the write actually matches.
+catch-up below the head still rebuilds the result at the old cursor. The
+diff is encoded once per shared result. Every connection at that result's
+previous stamp is sent the same string; the envelope adds the query name.
+A connection on an older cursor catches up (a diff while the cursor is in
+the log, the cached reset once it is below the floor) and then takes the
+shared frame. Message count still follows the connections the write matches.
+
+**Durable Objects.** One company is one object: one thread, about 128MB of
+isolate memory, about 10GB of SQLite. Sync rides hibernating WebSockets.
+The isolate stores the shared results, not a subscriber list; each socket
+attachment holds the actor, the queries, and the stamp. After eviction the
+next write rebuilds a result from SQLite and catches sockets up from the
+stored cursor. Accepts during a storm are batched and the thread yields
+between batches. `retainLog` is what keeps the log inside the storage cap.
+Split the tenant (a practical cut is one object per team) when a hot-team
+write, a whole-company reconnect, or the SQLite file outgrows the object.
 
 **Client.** The stream fills one local store, the union of the query results.
 `read` and `watch` run there and do not post a query. `query` posts one

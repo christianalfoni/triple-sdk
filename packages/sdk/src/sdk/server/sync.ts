@@ -1,9 +1,10 @@
 /**
  * SPEC §7.8 — snapshotless sync.
  *
- * A connection subscribes to the named queries in a `SyncSchema`. For each
- * one the server keeps the triple set it last sent and, on every commit,
- * evaluates the query again for that actor.
+ * A connection subscribes to the named queries in a `SyncSchema`. Actors
+ * whose access bindings match share one result. A write patches that result
+ * and the diff is encoded once; every connection on the previous stamp
+ * receives those bytes. A connection behind that stamp catches up, then joins.
  *
  * Evaluation order: where → access → retention → freshness → order → limit →
  * includes. Access is the model's `me` / `via` rules. Freshness is the
@@ -48,11 +49,38 @@ import type { Delta, Id, Readable, Triple, Value } from "../shared/types.ts";
 import { isEmptyDelta } from "../shared/types.ts";
 import { isRef, tripleKey } from "../shared/value.ts";
 import { RetentionPass } from "./retention.ts";
-import { bindingsFor, relevanceExpiry, SyncMaintainer, holdsWhere } from "./sync-maintain.ts";
+import { bindingsFor, relevanceExpiry, SyncMaintainer, holdsWhere, type MaintainPatch } from "./sync-maintain.ts";
 
 export type HeldQuery = {
+  /** Log version of the result this connection has applied. Its next cursor. */
   version: number;
-  triples: Map<string, Triple>;
+  /**
+   * How many times this shared result has changed. A connection at the
+   * current stamp already has the bytes the next write will start from.
+   */
+  stamp: number;
+  /** Access-equivalence group. A different key is a reset onto the new result. */
+  key: string;
+};
+
+/**
+ * One write's diff for one shared result, encoded once. Every subscriber at
+ * `fromStamp` receives the same `shared` text; only the query name in the
+ * envelope differs, and that string is cached per name too.
+ */
+export type SharedFrame = {
+  key: string;
+  fromStamp: number;
+  stamp: number;
+  version: number;
+  added: Triple[];
+  removed: Triple[];
+  /** Triples the result held before this frame. Used when access class changes in the same write. */
+  before: Map<string, Triple>;
+  /** `"added":<json>,"removed":<json>` — identical for every subscriber. */
+  shared: string;
+  /** Full message text keyed by query name. */
+  encoded: Map<string, string>;
 };
 
 /** A client query the server accepted. Relevance and access still apply. */
@@ -73,6 +101,11 @@ export type SyncSubscription = {
   send: (message: StreamMessage) => void;
   held: Map<string, HeldQuery>;
   queries: readonly AcceptedQuery[];
+  /**
+   * In-process subscribers are indexed and receive frames directly. A
+   * hibernating socket keeps its own copy of `held` and is not indexed.
+   */
+  track: boolean;
 };
 
 export type SyncLimits = {
@@ -123,6 +156,8 @@ export type SyncEngineOptions = {
   limits?: Partial<SyncLimits>;
   /** Extra send-time filter. AND with relevance — it cannot widen. */
   retention?: Retention;
+  /** Called after each commit or clock sweep with the frames just produced. */
+  onFrames?: (frames: readonly SharedFrame[], info: { membership: boolean }) => void;
 };
 
 const encoder = new TextEncoder();
@@ -134,10 +169,21 @@ export class SyncEngine {
   readonly #onLargeResult: ((event: LargeResult) => void) | undefined;
   readonly #limits: SyncLimits;
   readonly #retention: Retention | undefined;
+  readonly #onFrames: ((frames: readonly SharedFrame[], info: { membership: boolean }) => void) | undefined;
   #views!: SyncMaintainer;
   #computes = 0;
   #ivm = 0;
   readonly #fallbackReasons = new Set<string>();
+  /** Log version at which each shared result is current. */
+  readonly #shapeVersion = new Map<string, number>();
+  /** Change count of each shared result. */
+  readonly #stamp = new Map<string, number>();
+  /** Cached reset body, invalidated when the result is patched. */
+  readonly #resetCache = new Map<string, { triples: Triple[]; shared: string; encoded: Map<string, string> }>();
+  /** Subscribers currently on each shared result. A write walks only these. */
+  readonly #listeners = new Map<string, Set<SyncSubscription>>();
+  /** Frames from the latest commit or clock sweep. Not cleared until the next one. */
+  #frames: SharedFrame[] = [];
 
   constructor(
     readonly storage: StorageAdapter,
@@ -149,6 +195,7 @@ export class SyncEngine {
     this.#onLargeResult = options.onLargeResult;
     this.#limits = { ...DEFAULT_SYNC_LIMITS, ...options.limits };
     this.#retention = options.retention;
+    this.#onFrames = options.onFrames;
     this.#views = new SyncMaintainer({
       now: () => this.#now,
       storage: () => this.storage,
@@ -182,10 +229,21 @@ export class SyncEngine {
     return this.#now;
   }
 
-  /** Move the retention clock. The caller re-evaluates live connections. */
+  /** Move the retention clock and record one shared frame per result that lost a row. */
   setNow(now: number): void {
     this.#now = now;
-    this.#views.expire(now);
+    this.#frames = [];
+    this.#note(this.#views.expire(now), this.storage.version);
+  }
+
+  /** Frames produced by the most recent commit or clock sweep. */
+  frames(): readonly SharedFrame[] {
+    return this.#frames;
+  }
+
+  /** How many shared results are live. Zero after a cold start, until someone reads. */
+  groups(): number {
+    return this.#views.groupCount();
   }
 
   /**
@@ -255,40 +313,50 @@ export class SyncEngine {
   catchUp(sub: SyncSubscription, errors: readonly SyncErrorMessage[] = []): void {
     for (const error of errors) sub.send(error);
     const head = this.storage.version;
-    for (const spec of sub.queries) {
-      const past = this.#past(spec.cursor);
-      const now = this.#evaluate(spec, sub.actor, this.storage, true);
-      if (past === null) {
-        this.#install(sub, spec, head, now, true);
-        continue;
-      }
-      const previous = this.#evaluate(spec, sub.actor, past, false);
-      this.#emitDiff(sub, spec, head, previous.triples, now);
-    }
+    for (const spec of sub.queries) this.#join(sub, spec, head);
     sub.send({ kind: "synced" });
   }
 
+  /** Drop a connection from the shared-result fan-out. The result itself stays cached. */
+  release(sub: SyncSubscription): void {
+    for (const held of sub.held.values()) this.#listeners.get(held.key)?.delete(sub);
+  }
+
   /**
-   * Re-evaluate every installed query and send the diffs. Identical shapes
-   * for the same actor share one evaluation for this version.
+   * Patch shared results and send each changed one as a single encoded diff.
+   * Connections still at that result's previous stamp get those bytes.
+   * Connections behind, or whose access class moved, catch up and then sit
+   * on the new stamp.
    */
   fanout(subs: readonly SyncSubscription[], delta?: Delta): void {
     // Keep shared results current even when nobody is listening, so the next
     // reset does not revive a row a write already changed.
-    if (delta && !isEmptyDelta(delta)) this.#views.apply(delta);
-    if (subs.length === 0) return;
+    if (delta && !isEmptyDelta(delta)) {
+      this.#frames = [];
+      this.#note(this.#views.apply(delta), this.storage.version);
+    }
     const head = this.storage.version;
-    for (const sub of subs) {
-      for (const spec of sub.queries) {
-        const now = this.#evaluate(spec, sub.actor, this.storage, true);
-        const held = sub.held.get(spec.name);
-        if (!held) {
-          this.#install(sub, spec, head, now, true);
-          continue;
+    // A membership write changes who shares a result, not the result itself.
+    // Rebind those connections. Every other write delivers the encoded frame
+    // only to the connections already on that result.
+    if (delta && this.#touchesMembership(delta)) {
+      for (const sub of subs) for (const spec of sub.queries) this.#rebind(sub, spec, head);
+      this.#onFrames?.(this.#frames, { membership: true });
+      return;
+    }
+    for (const frame of this.#frames) {
+      const listeners = this.#listeners.get(frame.key);
+      if (!listeners) continue;
+      for (const sub of listeners) {
+        for (const spec of sub.queries) {
+          const held = sub.held.get(spec.name);
+          if (!held || held.key !== frame.key) continue;
+          if (held.stamp === frame.fromStamp) this.#sendDiff(sub, spec, frame);
+          else this.#join(sub, spec, head);
         }
-        this.#emitDiff(sub, spec, head, held.triples, now);
       }
     }
+    this.#onFrames?.(this.#frames, { membership: false });
   }
 
   /**
@@ -310,47 +378,178 @@ export class SyncEngine {
     return store;
   }
 
-  #install(sub: SyncSubscription, spec: AcceptedQuery, version: number, now: EvalResult, replace: boolean): void {
-    const previous = sub.held.get(spec.name)?.triples ?? new Map<string, Triple>();
-    sub.held.set(spec.name, { version, triples: now.triples });
-    if (!replace && sameTriples(previous, now.triples)) return;
-    if (!replace) {
-      this.#emitDiff(sub, spec, version, previous, now);
-      return;
+  #note(patches: readonly MaintainPatch[], version: number): void {
+    for (const patch of patches) {
+      this.#resetCache.delete(patch.key);
+      const delta = diffTriples(patch.before, patch.after);
+      if (isEmptyDelta(delta)) continue;
+      const fromStamp = this.#stamp.get(patch.key) ?? 0;
+      const stamp = fromStamp + 1;
+      this.#stamp.set(patch.key, stamp);
+      this.#shapeVersion.set(patch.key, version);
+      const addedJson = JSON.stringify(delta.added);
+      const removedJson = JSON.stringify(delta.removed);
+      this.#frames.push({
+        key: patch.key,
+        fromStamp,
+        stamp,
+        version,
+        added: delta.added,
+        removed: delta.removed,
+        before: patch.before,
+        shared: `"added":${addedJson},"removed":${removedJson}`,
+        encoded: new Map(),
+      });
     }
-    sub.send({
-      kind: "reset",
-      query: spec.name,
-      version,
-      triples: [...now.triples.values()],
-    } satisfies ResetMessage);
   }
 
-  #emitDiff(
+  /**
+   * Put this connection on the shared result. A cursor at the result's log
+   * version is already there. An older cursor inside the log is one historical
+   * diff. Anything else is the cached reset. After this, the next write's
+   * frame applies.
+   */
+  #join(sub: SyncSubscription, spec: AcceptedQuery, head: number): void {
+    const id = this.#views.identity(spec, sub.actor);
+    if (!this.#shapeVersion.has(id.key)) this.#shapeVersion.set(id.key, head);
+    const shapeVersion = this.#shapeVersion.get(id.key)!;
+    const stamp = this.#stamp.get(id.key) ?? 0;
+    const held = sub.held.get(spec.name);
+    // Stamp alone is not enough across an eviction: a fresh isolate also
+    // starts at stamp 0, which is what a connection that has only reset stores.
+    if (held && held.key === id.key && held.stamp === stamp && held.version === shapeVersion) return;
+    const cursor = held?.version ?? spec.cursor;
+    const current =
+      cursor === shapeVersion ||
+      (typeof cursor === "number" && cursor > shapeVersion && cursor <= head && (!held || held.key === id.key));
+    if (current && (!held || held.key === id.key)) {
+      this.#bind(sub, spec, { version: shapeVersion, stamp, key: id.key });
+      return;
+    }
+    if (held && held.key !== id.key) {
+      this.#rebind(sub, spec, head);
+      return;
+    }
+    const past = this.#past(cursor ?? null);
+    if (past === null) {
+      this.#sendReset(sub, spec, shapeVersion, id.key, id.triples, stamp);
+      return;
+    }
+    const previous = this.#compute(spec, sub.actor, past, false);
+    this.#sendComputedDiff(sub, spec, shapeVersion, stamp, id.key, diffTriples(previous.triples, id.triples));
+  }
+
+  /** Access class changed. Diff the result they held onto the one they have now. */
+  #rebind(sub: SyncSubscription, spec: AcceptedQuery, head: number): void {
+    const id = this.#views.identity(spec, sub.actor);
+    if (!this.#shapeVersion.has(id.key)) this.#shapeVersion.set(id.key, head);
+    const shapeVersion = this.#shapeVersion.get(id.key)!;
+    const stamp = this.#stamp.get(id.key) ?? 0;
+    const held = sub.held.get(spec.name);
+    if (held && held.key === id.key && held.stamp === stamp && held.version === shapeVersion) return;
+    if (!held || held.key === id.key) {
+      this.#join(sub, spec, head);
+      return;
+    }
+    const frame = this.#frames.find((item) => item.key === held.key && item.fromStamp === held.stamp);
+    const previous = frame?.before ?? this.#views.triplesOf(held.key);
+    if (!previous) {
+      sub.held.delete(spec.name);
+      this.#join(sub, spec, head);
+      return;
+    }
+    this.#sendComputedDiff(sub, spec, shapeVersion, stamp, id.key, diffTriples(previous, id.triples));
+  }
+
+  #bind(sub: SyncSubscription, spec: AcceptedQuery, next: HeldQuery): void {
+    const prev = sub.held.get(spec.name);
+    sub.held.set(spec.name, next);
+    if (prev && prev.key !== next.key) {
+      const still = [...sub.held.values()].some((held) => held.key === prev.key);
+      if (!still) this.#listeners.get(prev.key)?.delete(sub);
+    }
+    if (!sub.track) return;
+    let set = this.#listeners.get(next.key);
+    if (!set) this.#listeners.set(next.key, (set = new Set()));
+    set.add(sub);
+  }
+
+  #sendDiff(sub: SyncSubscription, spec: AcceptedQuery, frame: SharedFrame): void {
+    const message: DiffMessage = {
+      kind: "diff",
+      query: spec.name,
+      version: frame.version,
+      added: frame.added,
+      removed: frame.removed,
+    };
+    rememberShared(message, frame.shared, frame.encoded);
+    sub.send(message);
+    this.#bind(sub, spec, { version: frame.version, stamp: frame.stamp, key: frame.key });
+  }
+
+  #sendReset(
     sub: SyncSubscription,
     spec: AcceptedQuery,
     version: number,
-    previous: Map<string, Triple>,
-    now: EvalResult,
+    key: string,
+    triples: Map<string, Triple>,
+    stamp: number,
   ): void {
-    sub.held.set(spec.name, { version, triples: now.triples });
-    const delta = diffTriples(previous, now.triples);
+    let cached = this.#resetCache.get(key);
+    if (!cached) {
+      const list = [...triples.values()];
+      cached = { triples: list, shared: `"triples":${JSON.stringify(list)}`, encoded: new Map() };
+      this.#resetCache.set(key, cached);
+    }
+    const message: ResetMessage = {
+      kind: "reset",
+      query: spec.name,
+      version,
+      triples: cached.triples,
+    };
+    rememberShared(message, cached.shared, cached.encoded);
+    sub.send(message);
+    this.#bind(sub, spec, { version, stamp, key });
+  }
+
+  #sendComputedDiff(
+    sub: SyncSubscription,
+    spec: AcceptedQuery,
+    version: number,
+    stamp: number,
+    key: string,
+    delta: Delta,
+  ): void {
+    this.#bind(sub, spec, { version, stamp, key });
     if (isEmptyDelta(delta)) return;
-    sub.send({
+    const addedJson = JSON.stringify(delta.added);
+    const removedJson = JSON.stringify(delta.removed);
+    const message: DiffMessage = {
       kind: "diff",
       query: spec.name,
       version,
       added: delta.added,
       removed: delta.removed,
-    } satisfies DiffMessage);
+    };
+    rememberShared(message, `"added":${addedJson},"removed":${removedJson}`, new Map());
+    sub.send(message);
   }
 
-  #evaluate(spec: AcceptedQuery, actor: Id, store: Readable, report: boolean): EvalResult {
-    if (store === this.storage) {
-      const triples = this.#views.result(spec, actor);
-      return { triples, rows: 0, bytes: 0, allRoots: [] };
+  #touchesMembership(delta: Delta): boolean {
+    const predicates = new Set<string>();
+    for (const triple of [...delta.added, ...delta.removed]) predicates.add(triple[1]);
+    for (const entity of Object.values(this.entities)) {
+      for (const rule of modelAccess(entity) ?? []) {
+        if (rule.kind !== "via" || !rule.link || !rule.userField || !rule.keyField) continue;
+        if (
+          predicates.has(predicateOf(rule.link, rule.userField)) ||
+          predicates.has(predicateOf(rule.link, rule.keyField))
+        ) {
+          return true;
+        }
+      }
     }
-    return this.#compute(spec, actor, store, report);
+    return false;
   }
 
   #compute(spec: AcceptedQuery, actor: Id, store: Readable, report: boolean): EvalResult {
@@ -609,10 +808,25 @@ export class SyncEngine {
   }
 }
 
-function sameTriples(a: Map<string, Triple>, b: Map<string, Triple>): boolean {
-  if (a.size !== b.size) return false;
-  for (const key of a.keys()) if (!b.has(key)) return false;
-  return true;
+const sharedBody = new WeakMap<object, { body: string; encoded: Map<string, string> }>();
+
+/** Remember the once-encoded body so every subscriber of this result reuses it. */
+export function rememberShared(message: object, body: string, encoded: Map<string, string>): void {
+  sharedBody.set(message, { body, encoded });
+}
+
+/**
+ * Wire text for a stream message. A shared diff or reset is stringified once
+ * per query name; later subscribers of that name get the same string.
+ */
+export function encodeStreamMessage(message: StreamMessage): string {
+  const shared = sharedBody.get(message);
+  if (!shared || (message.kind !== "diff" && message.kind !== "reset")) return JSON.stringify(message);
+  const hit = shared.encoded.get(message.query);
+  if (hit) return hit;
+  const text = `{"kind":"${message.kind}","query":${JSON.stringify(message.query)},"version":${message.version},${shared.body}}`;
+  shared.encoded.set(message.query, text);
+  return text;
 }
 
 function diffTriples(prev: Map<string, Triple>, next: Map<string, Triple>): Delta {

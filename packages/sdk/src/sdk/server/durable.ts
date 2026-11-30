@@ -25,19 +25,23 @@ export class DurableStorage implements StorageAdapter {
   constructor(storage: DurableObjectStorage) {
     this.#storage = storage;
     this.#sql = storage.sql;
-    this.#sql.exec(`
-      CREATE TABLE IF NOT EXISTS triples (
+    // One statement per exec. A batch is rejected by the Durable Object SQL
+    // authorizer (SQLITE_AUTH) even though node:sqlite accepts it.
+    for (const statement of [
+      `CREATE TABLE IF NOT EXISTS triples (
         subject TEXT NOT NULL, predicate TEXT NOT NULL, object TEXT NOT NULL,
         PRIMARY KEY (subject, predicate, object)
-      ) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS idx_po ON triples (predicate, object);
-      CREATE INDEX IF NOT EXISTS idx_o  ON triples (object);
-      CREATE TABLE IF NOT EXISTS log (
+      ) WITHOUT ROWID`,
+      "CREATE INDEX IF NOT EXISTS idx_po ON triples (predicate, object)",
+      "CREATE INDEX IF NOT EXISTS idx_o ON triples (object)",
+      `CREATE TABLE IF NOT EXISTS log (
         version INTEGER PRIMARY KEY, actor TEXT NOT NULL,
         at INTEGER NOT NULL, delta TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    `);
+      )`,
+      "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    ]) {
+      this.#sql.exec(statement);
+    }
     const stored = this.#meta("epoch");
     this.epoch = stored !== undefined ? Number(stored) : Date.now();
     if (stored === undefined) this.#metaSet("epoch", String(this.epoch));
