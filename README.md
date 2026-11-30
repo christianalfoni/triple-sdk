@@ -1070,8 +1070,10 @@ joining. The client waits at least that long, and otherwise
 The platform limits that matter:
 
 - **One thread.** A seed, a reconnect storm, and a write share it. Accepts
-  are drained 64 at a time and the thread yields between batches, so a storm
-  does not spin without bound, but it does stall writes until it finishes.
+  are drained a few at a time and the thread yields between batches, so a
+  write runs before the next batch. A queue past its limit answers
+  `retry` with `afterMs` instead of taking the socket. The storm still
+  occupies the thread while a batch is in progress.
 - **128MB of isolate memory.** Results are cached per access-equivalence
   class, not per connection. A connection holds a stamp and a cursor. The
   bench's process RSS is the workerd process plus the client sockets, not
