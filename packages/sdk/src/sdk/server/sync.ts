@@ -25,19 +25,25 @@ import { materializeEntity, type RuntimeSelection } from "../shared/query.ts";
 import {
   eachField,
   entityName,
+  FieldBuilder,
   modelAccess,
+  modelRelevance,
   predicateOf,
+  refTarget,
   subjectEntityName,
   type AccessRule,
   type AccessWhen,
   type Entities,
   type EntityDef,
+  type Field,
+  type RelevanceRule,
   type Schema,
 } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
-import type { FreshRule, SyncQuerySpec, SyncRow, SyncSchema, WhereClause } from "../shared/sync.ts";
+import type { SyncRow, WhereClause } from "../shared/sync.ts";
+import type { Retention } from "../shared/sync.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
-import type { DiffMessage, QueryCursors, ResetMessage, StreamMessage } from "../shared/protocol.ts";
+import type { DiffMessage, ResetMessage, StreamMessage, SyncErrorMessage, SyncSubscribe, SyncWireQuery } from "../shared/protocol.ts";
 import type { Delta, Id, Readable, Triple, Value } from "../shared/types.ts";
 import { isEmptyDelta } from "../shared/types.ts";
 import { isRef, tripleKey } from "../shared/value.ts";
@@ -48,10 +54,39 @@ export type HeldQuery = {
   triples: Map<string, Triple>;
 };
 
+/** A client query the server accepted. Relevance and access still apply. */
+export type AcceptedQuery = {
+  name: string;
+  entity: EntityDef;
+  wheres: readonly WhereClause[];
+  includes: readonly { entity: EntityDef; ref: string }[];
+  order?: { field: string; direction: "asc" | "desc" };
+  limit?: number;
+  /** Identity of the shape, ignoring the client's name and cursor. */
+  shape: string;
+  cursor: number | null;
+};
+
 export type SyncSubscription = {
   actor: Id;
   send: (message: StreamMessage) => void;
   held: Map<string, HeldQuery>;
+  queries: readonly AcceptedQuery[];
+};
+
+export type SyncLimits = {
+  /** Queries one connection may install. Default 32. */
+  maxQueries: number;
+  /** `.include()` calls on one query. Includes are one level deep. Default 8. */
+  maxIncludes: number;
+  /** `.where()` clauses on one query. Default 16. */
+  maxWheres: number;
+};
+
+export const DEFAULT_SYNC_LIMITS: SyncLimits = {
+  maxQueries: 32,
+  maxIncludes: 8,
+  maxWheres: 16,
 };
 
 type EvalResult = {
@@ -74,18 +109,25 @@ export type SyncEngineOptions = {
   largeResult?: { rows?: number; bytes?: number };
   /** Called instead of `console.warn` when a result crosses `largeResult`. */
   onLargeResult?: (event: LargeResult) => void;
+  limits?: Partial<SyncLimits>;
+  /** Extra send-time filter. AND with relevance — it cannot widen. */
+  retention?: Retention;
 };
 
 const encoder = new TextEncoder();
 
 export class SyncEngine {
-  /** Clock for retention and `.freshFor`. `sweepRetention` moves it; writes do not. */
+  /** Clock for retention and model relevance `.for`. `sweepRetention` moves it. */
   #now = Date.now();
   readonly #largeResult: { rows?: number; bytes?: number } | undefined;
   readonly #onLargeResult: ((event: LargeResult) => void) | undefined;
+  readonly #limits: SyncLimits;
+  readonly #retention: Retention | undefined;
+  /** Live evaluations at the current version, keyed by actor and query shape. */
+  #cache = new Map<string, EvalResult>();
+  #cacheVersion = -1;
 
   constructor(
-    readonly definition: SyncSchema,
     readonly storage: StorageAdapter,
     readonly flat: Schema,
     readonly entities: Entities,
@@ -93,6 +135,8 @@ export class SyncEngine {
   ) {
     this.#largeResult = options.largeResult;
     this.#onLargeResult = options.onLargeResult;
+    this.#limits = { ...DEFAULT_SYNC_LIMITS, ...options.limits };
+    this.#retention = options.retention;
   }
 
   get now(): number {
@@ -102,6 +146,9 @@ export class SyncEngine {
   /** Move the retention clock. The caller re-evaluates live connections. */
   setNow(now: number): void {
     this.#now = now;
+    // The clock is not a log version. A sweep must not reuse the previous result.
+    this.#cache.clear();
+    this.#cacheVersion = -1;
   }
 
   /**
@@ -129,12 +176,50 @@ export class SyncEngine {
     return null;
   }
 
-  /** Install current results, or the diff since `cursors`, then `synced`. */
-  catchUp(sub: SyncSubscription, cursors: QueryCursors | undefined): void {
+  /**
+   * Check a client's queries against this server's schema and the complexity
+   * caps. A bad query becomes an error. The others are returned to install.
+   * Nothing here widens access or relevance — those are applied at evaluation.
+   */
+  adopt(request: SyncSubscribe): { queries: AcceptedQuery[]; errors: SyncErrorMessage[] } {
+    const errors: SyncErrorMessage[] = [];
+    const queries: AcceptedQuery[] = [];
+    const seen = new Set<string>();
+    const list = Array.isArray(request.queries) ? request.queries : [];
+    list.forEach((raw, index) => {
+      const name = typeof raw?.name === "string" && raw.name.length > 0 ? raw.name : `query-${index + 1}`;
+      if (index >= this.#limits.maxQueries) {
+        errors.push({
+          kind: "sync-error",
+          query: name,
+          code: "invalid_query",
+          reason: `A connection accepts ${this.#limits.maxQueries} sync queries. "${name}" is past that.`,
+        });
+        return;
+      }
+      if (seen.has(name)) {
+        errors.push({
+          kind: "sync-error",
+          query: name,
+          code: "invalid_query",
+          reason: `Two sync queries are named "${name}".`,
+        });
+        return;
+      }
+      seen.add(name);
+      const adopted = this.#one(name, raw);
+      if ("error" in adopted) errors.push(adopted.error);
+      else queries.push(adopted.query);
+    });
+    return { queries, errors };
+  }
+
+  /** Install current results, or the diff since each query's cursor, then `synced`. */
+  catchUp(sub: SyncSubscription, errors: readonly SyncErrorMessage[] = []): void {
+    for (const error of errors) sub.send(error);
     const head = this.storage.version;
-    for (const spec of this.definition.queries) {
-      const cursor = cursors?.[spec.name];
-      const past = this.#past(cursor);
+    for (const spec of sub.queries) {
+      const past = this.#past(spec.cursor);
       const now = this.#evaluate(spec, sub.actor, this.storage, true);
       if (past === null) {
         this.#install(sub, spec, head, now, true);
@@ -147,25 +232,15 @@ export class SyncEngine {
   }
 
   /**
-   * Re-evaluate every query for every live connection and send the diffs.
-   * One evaluation per distinct actor. Freshness rules are what keep each
-   * result small — the trade for having no shared snapshot.
+   * Re-evaluate every installed query and send the diffs. Identical shapes
+   * for the same actor share one evaluation for this version.
    */
   fanout(subs: readonly SyncSubscription[]): void {
     if (subs.length === 0) return;
     const head = this.storage.version;
-    const byActor = new Map<Id, Map<string, EvalResult>>();
     for (const sub of subs) {
-      let results = byActor.get(sub.actor);
-      if (!results) {
-        results = new Map();
-        for (const spec of this.definition.queries) {
-          results.set(spec.name, this.#evaluate(spec, sub.actor, this.storage, true));
-        }
-        byActor.set(sub.actor, results);
-      }
-      for (const spec of this.definition.queries) {
-        const now = results.get(spec.name)!;
+      for (const spec of sub.queries) {
+        const now = this.#evaluate(spec, sub.actor, this.storage, true);
         const held = sub.held.get(spec.name);
         if (!held) {
           this.#install(sub, spec, head, now, true);
@@ -195,7 +270,7 @@ export class SyncEngine {
     return store;
   }
 
-  #install(sub: SyncSubscription, spec: SyncQuerySpec, version: number, now: EvalResult, replace: boolean): void {
+  #install(sub: SyncSubscription, spec: AcceptedQuery, version: number, now: EvalResult, replace: boolean): void {
     const previous = sub.held.get(spec.name)?.triples ?? new Map<string, Triple>();
     sub.held.set(spec.name, { version, triples: now.triples });
     if (!replace && sameTriples(previous, now.triples)) return;
@@ -213,7 +288,7 @@ export class SyncEngine {
 
   #emitDiff(
     sub: SyncSubscription,
-    spec: SyncQuerySpec,
+    spec: AcceptedQuery,
     version: number,
     previous: Map<string, Triple>,
     now: EvalResult,
@@ -230,24 +305,36 @@ export class SyncEngine {
     } satisfies DiffMessage);
   }
 
-  #evaluate(spec: SyncQuerySpec, actor: Id, store: Readable, report: boolean): EvalResult {
-    const retained = new RetentionPass(store, this.flat, this.definition.retention, this.#now);
+  #evaluate(spec: AcceptedQuery, actor: Id, store: Readable, report: boolean): EvalResult {
+    const live = store === this.storage;
+    if (live) {
+      if (this.#cacheVersion !== this.storage.version) {
+        this.#cache.clear();
+        this.#cacheVersion = this.storage.version;
+      }
+      const cached = this.#cache.get(`${actor}\0${spec.shape}`);
+      if (cached) return cached;
+    }
+    const result = this.#compute(spec, actor, store, report && live);
+    if (live) this.#cache.set(`${actor}\0${spec.shape}`, result);
+    return result;
+  }
+
+  #compute(spec: AcceptedQuery, actor: Id, store: Readable, report: boolean): EvalResult {
+    const retained = new RetentionPass(store, this.flat, this.#retention, this.#now);
     const allowed = new Map<Id, boolean>();
     const can = (entity: EntityDef, subject: Id): boolean => {
       const hit = allowed.get(subject);
       if (hit !== undefined) return hit;
       const ok =
-        accessAllows(store, this.flat, entity, actor, subject) && retained.isRetained(subject);
+        accessAllows(store, this.flat, entity, actor, subject) &&
+        retained.isRetained(subject) &&
+        isRelevant(materializeRow(store, this.flat, entity, subject), modelRelevance(entity), this.#now);
       allowed.set(subject, ok);
       return ok;
     };
 
     let roots = matchWhere(store, spec.entity, spec.wheres).filter((id) => can(spec.entity, id));
-    if (spec.fresh.length > 0) {
-      roots = roots.filter((id) =>
-        isFresh(materializeRow(store, this.flat, spec.entity, id), spec.fresh, this.#now),
-      );
-    }
     roots = orderRoots(store, spec, roots);
 
     const triples = new Map<string, Triple>();
@@ -275,6 +362,139 @@ export class SyncEngine {
     const bytes = encoder.encode(JSON.stringify(list)).length;
     if (report) this.#reportSize(spec.name, actor, rows, bytes);
     return { triples, rows, bytes };
+  }
+
+  #one(name: string, raw: SyncWireQuery): { query: AcceptedQuery } | { error: SyncErrorMessage } {
+    const fail = (code: SyncErrorMessage["code"], reason: string): { error: SyncErrorMessage } => ({
+      error: { kind: "sync-error", query: name, code, reason },
+    });
+    if (!raw || typeof raw !== "object") return fail("invalid_query", `Sync query "${name}" is not an object.`);
+    if (typeof raw.entity !== "string" || raw.entity.length === 0) {
+      return fail("schema_mismatch", `Sync query "${name}" does not name an entity.`);
+    }
+    const entity = this.entities[raw.entity];
+    if (!entity) {
+      return fail(
+        "schema_mismatch",
+        `Sync query "${name}" asks for "${raw.entity}", which this server schema does not have.`,
+      );
+    }
+    const wheres = Array.isArray(raw.where) ? raw.where : null;
+    const includes = Array.isArray(raw.include) ? raw.include : null;
+    if (!wheres || !includes) return fail("invalid_query", `Sync query "${name}" needs where and include arrays.`);
+    if (wheres.length > this.#limits.maxWheres) {
+      return fail(
+        "invalid_query",
+        `Sync query "${name}" has ${wheres.length} where clauses. The cap is ${this.#limits.maxWheres}.`,
+      );
+    }
+    if (includes.length > this.#limits.maxIncludes) {
+      return fail(
+        "invalid_query",
+        `Sync query "${name}" has ${includes.length} includes. The cap is ${this.#limits.maxIncludes}. Includes are one level deep.`,
+      );
+    }
+    const parsedWheres: WhereClause[] = [];
+    for (const clause of wheres) {
+      if (!clause || typeof clause.field !== "string") {
+        return fail("invalid_query", `Sync query "${name}" has a where without a field.`);
+      }
+      const field = entity[clause.field];
+      if (!(field instanceof FieldBuilder)) {
+        return fail(
+          "schema_mismatch",
+          `Sync query "${name}" filters "${raw.entity}.${clause.field}", which this server schema does not have.`,
+        );
+      }
+      const values = "anyOf" in clause && Array.isArray(clause.anyOf) ? clause.anyOf : [clause.value];
+      if (values.length === 0 || values.some((value) => !valueMatches(field.field, value))) {
+        return fail(
+          "invalid_query",
+          `Sync query "${name}" filters "${clause.field}" with a value that field does not hold.`,
+        );
+      }
+      parsedWheres.push(
+        "anyOf" in clause && Array.isArray(clause.anyOf)
+          ? { field: clause.field, anyOf: clause.anyOf }
+          : { field: clause.field, value: clause.value as Value },
+      );
+    }
+    const parsedIncludes: { entity: EntityDef; ref: string }[] = [];
+    for (const include of includes) {
+      if (!include || typeof include.entity !== "string" || typeof include.ref !== "string") {
+        return fail("invalid_query", `Sync query "${name}" has an include without an entity and a ref.`);
+      }
+      const included = this.entities[include.entity];
+      if (!included) {
+        return fail(
+          "schema_mismatch",
+          `Sync query "${name}" includes "${include.entity}", which this server schema does not have.`,
+        );
+      }
+      const ref = included[include.ref];
+      if (!(ref instanceof FieldBuilder)) {
+        return fail(
+          "schema_mismatch",
+          `Sync query "${name}" includes "${include.entity}.${include.ref}", which this server schema does not have.`,
+        );
+      }
+      const target = refTarget(ref);
+      if (!target || entityName(target) !== raw.entity || ref.field.multiple || ref.field.type !== "ref") {
+        return fail(
+          "invalid_query",
+          `Sync query "${name}" includes "${include.entity}.${include.ref}", which is not a single ref to ${raw.entity}. Includes are one level deep.`,
+        );
+      }
+      parsedIncludes.push({ entity: included, ref: include.ref });
+    }
+    let order: AcceptedQuery["order"];
+    if (raw.order !== undefined) {
+      if (!raw.order || typeof raw.order.field !== "string" || (raw.order.direction !== "asc" && raw.order.direction !== "desc")) {
+        return fail("invalid_query", `Sync query "${name}" has an order that is not { field, direction }.`);
+      }
+      const field = entity[raw.order.field];
+      if (!(field instanceof FieldBuilder)) {
+        return fail(
+          "schema_mismatch",
+          `Sync query "${name}" orders by "${raw.entity}.${raw.order.field}", which this server schema does not have.`,
+        );
+      }
+      const type = field.field.type;
+      const scalar = type === "string" || type === "number" || type === "boolean";
+      if (!scalar || field.field.multiple) {
+        return fail(
+          "invalid_query",
+          `Sync query "${name}" orders by "${raw.order.field}", which is not a single string, number, or boolean.`,
+        );
+      }
+      order = { field: raw.order.field, direction: raw.order.direction };
+    }
+    if (raw.limit !== undefined && order === undefined) {
+      return fail("invalid_query", `Sync query "${name}" uses limit without orderBy.`);
+    }
+    if (raw.limit !== undefined && (!Number.isInteger(raw.limit) || raw.limit < 1)) {
+      return fail("invalid_query", `Sync query "${name}" limit must be a positive integer.`);
+    }
+    const cursor = raw.cursor === null || (typeof raw.cursor === "number" && Number.isInteger(raw.cursor)) ? raw.cursor : null;
+    const shape = JSON.stringify({
+      entity: raw.entity,
+      where: parsedWheres,
+      include: parsedIncludes.map((include) => ({ entity: entityName(include.entity), ref: include.ref })),
+      order: order ?? null,
+      limit: raw.limit ?? null,
+    });
+    return {
+      query: {
+        name,
+        entity,
+        wheres: parsedWheres,
+        includes: parsedIncludes,
+        ...(order ? { order } : {}),
+        ...(raw.limit !== undefined ? { limit: raw.limit } : {}),
+        shape,
+        cursor,
+      },
+    };
   }
 
   /** A size signal only. The triples are already the result that will be sent. */
@@ -369,13 +589,25 @@ function matchesWhen(row: SyncRow, when: readonly AccessWhen[]): boolean {
   return true;
 }
 
-/** True when any freshness rule holds. No rules means every row is fresh. */
-function isFresh(row: SyncRow, rules: readonly FreshRule[], now: number): boolean {
+/** True when any relevance rule holds. No rules means the row is always relevant. */
+function isRelevant(row: SyncRow, rules: readonly RelevanceRule[] | undefined, now: number): boolean {
+  if (!rules || rules.length === 0) return true;
   return rules.some((rule) => {
     if (rule.kind === "while") return rule.values.some((value) => holds(row[rule.field], value));
     const at = row[rule.field];
     return typeof at === "number" && at >= now - rule.ms;
   });
+}
+
+function valueMatches(field: Field, value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  const types = Array.isArray(field.type) ? field.type : [field.type];
+  if (types.includes("string") && typeof value === "string") return true;
+  if (types.includes("number") && typeof value === "number" && Number.isFinite(value)) return true;
+  if (types.includes("boolean") && typeof value === "boolean") return true;
+  if (types.includes("ref") && isRefValue(value)) return true;
+  if (types.includes("object") && typeof value === "object" && !isRefValue(value)) return true;
+  return false;
 }
 
 function holds(actual: unknown, expected: Value): boolean {
@@ -434,7 +666,7 @@ function matchWhere(store: Readable, entity: EntityDef, wheres: readonly WhereCl
   return [...(ids ?? [])];
 }
 
-function orderRoots(store: Readable, spec: SyncQuerySpec, roots: Id[]): Id[] {
+function orderRoots(store: Readable, spec: AcceptedQuery, roots: Id[]): Id[] {
   const sorted = [...roots];
   if (spec.order) {
     const predicate = predicateOf(spec.entity, spec.order.field);

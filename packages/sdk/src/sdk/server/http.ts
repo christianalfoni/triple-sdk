@@ -16,7 +16,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, QueryCursors, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type { BroadcastMessage, QueryMessage, SyncSubscribe, TransactMessage } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
 import type { TripleServer } from "./server.ts";
 
@@ -44,14 +44,14 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
       });
       res.write(":connected\n\n");
 
-      // `queries` resumes a sync schema (§7.8). `since` replays the legacy log.
-      const queriesParam = url.searchParams.get("queries");
-      let since: number | QueryCursors | undefined;
-      if (queriesParam !== null) {
+      // `sync` installs the client's queries (§7.8). `since` replays the legacy log.
+      const syncParam = url.searchParams.get("sync");
+      let since: number | SyncSubscribe | undefined;
+      if (syncParam !== null) {
         try {
-          since = JSON.parse(queriesParam) as QueryCursors;
+          since = JSON.parse(syncParam) as SyncSubscribe;
         } catch {
-          return json(res, 400, { error: "Malformed queries cursor" });
+          return json(res, 400, { error: "Malformed sync subscribe" });
         }
       } else {
         const sinceParam = url.searchParams.get("since");

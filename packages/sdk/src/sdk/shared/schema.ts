@@ -66,6 +66,30 @@ export function modelAccess(entity: EntityDef): readonly AccessRule[] | undefine
   return (entity as { [MODEL_ACCESS]?: readonly AccessRule[] })[MODEL_ACCESS];
 }
 
+/**
+ * What stays on a sync stream. Pure data, like access. Several rules are OR:
+ * a row is relevant while any of them holds. No rules means always relevant.
+ * The server applies this on sync results only — `client.query` does not, so
+ * a stale row stays readable.
+ *
+ *   Schema.from({ ... }).relevance((r) => [
+ *     r.while("status", ["open", "in_progress"]),
+ *     r.for("updatedAt", "30d"),
+ *   ])
+ */
+const MODEL_RELEVANCE = Symbol("modelRelevance");
+
+/** `"30d"`, `"12h"`, `"45m"`, `"10s"`. A positive integer and one unit. */
+export type Duration = `${number}d` | `${number}h` | `${number}m` | `${number}s`;
+
+export type RelevanceRule =
+  | { kind: "while"; field: string; values: readonly Value[] }
+  | { kind: "for"; field: string; ms: number };
+
+export function modelRelevance(entity: EntityDef): readonly RelevanceRule[] | undefined {
+  return (entity as { [MODEL_RELEVANCE]?: readonly RelevanceRule[] })[MODEL_RELEVANCE];
+}
+
 export type FieldType = "string" | "number" | "boolean" | "ref" | "object";
 
 /**
@@ -308,6 +332,74 @@ export class AccessRuleBuilder<E extends EntityDef> {
  * `via` requires a ref whose target the link entity also points at, and a
  * link field that is itself a ref (the actor).
  */
+/** A single number: the shape that can hold a timestamp. */
+export type TimeKey<E> = {
+  [K in keyof E]-?: E[K] extends FieldBuilder<"number", false, boolean, unknown> ? K : never;
+}[keyof E] &
+  string;
+
+/** One relevance rule. `.while` and `.for` are OR when several are listed. */
+export class RelevanceRuleBuilder<E extends EntityDef> {
+  /** Ties the rule to the model it was built against. */
+  declare readonly model?: E;
+
+  constructor(private readonly rule: RelevanceRule) {}
+
+  /** @internal */
+  data(): RelevanceRule {
+    return this.rule;
+  }
+}
+
+/**
+ * The `r` in `.relevance((r) => ...)`. Field names and values are this
+ * model's. A duration is `"30d"`, `"12h"`, `"45m"`, or `"10s"`.
+ */
+export class RelevanceBuilder<E extends EntityDef> {
+  while<K extends FieldKey<E>>(
+    field: K,
+    value: ValueOfField<E[K]> | readonly ValueOfField<E[K]>[],
+  ): RelevanceRuleBuilder<E> {
+    const values = (Array.isArray(value) ? value : [value]) as readonly Value[];
+    if (values.length === 0) throw new Error("relevance while() needs at least one value.");
+    return new RelevanceRuleBuilder({ kind: "while", field, values });
+  }
+
+  for<K extends TimeKey<E>>(field: K, duration: Duration): RelevanceRuleBuilder<E> {
+    return new RelevanceRuleBuilder({ kind: "for", field, ms: durationMs(duration) });
+  }
+}
+
+const DURATION_UNIT: Record<"d" | "h" | "m" | "s", number> = {
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+  s: 1000,
+};
+
+/** `"30d"` → milliseconds. Rejects zero, bare numbers, and unknown units. */
+export function durationMs(duration: string): number {
+  const match = /^(\d+)(d|h|m|s)$/.exec(duration);
+  if (!match) {
+    throw new Error(
+      `A duration looks like "30d", "12h", "45m", or "10s". Got ${JSON.stringify(duration)}.`,
+    );
+  }
+  const count = Number(match[1]);
+  const unit = match[2] as "d" | "h" | "m" | "s";
+  if (count < 1) throw new Error(`A duration must be at least 1. Got ${JSON.stringify(duration)}.`);
+  return count * DURATION_UNIT[unit];
+}
+
+/**
+ * `Schema.from` returns the fields plus `.access()` and `.relevance()`.
+ * Either chain returns the same shape, so the two can be called in either order.
+ */
+export type Ruled<F extends EntityDef> = F & {
+  access(define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]): Ruled<F>;
+  relevance(define: (rules: RelevanceBuilder<F>) => readonly RelevanceRuleBuilder<F>[]): Ruled<F>;
+};
+
 export class RuleBuilder<E extends EntityDef> {
   me<K extends ActorKey<E>>(field: K): AccessRuleBuilder<E> {
     return new AccessRuleBuilder({ kind: "me", field, when: [] });
@@ -411,9 +503,7 @@ export const Schema = {
    * through `from` checks every value is a field builder AT THE DEFINITION, not
    * three files away where the registry assembles.
    */
-  from<F extends EntityDef>(
-    fields: F,
-  ): F & { access(define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]): F } {
+  from<F extends EntityDef>(fields: F): Ruled<F> {
     for (const [field, builder] of Object.entries(fields)) {
       if (!(builder instanceof FieldBuilder)) {
         throw new Error(
@@ -421,9 +511,14 @@ export const Schema = {
         );
       }
     }
-    // Non-enumerable, so Schema.build / the schema hash never see it as a field.
-    // What gets stored is plain data. The callback is only there so `rules`
-    // is typed to these fields; the client can read the data and cannot run it.
+    // Non-enumerable, so Schema.build / the schema hash never see these as fields.
+    // What gets stored is plain data. The callbacks only exist so the rules
+    // are typed to these fields; the client can read the data and cannot run it.
+    const checkField = (field: string, what: string) => {
+      if (!(fields[field] instanceof FieldBuilder)) {
+        throw new Error(`${what} names "${field}", which is not a field of this entity.`);
+      }
+    };
     Object.defineProperty(fields, "access", {
       enumerable: false,
       configurable: true,
@@ -431,14 +526,8 @@ export const Schema = {
         const rules = define(new RuleBuilder<F>());
         for (const rule of rules) {
           const data = rule.data();
-          if (!(fields[data.field] instanceof FieldBuilder)) {
-            throw new Error(`Access rule names "${data.field}", which is not a field of this entity.`);
-          }
-          for (const cond of data.when) {
-            if (!(fields[cond.field] instanceof FieldBuilder)) {
-              throw new Error(`Access condition names "${cond.field}", which is not a field of this entity.`);
-            }
-          }
+          checkField(data.field, "Access rule");
+          for (const cond of data.when) checkField(cond.field, "Access condition");
         }
         Object.defineProperty(fields, MODEL_ACCESS, {
           value: rules.map((rule) => rule.data()),
@@ -448,7 +537,21 @@ export const Schema = {
         return fields;
       },
     });
-    return fields as F & { access(define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]): F };
+    Object.defineProperty(fields, "relevance", {
+      enumerable: false,
+      configurable: true,
+      value: (define: (rules: RelevanceBuilder<F>) => readonly RelevanceRuleBuilder<F>[]) => {
+        const rules = define(new RelevanceBuilder<F>());
+        for (const rule of rules) checkField(rule.data().field, "Relevance rule");
+        Object.defineProperty(fields, MODEL_RELEVANCE, {
+          value: rules.map((rule) => rule.data()),
+          enumerable: false,
+          configurable: true,
+        });
+        return fields;
+      },
+    });
+    return fields as Ruled<F>;
   },
 
   /** Assemble the app's schema: `Schema.build({ user: User, team: Team, todo: Todo })`. */

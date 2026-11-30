@@ -16,13 +16,15 @@ import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { TripleServer, Sync } from "../sdk/server/server.ts";
+import { toSyncSubscribe, type SyncSchema } from "../sdk/shared/sync.ts";
+import type { SyncSubscribe } from "../sdk/shared/protocol.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import { Schema } from "../sdk/shared/schema.ts";
 import { Query, toPayload } from "../sdk/shared/query.ts";
 import { TripleClient } from "../sdk/client/client.ts";
 import type { Transport } from "../sdk/client/transport.ts";
-import type { QueryCursors, StreamMessage } from "../sdk/shared/protocol.ts";
+import type { StreamMessage } from "../sdk/shared/protocol.ts";
 import type { Triple } from "../sdk/shared/types.ts";
 
 const User = Schema.from({ name: Schema.string() });
@@ -42,6 +44,10 @@ const Issue = Schema.from({
 }).access((r) => [
   r.me("owner").when("status", "draft"),
   r.via("team", Member, "user").whenNot("status", "draft"),
+]).relevance((r) => [
+  r.while("status", ["open", "draft", "in_progress"]),
+  r.for("updatedAt", "30d"),
+  r.for("closedAt", "90d"),
 ]);
 const Comment = Schema.from({
   body: Schema.string(),
@@ -60,9 +66,6 @@ const DAY = 86_400_000;
 const sync = Sync.build({
   teamIssues: Sync.from(Issue).include(Comment, "issue"),
   myDrafts: Sync.from(Issue).where("status", "draft"),
-}).retain({
-  issue: (issue, ctx) => issue.status !== "closed" || Number(issue.closedAt) > ctx.daysAgo(90),
-  comment: (comment, ctx) => ctx.isRetained(comment.issue as { id: string } | undefined),
 });
 
 let checks = 0;
@@ -76,9 +79,18 @@ function assert(cond: unknown, message: string): void {
   if (!cond) fail(message);
 }
 
-function open(server: TripleServer, actor: string, cursors?: QueryCursors): StreamMessage[] {
+function payload(definition: SyncSchema = sync, cursors?: Record<string, number | null>): SyncSubscribe {
+  return toSyncSubscribe(definition, schema.hash, cursors);
+}
+
+function open(
+  server: TripleServer,
+  actor: string,
+  definition: SyncSchema = sync,
+  cursors?: Record<string, number | null>,
+): StreamMessage[] {
   const messages: StreamMessage[] = [];
-  const stop = server.subscribe(actor, (message) => messages.push(message), cursors);
+  const stop = server.subscribe(actor, (message) => messages.push(message), payload(definition, cursors));
   stop();
   return messages;
 }
@@ -156,12 +168,12 @@ function propose(
   );
 }
 
-function cursorsAt(version: number): QueryCursors {
+function cursorsAt(version: number): Record<string, number | null> {
   return { teamIssues: version, myDrafts: version };
 }
 
 function runCatchUp(storage: StorageAdapter): void {
-  const server = new TripleServer({ schema, storage, sync });
+  const server = new TripleServer({ schema, storage });
   seed(server);
 
   const ada = open(server, "user_a");
@@ -183,7 +195,7 @@ function runCatchUp(storage: StorageAdapter): void {
   const edit = server.transaction();
   edit.edit(Issue, "issue_1").title = "Shared-2";
   server.commit(edit);
-  const resumed = open(server, "user_a", cursorsAt(seen));
+  const resumed = open(server, "user_a", sync, cursorsAt(seen));
   assert(!has(resumed, "reset") && has(resumed, "diff"), "a cursor inside the log is a diff");
   assert(texts(resumed, "added").includes("Shared-2"), "diff adds the new title");
   assert(texts(resumed, "removed").includes("Shared"), "diff removes the old title");
@@ -191,23 +203,20 @@ function runCatchUp(storage: StorageAdapter): void {
 
   const behind = seen;
   server.storage.compact?.(server.storage.version);
-  const reset = open(server, "user_a", cursorsAt(behind));
+  const reset = open(server, "user_a", sync, cursorsAt(behind));
   assert(has(reset, "reset") && !has(reset, "diff"), "a cursor below the log floor is a reset");
   assert(texts(reset, "reset").includes("Shared-2"), "the reset is the current result");
 
-  const unknown = open(server, "user_a", { teamIssues: 99_999, myDrafts: 99_999 });
+  const unknown = open(server, "user_a", sync, { teamIssues: 99_999, myDrafts: 99_999 });
   assert(has(unknown, "reset"), "a cursor the log never issued is a reset");
 }
 
 function runFreshness(storage: StorageAdapter): void {
   const NOW = Date.UTC(2026, 0, 1);
   const fresh = Sync.build({
-    issues: Sync.from(Issue)
-      .include(Comment, "issue")
-      .freshWhile("status", ["open", "in_progress"])
-      .freshFor("updatedAt", "30d"),
+    issues: Sync.from(Issue).include(Comment, "issue"),
   });
-  const server = new TripleServer({ schema, storage, sync: fresh });
+  const server = new TripleServer({ schema, storage });
   const tx = server.transaction();
   tx.edit(User, "user_a").name = "A";
   tx.edit(Team, "team_1").name = "One";
@@ -228,14 +237,27 @@ function runFreshness(storage: StorageAdapter): void {
   server.commit(tx);
   server.sweepRetention(NOW);
 
-  const first = open(server, "user_a", { issues: null });
+  const first = open(server, "user_a", fresh, { issues: null });
   const shown = texts(first, "reset");
   assert(shown.includes("Open") && shown.includes("on-open"), "an open issue is fresh by state, however old");
   assert(shown.includes("Recent") && shown.includes("on-recent"), "a closed issue stays fresh while its timestamp is inside 30d");
   assert(!shown.includes("Stale") && !shown.includes("on-stale"), "closed and old is stale, comment included");
 
+  const narrow = Sync.build({
+    openOnly: Sync.from(Issue).where("status", "open").include(Comment, "issue"),
+  });
+  const narrowed = texts(open(server, "user_a", narrow, { openOnly: null }), "reset");
+  assert(
+    narrowed.includes("Open") && !narrowed.includes("Recent") && !narrowed.includes("Stale"),
+    "a client where narrows relevance and cannot bring a stale row back",
+  );
+
   const messages: StreamMessage[] = [];
-  const stop = server.subscribe("user_a", (message) => messages.push(message), { issues: server.storage.version });
+  const stop = server.subscribe(
+    "user_a",
+    (message) => messages.push(message),
+    payload(fresh, { issues: server.storage.version }),
+  );
   const mark = () => messages.length;
 
   let from = mark();
@@ -279,31 +301,131 @@ function runFreshness(storage: StorageAdapter): void {
     "a stale row stays readable through client.query",
   );
 
+  const Clock = Schema.from({ updatedAt: Schema.number() });
   try {
-    Sync.from(Issue).freshFor("updatedAt", "0d");
+    Clock.relevance((r) => [r.for("updatedAt", "0d")]);
     fail("a zero duration must be rejected");
   } catch (error) {
     assert(error instanceof Error && error.message.includes("at least 1"), "zero duration explains itself");
   }
   try {
-    Sync.from(Issue).freshFor("updatedAt", "30" as "30d");
+    Clock.relevance((r) => [r.for("updatedAt", "30" as "30d")]);
     fail("a bare number is not a duration");
   } catch (error) {
     assert(error instanceof Error && error.message.includes("30d"), "a bad duration names the shape");
   }
 }
 
-function runLargeResult(storage: StorageAdapter): void {
-  const seen: { query: string; rows: number }[] = [];
+function runGuardrails(storage: StorageAdapter): void {
   const server = new TripleServer({
     schema,
     storage,
-    sync: Sync.build({ all: Sync.from(Issue) }),
+    syncLimits: { maxQueries: 5, maxWheres: 1, maxIncludes: 1 },
+  });
+  seed(server);
+  const messages: StreamMessage[] = [];
+  const stop = server.subscribe("user_a", (message) => messages.push(message), {
+    schema: "client-generation-with-a-removed-field",
+    queries: [
+      {
+        name: "missing",
+        entity: "issue",
+        where: [{ field: "noSuch", value: "x" }],
+        include: [],
+        cursor: null,
+      },
+      {
+        name: "teamIssues",
+        entity: "issue",
+        where: [],
+        include: [{ entity: "comment", ref: "issue" }],
+        cursor: null,
+      },
+      {
+        name: "tooWide",
+        entity: "issue",
+        where: [
+          { field: "status", value: "open" },
+          { field: "title", value: "Shared" },
+        ],
+        include: [],
+        cursor: null,
+      },
+      {
+        name: "deep",
+        entity: "issue",
+        where: [],
+        include: [
+          { entity: "comment", ref: "issue" },
+          { entity: "comment", ref: "issue" },
+        ],
+        cursor: null,
+      },
+      {
+        name: "notARef",
+        entity: "issue",
+        where: [],
+        include: [{ entity: "comment", ref: "body" }],
+        cursor: null,
+      },
+      {
+        name: "overflow",
+        entity: "issue",
+        where: [],
+        include: [],
+        cursor: null,
+      },
+    ],
+  });
+  const error = (name: string) => {
+    const message = messages.find((item) => item.kind === "sync-error" && item.query === name);
+    return message?.kind === "sync-error" ? message : undefined;
+  };
+  assert(error("missing")?.code === "schema_mismatch", "a field this server schema lacks is schema_mismatch");
+  assert(error("tooWide")?.code === "invalid_query", "too many wheres is invalid_query");
+  assert(error("deep")?.code === "invalid_query", "too many includes is invalid_query");
+  assert(error("notARef")?.code === "invalid_query", "an include that is not a ref to the root is refused");
+  assert(error("overflow")?.code === "invalid_query", "a query past the connection cap is refused");
+  assert(texts(messages, "reset").includes("Shared"), "a valid query on the same connection still resets");
+  const from = messages.length;
+  const edit = server.transaction();
+  edit.edit(Issue, "issue_1").title = "Still-live";
+  server.commit(edit);
+  assert(texts(messages.slice(from), "added").includes("Still-live"), "a refused query does not drop the connection");
+  stop();
+}
+
+function runDedupe(storage: StorageAdapter): void {
+  const actors: string[] = [];
+  const all = Sync.build({ all: Sync.from(Issue) });
+  const server = new TripleServer({
+    schema,
+    storage,
+    largeResult: { rows: 0 },
+    onLargeResult: (event) => actors.push(event.actor),
+  });
+  seed(server);
+  const stopA = server.subscribe("user_a", () => {}, payload(all, { all: null }));
+  const stopA2 = server.subscribe("user_a", () => {}, payload(all, { all: null }));
+  assert(actors.filter((actor) => actor === "user_a").length === 1, "two connections with the same shape share one evaluation");
+  const stopB = server.subscribe("user_b", () => {}, payload(all, { all: null }));
+  assert(actors.includes("user_b"), "a different actor is evaluated separately");
+  stopA();
+  stopA2();
+  stopB();
+}
+
+function runLargeResult(storage: StorageAdapter): void {
+  const seen: { query: string; rows: number }[] = [];
+  const all = Sync.build({ all: Sync.from(Issue) });
+  const server = new TripleServer({
+    schema,
+    storage,
     largeResult: { rows: 1 },
     onLargeResult: (event) => seen.push({ query: event.query, rows: event.rows }),
   });
   seed(server);
-  const messages = open(server, "user_b", { all: null });
+  const messages = open(server, "user_b", all, { all: null });
   const shown = texts(messages, "reset");
   assert(seen.length >= 1 && seen[0]!.query === "all" && seen[0]!.rows > 1, "crossing the soft threshold warns");
   assert(shown.includes("Shared") && shown.includes("Other team"), "the warning does not truncate the result");
@@ -312,11 +434,10 @@ function runLargeResult(storage: StorageAdapter): void {
   const roomy = new TripleServer({
     schema,
     storage,
-    sync: Sync.build({ all: Sync.from(Issue) }),
     largeResult: { rows: 10_000 },
     onLargeResult: (event) => quiet.push(event),
   });
-  open(roomy, "user_b", { all: null });
+  open(roomy, "user_b", all, { all: null });
   assert(quiet.length === 0, "under the threshold is silent");
 
   try {
@@ -331,7 +452,7 @@ function runWindow(storage: StorageAdapter): void {
   const latest = Sync.build({
     latest: Sync.from(Issue).include(Comment, "issue").orderBy("rank", "desc").limit(2),
   });
-  const server = new TripleServer({ schema, storage, sync: latest });
+  const server = new TripleServer({ schema, storage });
   const tx = server.transaction();
   tx.edit(User, "user_a").name = "A";
   tx.edit(Team, "team_1").name = "One";
@@ -349,7 +470,7 @@ function runWindow(storage: StorageAdapter): void {
   tx.edit(Comment, "comment_r2").issue = { id: "issue_r2" };
   server.commit(tx);
 
-  const first = open(server, "user_a", { latest: null });
+  const first = open(server, "user_a", latest, { latest: null });
   const shown = texts(first, "reset");
   assert(shown.includes("r3") && shown.includes("r2") && shown.includes("on-r2"), "the window is the top two, with their comments");
   assert(!shown.includes("r1"), "r1 is outside the window");
@@ -362,17 +483,17 @@ function runWindow(storage: StorageAdapter): void {
   add.edit(Issue, "issue_r4").status = "open";
   add.edit(Issue, "issue_r4").rank = 4;
   server.commit(add);
-  const next = open(server, "user_a", { latest: seen });
+  const next = open(server, "user_a", latest, { latest: seen });
   assert(texts(next, "added").includes("r4"), "the new top row is added");
   assert(texts(next, "removed").includes("r2") && texts(next, "removed").includes("on-r2"), "the row that fell out leaves, and its comment with it");
   assert(!texts(next, "removed").includes("r3"), "a row that stays is not removed");
 }
 
 function runMembership(storage: StorageAdapter): void {
-  const server = new TripleServer({ schema, storage, sync });
+  const server = new TripleServer({ schema, storage });
   seed(server);
   const messages: StreamMessage[] = [];
-  const stop = server.subscribe("user_c", (message) => messages.push(message), cursorsAt(0));
+  const stop = server.subscribe("user_c", (message) => messages.push(message), payload(sync, cursorsAt(0)));
   assert(texts(messages, "reset").length === 0 && texts(messages, "added").length === 0, "before the join, nothing");
 
   const from = messages.length;
@@ -396,7 +517,7 @@ function runMembership(storage: StorageAdapter): void {
 }
 
 function runMove(storage: StorageAdapter): void {
-  const server = new TripleServer({ schema, storage, sync });
+  const server = new TripleServer({ schema, storage });
   seed(server);
   const join = server.transaction();
   join.edit(Member, "member_c2").user = { id: "user_c" };
@@ -405,8 +526,8 @@ function runMove(storage: StorageAdapter): void {
 
   const ada: StreamMessage[] = [];
   const cee: StreamMessage[] = [];
-  const stopA = server.subscribe("user_a", (message) => ada.push(message));
-  const stopC = server.subscribe("user_c", (message) => cee.push(message));
+  const stopA = server.subscribe("user_a", (message) => ada.push(message), payload());
+  const stopC = server.subscribe("user_c", (message) => cee.push(message), payload());
   const markA = ada.length;
   const markC = cee.length;
 
@@ -422,7 +543,7 @@ function runMove(storage: StorageAdapter): void {
   stopC();
 
   const bee: StreamMessage[] = [];
-  const stopB = server.subscribe("user_b", (message) => bee.push(message));
+  const stopB = server.subscribe("user_b", (message) => bee.push(message), payload());
   const markB = bee.length;
   const publish = server.transaction();
   publish.edit(Comment, "comment_draft").body = "whisper";
@@ -441,7 +562,7 @@ function runMove(storage: StorageAdapter): void {
 }
 
 function runWriteAndQuery(storage: StorageAdapter): void {
-  const server = new TripleServer({ schema, storage, sync });
+  const server = new TripleServer({ schema, storage });
   seed(server);
 
   const denied = propose(server, "user_b", (tx) => {
@@ -502,13 +623,13 @@ function runWriteAndQuery(storage: StorageAdapter): void {
 }
 
 async function runClient(storage: StorageAdapter): Promise<void> {
-  const server = new TripleServer({ schema, storage, sync });
+  const server = new TripleServer({ schema, storage });
   seed(server);
   const loopback = (actor: string): Transport => ({
     query: (message) => Promise.resolve(server.query(message, actor)),
     transact: (message) => Promise.resolve(server.transact(message, actor)),
     broadcast: () => Promise.resolve(),
-    deltas: (_since, onMessage, getQueries) => server.subscribe(actor, onMessage, getQueries?.() ?? undefined),
+    deltas: (_since, onMessage, getSync) => server.subscribe(actor, onMessage, getSync?.() ?? undefined),
   });
   const ada = new TripleClient({ schema, transport: loopback("user_a"), sync });
   ada.connect();
@@ -544,7 +665,7 @@ async function runClient(storage: StorageAdapter): Promise<void> {
 
 function runRetention(storage: StorageAdapter): void {
   const NOW = Date.UTC(2026, 0, 1);
-  const server = new TripleServer({ schema, storage, sync });
+  const server = new TripleServer({ schema, storage });
   const tx = server.transaction();
   tx.edit(User, "user_a").name = "A";
   tx.edit(Team, "team_1").name = "One";
@@ -570,7 +691,11 @@ function runRetention(storage: StorageAdapter): void {
   assert(!shown.includes("Ancient"), "retention hides a closed issue past 90 days");
 
   const messages: StreamMessage[] = [];
-  const stop = server.subscribe("user_a", (message) => messages.push(message), cursorsAt(server.storage.version));
+  const stop = server.subscribe(
+    "user_a",
+    (message) => messages.push(message),
+    payload(sync, cursorsAt(server.storage.version)),
+  );
   const from = messages.length;
   server.sweepRetention(NOW + 100 * DAY);
   const gone = texts(messages.slice(from), "removed");
@@ -582,6 +707,8 @@ async function main(): Promise<void> {
   const memory = () => new MemoryStorage();
   runCatchUp(memory());
   runFreshness(memory());
+  runGuardrails(memory());
+  runDedupe(memory());
   runLargeResult(memory());
   runWindow(memory());
   runMembership(memory());
@@ -599,6 +726,8 @@ async function main(): Promise<void> {
   };
   runCatchUp(sqlite());
   runFreshness(sqlite());
+  runGuardrails(sqlite());
+  runDedupe(sqlite());
   runLargeResult(sqlite());
   runWindow(sqlite());
   runMembership(sqlite());

@@ -6,24 +6,19 @@
  *
  *   const teamIssues = Sync.from(Issue)
  *     .include(Comment, "issue")
- *     .freshWhile("status", ["open", "in_progress"])
- *     .freshFor("updatedAt", "30d");
+ *     .where("team", { id: teamId });
  *
- *   const latest = Sync.from(Issue)
- *     .orderBy("rank", "desc")
- *     .limit(50);
+ *   const latest = Sync.from(Issue).orderBy("updatedAt", "desc").limit(50);
  *
  *   const sync = Sync.build({ teamIssues, latest });
+ *   const client = new TripleClient({ schema, transport, sync });
  *
- * There is no snapshot and no key. Each query has a version cursor. The
- * server answers with a diff since that cursor, or a reset of the current
- * result when the cursor is unknown or older than the log floor. `.limit()`
- * is a window: rows that fall out are removals. Freshness rules are how a
- * query stays small — a row is on the stream while ANY rule holds, and a
- * stale row leaves as a removal. The facts stay in the store, so
- * `client.query` can still read them. Access rules live on the model
- * (`Schema.from().access()`), and the server applies them as a filter on
- * these results.
+ * The client sends these queries on connect. The server has no copy of them.
+ * It intersects each one with the model's access and relevance, so a client
+ * can only narrow. There is no snapshot and no key. Each query has a version
+ * cursor. The server answers with a diff since that cursor, or a reset when
+ * the cursor is unknown or older than the log floor. `.limit()` is a window:
+ * rows that fall out are removals.
  */
 
 import type { ValueOfField } from "./query.ts";
@@ -35,6 +30,7 @@ import {
   type RefTo,
   type SyncContract,
 } from "./schema.ts";
+import type { SyncSubscribe, SyncWireQuery } from "./protocol.ts";
 import type { Value } from "./types.ts";
 
 export type SyncRow = { id: string; [field: string]: unknown };
@@ -65,24 +61,11 @@ export type IncludeClause = { entity: EntityDef; ref: string };
 
 export type SyncOrder = { field: string; direction: "asc" | "desc" };
 
-/** `"30d"`, `"12h"`, `"45m"`, `"10s"`. A positive integer and one unit. */
-export type Duration = `${number}d` | `${number}h` | `${number}m` | `${number}s`;
-
-/**
- * Send-time freshness for one sync query. Several rules are OR: a row stays
- * on the stream while any of them holds. This is the query-scoped form of
- * retention — same clock, same "hidden, not deleted" answer.
- */
-export type FreshRule =
-  | { kind: "while"; field: string; values: readonly Value[] }
-  | { kind: "for"; field: string; ms: number };
-
 export type SyncQuerySpec = {
   name: string;
   entity: EntityDef;
   wheres: readonly WhereClause[];
   includes: readonly IncludeClause[];
-  fresh: readonly FreshRule[];
   order?: SyncOrder;
   /** Window size, in root rows. Requires `order`. Rows that fall out are removals. */
   limit?: number;
@@ -100,12 +83,6 @@ type OrderKey<E> = {
 }[keyof E] &
   string;
 
-/** A single number: the shape that can hold a timestamp. */
-type TimeKey<E> = {
-  [K in keyof E]-?: E[K] extends FieldBuilder<"number", false, boolean, unknown> ? K : never;
-}[keyof E] &
-  string;
-
 /** What `Sync.build` accepts. Methods stay on the class; this is only the shape. */
 export interface SyncQuery {
   toSpec(name: string): SyncQuerySpec;
@@ -115,15 +92,14 @@ type BuilderState<E extends EntityDef> = {
   entity: E;
   wheres: readonly WhereClause[];
   includes: readonly IncludeClause[];
-  fresh: readonly FreshRule[];
   order?: SyncOrder;
   limit?: number;
 };
 
 /**
  * One sync query in progress. Immutable: each call returns a new builder.
- * Freshness rules are optional. With none, every row that passes `where`,
- * access, and retention is synced.
+ * This says what the client wants to see. Access and relevance on the model
+ * still apply — a where can narrow them and cannot turn them off.
  */
 export class SyncBuilder<E extends EntityDef, I extends readonly EntityDef[] = []> implements SyncQuery {
   private readonly state: BuilderState<E>;
@@ -170,7 +146,7 @@ export class SyncBuilder<E extends EntityDef, I extends readonly EntityDef[] = [
   }
 
   /**
-   * Window of this many root rows, after access, retention, and freshness.
+   * Window of this many root rows, after access, retention, and relevance.
    * The row that falls off the end is removed from the connection. A window
    * is truncation by design. Requires `.orderBy()`.
    */
@@ -179,40 +155,6 @@ export class SyncBuilder<E extends EntityDef, I extends readonly EntityDef[] = [
       throw new Error("limit() wants a positive integer — the window size.");
     }
     return new SyncBuilder({ ...this.state, limit: count });
-  }
-
-  /**
-   * Fresh while this field holds one of these values. Several freshness
-   * rules are OR — `.freshWhile("status", ["open", "in_progress"])` together
-   * with `.freshFor(...)` keeps a row when either holds. A state change that
-   * fails every rule removes the row and its included rows.
-   */
-  freshWhile<K extends FieldKey<E>>(
-    field: K,
-    value: ValueOfField<E[K]> | readonly ValueOfField<E[K]>[],
-  ): SyncBuilder<E, I> {
-    const values = (Array.isArray(value) ? value : [value]) as readonly Value[];
-    if (values.length === 0) {
-      throw new Error("freshWhile() needs at least one value.");
-    }
-    return new SyncBuilder({
-      ...this.state,
-      fresh: [...this.state.fresh, { kind: "while", field, values }],
-    });
-  }
-
-  /**
-   * Fresh while this timestamp is within the duration of the retention
-   * clock. `"30d"`, `"12h"`, `"45m"`, `"10s"`. The field is a number of
-   * milliseconds, the same unit as `sweepRetention(now)`. Time passing with
-   * no write is enough: the sweep removes the row, and a later timestamp
-   * brings it back.
-   */
-  freshFor<K extends TimeKey<E>>(field: K, duration: Duration): SyncBuilder<E, I> {
-    return new SyncBuilder({
-      ...this.state,
-      fresh: [...this.state.fresh, { kind: "for", field, ms: durationMs(duration) }],
-    });
   }
 
   /** @internal */
@@ -228,61 +170,53 @@ export class SyncBuilder<E extends EntityDef, I extends readonly EntityDef[] = [
       entity: this.state.entity,
       wheres: this.state.wheres,
       includes: this.state.includes,
-      fresh: this.state.fresh,
       ...(this.state.order ? { order: this.state.order } : {}),
       ...(this.state.limit !== undefined ? { limit: this.state.limit } : {}),
     };
   }
 }
 
-const DURATION_UNIT: Record<"d" | "h" | "m" | "s", number> = {
-  d: 86_400_000,
-  h: 3_600_000,
-  m: 60_000,
-  s: 1000,
-};
-
-/** `"30d"` → milliseconds. Rejects zero, bare numbers, and unknown units. */
-export function durationMs(duration: string): number {
-  const match = /^(\d+)(d|h|m|s)$/.exec(duration);
-  if (!match) {
-    throw new Error(
-      `A duration looks like "30d", "12h", "45m", or "10s". Got ${JSON.stringify(duration)}.`,
-    );
-  }
-  const count = Number(match[1]);
-  const unit = match[2] as "d" | "h" | "m" | "s";
-  if (count < 1) throw new Error(`A duration must be at least 1. Got ${JSON.stringify(duration)}.`);
-  return count * DURATION_UNIT[unit];
-}
-
 type ModelsOf<F> = F extends SyncBuilder<infer E, infer I> ? E | I[number] : never;
 
 /**
- * The assembled sync definition. Pass it to `new TripleServer({ sync })` and
- * to `new TripleClient({ sync })`. `.retain()` is a send-time filter: it does
- * not delete facts, and the clock can change the answer without a write.
+ * The client's sync definition. Pass it to `new TripleClient({ sync })`.
+ * The server does not take one — the client sends these queries on connect.
  */
 export class SyncSchema<M extends EntityDef = EntityDef> implements SyncContract<M> {
   /** Type-level brand. The client store reads this to infer entity types. */
   declare readonly __syncModels?: M;
 
-  constructor(
-    readonly queries: readonly SyncQuerySpec[],
-    readonly retention: Retention | undefined,
-  ) {}
+  constructor(readonly queries: readonly SyncQuerySpec[]) {}
+}
 
-  /**
-   * Drop entities from the stream when the rule returns false. Keys are
-   * entity names (`issue`, not a class). A comment can follow its issue with
-   * `ctx.isRetained`. Applied before the window, so `.limit(50)` is the
-   * latest 50 that are still retained, and a sweep can pull the next row in.
-   */
-  retain(rules: { [entity: string]: RetentionRule | undefined }): SyncSchema<M> {
-    const map = new Map<string, RetentionRule>();
-    for (const [name, rule] of Object.entries(rules)) if (rule) map.set(name, rule);
-    return new SyncSchema<M>(this.queries, { rules: map });
-  }
+/**
+ * The subscribe payload: every query, its cursor, and the client's schema
+ * hash. Field names are strings. The server checks them against its schema.
+ */
+export function toSyncSubscribe(
+  sync: SyncSchema,
+  schemaHash: string,
+  cursors: Readonly<Record<string, number | null>> = {},
+): SyncSubscribe {
+  return {
+    schema: schemaHash,
+    queries: sync.queries.map((spec): SyncWireQuery => ({
+      name: spec.name,
+      entity: entityName(spec.entity),
+      where: spec.wheres.map((clause) =>
+        "anyOf" in clause
+          ? { field: clause.field, anyOf: [...clause.anyOf] }
+          : { field: clause.field, value: clause.value },
+      ),
+      include: spec.includes.map((include) => ({
+        entity: entityName(include.entity),
+        ref: include.ref,
+      })),
+      ...(spec.order ? { order: spec.order } : {}),
+      ...(spec.limit !== undefined ? { limit: spec.limit } : {}),
+      cursor: cursors[spec.name] ?? null,
+    })),
+  };
 }
 
 export const Sync = {
@@ -292,7 +226,6 @@ export const Sync = {
       entity,
       wheres: [],
       includes: [],
-      fresh: [],
     });
   },
 
@@ -329,6 +262,6 @@ export const Sync = {
       }
       specs.push(spec);
     }
-    return new SyncSchema<ModelsOf<S[keyof S]>>(specs, undefined);
+    return new SyncSchema<ModelsOf<S[keyof S]>>(specs);
   },
 };

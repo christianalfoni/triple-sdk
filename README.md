@@ -938,10 +938,10 @@ these numbers (revocation 2552→22ms, sqlite windows 62→12ms, queries 42→7m
 
 ## Sync queries
 
-The cell can sync from **named queries** instead of from the whole log. There
-is no snapshot and no key. Each query has a version cursor, freshness rules
-that say what is still worth showing, and — if you want a window — an order
-and a limit. Access stays on the model.
+The cell can sync from **named queries the client defines**. The server does
+not deploy them. The model decides the limits: who may see a row, and which
+rows are still relevant. A client query can only narrow those. There is no
+snapshot and no key.
 
 ```ts
 export const Issue = Schema.from({
@@ -951,53 +951,51 @@ export const Issue = Schema.from({
   status: Schema.string(),
   updatedAt: Schema.number().optional(),
 }).access((r) => [
-  r.me("owner").when("status", "draft"),                 // drafts are the owner's
-  r.via("team", Member, "user").whenNot("status", "draft"), // everything else is the team's
+  r.me("owner").when("status", "draft"),
+  r.via("team", Member, "user").whenNot("status", "draft"),
+]).relevance((r) => [
+  r.while("status", ["open", "in_progress"]), // still relevant by state
+  r.for("updatedAt", "30d"),                  // or touched in the last 30 days
 ]);
 
-const teamIssues = Sync.from(Issue)
-  .include(Comment, "issue")
-  .freshWhile("status", ["open", "in_progress"]) // still relevant by state
-  .freshFor("updatedAt", "30d");                 // or touched in the last 30 days
+const teamIssues = Sync.from(Issue).where("team", team).include(Comment, "issue");
+const latest = Sync.from(Issue).orderBy("updatedAt", "desc").limit(50);
 
-const latest = Sync.from(Issue)
-  .orderBy("updatedAt", "desc")
-  .limit(50); // a window: the row that falls off is a removal
-
-const sync = Sync.build({ teamIssues, latest });
-
-const client = new TripleClient({ schema, transport, sync });
-client.connect();
-const local = client.read(Query.from(Issue).select({ title: true })); // the store
-const found = await client.query(                         // one shot, not stored, not live
+const client = new TripleClient({
+  schema,
+  transport,
+  sync: Sync.build({ teamIssues, latest }),
+});
+client.connect(); // sends the queries, with a cursor for each
+const local = client.read(Query.from(Issue).select({ title: true }));
+const found = await client.query( // one shot, not stored, not live, ignores relevance
   Query.from(Issue).where("title", "Ship it").select({ title: true }),
 );
 ```
 
-On connect the client sends, per query, the last version it applied (`null`
-the first time). The server replies with a **diff** since that cursor, or a
-**reset** of the current result when the cursor is unknown or older than the
-log's compaction floor.
+On connect the client sends its schema hash and each query. The server
+replies with a **diff** since that query's cursor, or a **reset** when the
+cursor is unknown or older than the log floor. A query that names a field
+this server schema no longer has gets `schema_mismatch` for that query only.
+The connection stays up.
 
-Several freshness rules are OR: a row stays on the stream while any of them
-holds. A status change that fails all of them, or the clock moving past
-`.freshFor`, removes the row and its included comments. `sweepRetention(now)`
-is the clock — no write is required. The facts stay stored, so `client.query`
-still returns a stale row. `.limit(50)` keeps the top 50 of what is fresh.
-A result past `largeResult` warns through `onLargeResult` (or a log line) and
-is sent whole.
+Relevance rules are OR. A row stays on the stream while any of them holds,
+and the client's `where` can only remove more. A status change that fails
+every rule, or `sweepRetention(now)` moving the clock, removes the row and
+its included comments. The facts stay stored, so `client.query` still returns
+a stale row. `.limit(50)` is a window of what remains. A result past
+`largeResult` warns through `onLargeResult` (or a log line) and is sent whole.
+Identical query shapes for the same actor share one evaluation.
 
 A `Member` row added or removed re-evaluates the connection, so an issue
 enters or leaves without itself changing. Field names, values, and durations
 are checked: a wrong name, a wrong value, or `"nope"` where `"30d"` belongs
 is a compile error.
 
-The cost moves to the server. Every commit re-runs each query for each
-connected actor. Freshness is what keeps that result small — if the rules
-match too much, the screen was going to be too big anyway. There is no shared
-snapshot, and a client only holds the fresh rows — offline is that set, not
-the whole team. The log floor is unchanged: one global compaction, and a
-cursor behind it resets.
+The server runs queries it did not deploy, so each connection is capped
+(how many queries, wheres, and includes). The cost is CPU per connected
+query, not a copy of the data. A client only holds the rows its queries still
+match — offline is that set, not the whole team. The log floor is unchanged.
 
 ---
 

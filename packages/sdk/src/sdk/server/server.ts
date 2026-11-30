@@ -9,9 +9,9 @@
 import { eachField, subjectEntityName, type AppSchema, type Entities, type Schema } from "../shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples, type ReadFilter } from "../shared/query.ts";
-import type { SyncSchema } from "../shared/sync.ts";
-import type { QueryCursors } from "../shared/protocol.ts";
-import { accessAllows, SyncEngine, type LargeResult, type SyncSubscription } from "./sync.ts";
+import type { Retention } from "../shared/sync.ts";
+import type { SyncErrorMessage, SyncSubscribe } from "../shared/protocol.ts";
+import { accessAllows, SyncEngine, type LargeResult, type SyncLimits, type SyncSubscription } from "./sync.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
 import {
   canSeeSubject,
@@ -72,25 +72,30 @@ export type TripleServerOptions = {
    */
   retainLog?: number;
   /**
-   * §7.8 — named sync queries. When set, the stream speaks per-query resets
-   * and diffs instead of the legacy whole-log delta. Model access rules filter
-   * those results, writes, and `query`.
-   */
-  sync?: SyncSchema;
-  /**
    * §7.8 — soft size signal for a sync result. Crossing it calls
    * `onLargeResult` (or logs, when no callback is set). The result is still
-   * sent in full. Freshness rules are what keep a query small.
+   * sent in full. Model relevance is what keeps a query small.
    */
   largeResult?: { rows?: number; bytes?: number };
   onLargeResult?: (event: LargeResult) => void;
+  /**
+   * §7.8 — caps on client sync queries. A query past a cap is refused on its
+   * own; the connection stays up. Defaults: 32 queries, 8 includes, 16 wheres.
+   */
+  syncLimits?: Partial<SyncLimits>;
+  /**
+   * Extra send-time filter, AND with model relevance. It cannot grant rows
+   * relevance or access withheld. `sweepRetention` re-evaluates it.
+   */
+  retain?: Retention;
 };
 
 type Subscriber = {
   actor: Id;
   send: (message: StreamMessage) => void;
-  /** Present only when a sync schema is installed. */
+  /** Present when this connection installed client sync queries. */
   sync?: SyncSubscription;
+  syncErrors?: SyncErrorMessage[];
 };
 
 export class TripleServer {
@@ -113,21 +118,27 @@ export class TripleServer {
   #engine?: SyncEngine;
   readonly #largeResult: { rows?: number; bytes?: number } | undefined;
   readonly #onLargeResult: ((event: LargeResult) => void) | undefined;
+  readonly #syncLimits: Partial<SyncLimits> | undefined;
+  readonly #retain: Retention | undefined;
 
   constructor(options: TripleServerOptions) {
     this.storage = options.storage ?? new MemoryStorage();
     this.#retainLog = options.retainLog;
     this.#largeResult = options.largeResult;
     this.#onLargeResult = options.onLargeResult;
+    this.#syncLimits = options.syncLimits;
+    this.#retain = options.retain;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
-    if (options.sync) this.#engine = this.#engineFor(options.sync);
+    this.#engine = this.#engineFor();
   }
 
-  #engineFor(sync: SyncSchema, now?: number): SyncEngine {
-    const engine = new SyncEngine(sync, this.storage, this.schema, this.#entities, {
+  #engineFor(now?: number): SyncEngine {
+    const engine = new SyncEngine(this.storage, this.schema, this.#entities, {
       largeResult: this.#largeResult,
       onLargeResult: this.#onLargeResult,
+      limits: this.#syncLimits,
+      retention: this.#retain,
     });
     if (now !== undefined) engine.setNow(now);
     return engine;
@@ -167,7 +178,7 @@ export class TripleServer {
     this.acceptedSchemas = new Set([this.schemaHash, ...(options.compatibleSchemas ?? [])]);
     this.#entities = app.entities;
     if (this.#engine) {
-      this.#engine = this.#engineFor(this.#engine.definition, this.#engine.now);
+      this.#engine = this.#engineFor(this.#engine.now);
     }
     this.#required.clear();
     for (const [name, entity] of Object.entries(app.entities)) {
@@ -269,12 +280,13 @@ export class TripleServer {
       if (reason) return { kind: "reject", mutationId: message.mutationId, reason };
     }
 
-    const fanOut = this.#engine ? undefined : this.#prepareFanOut(delta, actor);
+    const fanOut = this.#legacySubscribers().length > 0 ? this.#prepareFanOut(delta, actor) : undefined;
 
     const entry = this.storage.apply(delta, actor);
     if (entry) {
       this.#compactIfDue(entry.version);
-      if (this.#engine) this.#engine.fanout(this.#syncSubscribers());
+      this.#engine?.fanout(this.#syncSubscribers());
+      if (fanOut) this.#send(fanOut.subscribers.filter(([subscriber]) => !subscriber.sync), entry.version, actor);
     }
 
     if (!entry) {
@@ -288,8 +300,6 @@ export class TripleServer {
         delta: { added: [], removed: [] },
       };
     }
-
-    if (fanOut) this.#send(fanOut.subscribers, entry.version, actor);
 
     // The ack's delta is the AUTHOR's visible view, including any visibility diffs
     // their own write caused (§10.6) — give an entity away and the ack carries the
@@ -312,10 +322,15 @@ export class TripleServer {
   subscribe(
     actor: Id,
     send: (message: StreamMessage) => void,
-    since?: number | QueryCursors,
+    since?: number | SyncSubscribe,
   ): () => void {
+    const request = isSyncSubscribe(since) ? since : undefined;
     const subscriber: Subscriber = { actor, send };
-    if (this.#engine) subscriber.sync = { actor, send, held: new Map() };
+    if (request && this.#engine) {
+      const adopted = this.#engine.adopt(request);
+      subscriber.sync = { actor, send, held: new Map(), queries: adopted.queries };
+      subscriber.syncErrors = adopted.errors;
+    }
     const firstOfActor = ![...this.#subscribers].some((s) => s.actor === actor);
     this.#subscribers.add(subscriber);
 
@@ -338,10 +353,7 @@ export class TripleServer {
     }
 
     if (this.#engine && subscriber.sync) {
-      // A numeric `since` is the legacy cursor. This stream speaks per-query
-      // cursors; a missing map resets every query.
-      const cursors = since !== undefined && typeof since === "object" ? since : undefined;
-      this.#engine.catchUp(subscriber.sync, cursors);
+      this.#engine.catchUp(subscriber.sync, subscriber.syncErrors ?? []);
       return () => this.#unsubscribe(subscriber);
     }
 
@@ -605,12 +617,12 @@ export class TripleServer {
     // is not (§7.7): a migration or seed reaches every subscriber, each seeing only
     // what they may. This is what makes a data migration land live on connected
     // clients instead of waiting for their next reconnect.
-    const fanOut = this.#engine ? undefined : this.#prepareFanOut(delta);
+    const fanOut = this.#legacySubscribers().length > 0 ? this.#prepareFanOut(delta) : undefined;
     const entry = this.storage.apply(delta, actor);
     if (entry) {
       this.#compactIfDue(entry.version);
-      if (this.#engine) this.#engine.fanout(this.#syncSubscribers());
-      else if (fanOut) this.#send(fanOut.subscribers, entry.version, actor);
+      this.#engine?.fanout(this.#syncSubscribers());
+      if (fanOut) this.#send(fanOut.subscribers.filter(([subscriber]) => !subscriber.sync), entry.version, actor);
     }
     return entry;
   }
@@ -630,6 +642,10 @@ export class TripleServer {
     const subs: SyncSubscription[] = [];
     for (const subscriber of this.#subscribers) if (subscriber.sync) subs.push(subscriber.sync);
     return subs;
+  }
+
+  #legacySubscribers(): Subscriber[] {
+    return [...this.#subscribers].filter((subscriber) => !subscriber.sync);
   }
 
   /**
@@ -655,6 +671,10 @@ export class TripleServer {
       });
     }
   }
+}
+
+function isSyncSubscribe(since: number | SyncSubscribe | undefined): since is SyncSubscribe {
+  return typeof since === "object" && since !== null && typeof since.schema === "string" && Array.isArray(since.queries);
 }
 
 export { Sync } from "../shared/sync.ts";

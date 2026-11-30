@@ -97,10 +97,44 @@ export type DeltaMessage = {
 };
 
 /**
- * §7.8 — per-query cursors for `GET /api/subscribe?queries=`. `null` means
- * this connection has never applied that query: send a reset.
+ * §7.8 — one client sync query on the wire. Entity and field names are
+ * strings. The server checks them against its schema. `cursor` null asks
+ * for a reset.
  */
+export type SyncWireQuery = {
+  name: string;
+  entity: string;
+  where: { field: string; value?: Value; anyOf?: Value[] }[];
+  include: { entity: string; ref: string }[];
+  order?: { field: string; direction: "asc" | "desc" };
+  limit?: number;
+  cursor: number | null;
+};
+
+/**
+ * What a client sends on connect (§7.8). `schema` is the client's schema
+ * hash. Queries the server schema can no longer answer fail on their own;
+ * the rest of the connection stays up.
+ */
+export type SyncSubscribe = {
+  schema: string;
+  queries: SyncWireQuery[];
+};
+
+/** @deprecated cursors now travel inside `SyncSubscribe`. */
 export type QueryCursors = Record<string, number | null>;
+
+/**
+ * One client query was refused. The connection stays open and the other
+ * queries still sync. `schema_mismatch` means this server schema has no
+ * such entity or field — the usual signal during a contract migration.
+ */
+export type SyncErrorMessage = {
+  kind: "sync-error";
+  query: string;
+  code: "schema_mismatch" | "invalid_query";
+  reason: string;
+};
 
 /**
  * Full current result of one sync query, at `version` (§7.8). Sent when the
@@ -199,6 +233,7 @@ export type StreamMessage =
   | DeltaMessage
   | ResetMessage
   | DiffMessage
+  | SyncErrorMessage
   | SyncedMessage
   | ResyncMessage
   | RepairMessage

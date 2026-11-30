@@ -24,12 +24,12 @@ import {
   type ValueOfField,
 } from "../shared/query.ts";
 import type { AppSchema, EntityDef, Schema } from "../shared/schema.ts";
-import type { SyncSchema } from "../shared/sync.ts";
+import { toSyncSubscribe, type SyncSchema } from "../shared/sync.ts";
 import { Store, withDelta } from "../shared/store.ts";
 import { tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
-import type { DeltaMessage, Operation, QueryCursors, StreamMessage } from "../shared/protocol.ts";
+import type { DeltaMessage, Operation, StreamMessage, SyncErrorMessage, SyncSubscribe } from "../shared/protocol.ts";
 import { SchemaMismatchError, type Transport } from "./transport.ts";
 
 /**
@@ -110,6 +110,7 @@ export class TripleClient<M extends EntityDef = EntityDef> {
   /** §7.8 — one triple set per sync query. The confirmed store is their union. */
   #sync?: SyncSchema<M>;
   #queries = new Map<string, { version: number; triples: Map<string, Triple> }>();
+  #syncErrors = new Map<string, { code: SyncErrorMessage["code"]; reason: string }>();
   #syncWait: Promise<void> = Promise.resolve();
   #releaseSync?: () => void;
 
@@ -131,6 +132,11 @@ export class TripleClient<M extends EntityDef = EntityDef> {
   /** Resolves when the latest catch-up has finished, or immediately if it has. */
   get readySync(): Promise<void> {
     return this.#syncWait;
+  }
+
+  /** Why the server refused one sync query. The connection stays up. */
+  syncError(query: string): { code: SyncErrorMessage["code"]; reason: string } | undefined {
+    return this.#syncErrors.get(query);
   }
 
   /** Boot from the last saved state, if it was written by this schema generation. */
@@ -312,7 +318,7 @@ export class TripleClient<M extends EntityDef = EntityDef> {
     this.#disconnect = this.#transport.deltas(
       () => this.#version,
       (message) => this.#onStream(message),
-      this.#sync ? () => this.#cursors() : undefined,
+      this.#sync ? () => this.#syncRequest() : undefined,
     );
     this.#scheduleDrain();
   }
@@ -419,6 +425,10 @@ export class TripleClient<M extends EntityDef = EntityDef> {
       this.#reconcile();
       return;
     }
+    if (message.kind === "sync-error") {
+      this.#syncErrors.set(message.query, { code: message.code, reason: message.reason });
+      return;
+    }
     if (message.kind === "synced") {
       this.#markSynced();
       return;
@@ -429,8 +439,12 @@ export class TripleClient<M extends EntityDef = EntityDef> {
         message.schema === this.#schemaHash ||
         (message.compatible?.includes(this.#schemaHash) ?? false);
       if (!accepted) {
-        this.#outdate();
-        return;
+        // A sync client stays up. A query that names a field this server no
+        // longer has fails on its own (`sync-error` / schema_mismatch).
+        if (!this.#sync) {
+          this.#outdate();
+          return;
+        }
       }
       // A different epoch means the server's history or policy is not the
       // one this cache was built against: drop everything and re-query.
@@ -467,6 +481,7 @@ export class TripleClient<M extends EntityDef = EntityDef> {
   /** True once every sync query has applied a result at or after `version`. */
   #queriesCaughtUp(version: number): boolean {
     for (const query of this.#sync?.queries ?? []) {
+      if (this.#syncErrors.has(query.name)) continue;
       const slot = this.#queries.get(query.name);
       if (!slot || slot.version < version) return false;
     }
@@ -479,12 +494,12 @@ export class TripleClient<M extends EntityDef = EntityDef> {
     this.#syncWait = Promise.resolve();
   }
 
-  #cursors(): QueryCursors {
-    const cursors: QueryCursors = {};
+  #syncRequest(): SyncSubscribe {
+    const cursors: Record<string, number | null> = {};
     for (const query of this.#sync?.queries ?? []) {
       cursors[query.name] = this.#queries.get(query.name)?.version ?? null;
     }
-    return cursors;
+    return toSyncSubscribe(this.#sync!, this.#schemaHash, cursors);
   }
 
   /** The confirmed store becomes the union of every sync query's triples. */

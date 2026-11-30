@@ -7,7 +7,7 @@ import {
   SchemaMismatchError,
   type AckMessage,
   type BroadcastMessage,
-  type QueryCursors,
+  type SyncSubscribe,
   type QueryMessage,
   type QueryResultMessage,
   type RejectMessage,
@@ -25,14 +25,13 @@ export interface Transport {
    * Open a live delta stream (SPEC §7.7). `getSince` is consulted on every
    * (re)connect so a reconnect resumes from the client's current version (§7.3);
    * a client at version 0 subscribes live-only — state comes from queries, not
-   * history. `getQueries`, when it returns a map, resumes a sync-query stream
-   * instead (§7.8): one cursor per named query, `null` asks for a reset.
-   * Returns a disconnect function.
+   * history. `getSync`, when it returns a subscribe payload, installs the
+   * client's queries (§7.8) instead. Returns a disconnect function.
    */
   deltas(
     getSince: () => number,
     onMessage: (message: StreamMessage) => void,
-    getQueries?: () => QueryCursors | null,
+    getSync?: () => SyncSubscribe | null,
   ): () => void;
 }
 
@@ -77,7 +76,7 @@ export class HttpTransport implements Transport {
   deltas(
     getSince: () => number,
     onMessage: (message: StreamMessage) => void,
-    getQueries?: () => QueryCursors | null,
+    getSync?: () => SyncSubscribe | null,
   ): () => void {
     let stopped = false;
     let controller = new AbortController();
@@ -86,10 +85,10 @@ export class HttpTransport implements Transport {
       while (!stopped) {
         controller = new AbortController();
         try {
-          const queries = getQueries?.() ?? null;
+          const sync = getSync?.() ?? null;
           const since = getSince();
-          const query = queries
-            ? `?queries=${encodeURIComponent(JSON.stringify(queries))}`
+          const query = sync
+            ? `?sync=${encodeURIComponent(JSON.stringify(sync))}`
             : since > 0
               ? `?since=${since}`
               : "";

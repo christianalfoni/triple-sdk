@@ -966,32 +966,44 @@ connection receives is one **diff per named query**, not a slice of the log
 and not a shared snapshot.
 
 ```
-Sync.from(Issue).include(Comment, "issue")
-  .freshWhile("status", ["open", "in_progress"])
-  .freshFor("updatedAt", "30d")
+Issue = Schema.from({ ... })
+  .access((r) => [r.me("owner").when("status", "draft"), r.via(...)])
+  .relevance((r) => [r.while("status", ["open", "in_progress"]), r.for("updatedAt", "30d")])
+
+Sync.from(Issue).where(...).include(Comment, "issue")
 Sync.from(Issue).orderBy("updatedAt", "desc").limit(50)
 ```
 
-A query names its roots, its `where` (AND, literal), the rows that travel with
-each root (`include`), optional freshness rules, and an optional ordered
-window (`orderBy` + `limit`). `.limit()` is truncation: it keeps the first N
-roots after access, retention, and freshness, and a root that falls out of
-the window is a removal, together with the rows included from it.
+The **client** names the queries (`where`, `include`, optional `orderBy` +
+`limit`) and sends them on connect, with its schema hash and a cursor per
+query. The **server** does not deploy a sync definition. It intersects each
+query with model access and model relevance, so a `where` can only narrow.
 
-**Freshness.** `.freshWhile(field, values)` holds while the field equals one
-of the values. `.freshFor(field, duration)` holds while that numeric
-timestamp is within `"30d"` / `"12h"` / `"45m"` / `"10s"` of the retention
-clock. Several rules are OR. No rules means every matching row is fresh.
-This is the same send-time filter as `.retain()`: it does not delete facts,
-it runs before the window, and `sweepRetention(now)` re-evaluates it with no
+`.limit()` keeps the first N roots after that intersection. A root that falls
+out is a removal, together with the rows included from it. Includes are one
+level deep: a single ref back to the root.
+
+**Relevance.** `.while(field, values)` holds while the field equals one of
+the values. `.for(field, duration)` holds while that numeric timestamp is
+within `"30d"` / `"12h"` / `"45m"` / `"10s"` of the retention clock. Several
+rules are OR. No rules means always relevant. It does not delete facts. It
+runs before the window, and `sweepRetention(now)` re-evaluates it with no
 write. A row that fails every rule leaves the stream, included rows with it.
-A row that holds again enters. `client.query` does not apply freshness, so a
-stale row stays readable.
+A row that holds again enters. `client.query` applies access and does **not**
+apply relevance, so a stale row stays readable.
 
-**Soft size.** `largeResult: { rows, bytes }` on the server is a signal.
-Crossing it calls `onLargeResult`, or logs when no callback is set. The
-result is sent whole. Freshness is what keeps a query small: a rule that
-matches everything was going to be a bad screen anyway.
+**Refused queries.** Each query is checked against the server schema and the
+complexity caps (`syncLimits`: queries per connection, wheres, includes). An
+unknown entity, field, or include is `schema_mismatch` — the field this
+client's schema still names is gone on this server. A bad shape or a cap is
+`invalid_query`. Either error is for that query only. The connection stays
+up, and the other queries still sync. That is the per-query form of a
+contract migration: expand keeps old queries working, because they do not
+name the new field; removing a field fails only the queries that still use it.
+
+**Soft size.** `largeResult: { rows, bytes }` is a signal. Crossing it calls
+`onLargeResult`, or logs when no callback is set. The result is sent whole.
+Identical query shapes for one actor share one evaluation at a given version.
 
 **Cursors.** Each query has a version: the log version of the result the
 client has applied. On connect the client sends that map (`null` if it has
@@ -1019,12 +1031,12 @@ entity with no rules is public, which is how a selection can still return
 only collected for roots that passed; a direct `client.query` of an unruled
 entity is not narrowed by a parent.
 
-**Entering without a self-change.** Evaluation is repeated for each connected
-actor after every commit, and when `sweepRetention` moves the clock. Nothing
-is shared across connections. A new `Member` row changes who passes `via`, so
-issues enter or leave that connection even though their own triples did not
-change. The same pass drops a comment when its issue leaves the window, the
-access filter, or freshness.
+**Entering without a self-change.** Evaluation is repeated for each installed
+query after every commit, and when `sweepRetention` moves the clock. The same
+shape for the same actor is evaluated once. A new `Member` row changes who
+passes `via`, so issues enter or leave that connection even though their own
+triples did not change. The same pass drops a comment when its issue leaves
+the window, access, or relevance.
 
 **Client.** The stream fills one local store, the union of the query results.
 `read` and `watch` run there and do not post a query. `query` posts one
