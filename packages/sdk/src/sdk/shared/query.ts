@@ -311,6 +311,12 @@ export type QueryWindow = {
 };
 
 /**
+ * A child entity kept with a sync root: every row whose `ref` points at a
+ * matching root. `include(Comment, "issue")` follows `comment/issue`.
+ */
+export type QueryInclude = { entity: EntityDef; ref: string };
+
+/**
  * §6.8 — the handle a `.select((row) => …)` callback receives — at ANY ref
  * level: nested ref selections may be callbacks too, each receiving the handle
  * of ITS row. A handle IS a ref value (`{ id }`), so it slots straight into a
@@ -420,6 +426,8 @@ export class QueryBuilder<
     readonly window: QueryWindow = {},
     readonly subject?: Id,
     readonly subqueries: readonly SubqueryEntry[] = [],
+    /** Sync only — children that travel with each matching root. Not a join. */
+    readonly includes: readonly QueryInclude[] = [],
   ) {}
 
   /**
@@ -435,7 +443,15 @@ export class QueryBuilder<
         `Subject "${id}" is a ${subjectEntityName(id)} — Query.from(${entityName(this.entity)}) cannot load it.`,
       );
     }
-    return new QueryBuilder(this.entity, this.constraints, this.selection, this.window, id, this.subqueries);
+    return new QueryBuilder(
+      this.entity,
+      this.constraints,
+      this.selection,
+      this.window,
+      id,
+      this.subqueries,
+      this.includes,
+    );
   }
 
   /**
@@ -466,6 +482,7 @@ export class QueryBuilder<
       this.window,
       this.subject,
       this.subqueries,
+      this.includes,
     );
   }
 
@@ -485,6 +502,7 @@ export class QueryBuilder<
       { ...this.window, order: { predicate: predicateOf(this.entity, field), direction } },
       this.subject,
       this.subqueries,
+      this.includes,
     );
   }
 
@@ -497,6 +515,7 @@ export class QueryBuilder<
       { ...this.window, limit: count },
       this.subject,
       this.subqueries,
+      this.includes,
     );
   }
 
@@ -618,6 +637,35 @@ export class QueryBuilder<
       this.window,
       this.subject,
       this.subqueries,
+      this.includes,
+    );
+  }
+
+  /**
+   * Keep every row of `entity` whose `ref` points at a matching root.
+   *
+   * This is a sync declaration, not a join: `read` still runs the root query.
+   * The server ships the child's triples alongside the root, and drops them
+   * when the root leaves the query. A query rooted at the child is not covered.
+   */
+  include<C extends EntityDef, K extends keyof C & string>(
+    entity: C,
+    ref: K,
+  ): QueryBuilder<E, Sel, OrderK> {
+    const builder = (entity as Record<string, AnyFieldBuilder>)[ref];
+    if (builder === undefined || builder.field.type !== "ref") {
+      throw new Error(
+        `"${String(ref)}" is not a ref — include() follows a ref back to the parent row.`,
+      );
+    }
+    return new QueryBuilder(
+      this.entity,
+      this.constraints,
+      this.selection,
+      this.window,
+      this.subject,
+      this.subqueries,
+      [...this.includes, { entity, ref: String(ref) }],
     );
   }
 
@@ -640,6 +688,7 @@ export class QueryBuilder<
       { ...this.window, after: { value: cursor.value as Value | null, id: cursor.id } },
       this.subject,
       this.subqueries,
+      this.includes,
     );
   }
 
@@ -668,6 +717,7 @@ export class QueryBuilder<
       this.window,
       this.subject,
       subqueries,
+      this.includes,
     );
   }
 }
@@ -762,6 +812,7 @@ function markCorrelated(entry: SubqueryEntry): AnySubquery {
     builder.window,
     builder.subject,
     builder.subqueries,
+    builder.includes,
   );
 }
 
@@ -1244,6 +1295,18 @@ export function collectPayloadTriples(
  * §10.5 semantics are identical — the checks saved are the ones for rows the
  * window was never going to include.
  */
+/**
+ * The subjects a payload matches, access-filtered and windowed. Sync uses this
+ * to find include-children; the collector uses the same roots internally.
+ */
+export function payloadSubjects(
+  store: Readable,
+  payload: QueryPayload,
+  canRead: ReadFilter = VISIBLE,
+): Id[] {
+  return windowedRoots(store, payload, canRead);
+}
+
 function windowedRoots(
   store: Readable,
   payload: QueryPayload,

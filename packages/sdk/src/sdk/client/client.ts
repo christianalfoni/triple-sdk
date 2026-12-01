@@ -29,7 +29,16 @@ import { tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
 import type { DeltaMessage, Operation, StreamMessage } from "../shared/protocol.ts";
+import {
+  collectSyncTriples,
+  queryCovered,
+  toSyncSubscribe,
+  UncoveredQueryError,
+  type SyncSchema,
+} from "../shared/sync.ts";
 import { SchemaMismatchError, type Transport } from "./transport.ts";
+
+export { UncoveredQueryError, Sync } from "../shared/sync.ts";
 
 /**
  * SPEC §13 — where the client survives a reload. Synchronous on purpose, so boot
@@ -48,6 +57,11 @@ export type TripleClientOptions = {
   schema: AppSchema;
   transport: Transport;
   persistence?: ClientPersistence;
+  /**
+   * The queries that should always be local. Omit it and the client is main's:
+   * `watch` fetches, and the stream carries every fact this actor may read.
+   */
+  sync?: SyncSchema;
 };
 
 /**
@@ -100,12 +114,17 @@ export class TripleClient {
   #coalesced = new Map<string, { payload: unknown; about?: Id }>();
   #flushTimer?: ReturnType<typeof setTimeout>;
   #live = new Set<AnyLiveQuery>();
+  #sync?: SyncSchema;
+  /** The version named by the latest hello. Local reads wait until we reach it. */
+  #helloVersion?: number;
+  #syncWaiters: (() => void)[] = [];
 
   constructor(options: TripleClientOptions) {
     this.schema = options.schema.flat;
     this.#schemaHash = options.schema.hash;
     this.#transport = options.transport;
     this.#persistence = options.persistence;
+    this.#sync = options.sync;
     this.#hydrate();
   }
 
@@ -210,6 +229,7 @@ export class TripleClient {
     this.#outdated = true;
     this.disconnect();
     for (const live of this.#live) live.markOutdated();
+    this.#releaseSyncWaiters();
   }
 
   #assertCurrent(): void {
@@ -260,6 +280,7 @@ export class TripleClient {
     this.#disconnect = this.#transport.deltas(
       () => this.#version,
       (message) => this.#onStream(message),
+      this.#sync ? toSyncSubscribe(this.#sync) : undefined,
     );
     this.#scheduleDrain();
   }
@@ -310,7 +331,40 @@ export class TripleClient {
     return () => this.#presenceListeners.delete(listener);
   }
 
+  /**
+   * Resolves once the sync stream has delivered a reset or caught the cursor
+   * up to hello. Without a sync definition this is already true.
+   */
+  whenSynced(): Promise<void> {
+    if (!this.#sync || this.#outdated) return Promise.resolve();
+    if (this.#helloVersion !== undefined && this.#version >= this.#helloVersion) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => this.#syncWaiters.push(resolve));
+  }
+
+  #markSynced(): void {
+    if (this.#helloVersion === undefined || this.#version < this.#helloVersion) return;
+    this.#releaseSyncWaiters();
+  }
+
+  #releaseSyncWaiters(): void {
+    const waiters = this.#syncWaiters.splice(0);
+    for (const resolve of waiters) resolve();
+  }
+
   #onStream(message: StreamMessage): void {
+    if (message.kind === "reset") {
+      // The gap was not replayed. The triples ARE the sync result at `version`.
+      this.#confirmed = new Store();
+      if (message.triples.length > 0) {
+        this.#confirmed.apply({ added: message.triples, removed: [] });
+      }
+      this.#version = message.version;
+      this.#notify({ added: message.triples, removed: [] });
+      this.#markSynced();
+      return;
+    }
     if (message.kind === "resync") {
       // §7.3 — same history, but our cursor predates the retained log. The gap is
       // unreplayable, so fall back to state: exactly the epoch move.
@@ -352,12 +406,21 @@ export class TripleClient {
       }
       // A different epoch means the server's history or policy is not the
       // one this cache was built against: drop everything and re-query.
-      if (this.#epoch !== undefined && this.#epoch !== message.epoch) {
-        this.#epoch = message.epoch;
-        this.#resync();
-      } else {
-        this.#epoch = message.epoch;
+      const epochChanged = this.#epoch !== undefined && this.#epoch !== message.epoch;
+      this.#epoch = message.epoch;
+      this.#helloVersion = message.version;
+      if (epochChanged) {
+        if (this.#sync) {
+          // The reset or replay that follows this hello refills the cache.
+          // Local reads wait on it instead of issuing their own queries.
+          this.#confirmed = new Store();
+          this.#version = 0;
+          for (const live of this.#live) void live.refresh();
+        } else {
+          this.#resync();
+        }
       }
+      this.#markSynced();
       return;
     }
     this.#applyRemote(message);
@@ -371,10 +434,14 @@ export class TripleClient {
 
   /** SPEC §8.2 — a remote delta lands in confirmed; pending stays as-is. */
   #applyRemote(message: DeltaMessage): void {
-    if (message.version <= this.#version) return;
+    if (message.version <= this.#version) {
+      this.#markSynced();
+      return;
+    }
     const effective = this.#confirmed.apply(message.delta);
     this.#version = message.version;
     this.#notify(effective);
+    this.#markSynced();
   }
 
   // ---------------------------------------------------------------------------
@@ -385,11 +452,67 @@ export class TripleClient {
    * Start watching a query: fetch what it needs, then keep its results current as
    * local writes land. Returns immediately with `status: "loading"`.
    */
-  watch<E extends EntityDef, Sel, K extends (keyof E & string) | undefined>(
+  /**
+   * Read a covered query from the local store and keep it live. The stream is
+   * what fills the store — this does not ask the server. An uncovered query
+   * throws {@link UncoveredQueryError}; use {@link query} for that.
+   */
+  read<E extends EntityDef, Sel, K extends (keyof E & string) | undefined>(
     query: QueryBuilder<E, Sel, K>,
   ): LiveQuery<E, Sel, K> {
     this.#assertCurrent();
-    const live = new LiveQuery(this, query);
+    if (!this.isCovered(query)) throw new UncoveredQueryError();
+    const live = new LiveQuery(this, query, "local");
+    this.#live.add(live as AnyLiveQuery);
+    return live;
+  }
+
+  /**
+   * True when `query` is one of the synced queries, or a narrowing of one:
+   * extra constraints, fewer includes, a `whereId`, or a smaller limit in the
+   * same order.
+   */
+  isCovered(query: QueryBuilder<any, any, any>): boolean {
+    return this.#sync !== undefined && queryCovered(this.#sync, query);
+  }
+
+  /**
+   * One server read. Access-checked there, run here against a throwaway store,
+   * and neither merged nor watched. This is how an uncovered query is answered.
+   */
+  async query<E extends EntityDef, Sel, K extends (keyof E & string) | undefined>(
+    query: QueryBuilder<E, Sel, K>,
+  ): Promise<EntityResult<E, Sel>[]> {
+    this.#assertCurrent();
+    let response;
+    try {
+      response = await this.#transport.query({
+        kind: "query",
+        schema: this.#schemaHash,
+        payload: toPayload(query),
+      });
+    } catch (cause) {
+      if (cause instanceof SchemaMismatchError) this.#outdate();
+      throw cause;
+    }
+    const scratch = new Store();
+    scratch.apply({ added: response.triples, removed: [] });
+    return runQuery(scratch, this.schema, query);
+  }
+
+  /**
+   * Start watching a query: fetch what it needs, then keep its results current as
+   * local writes land. Returns immediately with `status: "loading"`.
+   *
+   * With a sync definition this is {@link read}: the stream already carries the
+   * rows, and an uncovered query throws.
+   */
+  watch<E extends EntityDef, Sel, K extends (keyof E & string) | undefined>(
+    query: QueryBuilder<E, Sel, K>,
+  ): LiveQuery<E, Sel, K> {
+    if (this.#sync) return this.read(query);
+    this.#assertCurrent();
+    const live = new LiveQuery(this, query, "fetch");
     this.#live.add(live as AnyLiveQuery);
     return live;
   }
@@ -414,9 +537,17 @@ export class TripleClient {
   #evict(): void {
     const view = this.#view();
     const needed = new Set<string>();
-    for (const live of this.#live) {
-      for (const triple of collectPayloadTriples(view, toPayload(live.query))) {
+    if (this.#sync) {
+      // The cache is the sync result, not the set of open reads. Closing a
+      // narrowed read must not drop the rows the other queries still cover.
+      for (const triple of collectSyncTriples(view, this.#sync.plans)) {
         needed.add(tripleKey(triple));
+      }
+    } else {
+      for (const live of this.#live) {
+        for (const triple of collectPayloadTriples(view, toPayload(live.query))) {
+          needed.add(tripleKey(triple));
+        }
       }
     }
     const removed = this.#confirmed
@@ -573,6 +704,9 @@ export class TripleClient {
     this.#confirmed.apply(response.delta);
     this.#notify(response.delta);
     this.#drop(mutationId);
+    // The ack is the access-filtered write, which may be wider than the sync.
+    // Drop anything the synced queries do not still match.
+    if (this.#sync) this.#evict();
     return "committed";
   }
 
@@ -613,6 +747,7 @@ export class TripleClient {
         } else {
           this.#confirmed.apply(response.delta);
           this.#notify(response.delta);
+          if (this.#sync) this.#evict();
         }
         this.#drop(entry.mutationId);
         this.#persist();
@@ -667,6 +802,8 @@ export class LiveQuery<
   #client: TripleClient;
   /** The built query — read by the client's eviction sweep (§7.6). */
   readonly query: QueryBuilder<E, Sel, K>;
+  /** `local` reads the sync cache. `fetch` is main's per-query load. */
+  #mode: "local" | "fetch";
   #predicates: Set<string>;
   #listeners = new Set<(rows: EntityResult<E, Sel>[]) => void>();
   /** Per-row fingerprints from the last run, for identity reuse (§11.4). */
@@ -700,9 +837,10 @@ export class LiveQuery<
     return { value: value ?? null, id: last.id } as this["cursor"];
   }
 
-  constructor(client: TripleClient, query: QueryBuilder<E, Sel, K>) {
+  constructor(client: TripleClient, query: QueryBuilder<E, Sel, K>, mode: "local" | "fetch") {
     this.#client = client;
     this.query = query;
+    this.#mode = mode;
     this.#predicates = queryPredicates(toPayload(query));
     // Local-first: whatever the cache holds renders NOW — a hydrated client shows
     // data before (or without) the network. The refresh runs behind it.
@@ -719,6 +857,14 @@ export class LiveQuery<
   /** Re-fetch from the server. Called once on creation, and on epoch resync. */
   async refresh(): Promise<void> {
     if (this.status === "outdated") return;
+    if (this.#mode === "local") {
+      await this.#client.whenSynced();
+      if (this.#client.outdated) return;
+      this.status = "ready";
+      this.error = undefined;
+      this.rematerialize(true);
+      return;
+    }
     try {
       await this.#client.load(this.query);
       this.status = "ready";
@@ -775,6 +921,7 @@ export class LiveQuery<
     const limit = this.query.window.limit;
     if (force) this.#windowFull = limit !== undefined && next.length >= limit;
     else if (
+      this.#mode === "fetch" &&
       limit !== undefined &&
       next.length < limit &&
       this.#windowFull &&

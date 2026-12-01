@@ -11,6 +11,7 @@
 import type { TripleServer } from "./server.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { BroadcastMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import { compileSync, type SyncSubscribe } from "../shared/sync.ts";
 import type { Id } from "../shared/types.ts";
 
 export type ResolveFetchActor = (request: Request) => Id | null;
@@ -36,8 +37,24 @@ export function createFetchHandler(server: TripleServer, resolveActor: ResolveFe
           (JSON.parse(body) as BroadcastMessage).about);
         return json(200, { ok: true });
       }
-      if (request.method === "GET" && route === "/subscribe") {
-        return subscribe(server, actor, url);
+      if ((request.method === "GET" || request.method === "POST") && route === "/subscribe") {
+        let sync: SyncSubscribe | undefined;
+        if (request.method === "POST") {
+          try {
+            sync = (await request.json()) as SyncSubscribe;
+            compileSync(server.schema, sync);
+          } catch (cause) {
+            const malformed = cause instanceof SyntaxError;
+            return json(400, {
+              error: malformed
+                ? "Malformed JSON body"
+                : cause instanceof Error
+                  ? cause.message
+                  : String(cause),
+            });
+          }
+        }
+        return subscribe(server, actor, url, sync);
       }
     } catch (cause) {
       if (cause instanceof SchemaMismatchError) {
@@ -50,7 +67,7 @@ export function createFetchHandler(server: TripleServer, resolveActor: ResolveFe
 }
 
 /** SSE over a streamed Response. The DO stays pinned while the stream is open. */
-function subscribe(server: TripleServer, actor: Id, url: URL): Response {
+function subscribe(server: TripleServer, actor: Id, url: URL, sync?: SyncSubscribe): Response {
   const sinceParam = url.searchParams.get("since");
   const since = sinceParam === null ? undefined : Number(sinceParam);
   const encoder = new TextEncoder();
@@ -67,7 +84,7 @@ function subscribe(server: TripleServer, actor: Id, url: URL): Response {
           clearInterval(ping);
         }
       };
-      unsubscribe = server.subscribe(actor, send, since);
+      unsubscribe = server.subscribe(actor, send, since, sync);
       ping = setInterval(() => {
         try {
           controller.enqueue(encoder.encode(": ping\n\n"));

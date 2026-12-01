@@ -9,6 +9,14 @@
 import type { AppSchema, Schema } from "../shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples } from "../shared/query.ts";
+import {
+  SYNC_REPLAY_LIMIT,
+  collectSyncTriples,
+  compileSync,
+  tripleDelta,
+  type SyncPlan,
+  type SyncSubscribe,
+} from "../shared/sync.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
 import {
   canSeeSubject,
@@ -29,7 +37,7 @@ import type {
   StreamMessage,
   TransactMessage,
 } from "../shared/protocol.ts";
-import { withDelta } from "../shared/store.ts";
+import { Store, withDelta } from "../shared/store.ts";
 import { isEmptyDelta, type Delta, type Readable, type Triple } from "../shared/types.ts";
 import { tripleKey } from "../shared/value.ts";
 
@@ -68,11 +76,19 @@ export type TripleServerOptions = {
    * Omit to retain the full log. Meaningless without an adapter `compact`.
    */
   retainLog?: number;
+  /**
+   * How many log entries a sync client may catch up by replaying. Past this,
+   * or when the cursor is below the retention floor, the server sends a
+   * `reset` — the current results of that client's sync queries. Default 32.
+   */
+  syncReplayLimit?: number;
 };
 
 type Subscriber = {
   actor: Id;
   send: (message: StreamMessage) => void;
+  /** Present when the client subscribed with a sync definition. */
+  sync?: { plans: readonly SyncPlan[]; fingerprint: string };
 };
 
 export class TripleServer {
@@ -91,10 +107,12 @@ export class TripleServer {
   /** Per entity name, the predicates of its required fields (§4.5). */
   readonly #required = new Map<string, string[]>();
   readonly #retainLog: number | undefined;
+  readonly #syncReplayLimit: number;
 
   constructor(options: TripleServerOptions) {
     this.storage = options.storage ?? new MemoryStorage();
     this.#retainLog = options.retainLog;
+    this.#syncReplayLimit = options.syncReplayLimit ?? SYNC_REPLAY_LIMIT;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
   }
@@ -244,8 +262,18 @@ export class TripleServer {
     actor: Id,
     send: (message: StreamMessage) => void,
     since?: number,
+    /**
+     * The queries this connection keeps locally. Absent means main's behavior:
+     * stream every fact the actor may read. Present adds the second filter.
+     */
+    sync?: SyncSubscribe,
   ): () => void {
-    const subscriber: Subscriber = { actor, send };
+    const compiled = sync ? compileSync(this.schema, sync) : undefined;
+    const subscriber: Subscriber = {
+      actor,
+      send,
+      ...(compiled ? { sync: compiled } : {}),
+    };
     const firstOfActor = ![...this.#subscribers].some((s) => s.actor === actor);
     this.#subscribers.add(subscriber);
 
@@ -265,6 +293,13 @@ export class TripleServer {
       for (const other of this.#subscribers) {
         if (other !== subscriber) other.send({ kind: "presence", joined: actor });
       }
+    }
+
+    if (subscriber.sync) {
+      // Same cursor rules as the unfiltered stream. The body of each replayed
+      // entry is the change in this client's query results, not the raw delta.
+      this.#catchUpSync(subscriber, since);
+      return () => this.#unsubscribe(subscriber);
     }
 
     if (since !== undefined) {
@@ -409,10 +444,13 @@ export class TripleServer {
     ackActor?: Id,
   ): { subscribers: [Subscriber, Delta][]; ackDelta?: Delta } {
     if (!this.policy) {
-      return {
-        subscribers: [...this.#subscribers].map((subscriber) => [subscriber, delta]),
-        ...(ackActor !== undefined ? { ackDelta: delta } : {}),
-      };
+      return this.#applySync(
+        {
+          subscribers: [...this.#subscribers].map((subscriber) => [subscriber, delta]),
+          ...(ackActor !== undefined ? { ackDelta: delta } : {}),
+        },
+        delta,
+      );
     }
 
     const post = withDelta(this.storage, delta);
@@ -460,13 +498,113 @@ export class TripleServer {
       return result;
     };
 
+    return this.#applySync(
+      {
+        subscribers: [...this.#subscribers].map((subscriber) => [
+          subscriber,
+          visible(subscriber.actor),
+        ]),
+        ...(ackActor !== undefined ? { ackDelta: visible(ackActor) } : {}),
+      },
+      delta,
+    );
+  }
+
+  /**
+   * The second filter. Access already decided the delta; a sync subscriber
+   * receives only the change in its query results. Re-running the queries is
+   * the whole trick — a row that enters or leaves an orderBy+limit window
+   * shows up here even when the write did not touch that row.
+   *
+   * Two connections with the same actor and the same queries share one diff
+   * for this write. Different actors do not: access can disagree, and this
+   * cut does not try to find the ones that agree.
+   */
+  #applySync(
+    prepared: { subscribers: [Subscriber, Delta][]; ackDelta?: Delta },
+    delta: Delta,
+  ): { subscribers: [Subscriber, Delta][]; ackDelta?: Delta } {
+    if (!prepared.subscribers.some(([subscriber]) => subscriber.sync)) return prepared;
+    const post = withDelta(this.storage, delta);
+    const preFilterFor = this.policy ? createFilterFactory(this.storage, this.policy) : undefined;
+    const postFilterFor = this.policy ? createFilterFactory(post, this.policy) : undefined;
+    const cache = new Map<string, Delta>();
+    const subscribers = prepared.subscribers.map(([subscriber, access]): [Subscriber, Delta] => {
+      if (!subscriber.sync) return [subscriber, access];
+      const key = `${subscriber.actor}\0${subscriber.sync.fingerprint}`;
+      let diff = cache.get(key);
+      if (!diff) {
+        const before = collectSyncTriples(
+          this.storage,
+          subscriber.sync.plans,
+          preFilterFor?.(subscriber.actor),
+        );
+        const after = collectSyncTriples(post, subscriber.sync.plans, postFilterFor?.(subscriber.actor));
+        diff = tripleDelta(before, after);
+        cache.set(key, diff);
+      }
+      return [subscriber, diff];
+    });
     return {
-      subscribers: [...this.#subscribers].map((subscriber) => [
-        subscriber,
-        visible(subscriber.actor),
-      ]),
-      ...(ackActor !== undefined ? { ackDelta: visible(ackActor) } : {}),
+      subscribers,
+      ...(prepared.ackDelta !== undefined ? { ackDelta: prepared.ackDelta } : {}),
     };
+  }
+
+  /**
+   * Catch a sync client up. No cursor means it has nothing: send the current
+   * results. A cursor inside the log replays each entry as a query diff. A
+   * cursor below the floor, or a backlog longer than `syncReplayLimit`, is a
+   * reset — the current results, one message, instead of the replay.
+   */
+  #catchUpSync(subscriber: Subscriber, since: number | undefined): void {
+    const plans = subscriber.sync?.plans;
+    if (!plans) return;
+    const reset = (): void => {
+      const canRead = this.policy
+        ? createReadFilter(this.storage, this.policy, subscriber.actor)
+        : undefined;
+      subscriber.send({
+        kind: "reset",
+        version: this.storage.version,
+        triples: collectSyncTriples(this.storage, plans, canRead),
+      });
+    };
+    if (since === undefined) {
+      reset();
+      return;
+    }
+    const entries = this.storage.entriesSince(since);
+    if (entries === null || entries.length > this.#syncReplayLimit) {
+      reset();
+      return;
+    }
+    if (entries.length === 0) return;
+
+    // State at `since`: the live store with this backlog undone. One copy,
+    // then each entry is the diff of the query results across that write.
+    const store = new Store();
+    store.apply({ added: this.storage.snapshot().triples, removed: [] });
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i]!;
+      store.apply({ added: entry.delta.removed, removed: entry.delta.added });
+    }
+    for (const entry of entries) {
+      const preFilter = this.policy ? createReadFilter(store, this.policy, subscriber.actor) : undefined;
+      const post = withDelta(store, entry.delta);
+      const postFilter = this.policy ? createReadFilter(post, this.policy, subscriber.actor) : undefined;
+      const diff = tripleDelta(
+        collectSyncTriples(store, plans, preFilter),
+        collectSyncTriples(post, plans, postFilter),
+      );
+      subscriber.send({
+        kind: "delta",
+        version: entry.version,
+        ...(isEmptyDelta(diff) ? {} : { actor: entry.actor }),
+        delta: diff,
+      });
+      store.apply(entry.delta);
+    }
   }
 
   /**

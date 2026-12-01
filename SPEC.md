@@ -958,6 +958,47 @@ cache entirely.
 
 ---
 
+### 7.8 Lifted queries — the stream is a declared set
+
+§7.7 streams every fact the actor may read, and each `watch` fetches what it
+needs. A client may instead name, once, the queries that should always be
+local:
+
+```ts
+const teamIssues = Query.from(Issue).where("team", team).include(Comment, "issue");
+const sync = Sync.build({ teamIssues, myIssues });
+const client = new TripleClient({ schema, transport, sync });
+```
+
+The definition rides on subscribe (POST body). The log, the cursor, the
+backlog, and the per-actor access filter are unchanged. A second filter keeps
+a fact when it also matches one of those queries:
+
+- the root rows, whole (every field, so a later `select` is local);
+- included children — rows whose ref points at a current root;
+- an `orderBy` + `limit` window. The message is the diff of the result, so a
+  row that falls out is a removal and the next row is a backfill even when the
+  write did not touch them.
+
+Each subscriber re-runs its own queries against the pre-state and the
+post-state. There is no shared evaluation, no topic index, no relevance rule.
+
+`read` runs a covered query against that local store and stays live. Covered
+means the query is one of the synced queries or a narrowing of one: extra
+constraints, fewer includes, a `whereId`, or a smaller limit in the same
+order. Anything else throws `UncoveredQueryError` and names `client.query`.
+`client.query` is one server read, access-checked, not stored and not watched.
+
+A cursor with no backlog to walk — a fresh client, a cursor below the log
+floor, or a backlog longer than `syncReplayLimit` (default 32) — is answered
+with `reset`: the current results, one message, version included. The client
+replaces its cache. A short backlog is still replayed, each entry as that
+same query diff.
+
+Without a sync definition, subscribe and `watch` behave as §7.5–§7.7.
+
+---
+
 ## 8. Optimistic client
 
 ### 8.1 Two layers, never merged

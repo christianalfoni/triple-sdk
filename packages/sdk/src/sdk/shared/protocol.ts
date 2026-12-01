@@ -122,6 +122,17 @@ export type ResyncMessage = {
 };
 
 /**
+ * A sync client's cursor was missing, below the log floor, or the backlog was
+ * too long to replay. `triples` is the current result of that client's sync
+ * queries (access-filtered) — replace the cache, do not merge.
+ */
+export type ResetMessage = {
+  kind: "reset";
+  version: number;
+  triples: Triple[];
+};
+
+/**
  * SPEC §13 — the ephemeral lane. Rides the same stream as deltas but is NEVER
  * logged and NEVER versioned: cursors, drags-in-progress, typing previews. Lossy
  * by design — a client that missed one loses nothing durable, and the next commit
@@ -161,6 +172,7 @@ export type StreamMessage =
   | HelloMessage
   | DeltaMessage
   | ResyncMessage
+  | ResetMessage
   | RepairMessage
   | EphemeralMessage
   | PresenceMessage;
