@@ -13,6 +13,7 @@ import {
   type StreamMessage,
   type TransactMessage,
 } from "../shared/protocol.ts";
+import type { SyncSubscribe } from "../shared/sync.ts";
 
 export { SchemaMismatchError } from "../shared/protocol.ts";
 
@@ -29,6 +30,11 @@ export interface Transport {
   deltas(
     getSince: () => number,
     onMessage: (message: StreamMessage) => void,
+    /**
+     * Present when the client was constructed with `sync`. The server then
+     * streams only those queries. The cursor (`getSince`) is unchanged.
+     */
+    sync?: SyncSubscribe,
   ): () => void;
 }
 
@@ -73,6 +79,7 @@ export class HttpTransport implements Transport {
   deltas(
     getSince: () => number,
     onMessage: (message: StreamMessage) => void,
+    sync?: SyncSubscribe,
   ): () => void {
     let stopped = false;
     let controller = new AbortController();
@@ -83,8 +90,16 @@ export class HttpTransport implements Transport {
         try {
           const since = getSince();
           const query = since > 0 ? `?since=${since}` : "";
+          // The sync definition rides in the body, so a long query list does
+          // not have to fit in a URL. No sync keeps the original GET.
           const res = await fetch(`${this.baseUrl}/subscribe${query}`, {
-            headers: { ...this.headers, accept: "text/event-stream" },
+            method: sync ? "POST" : "GET",
+            headers: {
+              ...this.headers,
+              accept: "text/event-stream",
+              ...(sync ? { "content-type": "application/json" } : {}),
+            },
+            ...(sync ? { body: JSON.stringify(sync) } : {}),
             signal: controller.signal,
           });
           if (!res.ok || !res.body) throw new Error(`subscribe failed: ${res.status}`);

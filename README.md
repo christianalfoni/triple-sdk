@@ -39,6 +39,7 @@ the rule inside that decides. One dataset runs through every section.
 | [15](#15-presence-and-ephemeral--live-but-never-history) | Presence & ephemeral | what is live but never history | `server/server.ts` |
 | [16](#16-migration--the-schema-generation-freeze) | Migration | what an old client may still do | `server/server.ts` |
 | [17](#17-cells--one-workspace-one-process-one-sqlite) | Cells | where a workspace runs | `server/cells.ts` · `server/durable.ts` |
+| [18](#18-lifted-queries--declare-what-stays-local) | Lifted queries | which of the visible facts are streamed | `shared/sync.ts` · `server/server.ts` |
 
 ## The running example
 
@@ -936,6 +937,39 @@ on open), **one process serves ~5,000 concurrent users on millions of triples**
 fixes live in SPEC §11; `GOALS.md` records the three burn-downs that produced
 these numbers (revocation 2552→22ms, sqlite windows 62→12ms, queries 42→7ms).
 
+### 18. Lifted queries — declare what stays local
+
+Main's subscribe streams every fact the actor may read, and every query runs
+against that cache. `Sync.build` names the queries that should always be
+local. The server keeps the one log, the cursor, the backlog, and the access
+filter, and adds a second filter: a fact is sent only when it also matches one
+of those queries, including `include` children and the rows moving through an
+`orderBy().limit()` window.
+
+```ts
+const teamIssues = Query.from(Issue).where("team", team).include(Comment, "issue");
+const myIssues = Query.from(Issue).where("owner", me);
+
+const client = new TripleClient({
+  schema,
+  transport,
+  sync: Sync.build({ teamIssues, myIssues }),
+});
+
+client.read(teamIssues.select({ title: true })); // local, live
+client.isCovered(q);                             // that query, or a narrowing
+await client.query(someOtherQuery);              // one-off, access-checked, not stored
+```
+
+`read` of anything else throws `UncoveredQueryError` and names `client.query`.
+A cursor below the log floor, or a backlog longer than `syncReplayLimit`,
+arrives as one `reset` of the current results instead of a replay. Omit
+`sync` and the client is §7.7 again: `watch` fetches, and the stream is
+everything the actor may see.
+
+> ✓ the same log and the same access filter; the client holds its board, not the whole cell · ✗ every subscriber re-runs its queries on every write — fine while that stays cheap, and the bench says when it does not
+> SPEC §7.8
+
 ## How it compares
 
 Every row is a different answer to one question: *what is the unit of fan-out?*
@@ -989,6 +1023,8 @@ members watch happen (`pnpm service:smoke` proves it end to end, keylessly).
 pnpm dev           # demo at localhost:5173 — open TWO windows, they sync live
 pnpm smoke         # 37 steps against a real server (memory, or RDF_DB=.data/app.db for sqlite)
 pnpm invariant     # state === fold(log), both adapters · policy · repair · whole roots
+pnpm --filter triple-sdk sync        # lifted queries: coverage, windows, reset, access
+pnpm --filter triple-sdk lift:bench  # main vs lifted, 100 and 1k clients
 pnpm bench         # the measurements
 pnpm typecheck     # the type-level tests — typecheck IS the test
 pnpm service:dev   # the real service on workerd: edge auth + a cell per workspace

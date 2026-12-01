@@ -17,6 +17,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { BroadcastMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import { compileSync, type SyncSubscribe } from "../shared/sync.ts";
 import type { Id } from "../shared/types.ts";
 import type { TripleServer } from "./server.ts";
 
@@ -31,9 +32,24 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? "/", "http://localhost");
 
-    if (req.method === "GET" && url.pathname === "/api/subscribe") {
+    if ((req.method === "GET" || req.method === "POST") && url.pathname === "/api/subscribe") {
       const actor = resolveActor(req);
       if (actor === null) return json(res, 401, { error: "Not authenticated" });
+
+      // POST carries a sync definition. GET is the original "stream everything
+      // I may read" subscription.
+      let sync: SyncSubscribe | undefined;
+      if (req.method === "POST") {
+        try {
+          sync = JSON.parse(await readBody(req)) as SyncSubscribe;
+          compileSync(server.schema, sync);
+        } catch (cause) {
+          const malformed = cause instanceof SyntaxError;
+          return json(res, 400, {
+            error: malformed ? "Malformed JSON body" : cause instanceof Error ? cause.message : String(cause),
+          });
+        }
+      }
 
       // Server-Sent Events over plain node:http — no dependency, and the wire
       // format is readable by eye: one `data:` line per DeltaMessage.
@@ -46,6 +62,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
 
       // `since` present → replay the backlog after that version first (§7.3).
       // Absent → live only: a fresh client gets state from its queries, not history.
+      // A sync client with no cursor gets a reset of its query results instead.
       const sinceParam = url.searchParams.get("since");
       const since = sinceParam === null ? undefined : Number(sinceParam);
 
@@ -62,6 +79,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
           res.write(`data: ${JSON.stringify(message)}\n\n`);
         },
         since,
+        sync,
       );
 
       // Pings keep proxies from timing out the idle stream — and double as the
@@ -73,10 +91,18 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
         }
         res.write(":ping\n\n");
       }, 25_000);
-      req.on("close", () => {
+      // `res` closes when the socket does. `req` can close earlier on a POST
+      // once the body has been read, which is not the end of the stream — so
+      // the cleanup is shared and runs once, from whichever fires last.
+      let closed = false;
+      const stop = () => {
+        if (closed) return;
+        closed = true;
         clearInterval(ping);
         unsubscribe();
-      });
+      };
+      req.on("close", stop);
+      res.on("close", stop);
       return;
     }
 
