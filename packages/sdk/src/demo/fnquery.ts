@@ -16,12 +16,13 @@ import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import {
   FnQueryError,
   defineRegistry,
+  keep,
   overlapsReadSet,
   query,
   wireHash,
   type SealedReadSet,
 } from "../sdk/shared/fnquery.ts";
-import { SchemaMismatchError } from "../sdk/shared/protocol.ts";
+import { SchemaMismatchError, type FnResultMessage } from "../sdk/shared/protocol.ts";
 import { hashQueryAst } from "../sdk/fn/extract.ts";
 import { Schema } from "../sdk/shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
@@ -142,6 +143,7 @@ async function main(): Promise<void> {
   await testExtract();
   await testHashAndSchema();
   await testAccessClass();
+  await testCoverage();
   console.log("\nfunction queries: all checks passed");
 }
 
@@ -656,6 +658,291 @@ async function testAccessClass(): Promise<void> {
     "user_a",
   );
   check("another team's issue stays hidden", JSON.stringify(hidden.result) === "[]", JSON.stringify(hidden.result));
+}
+
+async function testCoverage(): Promise<void> {
+  const server = serverFor({});
+  seed(server);
+  let blocked = false;
+  const waiters: (() => void)[] = [];
+  const block = (): Promise<void> => new Promise((resolve) => waiters.push(resolve));
+  let releaseReject: () => void = () => {};
+  const rejectedAck = new Promise<void>((resolve) => {
+    releaseReject = resolve;
+  });
+
+  const client = new TripleClient({
+    schema,
+    fnGraceMs: 40,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async () => {
+        await rejectedAck;
+        return { kind: "reject", mutationId: "m", reason: "no" };
+      },
+      broadcast: async () => {},
+      fn: async (message) => {
+        if (blocked) await block();
+        return message.watch
+          ? server.functions.watch(message, "user_a")
+          : server.functions.run(message, "user_a");
+      },
+      fnUnwatch: async (message) => {
+        server.functions.unwatch(message, "user_a");
+      },
+      deltas: () => () => {},
+    },
+  });
+
+  blocked = true;
+  const first = client.watch(openCount, { me });
+  for (let i = 0; i < 40 && first.status === "loading"; i++) await Promise.resolve();
+  check("an uncovered run stays provisional", first.status === "provisional", first.status);
+  check("provisional does not flash an empty result", first.data === undefined, String(first.data));
+  blocked = false;
+  for (const release of waiters.splice(0)) release();
+  await first.ready;
+  check(
+    "the server result confirms the watch",
+    first.status === "confirmed" && first.data === 2,
+    `${first.status} ${String(first.data)}`,
+  );
+
+  blocked = true;
+  const second = client.watch(openCount, { me });
+  await second.ready;
+  check(
+    "a covered watch answers locally before the server",
+    second.status === "local" && second.data === 2,
+    `${second.status} ${String(second.data)}`,
+  );
+  blocked = false;
+  for (const release of waiters.splice(0)) release();
+  for (let i = 0; i < 40 && second.status !== "confirmed"; i++) await Promise.resolve();
+  check("the server then confirms the local result", second.status === "confirmed" && second.data === 2);
+
+  const closing = client.transact((tx) => {
+    tx.edit(Issue, "issue_a1").status = "done";
+  });
+  await flush();
+  check("an optimistic write updates the local result", second.data === 1, String(second.data));
+  check("the optimistic result is local", second.status === "local", second.status);
+  releaseReject();
+  const rejected = await catches(closing);
+  check("the server rejection comes back", rejected instanceof Error);
+  await flush();
+  check("reject rebases to the previous result", second.data === 2, String(second.data));
+  check("rebase is confirmed", second.status === "confirmed", second.status);
+  first.close();
+  second.close();
+  client.disconnect();
+
+  await testGrace(server);
+  await testWarm(server);
+  await testReconnect(server);
+}
+
+async function testGrace(server: TripleServer): Promise<void> {
+  let blocked = false;
+  const waiters: (() => void)[] = [];
+  const client = new TripleClient({
+    schema,
+    fnGraceMs: 40,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => server.transact(message, "user_a"),
+      broadcast: async () => {},
+      fn: async (message) => {
+        if (blocked) await new Promise<void>((resolve) => waiters.push(resolve));
+        return server.functions.watch(message, "user_a");
+      },
+      fnUnwatch: async (message) => {
+        server.functions.unwatch(message, "user_a");
+      },
+      deltas: () => () => {},
+    },
+  });
+  const a = client.watch(openCount, { me });
+  const b = client.watch(openCount, { me });
+  await a.ready;
+  await b.ready;
+  a.close();
+  await flush();
+  check("one watch still holds the triples", b.data === 2);
+  b.close();
+  blocked = true;
+  const during = client.watch(openCount, { me });
+  await during.ready;
+  check(
+    "a re-watch inside the grace period is still local",
+    during.status === "local" && during.data === 2,
+    `${during.status} ${String(during.data)}`,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const after = client.watch(openCount, { me });
+  for (let i = 0; i < 40 && after.status === "loading"; i++) await Promise.resolve();
+  check("after the grace period the data is gone", after.status === "provisional" && after.data === undefined, after.status);
+  blocked = false;
+  for (const release of waiters) release();
+  during.close();
+  after.close();
+  client.disconnect();
+}
+
+async function testWarm(server: TripleServer): Promise<void> {
+  let calls = 0;
+  let gate: (() => void) | undefined;
+  let warmDone: () => void = () => {};
+  const warmed = new Promise<void>((resolve) => {
+    warmDone = resolve;
+  });
+  const bag = { raw: null as string | null };
+  const persistence = {
+    load: () => bag.raw,
+    save: (state: string) => {
+      bag.raw = state;
+    },
+  };
+  const transport: Transport = {
+    query: async (message) => server.query(message, "user_a"),
+    transact: async (message) => server.transact(message, "user_a"),
+    broadcast: async () => {},
+    fn: async (message) => {
+      calls++;
+      if (calls > 1) {
+        await new Promise<void>((resolve) => {
+          gate = resolve;
+        });
+      }
+      const result = await server.functions.watch(message, "user_a");
+      if (calls === 1) warmDone();
+      return result;
+    },
+    fnUnwatch: async (message) => {
+      server.functions.unwatch(message, "user_a");
+    },
+    deltas: () => () => {},
+  };
+  const client = new TripleClient({
+    schema,
+    transport,
+    persistence,
+    sync: [keep(openCount, { me })],
+  });
+  await warmed;
+  await flush();
+  const live = client.watch(openCount, { me });
+  await live.ready;
+  check(
+    "a kept function is local on the next watch",
+    live.status === "local" && live.data === 2,
+    `${live.status} ${String(live.data)}`,
+  );
+  gate?.();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  client.disconnect();
+
+  let since: number | undefined;
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const restored = new TripleClient({
+    schema,
+    persistence,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => server.transact(message, "user_a"),
+      broadcast: async () => {},
+      fn: async (message) => {
+        since = message.since;
+        await held;
+        return server.functions.watch(message, "user_a");
+      },
+      fnUnwatch: async () => {},
+      deltas: () => () => {},
+    },
+  });
+  const again = restored.watch(openCount, { me });
+  await again.ready;
+  check(
+    "a restarted client answers locally and sends its cursor",
+    again.status === "local" && again.data === 2 && since !== undefined,
+    `${again.status} since=${String(since)}`,
+  );
+  release();
+  again.close();
+  restored.disconnect();
+}
+
+async function testReconnect(server: TripleServer): Promise<void> {
+  const seen: FnResultMessage[] = [];
+  const requests: { since?: number; resume?: boolean }[] = [];
+  const client = new TripleClient({
+    schema,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => server.transact(message, "user_a"),
+      broadcast: async () => {},
+      fn: async (message) => {
+        requests.push({ since: message.since, resume: message.resume });
+        const result = message.watch
+          ? await server.functions.watch(message, "user_a")
+          : await server.functions.run(message, "user_a");
+        seen.push(result);
+        return result;
+      },
+      fnUnwatch: async (message) => {
+        server.functions.unwatch(message, "user_a");
+      },
+      deltas: (_getSince, onMessage) => {
+        onMessage({
+          kind: "hello",
+          epoch: server.epoch,
+          version: server.storage.version,
+          schema: schema.hash,
+          compatible: [schema.hash],
+        });
+        return () => {};
+      },
+    },
+  });
+  const live = client.watch(openCount, { me });
+  await live.ready;
+  check("the first sync sends the whole read set", seen[0]?.reset === true && (seen[0]?.triples?.length ?? 0) > 0);
+
+  const flip = (status: string) => {
+    const tx = server.transaction();
+    tx.edit(Issue, "issue_a1").status = status;
+    server.commit(tx);
+  };
+  flip("done");
+  await settle(server);
+  const before = requests.length;
+  client.disconnect();
+  client.connect();
+  await flush();
+  check(
+    "reconnect sends the cursor",
+    requests.length > before && requests.at(-1)?.since !== undefined && requests.at(-1)?.resume === true,
+    JSON.stringify(requests.at(-1)),
+  );
+  for (let i = 0; i < 40 && live.data !== 1; i++) await Promise.resolve();
+  check("a cursor inside the window is a diff", seen.at(-1)?.reset === false, JSON.stringify(seen.at(-1)?.reset));
+  check("the diff updates the local result", live.data === 1, String(live.data));
+
+  let status = "done";
+  for (let i = 0; i < 8; i++) {
+    status = status === "done" ? "open" : "done";
+    flip(status);
+    await settle(server);
+  }
+  await live.refresh();
+  await flush();
+  check("a cursor past the retained window resets", seen.at(-1)?.reset === true, String(seen.at(-1)?.reset));
+  check("the reset lands on the current result", live.data === (status === "done" ? 1 : 2), String(live.data));
+  live.close();
+  client.disconnect();
 }
 
 await main();

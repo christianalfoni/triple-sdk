@@ -1,18 +1,19 @@
 /**
  * SPEC §6.11 — one watched function on the client.
  *
- * The server streams the facts the function read. Local writes re-run the same
- * function against the local store (confirmed + pending) as soon as the read set
- * overlaps, and the server result replaces that when the authoritative run
- * arrives and nothing is still pending.
+ * Run locally against the triples already synced for this read set. If every
+ * key is covered, the result is `local` until the server agrees (`confirmed`).
+ * A key that was never synced is provisional: keep the previous result rather
+ * than flash an empty one. Local writes re-run immediately; ack and reject rebase.
  */
 
 import {
+  argsKey,
   canonicalJson,
   executeFunctionQuery,
-  wireHash,
   overlapsReadSet,
   resolveFnLimits,
+  wireHash,
   type ExecutedQuery,
   type FunctionQuery,
   type SealedReadSet,
@@ -22,6 +23,15 @@ import type { Readable, Triple } from "../shared/types.ts";
 import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
 import { SchemaMismatchError } from "./transport.ts";
 
+export type FnSyncPatch = {
+  cursor: number;
+  reset?: boolean;
+  triples?: Triple[];
+  added?: Triple[];
+  removed?: Triple[];
+  covered?: string[];
+};
+
 export type FnLiveHost = {
   schema: AppSchema;
   schemaHash: string;
@@ -30,17 +40,27 @@ export type FnLiveHost = {
   connect(): void;
   request(message: FnRequestMessage): Promise<FnResultMessage>;
   unwatch(message: FnUnwatchMessage): Promise<void>;
-  replaceFacts(owner: { facts: Triple[] }, triples: Triple[], version: number): void;
-  release(live: { facts: Triple[] }): void;
+  applySync(live: FunctionLive<any>, patch: FnSyncPatch): void;
+  covers(read: SealedReadSet): boolean;
+  noteCovered(): void;
+  cursorFor(hash: string, argsKey: string): number | undefined;
+  rememberCursor(hash: string, argsKey: string, cursor: number): void;
+  reindex(live: FunctionLive<any>, read: SealedReadSet | undefined): void;
+  release(live: FunctionLive<any>): void;
 };
 
-export type FnStatus = "loading" | "ready" | "error" | "outdated";
+export type FnStatus = "loading" | "local" | "confirmed" | "provisional" | "error" | "outdated";
 
 export class FunctionLive<Result> {
   readonly query: FunctionQuery<object, Result>;
   readonly args: object;
-  /** Facts currently held for this watch. The client uses this when evicting. */
+  /** Triples this watch is holding. Refcounted by the client. */
   facts: Triple[] = [];
+  /** Keys the server said this sync covers. */
+  syncedKeys: string[] = [];
+  /** Point keys currently indexed for local invalidation. */
+  indexedKeys: string[] = [];
+  cursor: number | undefined;
   status: FnStatus = "loading";
   error?: Error;
   data: Result | undefined;
@@ -55,6 +75,7 @@ export class FunctionLive<Result> {
   #listeners = new Set<(data: Result | undefined) => void>();
   #registered = false;
   #closed = false;
+  #settled = false;
   #generation = 0;
   #ready!: () => void;
 
@@ -68,9 +89,13 @@ export class FunctionLive<Result> {
     void this.#load();
   }
 
+  readSet(): SealedReadSet | undefined {
+    return this.#read;
+  }
+
   subscribe(listener: (data: Result | undefined) => void): () => void {
     this.#listeners.add(listener);
-    if (this.status !== "loading") listener(this.data);
+    if (this.status === "local" || this.status === "confirmed") listener(this.data);
     return () => this.#listeners.delete(listener);
   }
 
@@ -87,7 +112,7 @@ export class FunctionLive<Result> {
         args: this.args as Record<string, unknown>,
       });
     }
-    this.facts = [];
+    this.#host.reindex(this, undefined);
     this.#host.release(this);
   }
 
@@ -96,13 +121,12 @@ export class FunctionLive<Result> {
     this.#emit();
   }
 
-  /** Epoch moved or the stream asked for a rebuild. Re-subscribe and replace facts. */
+  /** Re-ask with the cursor. The server diffs, or resets if the cursor aged out. */
   async refresh(): Promise<void> {
     if (this.#closed || this.status === "outdated") return;
     await this.#load();
   }
 
-  /** A local or streamed delta. Re-run only when it overlaps this read set. */
   onLocal(delta: { added: Triple[]; removed: Triple[] }): void {
     if (this.#closed || !this.#read) return;
     if (!overlapsReadSet(this.#read, delta)) return;
@@ -112,7 +136,8 @@ export class FunctionLive<Result> {
   onServer(message: FnUpdateMessage): void {
     if (this.#closed) return;
     if (message.hash !== this.query.hash || message.argsKey !== this.#argsKey) return;
-    if (message.triples) this.#host.replaceFacts(this, message.triples, message.version);
+    if (this.cursor !== undefined && message.cursor < this.cursor) return;
+    this.#takeSync(message);
     if (message.result !== undefined) {
       this.#serverResult = message.result as Result;
       try {
@@ -126,15 +151,18 @@ export class FunctionLive<Result> {
 
   async #load(): Promise<void> {
     this.#host.connect();
-    if (this.#registered) {
-      await this.#host.unwatch({
-        kind: "fnUnwatch",
-        schema: this.#host.schemaHash,
-        hash: wireHash(this.query.hash, this.#host.schemaHash),
-        args: this.args as Record<string, unknown>,
-      });
-      this.#registered = false;
+    const local = await this.#execute();
+    if (!this.#closed && local && this.#host.covers(local.read)) {
+      this.#read = local.read;
+      this.#host.reindex(this, local.read);
+      this.#assign(local.result as Result, false);
+      this.status = "local";
+      this.#emit();
+      this.#settle();
+    } else if (!this.#serverJson) {
+      this.status = "provisional";
     }
+    const since = this.cursor ?? this.#host.cursorFor(this.query.hash, argsKey(this.args));
     try {
       const response = await this.#host.request({
         kind: "fn",
@@ -142,41 +170,71 @@ export class FunctionLive<Result> {
         hash: wireHash(this.query.hash, this.#host.schemaHash),
         args: this.args as Record<string, unknown>,
         watch: true,
+        ...(since !== undefined ? { since } : {}),
+        ...(this.#registered ? { resume: true } : {}),
       });
       if (this.#closed) {
-        await this.#host.unwatch({
-          kind: "fnUnwatch",
-          schema: this.#host.schemaHash,
-          hash: wireHash(this.query.hash, this.#host.schemaHash),
-          args: this.args as Record<string, unknown>,
-        });
+        if (!this.#registered) {
+          await this.#host.unwatch({
+            kind: "fnUnwatch",
+            schema: this.#host.schemaHash,
+            hash: wireHash(this.query.hash, this.#host.schemaHash),
+            args: this.args as Record<string, unknown>,
+          });
+        }
         return;
       }
       this.#registered = true;
       this.#argsKey = response.argsKey;
-      this.#host.replaceFacts(this, response.triples, response.version);
+      this.#takeSync(response);
       this.#serverResult = response.result as Result;
       this.#serverJson = canonicalJson(response.result);
-      this.#assign(response.result as Result, false);
       await this.#rerun("server");
-      if (this.#closed) return;
-      this.status = "ready";
+      if (this.#closed || this.status === "error") {
+        this.#settle();
+        return;
+      }
+      if (this.#host.pendingCount() === 0) this.status = "confirmed";
       this.error = undefined;
     } catch (cause) {
       if (this.#closed) return;
       this.status = cause instanceof SchemaMismatchError ? "outdated" : "error";
       this.error = cause instanceof Error ? cause : new Error(String(cause));
-      if (cause instanceof SchemaMismatchError) this.#host.connect();
     }
     this.#emit();
-    this.#ready();
+    this.#settle();
   }
 
   async #rerun(reason: "local" | "server"): Promise<void> {
     const generation = ++this.#generation;
-    let out: ExecutedQuery;
+    const out = await this.#execute();
+    if (generation !== this.#generation || this.#closed || !out) return;
+    this.#read = out.read;
+    this.#host.reindex(this, out.read);
+    const covered = this.#host.covers(out.read);
+    const pending = this.#host.pendingCount() > 0;
+    const matchesServer = this.#serverJson !== undefined && out.resultJson === this.#serverJson;
+    if (!covered) {
+      if (reason === "server" && this.#serverResult !== undefined) {
+        this.status = "confirmed";
+        this.#assign(this.#serverResult as Result, true);
+        return;
+      }
+      this.status = "provisional";
+      return;
+    }
+    if (reason === "server" && !pending && !matchesServer) {
+      this.status = "confirmed";
+      this.#assign(this.#serverResult as Result, true);
+      return;
+    }
+    this.status = pending || !matchesServer ? "local" : "confirmed";
+    this.#assign(out.result as Result, true);
+  }
+
+  async #execute(): Promise<ExecutedQuery | undefined> {
     try {
-      out = await executeFunctionQuery({
+      return await executeFunctionQuery({
         query: this.query as FunctionQuery<object, unknown>,
         args: this.args,
         store: this.#host.view(),
@@ -185,23 +243,22 @@ export class FunctionLive<Result> {
         widen: false,
       });
     } catch (cause) {
-      if (generation !== this.#generation || this.#closed) return;
+      if (this.#closed) return undefined;
       this.status = "error";
       this.error = cause instanceof Error ? cause : new Error(String(cause));
       this.#emit();
-      return;
+      return undefined;
     }
-    if (generation !== this.#generation || this.#closed) return;
-    this.#read = out.read;
-    const pending = this.#host.pendingCount() > 0;
-    if (reason === "server" && !pending && this.#serverJson !== undefined && out.resultJson !== this.#serverJson) {
-      // The authoritative result wins once nothing local is in flight. A function
-      // that read the clock or Math.random can disagree with itself; the server's
-      // value is the one subscribers keep.
-      this.#assign(this.#serverResult as Result, true);
-      return;
+  }
+
+  #takeSync(message: FnSyncPatch & { argsKey?: string }): void {
+    this.#host.applySync(this, message);
+    this.cursor = message.cursor;
+    if (message.covered) {
+      this.syncedKeys = message.covered;
+      this.#host.noteCovered();
     }
-    this.#assign(out.result as Result, true);
+    this.#host.rememberCursor(this.query.hash, argsKey(this.args), message.cursor);
   }
 
   #assign(result: Result, emit: boolean): void {
@@ -214,7 +271,13 @@ export class FunctionLive<Result> {
     const changed = json !== this.#json;
     this.data = result;
     this.#json = json;
-    if (emit && changed && this.status !== "loading") this.#emit();
+    if (emit && changed && (this.status === "local" || this.status === "confirmed")) this.#emit();
+  }
+
+  #settle(): void {
+    if (this.#settled) return;
+    this.#settled = true;
+    this.#ready();
   }
 
   #emit(): void {

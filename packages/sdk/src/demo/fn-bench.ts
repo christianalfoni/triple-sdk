@@ -14,6 +14,7 @@ import { definePolicy } from "../sdk/server/policy.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { Query } from "../sdk/shared/query.ts";
 import { defineRegistry, query } from "../sdk/shared/fnquery.ts";
+import type { FnResultMessage } from "../sdk/shared/protocol.ts";
 import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { Issue, User, schema } from "./fn/schema.ts";
@@ -343,3 +344,74 @@ console.log(
 console.log(
   "A title write re-runs every main query that selects title. The function only read status, so it does not.",
 );
+
+await benchCoverage();
+
+async function benchCoverage(): Promise<void> {
+  const server = new TripleServer({ schema, queries: registry });
+  seed(server);
+  const owner = { me: { id: "user_0" } };
+  let wireBytes = 0;
+  const transportFor = (actor: string): Transport => ({
+    query: async (message) => server.query(message, actor),
+    transact: async (message) => server.transact(message, actor),
+    broadcast: async () => {},
+    fn: async (message) => {
+      const result = message.watch
+        ? await server.functions.watch(message, actor)
+        : await server.functions.run(message, actor);
+      if (actor === "user_0" && wireBytes === 0) wireBytes = server.functions.stats.bytes;
+      return result;
+    },
+    fnUnwatch: async (message) => {
+      server.functions.unwatch(message, actor);
+    },
+    deltas: () => () => {},
+  });
+
+  server.functions.resetStats();
+  const client = new TripleClient({ schema, transport: transportFor("user_0") });
+  const coldStart = performance.now();
+  const cold = client.watch(openCount, owner);
+  await cold.ready;
+  const coldMs = performance.now() - coldStart;
+
+  let localMs = 0;
+  let confirmedMs = 0;
+  const warmStart = performance.now();
+  const warm = client.watch(openCount, owner);
+  warm.subscribe(() => {
+    if (warm.status === "local" && localMs === 0) localMs = performance.now() - warmStart;
+    if (warm.status === "confirmed" && confirmedMs === 0) confirmedMs = performance.now() - warmStart;
+  });
+  await warm.ready;
+  for (let i = 0; i < 30 && warm.status !== "confirmed"; i++) await Promise.resolve();
+  if (localMs === 0 && (warm.status === "local" || warm.status === "confirmed")) {
+    localMs = performance.now() - warmStart;
+  }
+  if (confirmedMs === 0) confirmedMs = performance.now() - warmStart;
+
+  const snapshot = (await server.functions.run(
+    { kind: "fn", schema: schema.hash, hash: openCount.hash, args: owner },
+    "user_0",
+  )) as FnResultMessage;
+  const retained = JSON.stringify(snapshot.triples ?? []).length;
+  const tripleCount = snapshot.triples?.length ?? 0;
+
+  server.functions.resetStats();
+  server.functions.attach("user_0", () => {});
+  setStatus(server, "done");
+  await server.functions.idle();
+  const updateBytes = server.functions.stats.bytes;
+
+  console.log("\ncoverage — one owner, the open-count function");
+  console.log(`| | time to first result |`);
+  console.log(`| --- | --- |`);
+  console.log(`| cold (server) | ${coldMs.toFixed(2)} ms |`);
+  console.log(`| warm, local | ${localMs.toFixed(2)} ms |`);
+  console.log(`| warm, confirmed | ${confirmedMs.toFixed(2)} ms |`);
+  console.log(`\nwire bytes per watch (first payload): ${wireBytes}`);
+  console.log(`wire bytes for one status update: ${updateBytes}`);
+  console.log(`retained per client: ${tripleCount} triples, ${retained} JSON bytes`);
+  client.disconnect();
+}

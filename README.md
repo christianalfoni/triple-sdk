@@ -185,7 +185,10 @@ still works and is not shared. The read set is the triple index keys the
 function actually touched, so a title write does not wake a function that only
 read status. `fn:extract` (and the Vite plugin `functionQueries()`) hashes the
 printed AST, so a reformat is not a new function, and sends it with the schema
-fingerprint.
+fingerprint. A watch syncs the triples that read set touched. The next run is
+local if those keys are already here (`local`, then `confirmed`); a key that
+isn't synced stays provisional instead of flashing an empty result.
+`keep(fn, args)` on the client's `sync` option warms that set from startup.
 
 > ✓ the same function, client and server, no query language · ✗ the server will not run a hash it did not build; arbitrary `Date.now()` inside a function will not reconcile
 > SPEC §6.11

@@ -23,7 +23,22 @@ import {
   type QueryBuilder,
   type ValueOfField,
 } from "../shared/query.ts";
-import { FnQueryError, isFunctionQuery, wireHash, type FunctionQuery } from "../shared/fnquery.ts";
+import {
+  FnQueryError,
+  coveredKeys,
+  isFunctionQuery,
+  keyAV,
+  keyE,
+  keyEA,
+  keyMA,
+  KEY_ALL,
+  overlapsReadSet,
+  wireHash,
+  writeChanges,
+  type FunctionQuery,
+  type SealedReadSet,
+  type WarmWatch,
+} from "../shared/fnquery.ts";
 import type { AppSchema, EntityDef, Schema } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
 import { tripleKey } from "../shared/value.ts";
@@ -31,7 +46,7 @@ import { Transaction } from "../shared/transaction.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
 import type { DeltaMessage, Operation, StreamMessage } from "../shared/protocol.ts";
 import { SchemaMismatchError, type Transport } from "./transport.ts";
-import { FunctionLive, type FnLiveHost } from "./fnlive.ts";
+import { FunctionLive, type FnLiveHost, type FnSyncPatch } from "./fnlive.ts";
 
 /** Live-query re-executions since the last read. The benchmark uses this. */
 let liveReruns = 0;
@@ -58,6 +73,10 @@ export type TripleClientOptions = {
   schema: AppSchema;
   transport: Transport;
   persistence?: ClientPersistence;
+  /** Functions whose triples should be local from startup (§6.11). */
+  sync?: readonly WarmWatch[];
+  /** How long an unwatched triple stays before it is dropped. Default 200ms. */
+  fnGraceMs?: number;
 };
 
 /**
@@ -113,6 +132,17 @@ export class TripleClient {
   #flushTimer?: ReturnType<typeof setTimeout>;
   #live = new Set<AnyLiveQuery>();
   #fnLives = new Set<FunctionLive<any>>();
+  #warm = new Set<FunctionLive<any>>();
+  #fnGraceMs: number;
+  /** triple key → holders. Count 0 is inside the grace window. */
+  #factRefs = new Map<string, { triple: Triple; count: number; timer?: ReturnType<typeof setTimeout> }>();
+  #covered = new Set<string>();
+  #cursors = new Map<string, number>();
+  /** Keys whose last watch closed, kept until the grace timer so a re-watch is still local. */
+  #graceKeys = new Set<string>();
+  #seenHello = false;
+  #byKey = new Map<string, Set<FunctionLive<any>>>();
+  #ranged = new Set<FunctionLive<any>>();
 
   constructor(options: TripleClientOptions) {
     this.#app = options.schema;
@@ -120,7 +150,11 @@ export class TripleClient {
     this.#schemaHash = options.schema.hash;
     this.#transport = options.transport;
     this.#persistence = options.persistence;
+    this.#fnGraceMs = options.fnGraceMs ?? 200;
     this.#hydrate();
+    for (const item of options.sync ?? []) {
+      this.#warm.add(this.watch(item.query, item.args) as FunctionLive<any>);
+    }
   }
 
   /** Boot from the last saved state, if it was written by this schema generation. */
@@ -134,6 +168,8 @@ export class TripleClient {
         version: number;
         triples: Triple[];
         outbox: { mutationId: string; operations: Operation[]; delta: Delta }[];
+        cursors?: [string, number][];
+        covered?: string[];
       };
       if (saved.schema !== this.#schemaHash) {
         // The CACHE is disposable across schema generations — the user's unsent
@@ -158,6 +194,8 @@ export class TripleClient {
       this.#confirmed.apply({ added: saved.triples, removed: [] });
       this.#version = saved.version;
       this.#epoch = saved.epoch;
+      for (const [key, cursor] of saved.cursors ?? []) this.#cursors.set(key, cursor);
+      for (const key of saved.covered ?? []) this.#covered.add(key);
       for (const entry of saved.outbox) {
         this.#outbox.push(entry);
         this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta });
@@ -173,7 +211,7 @@ export class TripleClient {
     if (!this.#persistence) return;
     // Cheap dirty check before the O(store) stringify (§13): nothing durable
     // changed, nothing to save.
-    const key = `${this.#version}|${this.#outbox.length}|${this.#confirmed.size}|${this.#pending.length}`;
+    const key = `${this.#version}|${this.#outbox.length}|${this.#confirmed.size}|${this.#pending.length}|${this.#cursors.size}|${this.#covered.size}`;
     if (key === this.#lastSavedKey) return;
     this.#lastSavedKey = key;
     clearTimeout(this.#saveTimer);
@@ -185,6 +223,8 @@ export class TripleClient {
           version: this.#version,
           triples: this.#confirmed.snapshot(),
           outbox: this.#outbox,
+          cursors: [...this.#cursors],
+          covered: [...this.#covered, ...this.#graceKeys],
         }),
       );
     }, 100);
@@ -272,10 +312,14 @@ export class TripleClient {
    */
   connect(): void {
     if (this.#disconnect) return;
-    this.#disconnect = this.#transport.deltas(
+    // Set before deltas() so a hello that arrives inside the handshake cannot
+    // re-enter connect. The real disconnect replaces this placeholder.
+    this.#disconnect = () => {};
+    const stop = this.#transport.deltas(
       () => this.#version,
       (message) => this.#onStream(message),
     );
+    this.#disconnect = stop;
     this.#scheduleDrain();
   }
 
@@ -376,16 +420,37 @@ export class TripleClient {
         this.#resync();
       } else {
         this.#epoch = message.epoch;
+        if (this.#seenHello) {
+          // After the handshake returns. Refreshing inline re-enters connect.
+          queueMicrotask(() => {
+            if (!this.#disconnect) return;
+            for (const live of this.#fnLives) {
+              if (live.cursor !== undefined) void live.refresh();
+            }
+          });
+        }
       }
+      this.#seenHello = true;
       return;
     }
     this.#applyRemote(message);
   }
 
   #resync(): void {
+    for (const slot of this.#factRefs.values()) {
+      if (slot.timer) clearTimeout(slot.timer);
+    }
+    this.#factRefs.clear();
+    this.#covered.clear();
+    this.#graceKeys.clear();
+    this.#cursors.clear();
     this.#confirmed = new Store();
     this.#version = 0;
-    for (const live of this.#fnLives) live.facts = [];
+    for (const live of this.#fnLives) {
+      live.facts = [];
+      live.syncedKeys = [];
+      live.cursor = undefined;
+    }
     for (const live of this.#live) void live.refresh();
     for (const live of this.#fnLives) void live.refresh();
   }
@@ -459,9 +524,7 @@ export class TripleClient {
         needed.add(tripleKey(triple));
       }
     }
-    for (const live of this.#fnLives) {
-      for (const triple of live.facts) needed.add(tripleKey(triple));
-    }
+    for (const key of this.#factRefs.keys()) needed.add(key);
     const removed = this.#confirmed
       .snapshot()
       .filter((triple) => !needed.has(tripleKey(triple)));
@@ -572,24 +635,126 @@ export class TripleClient {
         if (!send) return Promise.resolve();
         return send.call(this.#transport, message);
       },
-      replaceFacts: (owner, triples, version) => this.#replaceFnFacts(owner, triples, version),
+      applySync: (live, patch) => this.#applyFnSync(live as FunctionLive<any>, patch),
+      covers: (read) =>
+        coveredKeys(read).every((key) => this.#covered.has(key) || this.#graceKeys.has(key)),
+      noteCovered: () => {
+        this.#rebuildCovered();
+        this.#persist();
+      },
+      cursorFor: (hash, argsKey) => this.#cursors.get(`${hash}\u0000${argsKey}`),
+      rememberCursor: (hash, argsKey, cursor) => {
+        this.#cursors.set(`${hash}\u0000${argsKey}`, cursor);
+        this.#persist();
+      },
+      reindex: (live, read) => this.#reindexFn(live as FunctionLive<any>, read),
       release: (live) => {
         const fn = live as FunctionLive<any>;
+        const keys = fn.syncedKeys;
+        this.#releaseFacts(fn.facts, true);
         fn.facts = [];
+        fn.syncedKeys = [];
         this.#fnLives.delete(fn);
-        this.#evict();
+        this.#warm.delete(fn);
+        this.#rebuildCovered();
+        this.#graceCovered(keys);
       },
     };
   }
 
-  #replaceFnFacts(owner: { facts: Triple[] }, triples: Triple[], version: number): void {
-    // A snapshot from before the cursor would resurrect facts a later delta
-    // already replaced. Equal versions are the commit we just applied.
-    if (this.#version > version) return;
-    owner.facts = triples;
-    this.#confirmed.apply({ added: triples, removed: [] });
-    if (this.#version === 0) this.#version = version;
-    this.#evict();
+  #rebuildCovered(): void {
+    this.#covered.clear();
+    for (const live of this.#fnLives) {
+      for (const key of live.syncedKeys) this.#covered.add(key);
+    }
+  }
+
+  /** A closed watch's keys stay covered until the triple grace expires. */
+  #graceCovered(keys: readonly string[]): void {
+    const extra = keys.filter((key) => !this.#covered.has(key));
+    if (extra.length === 0) return;
+    for (const key of extra) this.#graceKeys.add(key);
+    const timer = setTimeout(() => {
+      for (const key of extra) {
+        if (!this.#covered.has(key)) this.#graceKeys.delete(key);
+      }
+      this.#persist();
+    }, this.#fnGraceMs);
+    timer.unref?.();
+  }
+
+  #reindexFn(live: FunctionLive<any>, read: SealedReadSet | undefined): void {
+    for (const key of live.indexedKeys) this.#byKey.get(key)?.delete(live);
+    this.#ranged.delete(live);
+    live.indexedKeys = read ? [...read.keys] : [];
+    for (const key of live.indexedKeys) {
+      let set = this.#byKey.get(key);
+      if (!set) this.#byKey.set(key, (set = new Set()));
+      set.add(live);
+    }
+    if (read && read.ranges.length > 0) this.#ranged.add(live);
+  }
+
+  #applyFnSync(live: FunctionLive<any>, patch: FnSyncPatch): void {
+    const next = patch.reset || patch.triples
+      ? (patch.triples ?? [])
+      : mergeFacts(live.facts, patch.added ?? [], patch.removed ?? []);
+    const prevKeys = new Set(live.facts.map((triple) => tripleKey(triple)));
+    const nextKeys = new Set(next.map((triple) => tripleKey(triple)));
+    this.#releaseFacts(
+      live.facts.filter((triple) => !nextKeys.has(tripleKey(triple))),
+      false,
+    );
+    this.#holdFacts(next.filter((triple) => !prevKeys.has(tripleKey(triple))));
+    live.facts = next;
+    if (this.#version === 0) this.#version = patch.cursor;
+    this.#persist();
+  }
+
+  #holdFacts(triples: Triple[]): void {
+    for (const triple of triples) {
+      const key = tripleKey(triple);
+      const slot = this.#factRefs.get(key);
+      if (slot) {
+        if (slot.timer) {
+          clearTimeout(slot.timer);
+          slot.timer = undefined;
+        }
+        slot.count++;
+        continue;
+      }
+      this.#factRefs.set(key, { triple, count: 1 });
+      this.#confirmed.apply({ added: [triple], removed: [] });
+    }
+  }
+
+  #releaseFacts(triples: Triple[], grace: boolean): void {
+    const dropped: Triple[] = [];
+    for (const triple of triples) {
+      const key = tripleKey(triple);
+      const slot = this.#factRefs.get(key);
+      if (!slot) continue;
+      slot.count--;
+      if (slot.count > 0) continue;
+      if (slot.timer) {
+        clearTimeout(slot.timer);
+        slot.timer = undefined;
+      }
+      if (!grace) {
+        this.#factRefs.delete(key);
+        dropped.push(slot.triple);
+        continue;
+      }
+      slot.timer = setTimeout(() => {
+        if (slot.count > 0) return;
+        this.#factRefs.delete(key);
+        this.#confirmed.apply({ added: [], removed: [slot.triple] });
+        this.#notify({ added: [], removed: [slot.triple] });
+        this.#persist();
+      }, this.#fnGraceMs);
+      slot.timer.unref?.();
+    }
+    if (dropped.length > 0) this.#confirmed.apply({ added: [], removed: dropped });
   }
 
   // ---------------------------------------------------------------------------
@@ -750,7 +915,24 @@ export class TripleClient {
     for (const live of this.#live) {
       if (live.affectedBy(touched)) live.rematerialize();
     }
-    for (const live of this.#fnLives) live.onLocal(delta);
+    const hit = new Set<FunctionLive<any>>();
+    for (const change of writeChanges(delta)) {
+      const keys = [
+        KEY_ALL,
+        keyE(change.entity),
+        keyEA(change.entity, change.attribute),
+        keyMA(change.attribute),
+        ...change.values.map((value) => keyAV(change.attribute, value)),
+      ];
+      for (const key of keys) {
+        for (const live of this.#byKey.get(key) ?? []) hit.add(live);
+      }
+    }
+    for (const live of this.#ranged) {
+      const read = live.readSet();
+      if (read && overlapsReadSet(read, delta)) hit.add(live);
+    }
+    for (const live of hit) live.onLocal(delta);
   }
 }
 
@@ -914,4 +1096,17 @@ export class LiveQuery<
   #emit(): void {
     for (const listener of this.#listeners) listener(this.data);
   }
+}
+
+function mergeFacts(current: Triple[], added: Triple[], removed: Triple[]): Triple[] {
+  const drop = new Set(removed.map((triple) => tripleKey(triple)));
+  const kept = current.filter((triple) => !drop.has(tripleKey(triple)));
+  const have = new Set(kept.map((triple) => tripleKey(triple)));
+  for (const triple of added) {
+    const key = tripleKey(triple);
+    if (have.has(key)) continue;
+    have.add(key);
+    kept.push(triple);
+  }
+  return kept;
 }

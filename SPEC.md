@@ -815,10 +815,21 @@ sent when those changed, so the client can re-run locally.
 
 **What is synced.** The triples behind the keys the function touched — the
 equality or range triples that selected the rows, and the attributes the
-function then read — and only the ones the actor may see. The client holds
-those and re-runs the same function against confirmed + pending. A local write
-re-runs immediately when it overlaps the read set. The server result replaces
-it once nothing is still pending.
+function then read — and only the ones the actor may see. Each watch has a
+cursor. A re-run that changes the read set sends the added and removed
+triples; a cursor the server no longer has (the last 8 snapshots are kept)
+gets the whole set again. Triples are refcounted across a client's watches.
+Unwatching drops what nothing else needs, after a short grace so a re-watch
+is still local.
+
+The client runs the function against that set *before* the server answers.
+Every key the local run read was synced: the result is `local`, then
+`confirmed` once the server agrees. A key that was never synced is
+provisional — the previous result stays up, and an empty one is not flashed.
+A local write re-runs the functions whose read set it overlaps; the ack or
+the rejection rebases. Cursors and the covered keys are part of the persisted
+cache, so a restart sends the cursor and still answers locally. `keep(fn, args)`
+in `sync` starts that watch at startup, the same idea as `Sync.build`.
 
 **Caps.** Each run stops at `maxReads` triples fetched (default 20,000) or
 `maxMs` (default 100), checked at every `db` call and when the function

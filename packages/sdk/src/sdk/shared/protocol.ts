@@ -70,6 +70,13 @@ export type FnRequestMessage = {
   hash: string;
   args: Record<string, unknown>;
   watch?: boolean;
+  /**
+   * Version of the triple set this client already holds for the watch.
+   * Absent on the first sync. Too old for the server's retained window → reset.
+   */
+  since?: number;
+  /** Re-sync an existing watch without counting another subscriber. */
+  resume?: boolean;
 };
 
 export type FnResultMessage = {
@@ -77,10 +84,17 @@ export type FnResultMessage = {
   hash: string;
   argsKey: string;
   version: number;
+  /** Same number as `version`: the cursor to send next time. */
+  cursor: number;
   result: unknown;
   resultHash: string;
-  /** Facts the function read, already access-filtered. Enough to re-run locally. */
-  triples: Triple[];
+  /** Read-set keys this payload covers. A local run inside them is `local`. */
+  covered?: string[];
+  /** Replace the watch's triples. `added`/`removed` are ignored. */
+  reset?: boolean;
+  triples?: Triple[];
+  added?: Triple[];
+  removed?: Triple[];
   /** The read set was widened to attribute keys (§6.11). */
   widened?: boolean;
 };
@@ -102,9 +116,14 @@ export type FnUpdateMessage = {
   hash: string;
   argsKey: string;
   version: number;
+  cursor: number;
   resultHash: string;
   result?: unknown;
+  covered?: string[];
+  reset?: boolean;
   triples?: Triple[];
+  added?: Triple[];
+  removed?: Triple[];
 };
 
 /** The proposed delta was committed. The client drops it from `pending` (§8.2). */

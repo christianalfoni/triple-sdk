@@ -27,6 +27,7 @@ import {
   KEY_ALL,
   argsKey,
   assertJsonArgs,
+  coveredKeys,
   defaultFnLimits,
   encodedInRange,
   executeFunctionQuery,
@@ -70,6 +71,8 @@ type Exec = {
   triples: Triple[];
   factsKey: string;
   version: number;
+  /** Recent triple sets, oldest first, so a cursor still in the window diffs. */
+  history: { version: number; triples: Triple[] }[];
   widened: boolean;
   actors: Map<Id, number>;
 };
@@ -77,7 +80,7 @@ type Exec = {
 const emptyRegistry: QueryRegistry = { get: () => undefined };
 
 export class FunctionQueryHost {
-  readonly stats = { runs: 0, matched: 0, delivered: 0 };
+  readonly stats = { runs: 0, matched: 0, delivered: 0, bytes: 0 };
   readonly #limits: FnLimits;
   readonly #registry: QueryRegistry;
   readonly #execs = new Map<string, Exec>();
@@ -106,6 +109,7 @@ export class FunctionQueryHost {
     this.stats.runs = 0;
     this.stats.matched = 0;
     this.stats.delivered = 0;
+    this.stats.bytes = 0;
   }
 
   /** Resolves when every re-run scheduled by the writes so far has finished. */
@@ -154,10 +158,17 @@ export class FunctionQueryHost {
     if (!subs) this.#subs.set(actor, (subs = new Map()));
     const subKey = `${query.hash}\u0000${argsKeyValue}`;
     const sub = subs.get(subKey);
-    if (sub) sub.count++;
-    else subs.set(subKey, { query, args, argsKey: argsKeyValue, count: 1 });
-    const exec = await this.#ensure(query, args, accessKey, actor, 1);
-    return this.#result(exec);
+    const resuming = message.resume === true && sub !== undefined;
+    if (resuming) {
+      const existing = this.#execs.get(`${query.hash}\u0000${argsKeyValue}\u0000${accessKey}`);
+      if (existing) return this.#account(this.#syncReply(existing, message.since));
+    }
+    if (!resuming) {
+      if (sub) sub.count++;
+      else subs.set(subKey, { query, args, argsKey: argsKeyValue, count: 1 });
+    }
+    const exec = await this.#ensure(query, args, accessKey, actor, resuming ? sub!.count : 1);
+    return this.#account(this.#syncReply(exec, message.since));
   }
 
   unwatch(message: FnUnwatchMessage, actor: Id): void {
@@ -238,10 +249,13 @@ export class FunctionQueryHost {
         kind: "fn",
         hash: exec.hash,
         argsKey: exec.argsKey,
-        version: this.server.storage.version,
+        version: exec.version,
+        cursor: exec.version,
         resultHash: hashText(exec.resultJson),
         result: exec.result,
+        reset: true,
         triples: exec.triples,
+        covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
       });
     }
   }
@@ -257,22 +271,31 @@ export class FunctionQueryHost {
     const resultChanged = out.resultJson !== exec.resultJson;
     const facts = factKey(out.triples);
     const factsChanged = facts !== exec.factsKey;
+    const previous = exec.triples;
     exec.result = out.result;
     exec.resultJson = out.resultJson;
     exec.triples = out.triples;
     exec.factsKey = facts;
     exec.version = version;
+    if (factsChanged) {
+      exec.history.push({ version, triples: out.triples });
+      if (exec.history.length > FACT_HISTORY) exec.history.shift();
+    }
     this.#index(exec);
     if (!resultChanged && !factsChanged) return;
     if (resultChanged) this.stats.delivered++;
+    const diff = diffTriples(previous, out.triples);
     const message: FnUpdateMessage = {
       kind: "fn",
       hash: exec.hash,
       argsKey: exec.argsKey,
       version,
+      cursor: version,
       resultHash: hashText(out.resultJson),
+      covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
+      reset: false,
       ...(resultChanged ? { result: out.result } : {}),
-      ...(factsChanged || resultChanged ? { triples: out.triples } : {}),
+      ...(factsChanged ? { added: diff.added, removed: diff.removed } : {}),
     };
     for (const subscriber of exec.actors.keys()) this.#deliver(subscriber, exec, message);
   }
@@ -398,6 +421,7 @@ export class FunctionQueryHost {
       triples: out.triples,
       factsKey: factKey(out.triples),
       version: this.server.storage.version,
+      history: [{ version: this.server.storage.version, triples: out.triples }],
       widened: out.read.widened,
       actors: new Map([[actor, count]]),
     };
@@ -502,16 +526,39 @@ export class FunctionQueryHost {
       this.#latest.set(`${actor}\u0000${exec.id}`, message);
       return;
     }
+    const bytes = JSON.stringify(message).length;
+    this.stats.bytes += bytes * sends.size;
     for (const send of sends) send(message);
   }
 
   #result(exec: Exec): FnResultMessage {
-    return this.#resultFrom(exec.hash, exec.argsKey, exec.version, {
+    return this.#syncReply(exec);
+  }
+
+  #syncReply(exec: Exec, since?: number): FnResultMessage {
+    const read = { keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened };
+    const covered = coveredKeys(read);
+    const base = {
+      kind: "fnResult" as const,
+      hash: exec.hash,
+      argsKey: exec.argsKey,
+      version: exec.version,
+      cursor: exec.version,
       result: exec.result,
-      resultJson: exec.resultJson,
-      triples: exec.triples,
-      read: { keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened },
-    });
+      resultHash: hashText(exec.resultJson),
+      covered,
+      ...(exec.widened ? { widened: true } : {}),
+    };
+    if (since === exec.version) return { ...base, reset: false, added: [], removed: [] };
+    const from = since === undefined ? undefined : exec.history.find((snap) => snap.version === since);
+    if (!from) return { ...base, reset: true, triples: exec.triples };
+    const diff = diffTriples(from.triples, exec.triples);
+    return { ...base, reset: false, added: diff.added, removed: diff.removed };
+  }
+
+  #account(message: FnResultMessage): FnResultMessage {
+    this.stats.bytes += JSON.stringify(message).length;
+    return message;
   }
 
   #resultFrom(
@@ -525,8 +572,11 @@ export class FunctionQueryHost {
       hash,
       argsKey: key,
       version,
+      cursor: version,
       result: out.result,
       resultHash: hashText(out.resultJson),
+      covered: coveredKeys(out.read),
+      reset: true,
       triples: out.triples,
       ...(out.read.widened ? { widened: true } : {}),
     };
@@ -543,6 +593,18 @@ function actorFrom(exec: Exec): Id {
   return exec.actors.keys().next().value ?? "system";
 }
 
+const FACT_HISTORY = 8;
+
 function factKey(triples: Triple[]): string {
   return triples.map(tripleKey).sort().join("\n");
+}
+
+function diffTriples(prev: Triple[], next: Triple[]): { added: Triple[]; removed: Triple[] } {
+  const before = new Map(prev.map((triple) => [tripleKey(triple), triple]));
+  const after = new Map(next.map((triple) => [tripleKey(triple), triple]));
+  const removed: Triple[] = [];
+  const added: Triple[] = [];
+  for (const [key, triple] of before) if (!after.has(key)) removed.push(triple);
+  for (const [key, triple] of after) if (!before.has(key)) added.push(triple);
+  return { added, removed };
 }

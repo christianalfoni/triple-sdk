@@ -75,6 +75,16 @@ export function resolveFnLimits(partial?: Partial<FnLimits>): FnLimits {
  * built against. A schema the server does not accept is `schema_mismatch`,
  * not a run against the wrong shape.
  */
+/** One function to keep warm from startup, so a later watch can answer locally. */
+export type WarmWatch = {
+  query: AnyFunctionQuery;
+  args: Record<string, unknown>;
+};
+
+export function keep<A extends object>(query: FunctionQuery<A, unknown>, args: A): WarmWatch {
+  return { query: query as AnyFunctionQuery, args: args as Record<string, unknown> };
+}
+
 export function wireHash(astHash: string, schemaHash: string): string {
   return `${astHash}@${schemaHash}`;
 }
@@ -268,6 +278,18 @@ export function encodedInRange(encoded: string, range: EncodedRange): boolean {
   if (range.lt !== undefined && !(encoded < range.lt)) return false;
   if (range.lte !== undefined && !(encoded <= range.lte)) return false;
   return true;
+}
+
+/** Stable strings for the keys a run covered. Local runs compare against these. */
+export function coveredKeys(read: SealedReadSet): string[] {
+  const keys = [...read.keys];
+  for (const range of read.ranges) {
+    keys.push(
+      ["rg", range.predicate, range.gt ?? "", range.gte ?? "", range.lt ?? "", range.lte ?? ""].join("\u0000"),
+    );
+  }
+  keys.sort();
+  return keys;
 }
 
 /** Does this delta touch any key in the read set? No-op replaces do not. */
