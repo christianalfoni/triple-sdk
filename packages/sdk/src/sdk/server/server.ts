@@ -6,7 +6,7 @@
  * its problem — see ./http.ts for the Node HTTP binding.
  */
 
-import type { AppSchema, Schema } from "../shared/schema.ts";
+import { FieldBuilder, type AppSchema, type Schema } from "../shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples } from "../shared/query.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
@@ -149,6 +149,7 @@ export class TripleServer {
     this.#required.clear();
     for (const [name, entity] of Object.entries(app.entities)) {
       const required = Object.entries(entity)
+        .filter((entry): entry is [string, FieldBuilder<never, boolean, boolean>] => entry[1] instanceof FieldBuilder)
         .filter(([, builder]) => !builder.field.multiple && !builder.field.optional)
         .map(([field]) => `${name}/${field}`);
       this.#required.set(name, required);

@@ -10,9 +10,11 @@
  */
 
 import { TripleClient, takeLiveReruns, type Transport } from "../sdk/client/index.ts";
+import { definePolicy } from "../sdk/server/policy.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { Query } from "../sdk/shared/query.ts";
 import { defineRegistry, query } from "../sdk/shared/fnquery.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { Issue, User, schema } from "./fn/schema.ts";
 
@@ -191,11 +193,141 @@ async function timed(fn: () => void | Promise<void>, writes: number): Promise<nu
   return (performance.now() - start) / writes;
 }
 
+const BenchUser = Schema.from({ name: Schema.string() });
+const BenchTeam = Schema.from({ name: Schema.string(), member: Schema.ref(BenchUser).multiple() });
+const BenchMember = Schema.from({
+  team: Schema.ref(BenchTeam),
+  user: Schema.ref(BenchUser),
+});
+const BenchIssue = Schema.from({
+  title: Schema.string(),
+  status: Schema.string(),
+  team: Schema.ref(BenchTeam),
+}).access((rules) => [rules.via("team", BenchMember, "user")]);
+const accessSchema = Schema.build({
+  user: BenchUser,
+  team: BenchTeam,
+  member: BenchMember,
+  issue: BenchIssue,
+});
+const teamTitles = query(async (db, args: { team: Ref }) => {
+  const issues = await db.find(BenchIssue, { team: args.team });
+  return issues.map((issue) => issue.title);
+});
+const accessRegistry = defineRegistry({ [teamTitles.hash]: teamTitles });
+
+function seedTeams(server: TripleServer, subscribers: number): void {
+  const tx = server.transaction();
+  for (let team = 0; team < OWNERS; team++) {
+    const teamId = `team_${team}`;
+    tx.edit(BenchTeam, teamId).name = `Team ${team}`;
+    for (let index = 0; index < PER_OWNER; index++) {
+      const issue = tx.edit(BenchIssue, `issue_${team}_${index}`);
+      issue.title = `Issue ${team}.${index}`;
+      issue.status = "open";
+      issue.team = { id: teamId };
+    }
+  }
+  for (let index = 0; index < subscribers; index++) {
+    const team = index % OWNERS;
+    const user = `user_${index}`;
+    tx.edit(BenchUser, user).name = user;
+    const member = tx.edit(BenchMember, `member_${index}`);
+    member.team = { id: `team_${team}` };
+    member.user = { id: user };
+    tx.edit(BenchTeam, `team_${team}`).member.push({ id: user });
+  }
+  server.commit(tx);
+}
+
+async function watchTeams(server: TripleServer, subscribers: number): Promise<void> {
+  for (let index = 0; index < subscribers; index++) {
+    const team = index % OWNERS;
+    await server.functions.watch(
+      {
+        kind: "fn",
+        schema: accessSchema.hash,
+        hash: teamTitles.hash,
+        args: { team: { id: `team_${team}` } },
+        watch: true,
+      },
+      `user_${index}`,
+    );
+  }
+}
+
+function retitle(server: TripleServer): void {
+  const tx = server.transaction();
+  tx.edit(BenchIssue, "issue_0_1").title = `renamed ${Math.random()}`;
+  server.commit(tx);
+}
+
+async function benchShared(subscribers: number): Promise<void> {
+  const server = new TripleServer({ schema: accessSchema, queries: accessRegistry });
+  seedTeams(server, subscribers);
+  await watchTeams(server, subscribers);
+  server.functions.resetStats();
+  retitle(server);
+  await server.functions.idle();
+  const reruns = server.functions.stats.runs;
+  const ms = await timed(async () => {
+    retitle(server);
+    await server.functions.idle();
+  }, 20);
+  rows.push({ subscribers, system: "function, access class", write: "title", reruns, ms: ms.toFixed(2) });
+}
+
+async function benchPerActor(subscribers: number): Promise<void> {
+  const Policy = definePolicy({ actor: BenchUser });
+  const closure = Policy.build(accessSchema, {
+    user: Policy.from(BenchUser, {
+      read: () => true,
+      create: () => true,
+      update: () => true,
+      delete: () => true,
+    }),
+    team: Policy.from(BenchTeam, {
+      read: () => true,
+      create: () => true,
+      update: () => true,
+      delete: () => true,
+    }),
+    member: Policy.from(BenchMember, {
+      read: () => true,
+      create: () => true,
+      update: () => true,
+      delete: () => true,
+    }),
+    issue: Policy.from(BenchIssue, {
+      fields: { team: true },
+      read: (ctx) => ctx.fields.team?.id !== undefined,
+      create: () => true,
+      update: () => true,
+      delete: () => true,
+    }),
+  });
+  const server = new TripleServer({ schema: accessSchema, policy: closure, queries: accessRegistry });
+  seedTeams(server, subscribers);
+  await watchTeams(server, subscribers);
+  server.functions.resetStats();
+  retitle(server);
+  await server.functions.idle();
+  const reruns = server.functions.stats.runs;
+  const ms = await timed(async () => {
+    retitle(server);
+    await server.functions.idle();
+  }, 10);
+  rows.push({ subscribers, system: "function, per actor", write: "title", reruns, ms: ms.toFixed(2) });
+}
+
 console.log(`\nfunction queries vs main — ${OWNERS} owners × ${PER_OWNER} issues, no policy`);
 for (const subscribers of SUBSCRIBERS) {
   await benchMain(subscribers);
   await benchFn(subscribers);
 }
+console.log(`\nteam membership — ${OWNERS} teams, subscribers spread one team each`);
+await benchShared(1000);
+await benchPerActor(1000);
 
 const header = ["subscribers", "system", "write", "re-runs", "ms / write"];
 console.log(`\n| ${header.join(" | ")} |`);

@@ -30,6 +30,7 @@
  */
 
 import type { Id, Value } from "./types.ts";
+import type { ValueOfField } from "./query.ts";
 
 export type FieldType = "string" | "number" | "boolean" | "ref" | "object";
 
@@ -163,11 +164,152 @@ export type ObjectShape = Record<
   FieldBuilder<Exclude<FieldType, "ref">, false, boolean, unknown>
 >;
 
-/** One entity: just its fields. The NAME is the key in `Schema.build` (§4.6). */
-export type EntityDef = Record<string, AnyFieldBuilder>;
+/**
+ * One entity: its fields, plus the optional `.access()` chain `Schema.from`
+ * attaches. The chain is non-enumerable and is never a field. The NAME is the
+ * key in `Schema.build` (§4.6).
+ */
+export type EntityDef = Record<string, AnyFieldBuilder | ((...args: any[]) => any)>;
+
+/** Field builders only. Skips the non-enumerable `.access()` chain. */
+export function eachField(entity: EntityDef): [string, AnyFieldBuilder][] {
+  const out: [string, AnyFieldBuilder][] = [];
+  for (const [field, builder] of Object.entries(entity)) {
+    if (builder instanceof FieldBuilder) out.push([field, builder]);
+  }
+  return out;
+}
 
 /** The app's entity registry, e.g. `{ user: User, team: Team, todo: Todo }`. */
 export type Entities = Record<string, EntityDef>;
+
+/**
+ * Declarative access on a model (§6.11). Pure data — the callbacks only exist
+ * so the rules are typed. Several rules are OR. Each rule is `me` or `via`,
+ * plus conditions that must all hold.
+ *
+ *   Schema.from({ ... }).access((r) => [
+ *     r.me("owner").when("status", "draft"),
+ *     r.via("team", Member, "user").whenNot("status", "draft"),
+ *   ])
+ */
+const MODEL_ACCESS = Symbol("modelAccess");
+
+export type AccessWhen =
+  | { field: string; equals: Value | readonly Value[] }
+  | { field: string; not: Value | readonly Value[] };
+
+export type AccessRule = {
+  kind: "me" | "via";
+  field: string;
+  link?: EntityDef;
+  keyField?: string;
+  userField?: string;
+  userIsRef?: boolean;
+  when: readonly AccessWhen[];
+};
+
+export function modelAccess(entity: EntityDef): readonly AccessRule[] | undefined {
+  return (entity as { [MODEL_ACCESS]?: readonly AccessRule[] })[MODEL_ACCESS];
+}
+
+type FieldKey<E> = {
+  [K in keyof E]-?: E[K] extends AnyFieldBuilder ? K : never;
+}[keyof E] &
+  string;
+
+type ActorKey<E> = {
+  [K in keyof E]-?: E[K] extends FieldBuilder<"string" | "ref", infer M, boolean, unknown>
+    ? M extends true
+      ? never
+      : K
+    : never;
+}[keyof E] &
+  string;
+
+type RefKey<E> = {
+  [K in keyof E]-?: E[K] extends FieldBuilder<"ref", infer M, boolean, unknown>
+    ? M extends true
+      ? never
+      : K
+    : never;
+}[keyof E] &
+  string;
+
+type RefTargetOf<B> = B extends FieldBuilder<"ref", boolean, boolean, infer R> ? R : never;
+type SameRef<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+type ViaField<E, L, K> = K extends keyof E
+  ? K extends keyof L
+    ? SameRef<RefTargetOf<E[K]>, RefTargetOf<L[K]>> extends true
+      ? K
+      : never
+    : never
+  : never;
+
+export class AccessRuleBuilder<E extends EntityDef> {
+  constructor(private readonly rule: AccessRule) {}
+
+  when<K extends FieldKey<E>>(
+    field: K,
+    value: ValueOfField<E[K]> | readonly ValueOfField<E[K]>[],
+  ): AccessRuleBuilder<E> {
+    return new AccessRuleBuilder({
+      ...this.rule,
+      when: [...this.rule.when, { field, equals: value as Value }],
+    });
+  }
+
+  whenNot<K extends FieldKey<E>>(
+    field: K,
+    value: ValueOfField<E[K]> | readonly ValueOfField<E[K]>[],
+  ): AccessRuleBuilder<E> {
+    return new AccessRuleBuilder({
+      ...this.rule,
+      when: [...this.rule.when, { field, not: value as Value }],
+    });
+  }
+
+  /** @internal */
+  data(): AccessRule {
+    return this.rule;
+  }
+}
+
+export class RuleBuilder<E extends EntityDef> {
+  me<K extends ActorKey<E>>(field: K): AccessRuleBuilder<E> {
+    return new AccessRuleBuilder({ kind: "me", field, when: [] });
+  }
+
+  via<K extends RefKey<E>, L extends EntityDef, U extends RefKey<L>>(
+    field: K & ViaField<E, L, K>,
+    link: L,
+    userField: U,
+  ): AccessRuleBuilder<E> {
+    const entity = link;
+    const on = field as string;
+    const user = entity[userField as string];
+    if (!(user instanceof FieldBuilder)) {
+      throw new Error(`Rule.via user field "${String(userField)}" is not a field of the link entity.`);
+    }
+    if (!(entity[on] instanceof FieldBuilder)) {
+      throw new Error(`Rule.via key field "${on}" is not a field of the link entity.`);
+    }
+    const types = Array.isArray(user.field.type) ? user.field.type : [user.field.type];
+    return new AccessRuleBuilder({
+      kind: "via",
+      field: on,
+      link: entity,
+      keyField: on,
+      userField: userField as string,
+      userIsRef: types.includes("ref"),
+      when: [],
+    });
+  }
+}
+
+export type Ruled<F extends EntityDef> = F & {
+  access(define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]): Ruled<F>;
+};
 
 /**
  * Where a stamped entity keeps its name. A symbol, and non-enumerable, so
@@ -240,7 +382,7 @@ export const Schema = {
    * through `from` checks every value is a field builder AT THE DEFINITION, not
    * three files away where the registry assembles.
    */
-  from<F extends EntityDef>(fields: F): F {
+  from<F extends EntityDef>(fields: F): Ruled<F> {
     for (const [field, builder] of Object.entries(fields)) {
       if (!(builder instanceof FieldBuilder)) {
         throw new Error(
@@ -248,7 +390,30 @@ export const Schema = {
         );
       }
     }
-    return fields;
+    const checkField = (field: string, what: string) => {
+      if (!(fields[field] instanceof FieldBuilder)) {
+        throw new Error(`${what} names "${field}", which is not a field of this entity.`);
+      }
+    };
+    Object.defineProperty(fields, "access", {
+      enumerable: false,
+      configurable: true,
+      value: (define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]) => {
+        const rules = define(new RuleBuilder<F>());
+        for (const rule of rules) {
+          const data = rule.data();
+          checkField(data.field, "Access rule");
+          for (const cond of data.when) checkField(cond.field, "Access condition");
+        }
+        Object.defineProperty(fields, MODEL_ACCESS, {
+          value: rules.map((rule) => rule.data()),
+          enumerable: false,
+          configurable: true,
+        });
+        return fields;
+      },
+    });
+    return fields as Ruled<F>;
   },
 
   /** Assemble the app's schema: `Schema.build({ user: User, team: Team, todo: Todo })`. */
@@ -368,7 +533,7 @@ export const Schema = {
 export function flattenEntities(entities: Entities): Schema {
   const flat: Schema = {};
   for (const [name, entity] of Object.entries(entities)) {
-    for (const [field, builder] of Object.entries(entity)) {
+    for (const [field, builder] of eachField(entity)) {
       flat[`${name}/${field}`] = builder.field;
     }
   }
@@ -474,7 +639,7 @@ export function schemaHash(entities: Entities): string {
   const canonical = Object.entries(entities)
     .map(([entity, fields]) => ({
       name: entity,
-      fields: Object.entries(fields)
+      fields: eachField(fields)
         .map(([name, builder]) => ({
           name,
           type: builder.field.type,
@@ -634,7 +799,7 @@ export function declarationOf(entities: Entities): SchemaDeclaration {
   const out: SchemaDeclaration = { entities: {} };
   for (const [name, entity] of Object.entries(entities)) {
     const fields: Record<string, FieldDeclaration> = {};
-    for (const [field, builder] of Object.entries(entity)) fields[field] = declarationOfField(builder);
+    for (const [field, builder] of eachField(entity)) fields[field] = declarationOfField(builder);
     out.entities[name] = { fields };
   }
   return out;

@@ -5,9 +5,9 @@
  * an unknown hash is an error. There is no path that evaluates a string.
  *
  * Watches with the same hash, the same args, and the same access class share
- * one execution. With no policy every caller is one class. With a policy the
- * class is the actor: a `read` closure may branch on `ctx.actor.id`, and this
- * runtime does not try to prove that two actors see the same world.
+ * one execution. The class is the grants of `.access()` (`me` binds the actor,
+ * `via` binds the link keys — the teams they belong to). A closure `Policy`
+ * is the escape hatch: unshared, and it wins when it is installed.
  *
  * A commit probes the topic index by hash: (E), (E, A), (A, V), (Model, A),
  * and — only for that attribute — the sorted ranges. One write re-runs each
@@ -15,7 +15,8 @@
  */
 
 import { createReadFilter, canSeeSubject, type Policy } from "./policy.ts";
-import type { AppSchema } from "../shared/schema.ts";
+import { accessAllows, accessGrants } from "../shared/access.ts";
+import { subjectEntityName, type AppSchema } from "../shared/schema.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
@@ -30,6 +31,8 @@ import {
   encodedInRange,
   executeFunctionQuery,
   hashText,
+  overlapsReadSet,
+  parseWireHash,
   keyAV,
   keyE,
   keyEA,
@@ -84,6 +87,11 @@ export class FunctionQueryHost {
   readonly #latest = new Map<string, FnUpdateMessage>();
   #inflight = 0;
   #idleResolve: (() => void) | undefined;
+  /** actor → the grants last computed for them, and the reads that grant depends on. */
+  readonly #grants = new Map<Id, { key: string; deps: SealedReadSet }>();
+  /** Executions built while reseating an actor. The write that moved them must not run them twice. */
+  readonly #fresh = new Set<Exec>();
+  readonly #subs = new Map<Id, Map<string, { query: AnyFunctionQuery; args: Record<string, unknown>; argsKey: string; count: number }>>();
 
   constructor(
     private readonly server: FnServer,
@@ -140,39 +148,36 @@ export class FunctionQueryHost {
   }
 
   async watch(message: FnRequestMessage, actor: Id): Promise<FnResultMessage> {
-    const { query, args, id, accessKey } = this.#parse(message, actor);
-    const existing = this.#execs.get(id);
-    if (existing) {
-      existing.actors.set(actor, (existing.actors.get(actor) ?? 0) + 1);
-      return this.#result(existing);
-    }
-    const out = await this.#execute(query, args, actor);
-    const raced = this.#execs.get(id);
-    if (raced) {
-      raced.actors.set(actor, (raced.actors.get(actor) ?? 0) + 1);
-      return this.#result(raced);
-    }
-    const exec = this.#adopt(id, query, args, accessKey, actor, out);
-    this.#index(exec);
+    const { query, args, accessKey } = this.#parse(message, actor);
+    const argsKeyValue = argsKey(args);
+    let subs = this.#subs.get(actor);
+    if (!subs) this.#subs.set(actor, (subs = new Map()));
+    const subKey = `${query.hash}\u0000${argsKeyValue}`;
+    const sub = subs.get(subKey);
+    if (sub) sub.count++;
+    else subs.set(subKey, { query, args, argsKey: argsKeyValue, count: 1 });
+    const exec = await this.#ensure(query, args, accessKey, actor, 1);
     return this.#result(exec);
   }
 
   unwatch(message: FnUnwatchMessage, actor: Id): void {
     this.#checkSchema(message.schema);
+    const parsed = parseWireHash(message.hash);
+    if (parsed.schema && !this.server.acceptedSchemas.has(parsed.schema)) return;
     const args = assertJsonArgs(message.args);
-    const id = this.#id(message.hash, args, actor);
-    const exec = this.#execs.get(id);
-    if (!exec) return;
-    const next = (exec.actors.get(actor) ?? 1) - 1;
-    if (next > 0) {
-      exec.actors.set(actor, next);
-      return;
-    }
-    exec.actors.delete(actor);
-    this.#latest.delete(`${actor}\u0000${exec.id}`);
-    if (exec.actors.size === 0) {
-      this.#unindex(exec);
-      this.#execs.delete(exec.id);
+    const query = this.#registry.get(parsed.ast);
+    if (!query) return;
+    const accessKey = this.#grants.get(actor)?.key ?? this.#computeGrants(actor).key;
+    const subKey = `${query.hash}\u0000${argsKey(args)}`;
+    const subs = this.#subs.get(actor);
+    const sub = subs?.get(subKey);
+    if (!sub) return;
+    sub.count--;
+    if (sub.count <= 0) subs!.delete(subKey);
+    this.#release(actor, sub, accessKey, 1);
+    if (subs && subs.size === 0) {
+      this.#subs.delete(actor);
+      this.#grants.delete(actor);
     }
   }
 
@@ -181,17 +186,62 @@ export class FunctionQueryHost {
    * Each overlapping execution re-runs once, shared across its subscribers.
    */
   afterWrite(delta: Delta, version: number): void {
-    const execs = this.#affected(delta);
-    this.stats.matched += execs.size;
-    for (const exec of execs) {
-      this.#inflight++;
-      void this.#rerun(exec, version).finally(() => {
-        this.#inflight--;
-        if (this.#inflight === 0) {
-          const resolve = this.#idleResolve;
-          this.#idleResolve = undefined;
-          resolve?.();
-        }
+    this.#inflight++;
+    void this.#afterWrite(delta, version).finally(() => {
+      this.#inflight--;
+      if (this.#inflight === 0) {
+        const resolve = this.#idleResolve;
+        this.#idleResolve = undefined;
+        resolve?.();
+      }
+    });
+  }
+
+  async #afterWrite(delta: Delta, version: number): Promise<void> {
+    await this.#moveClasses(delta);
+    const execs = [...this.#affected(delta)].filter((exec) => !this.#fresh.delete(exec));
+    this.#fresh.clear();
+    this.stats.matched += execs.length;
+    await Promise.all(execs.map((exec) => this.#rerun(exec, version)));
+  }
+
+  /** A membership write changes who an actor is. Move their watches onto the new class. */
+  async #moveClasses(delta: Delta): Promise<void> {
+    const moved: { actor: Id; next: { key: string; deps: SealedReadSet } }[] = [];
+    for (const [actor, grant] of this.#grants) {
+      if (grant.deps.keys.size === 0 && grant.deps.ranges.length === 0) continue;
+      if (!overlapsReadSet(grant.deps, delta)) continue;
+      const next = this.#computeGrants(actor);
+      if (next.key === grant.key) {
+        this.#grants.set(actor, next);
+        continue;
+      }
+      moved.push({ actor, next });
+    }
+    for (const { actor, next } of moved) {
+      const previous = this.#grants.get(actor);
+      this.#grants.set(actor, next);
+      if (previous) await this.#reseat(actor, previous.key, next.key);
+    }
+  }
+
+  async #reseat(actor: Id, from: string, to: string): Promise<void> {
+    const subs = this.#subs.get(actor);
+    if (!subs) return;
+    for (const sub of subs.values()) {
+      this.#release(actor, sub, from, sub.count);
+      const id = `${sub.query.hash}\u0000${sub.argsKey}\u0000${to}`;
+      const existed = this.#execs.has(id);
+      const exec = await this.#ensure(sub.query, sub.args, to, actor, sub.count);
+      if (!existed) this.#fresh.add(exec);
+      this.#deliver(actor, exec, {
+        kind: "fn",
+        hash: exec.hash,
+        argsKey: exec.argsKey,
+        version: this.server.storage.version,
+        resultHash: hashText(exec.resultJson),
+        result: exec.result,
+        triples: exec.triples,
       });
     }
   }
@@ -279,6 +329,52 @@ export class FunctionQueryHost {
     }
   }
 
+  async #ensure(
+    query: AnyFunctionQuery,
+    args: Record<string, unknown>,
+    accessKey: string,
+    actor: Id,
+    add: number,
+  ): Promise<Exec> {
+    const id = `${query.hash}\u0000${argsKey(args)}\u0000${accessKey}`;
+    const existing = this.#execs.get(id);
+    if (existing) {
+      existing.actors.set(actor, (existing.actors.get(actor) ?? 0) + add);
+      return existing;
+    }
+    const out = await this.#execute(query, args, actor);
+    const raced = this.#execs.get(id);
+    if (raced) {
+      raced.actors.set(actor, (raced.actors.get(actor) ?? 0) + add);
+      return raced;
+    }
+    const exec = this.#adopt(id, query, args, accessKey, actor, out, add);
+    this.#index(exec);
+    return exec;
+  }
+
+  #release(
+    actor: Id,
+    sub: { query: AnyFunctionQuery; argsKey: string },
+    accessKey: string,
+    count: number,
+  ): void {
+    const id = `${sub.query.hash}\u0000${sub.argsKey}\u0000${accessKey}`;
+    const exec = this.#execs.get(id);
+    if (!exec) return;
+    const next = (exec.actors.get(actor) ?? 0) - count;
+    if (next > 0) {
+      exec.actors.set(actor, next);
+      return;
+    }
+    exec.actors.delete(actor);
+    this.#latest.delete(`${actor}\u0000${exec.id}`);
+    if (exec.actors.size === 0) {
+      this.#unindex(exec);
+      this.#execs.delete(id);
+    }
+  }
+
   #adopt(
     id: string,
     query: AnyFunctionQuery,
@@ -286,6 +382,7 @@ export class FunctionQueryHost {
     accessKey: string,
     actor: Id,
     out: ExecutedQuery,
+    count = 1,
   ): Exec {
     const exec: Exec = {
       id,
@@ -302,7 +399,7 @@ export class FunctionQueryHost {
       factsKey: factKey(out.triples),
       version: this.server.storage.version,
       widened: out.read.widened,
-      actors: new Map([[actor, 1]]),
+      actors: new Map([[actor, count]]),
     };
     this.#execs.set(id, exec);
     return exec;
@@ -335,12 +432,20 @@ export class FunctionQueryHost {
 
   #access(log: Parameters<typeof recordingReadable>[1], actor: Id) {
     const policy = this.server.policy;
-    if (!policy) return {};
     const recording: Readable = recordingReadable(this.server.storage, log);
-    const filter = createReadFilter(recording, policy, actor);
+    if (policy) {
+      const filter = createReadFilter(recording, policy, actor);
+      return {
+        canSee: (subject: Id) => canSeeSubject(recording, policy, actor, subject),
+        allow: (triple: Triple) => filter(triple),
+      };
+    }
     return {
-      canSee: (subject: Id) => canSeeSubject(recording, policy, actor, subject),
-      allow: (triple: Triple) => filter(triple),
+      canSee: (subject: Id) => {
+        const entity = this.server.app.entities[subjectEntityName(subject)];
+        if (!entity) return false;
+        return accessAllows(recording, entity, actor, subject);
+      },
     };
   }
 
@@ -352,22 +457,36 @@ export class FunctionQueryHost {
     return { query, args, accessKey, id: `${message.hash}\u0000${argsKey(args)}\u0000${accessKey}` };
   }
 
-  #id(hash: string, args: Record<string, unknown>, actor: Id): string {
-    return `${hash}\u0000${argsKey(args)}\u0000${this.#accessKey(actor)}`;
+  #accessKey(actor: Id): string {
+    const grant = this.#computeGrants(actor);
+    const previous = this.#grants.get(actor);
+    this.#grants.set(actor, grant);
+    if (previous && previous.key !== grant.key) {
+      // Called from a request, before this request's subscription is recorded.
+      // Existing watches move now; the in-flight watch joins the new class below.
+      void this.#reseat(actor, previous.key, grant.key);
+    }
+    return grant.key;
   }
 
-  #accessKey(actor: Id): string {
-    // No policy: every caller sees the same store. A policy closure may branch
-    // on the actor id, so distinct actors do not share an execution.
-    return this.server.policy ? `actor:${actor}` : "*";
+  #computeGrants(actor: Id): { key: string; deps: SealedReadSet } {
+    // A closure policy can branch on anything it reads. It is not a class.
+    if (this.server.policy) {
+      return { key: `closure:${actor}`, deps: { keys: new Set(), ranges: [], widened: false } };
+    }
+    return accessGrants(this.server.storage, this.server.app, actor);
   }
 
   #require(hash: string): AnyFunctionQuery {
-    const query = this.#registry.get(hash);
+    const parsed = parseWireHash(hash);
+    if (parsed.schema && !this.server.acceptedSchemas.has(parsed.schema)) {
+      throw new SchemaMismatchError();
+    }
+    const query = this.#registry.get(parsed.ast);
     if (!query) {
       throw new FnQueryError(
         "unknown_query",
-        `Unknown function query "${hash}". The server only runs queries registered at build time.`,
+        `Unknown function query "${parsed.ast}". The server only runs queries registered at build time.`,
       );
     }
     return query;
@@ -415,7 +534,12 @@ export class FunctionQueryHost {
 }
 
 function actorFrom(exec: Exec): Id {
-  if (exec.accessKey.startsWith("actor:")) return exec.accessKey.slice("actor:".length);
+  if (exec.accessKey.startsWith("closure:")) return exec.accessKey.slice("closure:".length);
+  const me = exec.accessKey.split("|").find((part) => part.startsWith("me:"));
+  if (me) {
+    const actor = me.slice(me.lastIndexOf(":") + 1);
+    if (actor) return actor;
+  }
   return exec.actors.keys().next().value ?? "system";
 }
 

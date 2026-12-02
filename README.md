@@ -179,10 +179,13 @@ await client.run(openForMe, { me });
 ```
 
 `db.find` / `db.get` / `db.follow` are the whole handle. Rows come back typed
-from `Schema.from`, already filtered by the caller's policy. The read set is
-the triple index keys the function actually touched, so a title write does not
-wake a function that only read status. `fn:extract` (and the Vite plugin
-`functionQueries()`) hashes the source and writes the server registry.
+from `Schema.from`. Who may see a row is `.access()` on the model — `me` and
+`via` — and callers with the same grants share one re-run. A closure `Policy`
+still works and is not shared. The read set is the triple index keys the
+function actually touched, so a title write does not wake a function that only
+read status. `fn:extract` (and the Vite plugin `functionQueries()`) hashes the
+printed AST, so a reformat is not a new function, and sends it with the schema
+fingerprint.
 
 > ✓ the same function, client and server, no query language · ✗ the server will not run a hash it did not build; arbitrary `Date.now()` inside a function will not reconcile
 > SPEC §6.11

@@ -23,7 +23,7 @@ import {
   type QueryBuilder,
   type ValueOfField,
 } from "../shared/query.ts";
-import { FnQueryError, isFunctionQuery, type FunctionQuery } from "../shared/fnquery.ts";
+import { FnQueryError, isFunctionQuery, wireHash, type FunctionQuery } from "../shared/fnquery.ts";
 import type { AppSchema, EntityDef, Schema } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
 import { tripleKey } from "../shared/value.ts";
@@ -549,7 +549,7 @@ export class TripleClient {
     const response = await send.call(this.#transport, {
       kind: "fn",
       schema: this.#schemaHash,
-      hash: query.hash,
+      hash: wireHash(query.hash, this.#schemaHash),
       args: args as Record<string, unknown>,
     });
     return response.result;

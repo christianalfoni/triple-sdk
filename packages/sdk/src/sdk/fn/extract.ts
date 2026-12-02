@@ -23,6 +23,29 @@ export type ExtractedQuery = {
   line: number;
 };
 
+/**
+ * Hash of the function's AST with comments removed and whitespace printed
+ * canonically. Renaming a local changes the hash — that is not safe to
+ * normalize. A comment or a line break does not.
+ */
+export function hashQueryAst(source: string): string {
+  const wrapped = `const __query = ${source.trim()};`;
+  const file = ts.createSourceFile("query.ts", wrapped, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const statement = file.statements[0];
+  if (!statement || !ts.isVariableStatement(statement)) {
+    throw new Error("query() source is not a function.");
+  }
+  const initializer = statement.declarationList.declarations[0]?.initializer;
+  if (!initializer || (!ts.isArrowFunction(initializer) && !ts.isFunctionExpression(initializer))) {
+    throw new Error("query() source is not a function.");
+  }
+  const printer = ts.createPrinter({ removeComments: true, newLine: ts.NewLineKind.LineFeed });
+  const printed = printer.printNode(ts.EmitHint.Unspecified, initializer, file);
+  // The printer keeps some of the original line breaks. Collapsing whitespace
+  // makes a reformat the same hash without renaming any identifier.
+  return hashText(printed.replace(/\s+/g, " ").trim());
+}
+
 export function transformQueryModule(
   source: string,
   fileName = "queries.ts",
@@ -62,7 +85,7 @@ export function transformQueryModule(
     const fn = call.arguments[0]!;
     const stamped = call.arguments[1];
     const hash =
-      stamped !== undefined && ts.isStringLiteral(stamped) ? stamped.text : hashText(fn.getText(sourceFile));
+      stamped !== undefined && ts.isStringLiteral(stamped) ? stamped.text : hashQueryAst(fn.getText(sourceFile));
     const { line } = sourceFile.getLineAndCharacterOfPosition(call.getStart(sourceFile));
     entries.push({ name, hash, line: line + 1 });
     if (stamped === undefined || !ts.isStringLiteral(stamped)) {

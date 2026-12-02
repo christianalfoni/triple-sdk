@@ -10,6 +10,7 @@
 import {
   canonicalJson,
   executeFunctionQuery,
+  wireHash,
   overlapsReadSet,
   resolveFnLimits,
   type ExecutedQuery,
@@ -82,7 +83,7 @@ export class FunctionLive<Result> {
       void this.#host.unwatch({
         kind: "fnUnwatch",
         schema: this.#host.schemaHash,
-        hash: this.query.hash,
+        hash: wireHash(this.query.hash, this.#host.schemaHash),
         args: this.args as Record<string, unknown>,
       });
     }
@@ -129,7 +130,7 @@ export class FunctionLive<Result> {
       await this.#host.unwatch({
         kind: "fnUnwatch",
         schema: this.#host.schemaHash,
-        hash: this.query.hash,
+        hash: wireHash(this.query.hash, this.#host.schemaHash),
         args: this.args as Record<string, unknown>,
       });
       this.#registered = false;
@@ -138,7 +139,7 @@ export class FunctionLive<Result> {
       const response = await this.#host.request({
         kind: "fn",
         schema: this.#host.schemaHash,
-        hash: this.query.hash,
+        hash: wireHash(this.query.hash, this.#host.schemaHash),
         args: this.args as Record<string, unknown>,
         watch: true,
       });
@@ -146,7 +147,7 @@ export class FunctionLive<Result> {
         await this.#host.unwatch({
           kind: "fnUnwatch",
           schema: this.#host.schemaHash,
-          hash: this.query.hash,
+          hash: wireHash(this.query.hash, this.#host.schemaHash),
           args: this.args as Record<string, unknown>,
         });
         return;

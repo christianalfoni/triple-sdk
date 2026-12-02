@@ -18,8 +18,12 @@ import {
   defineRegistry,
   overlapsReadSet,
   query,
+  wireHash,
   type SealedReadSet,
 } from "../sdk/shared/fnquery.ts";
+import { SchemaMismatchError } from "../sdk/shared/protocol.ts";
+import { hashQueryAst } from "../sdk/fn/extract.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { renderRegistry, transformQueryModule } from "../sdk/fn/extract.ts";
@@ -136,6 +140,8 @@ async function main(): Promise<void> {
   await testClient();
   await testSqliteAgrees();
   await testExtract();
+  await testHashAndSchema();
+  await testAccessClass();
   console.log("\nfunction queries: all checks passed");
 }
 
@@ -266,12 +272,12 @@ async function testLimits(): Promise<void> {
   const tight = serverFor({ limits: { maxReads: 1 } });
   seed(tight);
   const reads = await catches(tight.functions.run(req(openCount.hash, { me }), "user_a"));
-  check("read cap names the limit", reads instanceof FnQueryError && reads.code === "read_limit", reads?.message);
+  check("read cap names the limit", reads instanceof FnQueryError && reads.code === "read_limit", detail(reads));
 
   const clock = serverFor({ limits: { maxMs: 0 } });
   seed(clock);
   const time = await catches(clock.functions.run(req(openCount.hash, { me }), "user_a"));
-  check("time cap names the limit", time instanceof FnQueryError && time.code === "time_limit", time?.message);
+  check("time cap names the limit", time instanceof FnQueryError && time.code === "time_limit", detail(time));
 
   const server = serverFor({});
   seed(server);
@@ -281,7 +287,7 @@ async function testLimits(): Promise<void> {
   check(
     "unknown hash is refused",
     unknown instanceof FnQueryError && unknown.code === "unknown_query" && unknown.message.includes("registered"),
-    unknown?.message,
+    detail(unknown),
   );
 
   const injected = await server.functions.run(
@@ -519,21 +525,137 @@ function rename(id: string, title: string, server: TripleServer): void {
   server.commit(tx);
 }
 
+function detail(value: unknown): string {
+  return value instanceof Error ? value.message : String(value);
+}
+
 function emptyRead(keys: string[]): SealedReadSet {
   return { keys: new Set(keys), ranges: [], widened: false };
 }
 
-async function catches(promise: Promise<unknown>): Promise<FnQueryError | undefined> {
+async function catches(promise: Promise<unknown>): Promise<unknown> {
   try {
     await promise;
     return undefined;
   } catch (cause) {
-    return cause instanceof FnQueryError ? cause : undefined;
+    return cause;
   }
 }
 
 async function flush(): Promise<void> {
   for (let i = 0; i < 20; i++) await Promise.resolve();
+}
+
+async function testHashAndSchema(): Promise<void> {
+  const spaced = `async (db, { me }: { me: Ref }) => {\n  const issues = await db.find(Issue, { owner: me });\n  return issues;\n}`;
+  const tight = `async(db,{me}:{me:Ref})=>{const issues=await db.find(Issue,{owner:me});return issues}`;
+  const commented = `async (db, { me }: { me: Ref }) => {\n  // owner filter\n  const issues = await db.find(Issue, { owner: me });\n  return issues;\n}`;
+  check("formatting does not change the hash", hashQueryAst(spaced) === hashQueryAst(tight));
+  check("a comment does not change the hash", hashQueryAst(spaced) === hashQueryAst(commented));
+  check("a different body does change the hash", hashQueryAst(spaced) !== hashQueryAst(spaced.replace("return issues", "return []")));
+
+  const server = serverFor({});
+  seed(server);
+  const wrong = await catches(
+    server.functions.run(req(wireHash(openCount.hash, "deadbeef"), { me }), "user_a"),
+  );
+  check("schema fingerprint mismatch is schema_mismatch", wrong instanceof SchemaMismatchError, String(wrong));
+
+  const grace = new TripleServer({
+    schema,
+    queries: defineRegistry(
+      { [openCount.hash]: openCount },
+      { previous: { previoushash: openCount } },
+    ),
+  });
+  seed(grace);
+  const old = await grace.functions.run(req("previoushash", { me }), "user_a");
+  check("a previous hash still runs during grace", old.result === 2);
+}
+
+async function testAccessClass(): Promise<void> {
+  const AUser = Schema.from({ name: Schema.string() });
+  const ATeam = Schema.from({ name: Schema.string() });
+  const AMember = Schema.from({
+    team: Schema.ref(ATeam),
+    user: Schema.ref(AUser),
+  });
+  const AIssue = Schema.from({
+    title: Schema.string(),
+    status: Schema.string(),
+    team: Schema.ref(ATeam),
+  }).access((rules) => [rules.via("team", AMember, "user")]);
+  const accessSchema = Schema.build({ user: AUser, team: ATeam, member: AMember, issue: AIssue });
+  const titles = query(async (db, args: { team: Ref }) => {
+    const issues = await db.find(AIssue, { team: args.team });
+    return issues.map((issue) => issue.title).sort();
+  });
+  const server = new TripleServer({
+    schema: accessSchema,
+    queries: defineRegistry({ [titles.hash]: titles }),
+  });
+  const tx = server.transaction();
+  tx.edit(AUser, "user_a").name = "Ada";
+  tx.edit(AUser, "user_b").name = "Bea";
+  tx.edit(AUser, "user_c").name = "Cy";
+  tx.edit(ATeam, "team_0").name = "Zero";
+  tx.edit(ATeam, "team_1").name = "One";
+  tx.edit(AMember, "member_a").team = { id: "team_0" };
+  tx.edit(AMember, "member_a").user = { id: "user_a" };
+  tx.edit(AMember, "member_b").team = { id: "team_0" };
+  tx.edit(AMember, "member_b").user = { id: "user_b" };
+  const issue = tx.edit(AIssue, "issue_0");
+  issue.title = "Shared";
+  issue.status = "open";
+  issue.team = { id: "team_0" };
+  const other = tx.edit(AIssue, "issue_1");
+  other.title = "Elsewhere";
+  other.status = "open";
+  other.team = { id: "team_1" };
+  server.commit(tx);
+
+  const team = { id: "team_0" };
+  const request = {
+    kind: "fn" as const,
+    schema: accessSchema.hash,
+    hash: titles.hash,
+    args: { team },
+    watch: true,
+  };
+  await server.functions.watch(request, "user_a");
+  await server.functions.watch(request, "user_b");
+  const outsider = await server.functions.watch(request, "user_c");
+  check("a non-member sees nothing", JSON.stringify(outsider.result) === "[]");
+
+  const heard: unknown[] = [];
+  server.functions.attach("user_c", (message) => {
+    if (message.result !== undefined) heard.push(message.result);
+  });
+
+  server.functions.resetStats();
+  const rename = server.transaction();
+  rename.edit(AIssue, "issue_0").title = "Shared still";
+  server.commit(rename);
+  await server.functions.idle();
+  check("two teammates share one re-run", server.functions.stats.runs === 1, String(server.functions.stats.runs));
+
+  server.functions.resetStats();
+  const join = server.transaction();
+  join.edit(AMember, "member_c").team = { id: "team_0" };
+  join.edit(AMember, "member_c").user = { id: "user_c" };
+  server.commit(join);
+  await server.functions.idle();
+  check(
+    "joining the team moves the caller onto the shared result",
+    heard.some((result) => JSON.stringify(result) === JSON.stringify(["Shared still"])),
+    JSON.stringify(heard),
+  );
+
+  const hidden = await server.functions.run(
+    { kind: "fn", schema: accessSchema.hash, hash: titles.hash, args: { team: { id: "team_1" } } },
+    "user_a",
+  );
+  check("another team's issue stays hidden", JSON.stringify(hidden.result) === "[]", JSON.stringify(hidden.result));
 }
 
 await main();

@@ -765,10 +765,14 @@ await client.run(openForMe, { me });   // one-off
 ```
 
 **The build, not the wire, carries the code.** A Vite plugin (or
-`fn:extract`) hashes each `query()` function's source and stamps that hash
-into the call. It also emits a server registry: `hash → function`. The client
-sends `{ hash, args }`. An unknown hash is an error. Nothing on the server
-evaluates a string the client sent.
+`fn:extract`) hashes each `query()` function's printed AST — comments
+removed, whitespace canonical, locals not renamed — and stamps that hash into
+the call. Formatting does not mint a new function. The hash is sent as
+`astHash@schemaHash`. A schema fingerprint the server does not accept is
+`schema_mismatch`, not a run against the wrong shape. `defineRegistry`
+accepts `previous` hashes so the last deploy keeps working for a grace
+period. An unknown hash is an error. Nothing on the server evaluates a string
+the client sent.
 
 **`db` is a small typed handle over the triple store.** `get` loads one entity
 by id. `find` filters by attribute equality, an `IN` list, or a range.
@@ -800,11 +804,14 @@ one `(Model, A)` key. That wakes on writes the function did not actually
 touch — a false positive, never a missed update.
 
 **Re-runs are shared.** One execution serves every subscriber with the same
-hash, the same args, and the same access class. With no policy the class is
-everyone. With a policy it is the actor id: a `read` closure may branch on
-`ctx.actor.id`, and two actors are not assumed to see the same world. The new
-result is sent only when its canonical JSON changed. The facts the function
-read are sent when those changed, so the client can re-run locally.
+hash, the same args, and the same access class. The class is the grants of
+`.access()`: `me` binds the actor id, `via` binds the sorted link keys (the
+teams they belong to). A membership change recomputes the class and moves
+that caller's watches onto it. A closure `Policy` is the escape hatch — it
+can express rules `.access()` cannot, and it is not shared across actors. If
+one is installed it wins, and `.access()` is not consulted. The new result is
+sent only when its canonical JSON changed. The facts the function read are
+sent when those changed, so the client can re-run locally.
 
 **What is synced.** The triples behind the keys the function touched — the
 equality or range triples that selected the rows, and the attributes the

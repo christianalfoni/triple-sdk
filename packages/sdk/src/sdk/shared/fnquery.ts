@@ -26,7 +26,7 @@
  * actually touches on the returned row.
  */
 
-import type { AppSchema, AnyFieldBuilder, EntityDef, FieldBuilder } from "./schema.ts";
+import { FieldBuilder, type AppSchema, type AnyFieldBuilder, type EntityDef } from "./schema.ts";
 import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
 import type { EntityResult, ValueOfField } from "./query.ts";
 import type { Delta, Id, Pattern, Readable, Ref, Triple, Value } from "./types.ts";
@@ -68,6 +68,23 @@ export const defaultFnLimits: FnLimits = {
 
 export function resolveFnLimits(partial?: Partial<FnLimits>): FnLimits {
   return { ...defaultFnLimits, ...partial };
+}
+
+/**
+ * Wire identity: the function's AST hash plus the schema fingerprint it was
+ * built against. A schema the server does not accept is `schema_mismatch`,
+ * not a run against the wrong shape.
+ */
+export function wireHash(astHash: string, schemaHash: string): string {
+  return `${astHash}@${schemaHash}`;
+}
+
+export function parseWireHash(hash: string): { ast: string; schema?: string } {
+  const at = hash.lastIndexOf("@");
+  if (at <= 0) return { ast: hash };
+  const schema = hash.slice(at + 1);
+  if (!/^[0-9a-f]{8}$/.test(schema)) return { ast: hash };
+  return { ast: hash.slice(0, at), schema };
 }
 
 /** 128-bit FNV-1a, 32 hex chars. Stable for source text and canonical JSON. */
@@ -502,7 +519,7 @@ export class ReadCapture {
       for (const [model, ids] of byModel) {
         const entity = schema.entities[model];
         if (!entity) continue;
-        const fields = Object.keys(entity);
+        const fields = fieldNames(entity);
         if (ids.length <= fields.length) continue;
         for (const id of ids) this.points.delete(keyE(id));
         for (const field of fields) this.#ma(predicateOf(entity, field));
@@ -740,7 +757,9 @@ class QueryDb {
   }
 
   #scanAll(entity: EntityDef): Set<string> {
-    const fields = Object.entries(entity);
+    const fields = Object.entries(entity).filter(
+      (entry): entry is [string, FieldBuilder<never, boolean, boolean>] => entry[1] instanceof FieldBuilder,
+    );
     const seed =
       fields.find(([, builder]) => !builder.field.optional && !builder.field.multiple) ?? fields[0];
     if (!seed) return new Set();
@@ -810,7 +829,7 @@ class QueryDb {
       const hit = cache.get(field);
       if (hit !== undefined || cache.has(field)) return hit;
       const builder = entity[field];
-      if (!builder) return undefined;
+      if (!(builder instanceof FieldBuilder)) return undefined;
       const predicate = predicateOf(entity, field);
       const triples = grouped.get(predicate) ?? [];
       this.log.noteField(subject, predicate, triples);
@@ -836,7 +855,7 @@ class QueryDb {
         const triples: Triple[] = [];
         for (const list of grouped.values()) triples.push(...list);
         log.noteEntity(subject, triples);
-        return ["id", ...Object.keys(entity)];
+        return ["id", ...fieldNames(entity)];
       },
       getOwnPropertyDescriptor(_target, prop) {
         if (prop === "id") {
@@ -878,6 +897,12 @@ function isBound(value: unknown): value is Bound<unknown> {
   return (
     keys.length > 0 && keys.every((key) => key === "gt" || key === "gte" || key === "lt" || key === "lte")
   );
+}
+
+function fieldNames(entity: EntityDef): string[] {
+  return Object.entries(entity)
+    .filter((entry) => entry[1] instanceof FieldBuilder)
+    .map(([name]) => name);
 }
 
 function intersect(left: Set<string>, right: Set<string>): Set<string> {
@@ -932,16 +957,28 @@ export type QueryRegistry = {
   get(hash: string): AnyFunctionQuery | undefined;
 };
 
-/** The server registry: hash → the function this build compiled. Stamps each hash. */
-export function defineRegistry(entries: Record<string, AnyFunctionQuery>): QueryRegistry {
+/**
+ * The server registry: hash → the function this build compiled. Stamps each
+ * current hash. `previous` keeps last deploy's hashes runnable for one grace
+ * period; they are not stamped onto the function, so new callers still send
+ * the current hash.
+ */
+export function defineRegistry(
+  entries: Record<string, AnyFunctionQuery>,
+  options?: { previous?: Record<string, AnyFunctionQuery> },
+): QueryRegistry {
   const map = new Map<string, AnyFunctionQuery>();
-  for (const [hash, fn] of Object.entries(entries)) {
+  const add = (hash: string, fn: AnyFunctionQuery, stamp: boolean) => {
     if (!isFunctionQuery(fn)) {
       throw new Error(`Registry entry "${hash}" is not a query() function.`);
     }
-    fn.stamp(hash);
+    if (stamp) fn.stamp(hash);
     if (map.has(hash)) throw new Error(`Duplicate function query hash "${hash}".`);
     map.set(hash, fn);
+  };
+  for (const [hash, fn] of Object.entries(entries)) add(hash, fn, true);
+  for (const [hash, fn] of Object.entries(options?.previous ?? {})) {
+    if (!map.has(hash)) add(hash, fn, false);
   }
   return {
     get(hash: string) {
