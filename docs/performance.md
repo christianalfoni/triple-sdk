@@ -52,6 +52,33 @@ Wire for that watch: 3,253 bytes for the first payload, 1,300 bytes for one stat
 
 The optimistic number is the local function plus the watch re-run, with the server call still blocked. The commit is the authoritative re-run and the log append. The fan-out waits until the shared query execution has finished. One status change of a shared watch is one re-run, delivered to the subscribers of that execution.
 
+## Head-to-head workload
+
+`bench/compare/triple.ts` is the shared issue tracker: 20 teams, 25 issues, N subscribers spread one team each, each watching that team's open-issue count through `.access(via team)`. One warmup write, then five measured writes. Time to first result is the herd: every subscriber connects before any write. Write latency is when that subscriber's watch shows the new count. The transport is an in-process function call. There is no socket and no Postgres.
+
+The default query time cap is 100ms of wall clock. A herd of cold queries on one thread exceeds it, so most watches at 1,000 subscribers failed the cap and never got a count. The numbers below raise `maxMs` to 60s so they measure fan-out rather than the cap. With the default cap, that herd does not succeed.
+
+| subscribers | TTFR p50 | TTFR p99 | write p50 | write p99 | re-runs / write | CPU ms / write | heap after subscribe | samples |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 82.93 ms | 85.22 ms | 2.96 ms | 5.22 ms | 1 | 5.47 | 20.9 MB | 25 / 25 |
+| 1,000 | 2,593.78 ms | 2,777.29 ms | 22.45 ms | 42.60 ms | 1 | 49.75 | 210.8 MB | 250 / 250 |
+
+Node v22.23.5. `yjs` is installed for collaborative text and is not on this path. RSS after 1,000 subscribers was 213.5 MB. Re-runs stay 1 because the 50 members of the written team share one execution.
+
+5,000 subscribers did not finish. After ten minutes the process was still opening connections, at about 1.8 GB RSS and a full core. Each new subscriber tells every existing subscriber that they joined, which is O(N²) messages before any write is measured. At 1,000 that cost is inside the 2.6 s time-to-first-result. At 5,000 it had not produced a row, so there is no 5,000 number.
+
+### Systems that were not run
+
+No estimated numbers.
+
+- **Convex self-hosted.** The open-source backend is a Docker image (`ghcr.io/get-convex/convex-backend`). This machine has no Docker daemon and no `docker` binary. Standing that up, plus the dashboard and a deployment, was not something this run completed. Convex's own docs describe self-hosting at https://docs.convex.dev/self-hosting.
+- **Zero.** Needs Postgres plus `zero-cache` (a view-syncer and a replication manager). Postgres is not installed. Their self-host guide is https://zero.rocicorp.dev/docs/self-host. A Zero number would include a Postgres commit and logical replication, which this in-process table does not.
+- **InstantDB.** Self-hosting is documented (https://www.instantdb.com/docs/self-hosting) and is a multi-service deploy. It was not brought up here.
+- **ElectricSQL.** The sync service sits in front of Postgres. Neither is installed.
+- **Triplit.** Publishes a Docker image (`aspencloud/triplit-server`) and an npm client. No server was started, so there is no Triplit row.
+
+A fair run of any of those would add at least one process boundary and, for Zero and Electric, a Postgres commit. Comparing their latency to the table above without that setup would be fiction. The workload file is `bench/compare/triple.ts` so the same shape can be pointed at them later.
+
 ## What this does not show
 
-No network. No SQLite fsync on the mutation bench (the function bench's server is in-memory). No 10,000 subscribers. No contended cell. The older `pnpm --filter triple-sdk bench` numbers for the declarative query path and the fan-out of a plain transact are a different harness; don't add them to this table.
+No network. No SQLite fsync on the mutation bench (the function bench's server is in-memory). No contended cell. The older `pnpm --filter triple-sdk bench` numbers for the declarative query path and the fan-out of a plain transact are a different harness; don't add them to this table. The 1,000-subscriber time-to-first-result is the whole herd becoming ready, not one client connecting to a warm server. One client against a warm store is the 0.35–6.98 ms table higher up.

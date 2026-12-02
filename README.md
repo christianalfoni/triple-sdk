@@ -45,7 +45,7 @@ export default { plugins: [functionQueries()] };
 new TripleServer({ schema, queries: queryRegistry, mutations: mutationRegistry });
 ```
 
-`keep(openForMe, { me })` on the client's `sync` option warms that read set at startup. A dropped connection keeps the mutation (`hash`, args, and the seed for `db.now()` / `db.id()`) and replays it.
+`keep(openForMe, { me })` on the client's `sync` option warms that read set at startup. A dropped connection retries with backoff and sends the same mutation seed again, so the server returns the original result instead of applying it twice. `Field.collabText()` is the one Yjs field. `client.presence(room)` is cursors and who's viewing, and it is never written to the log.
 
 ## Docs
 

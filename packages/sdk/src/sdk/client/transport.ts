@@ -7,10 +7,13 @@ import {
   SchemaMismatchError,
   type AckMessage,
   type BroadcastMessage,
+  type CollabMessage,
+  type CollabResultMessage,
   type FnRequestMessage,
   type FnResultMessage,
   type FnUnwatchMessage,
   type MutateMessage,
+  type RoomMessage,
   type QueryMessage,
   type QueryResultMessage,
   type RejectMessage,
@@ -19,6 +22,15 @@ import {
 } from "../shared/protocol.ts";
 
 export { SchemaMismatchError } from "../shared/protocol.ts";
+
+/**
+ * Reconnect wait. Exponential, capped at 30s, with jitter so a blip doesn't
+ * wake every client in the same millisecond. `attempt` starts at 0.
+ */
+export function reconnectDelay(attempt: number, random = Math.random()): number {
+  const exp = Math.min(30_000, 200 * 2 ** Math.max(0, attempt));
+  return Math.round(exp * (0.5 + random * 0.5));
+}
 
 export interface Transport {
   query(message: QueryMessage): Promise<QueryResultMessage>;
@@ -29,6 +41,8 @@ export interface Transport {
   fnUnwatch?(message: FnUnwatchMessage): Promise<void>;
   /** Run a registered mutation. Optional so older transports still typecheck. */
   mutate?(message: MutateMessage): Promise<AckMessage | RejectMessage>;
+  collab?(message: CollabMessage): Promise<CollabResultMessage | RejectMessage>;
+  presence?(message: RoomMessage): Promise<{ peers: { actor: string; state: unknown }[] }>;
   /**
    * Open a live delta stream (SPEC §7.7). `getSince` is consulted on every
    * (re)connect so a reconnect resumes from the client's current version (§7.3);
@@ -38,6 +52,7 @@ export interface Transport {
   deltas(
     getSince: () => number,
     onMessage: (message: StreamMessage) => void,
+    onStatus?: (status: "live" | "reconnecting") => void,
   ): () => void;
 }
 
@@ -87,6 +102,27 @@ export class HttpTransport implements Transport {
     return (await res.json()) as AckMessage | RejectMessage;
   }
 
+  async collab(message: CollabMessage): Promise<CollabResultMessage | RejectMessage> {
+    const res = await fetch(`${this.baseUrl}/collab`, {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
+    if (res.status === 409) throw new SchemaMismatchError();
+    if (!res.ok) throw new Error(`collab failed: ${res.status}`);
+    return (await res.json()) as CollabResultMessage | RejectMessage;
+  }
+
+  async presence(message: RoomMessage): Promise<{ peers: { actor: string; state: unknown }[] }> {
+    const res = await fetch(`${this.baseUrl}/presence`, {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
+    if (!res.ok) throw new Error(`presence failed: ${res.status}`);
+    return (await res.json()) as { peers: { actor: string; state: unknown }[] };
+  }
+
   async fnUnwatch(message: FnUnwatchMessage): Promise<void> {
     await fetch(`${this.baseUrl}/fn/unwatch`, {
       method: "POST",
@@ -117,9 +153,11 @@ export class HttpTransport implements Transport {
   deltas(
     getSince: () => number,
     onMessage: (message: StreamMessage) => void,
+    onStatus?: (status: "live" | "reconnecting") => void,
   ): () => void {
     let stopped = false;
     let controller = new AbortController();
+    let attempt = 0;
 
     const run = async (): Promise<void> => {
       while (!stopped) {
@@ -132,6 +170,8 @@ export class HttpTransport implements Transport {
             signal: controller.signal,
           });
           if (!res.ok || !res.body) throw new Error(`subscribe failed: ${res.status}`);
+          attempt = 0;
+          onStatus?.("live");
 
           // Parse the SSE stream by hand: events are separated by a blank line,
           // payloads are `data: ` lines. ~15 lines beats a dependency.
@@ -156,7 +196,12 @@ export class HttpTransport implements Transport {
         } catch {
           // Connection lost or aborted — fall through to the retry loop.
         }
-        if (!stopped) await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (!stopped) {
+          onStatus?.("reconnecting");
+          const delay = reconnectDelay(attempt);
+          attempt++;
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
       }
     };
     void run();

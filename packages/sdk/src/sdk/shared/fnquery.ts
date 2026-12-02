@@ -26,6 +26,7 @@
  * actually touches on the returned row.
  */
 
+import { collabPlainText } from "./collab.ts";
 import { FieldBuilder, type AppSchema, type AnyFieldBuilder, type EntityDef } from "./schema.ts";
 import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
 import type { EntityResult, ValueOfField } from "./query.ts";
@@ -896,6 +897,10 @@ class QueryDb {
 }
 
 function shapeField(builder: AnyFieldBuilder, triples: Triple[]): unknown {
+  if (builder.field.type === "collab") {
+    const stored = triples[0]?.[2];
+    return collabPlainText(typeof stored === "string" ? stored : undefined);
+  }
   const values = [...triples]
     .sort((a, b) => {
       const left = encodeValue(a[2]);

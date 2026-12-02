@@ -6,7 +6,9 @@
  * its problem — see ./http.ts for the Node HTTP binding.
  */
 
-import { FieldBuilder, type AppSchema, type Schema } from "../shared/schema.ts";
+import { writeAllows } from "../shared/access.ts";
+import { mergeCollabUpdate, collabPlainText } from "../shared/collab.ts";
+import { FieldBuilder, predicateOf, subjectEntityName, type AppSchema, type Schema } from "../shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples } from "../shared/query.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
@@ -23,9 +25,12 @@ import {
 } from "../shared/protocol.ts";
 import type {
   AckMessage,
+  CollabMessage,
+  CollabResultMessage,
   QueryMessage,
   QueryResultMessage,
   RejectMessage,
+  RoomMessage,
   StreamMessage,
   TransactMessage,
 } from "../shared/protocol.ts";
@@ -107,6 +112,9 @@ export class TripleServer {
   acceptedSchemas!: ReadonlySet<string>;
 
   readonly #subscribers = new Set<Subscriber>();
+  /** Ephemeral room presence. Not stored, not logged. */
+  readonly #roomState = new Map<string, Map<Id, unknown>>();
+  readonly #roomWatch = new Map<string, Set<Id>>();
   /** Per entity name, the predicates of its required fields (§4.5). */
   readonly #required = new Map<string, string[]>();
   readonly #retainLog: number | undefined;
@@ -368,6 +376,107 @@ export class TripleServer {
       for (const other of this.#subscribers) {
         other.send({ kind: "presence", left: subscriber.actor });
       }
+      this.#dropRooms(subscriber.actor);
+    }
+  }
+
+  /**
+   * Merge one collaborative-text update. The Yjs bytes are not a log entry;
+   * the merged document replaces the field's triple, so a watch of that one
+   * field wakes and every other field stays last-write-wins.
+   */
+  collab(message: CollabMessage, actor: Id): CollabResultMessage | RejectMessage {
+    if (!this.acceptedSchemas.has(message.schema)) {
+      return { kind: "reject", mutationId: "collab", reason: new SchemaMismatchError().message, code: "schema_mismatch" };
+    }
+    const name = subjectEntityName(message.subject);
+    const entity = this.app.entities[name];
+    const builder = entity?.[message.field];
+    if (!entity || !(builder instanceof FieldBuilder) || builder.field.type !== "collab") {
+      return { kind: "reject", mutationId: "collab", reason: `${message.field} is not collaborative text.`, code: "invalid" };
+    }
+    if (!this.policy && !writeAllows(this.storage, entity, actor, message.subject)) {
+      return { kind: "reject", mutationId: "collab", reason: `Not allowed to write ${message.subject}.`, code: "access" };
+    }
+    const predicate = predicateOf(entity, message.field);
+    const current = this.storage.match([message.subject, predicate, undefined])[0]?.[2];
+    const stored = typeof current === "string" ? current : undefined;
+    let next: string;
+    try {
+      next = mergeCollabUpdate(stored, message.update);
+    } catch (cause) {
+      return { kind: "reject", mutationId: "collab", reason: cause instanceof Error ? cause.message : String(cause), code: "invalid" };
+    }
+    const committed = this.transact(
+      {
+        kind: "transact",
+        schema: message.schema,
+        mutationId: `collab:${message.subject}:${message.field}`,
+        operations: [{ op: "set", subject: message.subject, predicate, value: next }],
+      },
+      actor,
+    );
+    if (committed.kind === "reject") return committed;
+    const notice: StreamMessage = {
+      kind: "collab",
+      actor,
+      subject: message.subject,
+      field: message.field,
+      update: message.update,
+      version: committed.version,
+    };
+    for (const subscriber of this.#subscribers) {
+      if (this.policy && !canSeeSubject(this.storage, this.policy, subscriber.actor, message.subject)) continue;
+      subscriber.send(notice);
+    }
+    return {
+      kind: "collabResult",
+      subject: message.subject,
+      field: message.field,
+      text: collabPlainText(next),
+      version: committed.version,
+    };
+  }
+
+  /**
+   * Ephemeral presence for a room (cursors, who's viewing). Memory only.
+   * A disconnect drops the actor from every room.
+   */
+  presence(actor: Id, message: RoomMessage): { actor: Id; state: unknown }[] {
+    let watchers = this.#roomWatch.get(message.room);
+    if (!watchers) this.#roomWatch.set(message.room, (watchers = new Set()));
+    let states = this.#roomState.get(message.room);
+    if (!states) this.#roomState.set(message.room, (states = new Map()));
+    if (message.watch) watchers.add(actor);
+    if (message.state === null) {
+      states.delete(actor);
+      watchers.delete(actor);
+    } else if (message.state !== undefined) {
+      states.set(actor, message.state);
+      watchers.add(actor);
+    }
+    const peers = [...states].map(([id, state]) => ({ actor: id, state }));
+    this.#sendRoom(message.room, peers);
+    return peers;
+  }
+
+  #sendRoom(room: string, peers: { actor: Id; state: unknown }[]): void {
+    const watchers = this.#roomWatch.get(room);
+    if (!watchers || watchers.size === 0) return;
+    const message: StreamMessage = { kind: "room", room, peers };
+    for (const subscriber of this.#subscribers) {
+      if (watchers.has(subscriber.actor)) subscriber.send(message);
+    }
+  }
+
+  #dropRooms(actor: Id): void {
+    for (const [room, watchers] of this.#roomWatch) {
+      const states = this.#roomState.get(room);
+      const watched = watchers.delete(actor);
+      const stated = states?.delete(actor) ?? false;
+      if (!watched && !stated) continue;
+      const peers = [...(states ?? [])].map(([id, state]) => ({ actor: id, state }));
+      this.#sendRoom(room, peers);
     }
   }
 

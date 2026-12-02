@@ -852,7 +852,25 @@ path mints the same values. A different path is the server's result.
 empty list denies every write. A closure `Policy` still wins when one is
 installed. A rejection removes the optimistic delta and throws
 `MutationRejected`. A dropped connection queues `{ hash, args, seed }` and
-replays that call.
+replays that call. The seed is the idempotency key: the server remembers the
+last 128 successful calls per actor and returns the original ack instead of
+running the function again.
+
+### 6.13 Collaborative text and presence
+
+`Field.collabText()` stores a Yjs document in one triple. Clients send
+updates. The server merges them into that document, commits the new triple
+(so a watch of that field wakes, and a watch of another field does not), and
+broadcasts the update. The update itself is not a log entry. No other field
+is a CRDT.
+
+`client.presence(room)` is ephemeral state for that room — a cursor, a name.
+It lives in memory on the server. A disconnect drops it. The log's version
+does not change.
+
+The stream reconnects with exponential backoff and jitter, and resumes
+function watches from their cursors. `pendingMutations` lists calls not yet
+acknowledged.
 
 ---
 

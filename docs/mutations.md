@@ -54,9 +54,19 @@ The client does not enforce write rules itself. Its cache is partial, so a missi
 | `invalid` | The seed, the arguments, or the return value is not usable. |
 | `failed` | The function threw. |
 
+## Retries
+
+The seed is the idempotency key. The server keeps the last 128 successful calls per actor, keyed by `nonce:now`. A retry of the same seed does not run the function again. The ack is the original one: same return value, and the log does not grow. A different seed is a different call, even if the arguments match.
+
+That is what a shaky connection needs. The outbox replays the same seed. A lost response followed by a retry cannot close an issue twice or mint a second row.
+
+`client.pendingMutations` lists calls the server has not acknowledged. `queued` means the call is in the outbox. `client.syncStatus` is `connecting`, `live`, `reconnecting`, or `offline`. The stream reconnects with exponential backoff and jitter (from 200ms, capped at 30s) and sends each watch's cursor, so the resume is a diff when the cursor is still in the last 8 snapshots.
+
 ## Offline
 
-A network failure keeps the optimistic rows and queues `{ hash, args, seed }` plus the local delta. It does not queue a patch the client invented independently of the function. On reconnect the queue replays in order. The server runs each call with the original seed. The ack rebases, as above.
+A network failure keeps the optimistic rows and queues `{ hash, args, seed }` plus the local delta. It does not queue a patch the client invented independently of the function. On reconnect the queue replays in order, same seed. The server runs each call it has not seen. The ack rebases, as above.
+
+This is not offline-first. The queue exists so a blip does not lose a click. Reads of keys that were never synced stay provisional. Two clients offline for a long time do not merge; the second replay sees the first commit.
 
 The queue lives in the client's persistence, next to the triples and the cursors. A reload before the replay still has the call. If the schema generation changed underneath it, the server rejects the hash or the fingerprint and the optimistic rows come off.
 

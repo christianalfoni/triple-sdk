@@ -249,6 +249,56 @@ export type BroadcastMessage = {
 };
 
 /** Everything the server can push down a stream. */
+/**
+ * C → S: one Yjs update for a collabText field. The server merges it into the
+ * stored document. The incremental bytes are also broadcast; they are not a
+ * separate log entry. The merged document is the triple.
+ */
+export type CollabMessage = {
+  kind: "collab";
+  schema: string;
+  subject: Id;
+  field: string;
+  /** Base64 Yjs update. */
+  update: string;
+};
+
+export type CollabResultMessage = {
+  kind: "collabResult";
+  subject: Id;
+  field: string;
+  text: string;
+  version: number;
+};
+
+/** S → C: the update, so other editors can merge it. Not logged. */
+export type CollabStreamMessage = {
+  kind: "collab";
+  actor: Id;
+  subject: Id;
+  field: string;
+  update: string;
+  version: number;
+};
+
+/**
+ * C → S: ephemeral room presence. `state: null` leaves. Never written to the log.
+ * `watch: true` subscribes this connection's actor to the roster.
+ */
+export type RoomMessage = {
+  kind: "room";
+  room: string;
+  state?: unknown;
+  watch?: boolean;
+};
+
+/** S → C: the whole roster. Small on purpose; cursors don't need a diff protocol. */
+export type RoomStreamMessage = {
+  kind: "room";
+  room: string;
+  peers: { actor: Id; state: unknown }[];
+};
+
 export type StreamMessage =
   | HelloMessage
   | DeltaMessage
@@ -256,7 +306,9 @@ export type StreamMessage =
   | RepairMessage
   | EphemeralMessage
   | PresenceMessage
-  | FnUpdateMessage;
+  | FnUpdateMessage
+  | CollabStreamMessage
+  | RoomStreamMessage;
 
 /**
  * §10.6 — visibility repair on CATCH-UP. Backlog replay cannot reconstruct

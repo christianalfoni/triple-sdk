@@ -9,6 +9,7 @@
  */
 
 import { writeAllows } from "./access.ts";
+import { collabPlainText } from "./collab.ts";
 import { hashText } from "./fnquery.ts";
 import type { ValueOfField } from "./query.ts";
 import type { MutateMessage } from "./protocol.ts";
@@ -186,6 +187,12 @@ export async function executeMutation(options: {
         if (!(builder instanceof FieldBuilder)) {
           throw new MutationRejected("invalid", `${name} has no field "${field}".`);
         }
+        if (builder.field.type === "collab") {
+          throw new MutationRejected(
+            "invalid",
+            `${name}.${field} is collaborative text — send a CRDT update, don't set it.`,
+          );
+        }
         if (builder.field.multiple) {
           if (!Array.isArray(value)) {
             throw new MutationRejected("invalid", `${name}.${field} is a list.`);
@@ -263,6 +270,11 @@ function rowFrom<E extends EntityDef>(store: Readable, schema: AppSchema, subjec
   const row: Record<string, unknown> = { id: subject };
   for (const [field, builder] of eachField(entity)) {
     const values = triples.filter((triple) => triple[1] === predicateOf(entity, field)).map((triple) => triple[2]);
+    if (builder.field.type === "collab") {
+      const stored = values[0];
+      row[field] = collabPlainText(typeof stored === "string" ? stored : undefined);
+      continue;
+    }
     row[field] = builder.field.multiple ? values : values[0];
   }
   return row as MutationRow<E>;

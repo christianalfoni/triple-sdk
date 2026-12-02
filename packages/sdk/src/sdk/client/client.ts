@@ -46,13 +46,14 @@ import {
   type SealedReadSet,
   type WarmWatch,
 } from "../shared/fnquery.ts";
-import type { AppSchema, EntityDef, Schema } from "../shared/schema.ts";
+import { predicateOf, type AppSchema, type EntityDef, type Schema } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
 import { tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
 import type { DeltaMessage, Operation, StreamMessage } from "../shared/protocol.ts";
-import { SchemaMismatchError, type Transport } from "./transport.ts";
+import { reconnectDelay, SchemaMismatchError, type Transport } from "./transport.ts";
+import { applyCollabUpdateTo, collabPlainText, localCollabEdit } from "../shared/collab.ts";
 import { FunctionLive, type FnLiveHost, type FnSyncPatch } from "./fnlive.ts";
 
 /** Live-query re-executions since the last read. The benchmark uses this. */
@@ -117,8 +118,15 @@ export class TripleClient {
   #epoch?: number;
   #ephemeralListeners = new Set<(actor: Id, payload: unknown) => void>();
   #presenceListeners = new Set<(online: Id[]) => void>();
+  #syncListeners = new Set<(status: TripleClient["syncStatus"]) => void>();
+  #collab = new Map<string, CollabText>();
+  #rooms = new Map<string, Room>();
+  #drainAttempt = 0;
   /** Distinct actors with an open stream on this cell (SPEC §13). */
-  presence: Id[] = [];
+  /** Actors with an open stream. The room API is `presence(room)`. */
+  online: Id[] = [];
+  /** Live stream, or waiting through backoff to resume it. */
+  syncStatus: "offline" | "connecting" | "live" | "reconnecting" = "offline";
   readonly #schemaHash: string;
   #outdated = false;
   /** Serializes sends: one mutation in flight at a time, in order (§8.2). */
@@ -298,6 +306,22 @@ export class TripleClient {
     return this.#pending.length;
   }
 
+  /**
+   * Mutations the server has not acknowledged. `queued` means the call is in
+   * the outbox and will be retried with the same seed, so a shaky connection
+   * cannot apply it twice.
+   */
+  get pendingMutations(): { id: string; queued: boolean }[] {
+    const queued = new Set(this.#outbox.map((entry) => entry.mutationId));
+    return this.#pending.map((entry) => ({ id: entry.mutationId, queued: queued.has(entry.mutationId) }));
+  }
+
+  onSyncStatus(listener: (status: TripleClient["syncStatus"]) => void): () => void {
+    this.#syncListeners.add(listener);
+    listener(this.syncStatus);
+    return () => this.#syncListeners.delete(listener);
+  }
+
   /** How many triples reads currently see. For the demo's inspector, not for reading. */
   get size(): number {
     return this.snapshot().length;
@@ -335,9 +359,11 @@ export class TripleClient {
     // Set before deltas() so a hello that arrives inside the handshake cannot
     // re-enter connect. The real disconnect replaces this placeholder.
     this.#disconnect = () => {};
+    this.#setSync("connecting");
     const stop = this.#transport.deltas(
       () => this.#version,
       (message) => this.#onStream(message),
+      (status) => this.#setSync(status),
     );
     this.#disconnect = stop;
     this.#scheduleDrain();
@@ -346,6 +372,13 @@ export class TripleClient {
   disconnect(): void {
     this.#disconnect?.();
     this.#disconnect = undefined;
+    this.#setSync("offline");
+  }
+
+  #setSync(status: TripleClient["syncStatus"]): void {
+    if (this.syncStatus === status) return;
+    this.syncStatus = status;
+    for (const listener of this.#syncListeners) listener(status);
   }
 
   /**
@@ -377,6 +410,54 @@ export class TripleClient {
     this.#flushTimer.unref?.();
   }
 
+  /**
+   * The Yjs document for one collabText field. Local inserts merge with other
+   * clients; the server stores the merged document as that field's one triple.
+   */
+  collabText<E extends EntityDef>(entity: E, id: Id, field: keyof E & string): CollabText {
+    const key = `${id}\u0000${field}`;
+    const existing = this.#collab.get(key);
+    if (existing) return existing;
+    const predicate = predicateOf(entity, field);
+    const handle = new CollabText({
+      read: () => {
+        const value = this.#view().match([id, predicate, undefined])[0]?.[2];
+        return typeof value === "string" ? value : undefined;
+      },
+      send: async (update) => {
+        const send = this.#transport.collab;
+        if (!send) throw new Error("This transport cannot sync collaborative text.");
+        const result = await send.call(this.#transport, {
+          kind: "collab",
+          schema: this.#schemaHash,
+          subject: id,
+          field,
+          update,
+        });
+        if (result.kind === "reject") throw new Error(result.reason);
+      },
+    });
+    this.#collab.set(key, handle);
+    return handle;
+  }
+
+  /**
+   * Who's here, and whatever small state they publish (a cursor, a name).
+   * Ephemeral: nothing is written to the log, and a disconnect drops it.
+   */
+  presence<S>(room: string): Room<S> {
+    const existing = this.#rooms.get(room);
+    if (existing) return existing as Room<S>;
+    const handle = new Room<S>(room, async (message) => {
+      const send = this.#transport.presence;
+      if (!send) throw new Error("This transport has no presence channel.");
+      const result = await send.call(this.#transport, message);
+      handle.apply(result.peers);
+    });
+    this.#rooms.set(room, handle as Room<unknown>);
+    return handle;
+  }
+
   /** Ephemeral payloads from other clients (and echoes of our own). */
   onEphemeral(listener: (actor: Id, payload: unknown) => void): () => void {
     this.#ephemeralListeners.add(listener);
@@ -385,7 +466,7 @@ export class TripleClient {
 
   onPresence(listener: (online: Id[]) => void): () => void {
     this.#presenceListeners.add(listener);
-    if (this.presence.length > 0) listener(this.presence);
+    if (this.online.length > 0) listener(this.online);
     return () => this.#presenceListeners.delete(listener);
   }
 
@@ -401,12 +482,12 @@ export class TripleClient {
       return;
     }
     if (message.kind === "presence") {
-      if (message.online) this.presence = message.online;
-      else if (message.joined && !this.presence.includes(message.joined))
-        this.presence = [...this.presence, message.joined];
+      if (message.online) this.online = message.online;
+      else if (message.joined && !this.online.includes(message.joined))
+        this.online = [...this.online, message.joined];
       else if (message.left)
-        this.presence = this.presence.filter((id) => id !== message.left);
-      for (const listener of this.#presenceListeners) listener(this.presence);
+        this.online = this.online.filter((id) => id !== message.left);
+      for (const listener of this.#presenceListeners) listener(this.online);
       return;
     }
     if (message.kind === "repair") {
@@ -422,6 +503,14 @@ export class TripleClient {
     }
     if (message.kind === "fn") {
       for (const live of this.#fnLives) live.onServer(message);
+      return;
+    }
+    if (message.kind === "collab") {
+      this.#collab.get(`${message.subject}\u0000${message.field}`)?.applyRemote(message.update);
+      return;
+    }
+    if (message.kind === "room") {
+      this.#rooms.get(message.room)?.apply(message.peers);
       return;
     }
     if (message.kind === "hello") {
@@ -981,7 +1070,8 @@ export class TripleClient {
     this.#drainTimer = setTimeout(() => {
       this.#drainTimer = undefined;
       void this.#drain();
-    }, 1000);
+    }, reconnectDelay(this.#drainAttempt));
+    this.#drainAttempt++;
     this.#drainTimer.unref?.();
   }
 
@@ -1030,6 +1120,7 @@ export class TripleClient {
         }
         this.#persist();
       }
+      this.#drainAttempt = 0;
     } finally {
       this.#draining = false;
     }
@@ -1237,6 +1328,84 @@ export class LiveQuery<
 
   #emit(): void {
     for (const listener of this.#listeners) listener(this.data);
+  }
+}
+
+export class CollabText {
+  text: string;
+  #stored: string | undefined;
+  #listeners = new Set<(text: string) => void>();
+
+  constructor(
+    private readonly host: {
+      read: () => string | undefined;
+      send: (update: string) => Promise<void>;
+    },
+  ) {
+    this.#stored = host.read();
+    this.text = collabPlainText(this.#stored);
+  }
+
+  insert(index: number, text: string): void {
+    this.#edit({ insert: { index, text } });
+  }
+
+  delete(index: number, length: number): void {
+    this.#edit({ delete: { index, length } });
+  }
+
+  subscribe(listener: (text: string) => void): () => void {
+    this.#listeners.add(listener);
+    listener(this.text);
+    return () => this.#listeners.delete(listener);
+  }
+
+  /** A broadcast update from someone else. Applying our own echo twice is a no-op. */
+  applyRemote(update: string): void {
+    const next = applyCollabUpdateTo(this.#stored, update);
+    this.#stored = next.stored;
+    if (next.text === this.text) return;
+    this.text = next.text;
+    for (const listener of this.#listeners) listener(this.text);
+  }
+
+  #edit(edit: Parameters<typeof localCollabEdit>[1]): void {
+    const next = localCollabEdit(this.#stored, edit);
+    this.#stored = next.stored;
+    this.text = next.text;
+    for (const listener of this.#listeners) listener(this.text);
+    void this.host.send(next.update);
+  }
+}
+
+export class Room<S = unknown> {
+  peers: { actor: string; state: S }[] = [];
+  #listeners = new Set<(peers: { actor: string; state: S }[]) => void>();
+
+  constructor(
+    readonly room: string,
+    private readonly send: (message: { kind: "room"; room: string; state?: unknown; watch?: boolean }) => Promise<void>,
+  ) {}
+
+  set(state: S): void {
+    void this.send({ kind: "room", room: this.room, state, watch: true });
+  }
+
+  /** Drop our state. The server forgets it, and so does a disconnect. */
+  leave(): void {
+    void this.send({ kind: "room", room: this.room, state: null });
+  }
+
+  watch(listener: (peers: { actor: string; state: S }[]) => void): () => void {
+    this.#listeners.add(listener);
+    listener(this.peers);
+    void this.send({ kind: "room", room: this.room, watch: true });
+    return () => this.#listeners.delete(listener);
+  }
+
+  apply(peers: { actor: string; state: unknown }[]): void {
+    this.peers = peers as { actor: string; state: S }[];
+    for (const listener of this.#listeners) listener(this.peers);
   }
 }
 

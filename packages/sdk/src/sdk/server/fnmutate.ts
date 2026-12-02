@@ -33,6 +33,9 @@ export class MutationHost {
   #registry: MutationRegistry;
   /** One mutation at a time. The next waits until this one has committed or rejected. */
   #tail: Promise<void> = Promise.resolve();
+  /** Recent successful calls per actor, keyed by the seed. A retry returns the original ack. */
+  #done = new Map<string, Map<string, AckMessage>>();
+  static readonly RECENT = 128;
 
   constructor(
     private readonly server: TripleServer,
@@ -42,12 +45,42 @@ export class MutationHost {
   }
 
   run(message: MutateMessage, actor: Id): Promise<AckMessage | RejectMessage> {
-    const job = this.#tail.then(() => this.#run(message, actor));
+    const cached = this.#recall(actor, message.seed);
+    if (cached) return Promise.resolve(cached);
+    const job = this.#tail.then(async () => {
+      const again = this.#recall(actor, message.seed);
+      if (again) return again;
+      const result = await this.#run(message, actor);
+      if (result.kind === "ack") this.#remember(actor, message.seed, result);
+      return result;
+    });
     this.#tail = job.then(
       () => undefined,
       () => undefined,
     );
     return job;
+  }
+
+  #key(seed: MutateMessage["seed"]): string {
+    return `${seed.nonce}:${seed.now}`;
+  }
+
+  #recall(actor: Id, seed: MutateMessage["seed"] | undefined): AckMessage | undefined {
+    if (!seed || typeof seed.nonce !== "string") return undefined;
+    return this.#done.get(actor)?.get(this.#key(seed));
+  }
+
+  #remember(actor: Id, seed: MutateMessage["seed"], ack: AckMessage): void {
+    let table = this.#done.get(actor);
+    if (!table) this.#done.set(actor, (table = new Map()));
+    const key = this.#key(seed);
+    if (table.has(key)) return;
+    table.set(key, ack);
+    while (table.size > MutationHost.RECENT) {
+      const oldest = table.keys().next().value;
+      if (oldest === undefined) break;
+      table.delete(oldest);
+    }
   }
 
   async #run(message: MutateMessage, actor: Id): Promise<AckMessage | RejectMessage> {

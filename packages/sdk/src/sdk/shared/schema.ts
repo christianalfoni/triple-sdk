@@ -32,7 +32,7 @@
 import type { Id, Value } from "./types.ts";
 import type { ValueOfField } from "./query.ts";
 
-export type FieldType = "string" | "number" | "boolean" | "ref" | "object";
+export type FieldType = "string" | "number" | "boolean" | "ref" | "object" | "collab";
 
 /**
  * §4.7 — the runtime shape of an object field's members, carried on the Field so
@@ -387,6 +387,11 @@ export class AppSchema<Es extends Entities = Entities> {
   }
 }
 
+/** `Field.collabText()` — the one CRDT field. Everything else is `Schema.*`. */
+export const Field = {
+  collabText: (): FieldBuilder<"collab", false, true> => Schema.collabText(),
+};
+
 export const Schema = {
   /**
    * Define ONE entity: `Schema.from({ text: Schema.string(), … })`. Runtime-wise
@@ -486,6 +491,15 @@ export const Schema = {
    * runtime data: writes validate against it, and it feeds the schema hash, so
    * reshaping an object is a schema generation change (§7.3).
    */
+  /**
+   * A collaborative string. The stored value is a Yjs document; clients send
+   * updates and the server merges them. Every other field stays last-write-wins
+   * per triple. Optional: an absent value is an empty document.
+   */
+  collabText(): FieldBuilder<"collab", false, true> {
+    return new FieldBuilder({ type: "collab", multiple: false, optional: true });
+  },
+
   object<const S extends ObjectShape>(shape: S): FieldBuilder<"object", false, false, S> {
     const members: Record<string, ObjectMemberField> = {};
     for (const [name, builder] of Object.entries(shape)) {
@@ -610,6 +624,8 @@ function matchesType(
       return typeof value === "number" && Number.isFinite(value);
     case "boolean":
       return typeof value === "boolean";
+    case "collab":
+      return typeof value === "string" && value.startsWith("yjs:");
     case "ref":
       return (
         typeof value === "object" && value !== null &&
@@ -715,6 +731,7 @@ export type FieldDeclaration =
   | "string"
   | "number"
   | "boolean"
+  | { collabText: true; optional?: boolean }
   | { type: "string" | "number" | "boolean"; multiple?: boolean; optional?: boolean }
   | { ref: string; multiple?: boolean; optional?: boolean }
   | { oneOf: readonly string[]; multiple?: boolean; optional?: boolean }
@@ -809,6 +826,9 @@ function builderFromDeclaration(
     }
     builder = Schema.object(shape);
     modifiers = { optional: spec.optional };
+  } else if ("collabText" in spec) {
+    builder = Schema.collabText();
+    modifiers = { optional: true };
   } else if ("type" in spec) {
     if (spec.type !== "string" && spec.type !== "number" && spec.type !== "boolean") {
       throw new Error(`${where}: type must be string, number or boolean.`);
@@ -843,6 +863,7 @@ function declarationOfField(builder: AnyFieldBuilder): FieldDeclaration {
   const { type, multiple, optional, values, shape } = builder.field;
   const modifiers = { ...(multiple ? { multiple: true } : {}), ...(optional ? { optional: true } : {}) };
   if (type === "ref") return { ref: entityName(refTarget(builder)!), ...modifiers };
+  if (type === "collab") return { collabText: true, optional: true };
   if (values) return { oneOf: [...values], ...modifiers };
   if (type === "object") {
     const object: Record<string, FieldDeclaration> = {};

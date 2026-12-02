@@ -176,7 +176,7 @@ log("rejoin", `${rejoin} — you cannot grant yourself back in`);
 
 // §13: presence and the ephemeral fast path
 await settle();
-log("presence", `${client.presence.length} online: ${JSON.stringify(client.presence)}`);
+log("presence", `${client.online.length} online: ${JSON.stringify(client.online)}`);
 
 let frame: unknown;
 const offEphemeral = client.onEphemeral((_actor, payload) => (frame = payload));

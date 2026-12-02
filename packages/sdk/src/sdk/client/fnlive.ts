@@ -217,6 +217,7 @@ export class FunctionLive<Result> {
     if (!covered) {
       if (reason === "server" && this.#serverResult !== undefined) {
         this.status = "confirmed";
+        this.error = undefined;
         this.#assign(this.#serverResult as Result, true);
         return;
       }
@@ -225,10 +226,12 @@ export class FunctionLive<Result> {
     }
     if (reason === "server" && !pending && !matchesServer) {
       this.status = "confirmed";
+      this.error = undefined;
       this.#assign(this.#serverResult as Result, true);
       return;
     }
     this.status = pending || !matchesServer ? "local" : "confirmed";
+    this.error = undefined;
     this.#assign(out.result as Result, true);
   }
 

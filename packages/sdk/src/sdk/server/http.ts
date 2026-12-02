@@ -18,10 +18,12 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type {
   BroadcastMessage,
+  CollabMessage,
   FnRequestMessage,
   FnUnwatchMessage,
   MutateMessage,
   QueryMessage,
+  RoomMessage,
   TransactMessage,
 } from "../shared/protocol.ts";
 import { FnQueryError } from "../shared/fnquery.ts";
@@ -133,6 +135,34 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
         }
         throw cause;
       }
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/collab") {
+      const actor = resolveActor(req);
+      if (actor === null) return json(res, 401, { error: "Not authenticated" });
+      let message: CollabMessage;
+      try {
+        message = JSON.parse(await readBody(req)) as CollabMessage;
+      } catch {
+        return json(res, 400, { error: "Malformed JSON body" });
+      }
+      const result = server.collab(message, actor);
+      if (result.kind === "reject" && result.code === "schema_mismatch") {
+        return json(res, 409, { error: result.reason, code: "schema-mismatch" });
+      }
+      return json(res, result.kind === "reject" ? 400 : 200, result);
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/presence") {
+      const actor = resolveActor(req);
+      if (actor === null) return json(res, 401, { error: "Not authenticated" });
+      let message: RoomMessage;
+      try {
+        message = JSON.parse(await readBody(req)) as RoomMessage;
+      } catch {
+        return json(res, 400, { error: "Malformed JSON body" });
+      }
+      return json(res, 200, { peers: server.presence(actor, message) });
     }
 
     if (req.method === "POST" && url.pathname === "/api/mutate") {

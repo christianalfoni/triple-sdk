@@ -115,7 +115,7 @@ export async function testMutations(): Promise<void> {
       schema: schema.hash,
       hash: closeIssue.hash,
       args: { id: { id: "issue_a1" } },
-      seed,
+      seed: { now: seed.now, nonce: "99999999" },
       mutationId: "m2",
     },
     "user_a",
@@ -128,14 +128,14 @@ export async function testMutations(): Promise<void> {
       schema: schema.hash,
       hash: mintIssue.hash,
       args: { owner: { id: "user_a" } },
-      seed,
+      seed: { now: seed.now, nonce: "cd34ef56" },
       mutationId: "m4",
     },
     "user_a",
   );
   check(
     "db.id is the seed",
-    minted.kind === "ack" && minted.result === `issue_${seed.nonce}_0`,
+    minted.kind === "ack" && minted.result === "issue_cd34ef56_0",
     JSON.stringify(minted.kind === "ack" ? minted.result : minted),
   );
 

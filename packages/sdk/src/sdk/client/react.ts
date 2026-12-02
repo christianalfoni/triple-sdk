@@ -130,8 +130,8 @@ export function createHooks(client: TripleClient) {
   function usePresence(): readonly Id[] {
     return useSyncExternalStore(
       (onChange) => client.onPresence(onChange),
-      () => client.presence,
-      () => client.presence,
+      () => client.online,
+      () => client.online,
     );
   }
 

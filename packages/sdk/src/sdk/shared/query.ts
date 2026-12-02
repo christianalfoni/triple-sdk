@@ -51,7 +51,9 @@ export type ValueOfType<T extends FieldType> = T extends "string"
         ? Ref
         : T extends "object"
           ? ObjectValue // untyped fallback; ValueOfField derives the real shape
-          : never;
+          : T extends "collab"
+            ? string
+            : never;
 
 /** §4.7 — the TS type an object field's declared shape produces. */
 export type ObjectValueOf<S> = {

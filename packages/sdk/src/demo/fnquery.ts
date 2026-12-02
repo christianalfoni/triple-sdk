@@ -34,6 +34,7 @@ import { Todo, schema as demoSchema } from "./shared/schema.ts";
 import { Issue, User, schema } from "./fn/schema.ts";
 import { openForMe } from "./fn/queries.ts";
 import { testMutations } from "./fnmutate.ts";
+import { testCollab } from "./collab.ts";
 
 const me: Ref = { id: "user_a" };
 
@@ -146,6 +147,7 @@ async function main(): Promise<void> {
   await testAccessClass();
   await testCoverage();
   await testMutations();
+  await testCollab();
   console.log("\nfunction queries: all checks passed");
 }
 
