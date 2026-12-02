@@ -54,30 +54,24 @@ The optimistic number is the local function plus the watch re-run, with the serv
 
 ## Head-to-head workload
 
-`bench/compare/triple.ts` is the shared issue tracker: 20 teams, 25 issues, N subscribers spread one team each, each watching that team's open-issue count through `.access(via team)`. One warmup write, then five measured writes. Time to first result is the herd: every subscriber connects before any write. Write latency is when that subscriber's watch shows the new count. The transport is an in-process function call. There is no socket and no Postgres.
+`bench/compare/triple.ts` is the shared issue tracker: 20 teams, 25 issues, N subscribers spread one team each, each watching that team's open-issue count through `.access(via team)`. One warmup write, then five measured writes. Time to first result is the herd: every subscriber's watch is ready before any write. Write latency is when that subscriber's watch shows the new count. The transport is an in-process function call. There is no socket and no Postgres. Each size below is its own process, so the heap is not leftover from the previous size.
 
-The default query time cap is 100ms of wall clock. A herd of cold queries on one thread exceeds it, so most watches at 1,000 subscribers failed the cap and never got a count. The numbers below raise `maxMs` to 60s so they measure fan-out rather than the cap. With the default cap, that herd does not succeed.
+Joining a stream does not message the other streams. Presence notifies only the members of its room. A second subscriber of a query attaches to the execution that is already running, or to the one already in flight, and is handed the cached result. One status update is encoded once and reused. The 100ms cap counts time inside `db` calls. Time spent waiting behind another query is not counted, so the cold herd is not failed by the cap. The default cap was not raised for these numbers.
 
-| subscribers | TTFR p50 | TTFR p99 | write p50 | write p99 | re-runs / write | CPU ms / write | heap after subscribe | samples |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 82.93 ms | 85.22 ms | 2.96 ms | 5.22 ms | 1 | 5.47 | 20.9 MB | 25 / 25 |
-| 1,000 | 2,593.78 ms | 2,777.29 ms | 22.45 ms | 42.60 ms | 1 | 49.75 | 210.8 MB | 250 / 250 |
+| subscribers | TTFR p50 | TTFR p99 | write p50 | write p99 | re-runs / write | CPU ms / write | heap | RSS | samples |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 57.41 ms | 70.98 ms | 3.57 ms | 7.42 ms | 1 | 7.52 | 11.6 MB | 17.8 MB | 25 / 25 |
+| 1,000 | 309.01 ms | 331.91 ms | 29.65 ms | 32.77 ms | 1 | 50.72 | 122.4 MB | 142.7 MB | 250 / 250 |
+| 5,000 | 1,580.37 ms | 1,659.65 ms | 178.65 ms | 209.25 ms | 1 | 268.31 | 625.7 MB | 639 MB | 1,250 / 1,250 |
+| 10,000 | 2,934.87 ms | 3,098.22 ms | 378.73 ms | 495.73 ms | 1 | 689.83 | 942.9 MB | 1,225.2 MB | 2,500 / 2,500 |
 
-Node v22.23.5. `yjs` is installed for collaborative text and is not on this path. RSS after 1,000 subscribers was 213.5 MB. Re-runs stay 1 because the 50 members of the written team share one execution.
+Node v22.23.5. `yjs` is installed for collaborative text and is not on this path. Every subscriber became ready. Every team-0 sample updated. Re-runs stay 1 because the 50 members of the written team share one execution.
 
-5,000 subscribers did not finish. After ten minutes the process was still opening connections, at about 1.8 GB RSS and a full core. Each new subscriber tells every existing subscriber that they joined, which is O(N²) messages before any write is measured. At 1,000 that cost is inside the 2.6 s time-to-first-result. At 5,000 it had not produced a row, so there is no 5,000 number.
+### Same runner, other systems
 
-### Systems that were not run
+`pnpm bench:compare` runs the table above and, when Docker is available, the same workload against Convex self-hosted, Zero 1.12 (`zero-cache` plus Postgres), Electric 1.8.1, and Triplit 1.0.50. The workflow is `.github/workflows/bench-compare.yml` (`workflow_dispatch`, and a pull request labeled `bench-compare`). It uploads `bench/compare/results/` and writes the summary to the job log. Those rows include a process hop, and Zero and Electric also include a Postgres commit. They are not comparable to the in-process table as if the hops were not there.
 
-No estimated numbers.
-
-- **Convex self-hosted.** The open-source backend is a Docker image (`ghcr.io/get-convex/convex-backend`). This machine has no Docker daemon and no `docker` binary. Standing that up, plus the dashboard and a deployment, was not something this run completed. Convex's own docs describe self-hosting at https://docs.convex.dev/self-hosting.
-- **Zero.** Needs Postgres plus `zero-cache` (a view-syncer and a replication manager). Postgres is not installed. Their self-host guide is https://zero.rocicorp.dev/docs/self-host. A Zero number would include a Postgres commit and logical replication, which this in-process table does not.
-- **InstantDB.** Self-hosting is documented (https://www.instantdb.com/docs/self-hosting) and is a multi-service deploy. It was not brought up here.
-- **ElectricSQL.** The sync service sits in front of Postgres. Neither is installed.
-- **Triplit.** Publishes a Docker image (`aspencloud/triplit-server`) and an npm client. No server was started, so there is no Triplit row.
-
-A fair run of any of those would add at least one process boundary and, for Zero and Electric, a Postgres commit. Comparing their latency to the table above without that setup would be fiction. The workload file is `bench/compare/triple.ts` so the same shape can be pointed at them later.
+The comparison table from that run is filled in below once the run has finished. No number is estimated. InstantDB is not in the compose file: Docker Hub returned 404 for `instantlabs/instant` on 2 Dec 2026, and the self-hosting guide describes a multi-service deploy rather than one image.
 
 ## What this does not show
 

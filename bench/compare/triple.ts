@@ -94,9 +94,7 @@ async function until(predicate: () => boolean, ms: number): Promise<boolean> {
 }
 
 async function measure(subscribers: number): Promise<void> {
-  // The default 100ms cap is wall-clock. A herd of cold queries on one thread
-  // exceeds it even when each query is cheap. Raised so this measures fan-out.
-  const server = new TripleServer({ schema, queries: registry, fnLimits: { maxMs: 60_000 } });
+  const server = new TripleServer({ schema, queries: registry });
   seed(server, subscribers);
   const heapBefore = process.memoryUsage().heapUsed;
   const rssBefore = process.memoryUsage().rss;
@@ -172,7 +170,8 @@ async function measure(subscribers: number): Promise<void> {
     cpuMsPerWrite: cpuMs.length ? Number((cpuMs.reduce((sum, n) => sum + n, 0) / cpuMs.length).toFixed(2)) : 0,
     heapMb: Number(((heapAfter - heapBefore) / 1024 / 1024).toFixed(1)),
     rssMb: Number(((rssAfter - rssBefore) / 1024 / 1024).toFixed(1)),
-    note: "in-process function transport, no socket, access class via team",
+    version: process.version,
+    note: "in-process, no socket and no Postgres. The 100ms cap counts time inside db calls. Access class is via team.",
   };
   console.log(JSON.stringify(row));
 }

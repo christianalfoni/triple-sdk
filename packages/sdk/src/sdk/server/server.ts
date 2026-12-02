@@ -112,6 +112,8 @@ export class TripleServer {
   acceptedSchemas!: ReadonlySet<string>;
 
   readonly #subscribers = new Set<Subscriber>();
+  /** How many streams each actor has. Join and leave are O(1); they do not walk the set. */
+  readonly #actorStreams = new Map<Id, number>();
   /** Ephemeral room presence. Not stored, not logged. */
   readonly #roomState = new Map<string, Map<Id, unknown>>();
   readonly #roomWatch = new Map<string, Set<Id>>();
@@ -278,8 +280,8 @@ export class TripleServer {
     since?: number,
   ): () => void {
     const subscriber: Subscriber = { actor, send };
-    const firstOfActor = ![...this.#subscribers].some((s) => s.actor === actor);
     this.#subscribers.add(subscriber);
+    this.#actorStreams.set(actor, (this.#actorStreams.get(actor) ?? 0) + 1);
 
     // §7.3 — HELLO IS ALWAYS FIRST on a stream: the epoch/schema handshake must be
     // settled before anything else is interpreted.
@@ -293,13 +295,10 @@ export class TripleServer {
     // §6.11 — function-query updates ride this stream, after hello.
     this.functions.attach(actor, send);
 
-    // §13 — the newcomer gets the roster once; everyone else gets an O(1) diff.
-    send({ kind: "presence", online: this.#online() });
-    if (firstOfActor) {
-      for (const other of this.#subscribers) {
-        if (other !== subscriber) other.send({ kind: "presence", joined: actor });
-      }
-    }
+    // A connection join is not broadcast. Telling every existing subscriber
+    // about every join is O(N²), and it is not presence: room presence notifies
+    // only the people in that room. The newcomer can read `online` if it asks;
+    // nobody else is woken.
 
     if (since !== undefined) {
       const entries = this.storage.entriesSince(since);
@@ -365,19 +364,15 @@ export class TripleServer {
     };
   }
 
-  #online(): Id[] {
-    return [...new Set([...this.#subscribers].map((s) => s.actor))];
-  }
-
   #unsubscribe(subscriber: Subscriber): void {
     this.#subscribers.delete(subscriber);
-    const lastOfActor = ![...this.#subscribers].some((s) => s.actor === subscriber.actor);
-    if (lastOfActor) {
-      for (const other of this.#subscribers) {
-        other.send({ kind: "presence", left: subscriber.actor });
-      }
-      this.#dropRooms(subscriber.actor);
+    const left = (this.#actorStreams.get(subscriber.actor) ?? 1) - 1;
+    if (left > 0) {
+      this.#actorStreams.set(subscriber.actor, left);
+      return;
     }
+    this.#actorStreams.delete(subscriber.actor);
+    this.#dropRooms(subscriber.actor);
   }
 
   /**

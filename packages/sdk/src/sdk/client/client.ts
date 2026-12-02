@@ -732,6 +732,7 @@ export class TripleClient {
       schema: this.#app,
       schemaHash: this.#schemaHash,
       view: () => this.#view(),
+      empty: () => this.#confirmed.size === 0 && this.#pending.length === 0,
       pendingCount: () => this.#pending.length,
       connect: () => this.connect(),
       request: (message) => {

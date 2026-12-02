@@ -833,7 +833,9 @@ in `sync` starts that watch at startup, the same idea as `Sync.build`.
 
 **Caps.** Each run stops at `maxReads` triples fetched (default 20,000) or
 `maxMs` (default 100), checked at every `db` call and when the function
-returns. The error names the cap. A synchronous infinite loop between reads is
+returns. `maxMs` counts time inside those `db` calls. Time spent waiting
+while another query runs is not counted, so a cold herd does not trip the
+cap. The error names the cap. A synchronous infinite loop between reads is
 not preempted.
 
 ### 6.12 Function mutations
@@ -1456,10 +1458,11 @@ queries. Membership auth belongs in the host's `resolveActor(req, workspace)`.
 One rule organizes all three: **durable facts ride the log; transient state rides
 beside it, unlogged.**
 
-**Presence** — distinct actors with an open stream. The roster travels once per
-stream (immediately after `hello`, which is always first); every change after that
-is an O(1) `joined`/`left` diff. Derived from the subscriber registry the fan-out
-already keeps; never stored anywhere.
+**Presence** — a room (`client.presence(room)`), not the connection list. Joining
+a stream does not tell the other streams: that broadcast was O(N) per client.
+A room notifies only its own members, and the state is never stored. The
+connection count itself is an O(1) map, used to drop a room when the last
+stream for an actor closes.
 
 **Multiplayer** — the fast path is `broadcast(payload, { about?, key? })`:
 ephemeral messages on the same stream, never logged, never versioned, lossy by

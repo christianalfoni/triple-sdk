@@ -1,16 +1,29 @@
 # Head-to-head workload
 
-One issue tracker, described the same way for every system that can actually run here.
+One issue tracker, the same shape for every system that actually starts.
 
 - 20 teams, 25 open issues each.
-- N subscribers. Subscriber `i` belongs to team `i % 20` and watches that team's open-issue count.
-- Measure, after one warmup write: time to first result (p50/p99 across subscribers), write-to-subscriber latency (p50/p99 across the subscribers of the team that was written, five writes), re-runs or the equivalent server work per write, CPU time per write, and process memory after the subscribers are ready.
-- Sizes: 100, 1,000, and 5,000 when the process survives it.
+- N subscribers. Subscriber `i` belongs to team `i % 20` and watches that team's open issues.
+- One warmup write, then five measured writes.
+- Time to first result is the whole herd becoming ready, p50 and p99 across subscribers.
+- Write latency is p50 and p99 across the subscribers of the team that was written.
+- Memory is the harness heap after subscribe, and the container's memory when the system runs in Docker.
 
-`triple.ts` is triple-sdk. The transport is an in-process function call. There is no socket, no Postgres, and no second process. A system that puts a database on the other side of a port is doing more work per write. That is a real difference, and the tables say so. It is not a reason to invent a number for a system that was not run.
+triple-sdk is an in-process function call. There is no socket and no Postgres. Convex, Zero, Electric, and Triplit run from `docker-compose.yml` when Docker is available. A system that does not start is an error row. Nothing is estimated.
 
 ```
-pnpm --filter triple-sdk exec tsx ../../bench/compare/triple.ts
+pnpm bench:compare
 ```
 
-Convex's self-hosted backend, Zero, InstantDB, and ElectricSQL were not given estimated numbers. What was tried, and why a system is absent, is in `docs/performance.md`.
+That times triple-sdk at 100, 1,000, and 5,000. If `docker info` succeeds it also starts the compose file and times the other systems at 100 and 1,000, and at 5,000 only when the 1,000 run stayed under 800 MB. `--local` skips Docker. `--docker` is the same as the default when Docker is up, and records the failure when it is not.
+
+```
+pnpm bench:compare -- --local --triple-sizes 100,1000
+pnpm bench:compare -- --docker --sizes 100,1000 --triple-sizes 100,1000,5000
+```
+
+Pinned images are in `docker-compose.yml`: Postgres 16.8, Electric 1.8.1, Zero 1.12.0, Triplit server 1.0.50 (the newest server tag with a matching `@triplit/client` release). Convex's self-host compose publishes `latest`; the run records the digest it pulled. The clients are pinned in `bench/compare/package.json`.
+
+GitHub Actions workflow `bench-compare` runs the Docker path on `workflow_dispatch`, and on a pull request when the `bench-compare` label is added. It uploads `bench/compare/results/` and writes `summary.md` to the job summary.
+
+InstantDB has no official image on Docker Hub (the lookup is in `run.ts`). No container is started.

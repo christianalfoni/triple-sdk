@@ -52,7 +52,7 @@ Triples are refcounted across the watches on one client. The last unwatch drops 
 
 ## Limits
 
-Each run stops at `maxReads` triples fetched (default 20,000) or `maxMs` (default 100). Both are checked at every `db` call and when the function returns. The error names the cap.
+Each run stops at `maxReads` triples fetched (default 20,000) or `maxMs` (default 100). Both are checked at every `db` call and when the function returns. `maxMs` counts time inside those `db` calls. Time spent queued behind another query is not counted. The error names the cap.
 
 A synchronous infinite loop between reads is not preempted. The server only runs functions it registered, but a registered function can still spin. `maxMs` is not a sandbox.
 

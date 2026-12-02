@@ -1,0 +1,94 @@
+# Pinned images for `pnpm bench:compare`.
+# triple-sdk is not a container. The harness drives it in-process so a machine
+# without Docker still times it. The others start only with `--docker`.
+
+name: triple-compare
+
+services:
+  postgres:
+    image: postgres:16.8-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: electric
+    ports:
+      - "54321:5432"
+    command: ["postgres", "-c", "listen_addresses=*", "-c", "wal_level=logical"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d electric"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  electric:
+    image: electricsql/electric:1.8.1
+    environment:
+      DATABASE_URL: postgresql://postgres:password@postgres:5432/electric?sslmode=disable
+      ELECTRIC_INSECURE: "true"
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Zero 1.12's published single-node compose. The query URL is a process on
+  # the host (bench/compare/zero.ts). host-gateway is how Linux runners reach
+  # it; Docker Desktop resolves the same name.
+  zero:
+    image: rocicorp/zero:1.12.0
+    profiles: ["zero"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      ZERO_UPSTREAM_DB: postgresql://postgres:password@postgres:5432/zero
+      ZERO_CVR_DB: postgresql://postgres:password@postgres:5432/zero
+      ZERO_CHANGE_DB: postgresql://postgres:password@postgres:5432/zero
+      ZERO_REPLICA_FILE: /tmp/sync.db
+      ZERO_ADMIN_PASSWORD: bench-admin
+      ZERO_QUERY_URL: http://host.docker.internal:3999/query
+      ZERO_MUTATE_URL: http://host.docker.internal:3999/mutate
+      ZERO_ENABLE_CRUD_MUTATIONS: "false"
+    ports:
+      - "4848:4848"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Convex publishes `latest` from their self-host compose. The job records
+  # the image digest it actually pulled. `latest` is not a version pin.
+  convex:
+    image: ghcr.io/convex/convex-backend:latest
+    profiles: ["convex"]
+    stop_grace_period: 10s
+    stop_signal: SIGINT
+    ports:
+      - "3210:3210"
+      - "3211:3211"
+    environment:
+      INSTANCE_NAME: bench
+      INSTANCE_SECRET: bench-compare-instance-secret
+      CONVEX_CLOUD_ORIGIN: http://127.0.0.1:3210
+      CONVEX_SITE_ORIGIN: http://127.0.0.1:3211
+      DISABLE_BEACON: "1"
+      DISABLE_METRICS_ENDPOINT: "true"
+      APPLICATION_MAX_CONCURRENT_QUERIES: "2048"
+      APPLICATION_MAX_CONCURRENT_MUTATIONS: "64"
+      RUST_LOG: info
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3210/version"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Client package on npm stops at 1.0.50, so the server image is that tag
+  # rather than a newer server the published client may not speak.
+  triplit:
+    image: aspencloud/triplit-server:1.0.50
+    profiles: ["triplit"]
+    environment:
+      JWT_SECRET: bench-compare-triplit-hs256-secret-32b
+      LOCAL_DATABASE_URL: /tmp/triplit.db
+    ports:
+      - "6543:8080"

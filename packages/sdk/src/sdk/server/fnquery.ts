@@ -75,6 +75,8 @@ type Exec = {
   history: { version: number; triples: Triple[] }[];
   widened: boolean;
   actors: Map<Id, number>;
+  /** Full reset for a fresh watch. Reused until the execution changes. */
+  snapshot?: { message: FnResultMessage; bytes: number };
 };
 
 const emptyRegistry: QueryRegistry = { get: () => undefined };
@@ -84,6 +86,8 @@ export class FunctionQueryHost {
   readonly #limits: FnLimits;
   readonly #registry: QueryRegistry;
   readonly #execs = new Map<string, Exec>();
+  /** One in-flight run per execution. Later watchers attach to it instead of starting another. */
+  readonly #starting = new Map<string, Promise<Exec>>();
   readonly #byKey = new Map<string, Set<Exec>>();
   readonly #ranges = new Map<string, { exec: Exec; range: EncodedRange }[]>();
   readonly #sends = new Map<Id, Set<Send>>();
@@ -168,7 +172,9 @@ export class FunctionQueryHost {
       else subs.set(subKey, { query, args, argsKey: argsKeyValue, count: 1 });
     }
     const exec = await this.#ensure(query, args, accessKey, actor, resuming ? sub!.count : 1);
-    return this.#account(this.#syncReply(exec, message.since));
+    const reply = this.#syncReply(exec, message.since);
+    const known = reply === exec.snapshot?.message ? exec.snapshot.bytes : undefined;
+    return this.#account(reply, known);
   }
 
   unwatch(message: FnUnwatchMessage, actor: Id): void {
@@ -277,6 +283,7 @@ export class FunctionQueryHost {
     exec.triples = out.triples;
     exec.factsKey = facts;
     exec.version = version;
+    exec.snapshot = undefined;
     if (factsChanged) {
       exec.history.push({ version, triples: out.triples });
       if (exec.history.length > FACT_HISTORY) exec.history.shift();
@@ -297,7 +304,7 @@ export class FunctionQueryHost {
       ...(resultChanged ? { result: out.result } : {}),
       ...(factsChanged ? { added: diff.added, removed: diff.removed } : {}),
     };
-    for (const subscriber of exec.actors.keys()) this.#deliver(subscriber, exec, message);
+    this.#deliverAll(exec, message);
   }
 
   #affected(delta: Delta): Set<Exec> {
@@ -365,15 +372,38 @@ export class FunctionQueryHost {
       existing.actors.set(actor, (existing.actors.get(actor) ?? 0) + add);
       return existing;
     }
-    const out = await this.#execute(query, args, actor);
-    const raced = this.#execs.get(id);
-    if (raced) {
-      raced.actors.set(actor, (raced.actors.get(actor) ?? 0) + add);
-      return raced;
+    const flight = this.#starting.get(id);
+    if (flight) {
+      const exec = await flight;
+      exec.actors.set(actor, (exec.actors.get(actor) ?? 0) + add);
+      return exec;
     }
-    const exec = this.#adopt(id, query, args, accessKey, actor, out, add);
-    this.#index(exec);
-    return exec;
+    const started = this.#start(id, query, args, accessKey, actor, add);
+    this.#starting.set(id, started);
+    return started;
+  }
+
+  async #start(
+    id: string,
+    query: AnyFunctionQuery,
+    args: Record<string, unknown>,
+    accessKey: string,
+    actor: Id,
+    add: number,
+  ): Promise<Exec> {
+    try {
+      const out = await this.#execute(query, args, actor);
+      const raced = this.#execs.get(id);
+      if (raced) {
+        raced.actors.set(actor, (raced.actors.get(actor) ?? 0) + add);
+        return raced;
+      }
+      const exec = this.#adopt(id, query, args, accessKey, actor, out, add);
+      this.#index(exec);
+      return exec;
+    } finally {
+      this.#starting.delete(id);
+    }
   }
 
   #release(
@@ -482,14 +512,10 @@ export class FunctionQueryHost {
   }
 
   #accessKey(actor: Id): string {
-    const grant = this.#computeGrants(actor);
     const previous = this.#grants.get(actor);
+    if (previous) return previous.key;
+    const grant = this.#computeGrants(actor);
     this.#grants.set(actor, grant);
-    if (previous && previous.key !== grant.key) {
-      // Called from a request, before this request's subscription is recorded.
-      // Existing watches move now; the in-flight watch joins the new class below.
-      void this.#reseat(actor, previous.key, grant.key);
-    }
     return grant.key;
   }
 
@@ -521,14 +547,24 @@ export class FunctionQueryHost {
   }
 
   #deliver(actor: Id, exec: Exec, message: FnUpdateMessage): void {
-    const sends = this.#sends.get(actor);
-    if (!sends || sends.size === 0) {
-      this.#latest.set(`${actor}\u0000${exec.id}`, message);
-      return;
+    this.#deliverAll(exec, message, actor);
+  }
+
+  /** One encoded frame for every subscriber of this execution. */
+  #deliverAll(exec: Exec, message: FnUpdateMessage, only?: Id): void {
+    const targets: Id[] = only ? [only] : [...exec.actors.keys()];
+    let encoded: string | undefined;
+    const frame = (): string => (encoded ??= JSON.stringify(message));
+    for (const actor of targets) {
+      const sends = this.#sends.get(actor);
+      if (!sends || sends.size === 0) {
+        this.#latest.set(`${actor}\u0000${exec.id}`, message);
+        continue;
+      }
+      const bytes = frame().length;
+      this.stats.bytes += bytes * sends.size;
+      for (const send of sends) send(message);
     }
-    const bytes = JSON.stringify(message).length;
-    this.stats.bytes += bytes * sends.size;
-    for (const send of sends) send(message);
   }
 
   #result(exec: Exec): FnResultMessage {
@@ -551,13 +587,18 @@ export class FunctionQueryHost {
     };
     if (since === exec.version) return { ...base, reset: false, added: [], removed: [] };
     const from = since === undefined ? undefined : exec.history.find((snap) => snap.version === since);
-    if (!from) return { ...base, reset: true, triples: exec.triples };
+    if (!from) {
+      if (exec.snapshot && exec.snapshot.message.version === exec.version) return exec.snapshot.message;
+      const message = { ...base, reset: true as const, triples: exec.triples };
+      exec.snapshot = { message, bytes: JSON.stringify(message).length };
+      return message;
+    }
     const diff = diffTriples(from.triples, exec.triples);
     return { ...base, reset: false, added: diff.added, removed: diff.removed };
   }
 
-  #account(message: FnResultMessage): FnResultMessage {
-    this.stats.bytes += JSON.stringify(message).length;
+  #account(message: FnResultMessage, knownBytes?: number): FnResultMessage {
+    this.stats.bytes += knownBytes ?? JSON.stringify(message).length;
     return message;
   }
 

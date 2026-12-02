@@ -36,6 +36,8 @@ export type FnLiveHost = {
   schema: AppSchema;
   schemaHash: string;
   view(): Readable;
+  /** Nothing synced and nothing pending: a local run cannot be covered. */
+  empty(): boolean;
   pendingCount(): number;
   connect(): void;
   request(message: FnRequestMessage): Promise<FnResultMessage>;
@@ -151,7 +153,7 @@ export class FunctionLive<Result> {
 
   async #load(): Promise<void> {
     this.#host.connect();
-    const local = await this.#execute();
+    const local = this.#host.empty() ? undefined : await this.#execute();
     if (!this.#closed && local && this.#host.covers(local.read)) {
       this.#read = local.read;
       this.#host.reindex(this, local.read);

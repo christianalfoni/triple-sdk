@@ -196,6 +196,7 @@ async function testClientRoundTrip(): Promise<void> {
   const reopen = host.transaction();
   reopen.edit(IssueM, "issue_a1").status = "open";
   host.commit(reopen);
+  await host.functions.idle();
   const reader = new TripleClient({
     schema,
     transport: {

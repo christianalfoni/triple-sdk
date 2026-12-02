@@ -339,6 +339,10 @@ export class ReadCapture {
   readonly #candidates = new Map<string, Triple[]>();
   widened = false;
   reads = 0;
+  /** Time spent inside db calls. Time waiting for a turn on the event loop does not count. */
+  #elapsed = 0;
+  #slice = 0;
+  #depth = 0;
 
   constructor(
     readonly hash: string,
@@ -346,11 +350,38 @@ export class ReadCapture {
     readonly startedAt: number,
   ) {}
 
+  /** Bracket one synchronous db call. Queue time outside the bracket is ignored. */
+  enter(): void {
+    if (this.#depth++ === 0) this.#slice = performance.now();
+  }
+
+  leave(): void {
+    if (this.#depth === 0) return;
+    if (--this.#depth === 0) this.#closeSlice();
+  }
+
   check(): void {
-    if (performance.now() - this.startedAt >= this.limits.maxMs) {
+    if (this.#slice !== 0) {
+      const now = performance.now();
+      this.#elapsed += now - this.#slice;
+      this.#slice = now;
+    }
+    if (this.#elapsed >= this.limits.maxMs) {
       throw new FnQueryError(
         "time_limit",
-        `Function query "${this.hash}" exceeded ${this.limits.maxMs}ms. The limit is checked at each database read.`,
+        `Function query "${this.hash}" exceeded ${this.limits.maxMs}ms of work. Time spent waiting behind other queries is not counted.`,
+      );
+    }
+  }
+
+  #closeSlice(): void {
+    if (this.#slice === 0) return;
+    this.#elapsed += performance.now() - this.#slice;
+    this.#slice = 0;
+    if (this.#elapsed >= this.limits.maxMs) {
+      throw new FnQueryError(
+        "time_limit",
+        `Function query "${this.hash}" exceeded ${this.limits.maxMs}ms of work. Time spent waiting behind other queries is not counted.`,
       );
     }
   }
@@ -658,13 +689,21 @@ class QueryDb {
   ) {}
 
   async get<E extends EntityDef>(entity: E, id: Id | Ref): Promise<EntityRow<E> | null> {
-    this.log.check();
-    return this.#get(entity, typeof id === "string" ? id : id.id, true);
+    return this.#timed(() => this.#get(entity, typeof id === "string" ? id : id.id, true));
   }
 
   async find<E extends EntityDef>(entity: E, where?: Where<E>): Promise<EntityRow<E>[]> {
-    this.log.check();
-    return this.#find(entity, where);
+    return this.#timed(() => this.#find(entity, where));
+  }
+
+  #timed<T>(body: () => T): T {
+    this.log.enter();
+    try {
+      this.log.check();
+      return body();
+    } finally {
+      this.log.leave();
+    }
   }
 
   async follow<E extends EntityDef, K extends RefKeys<E>>(
@@ -672,7 +711,14 @@ class QueryDb {
     rowOrRows: EntityRow<E> | readonly EntityRow<E>[],
     field: K,
   ): Promise<FollowOne<E, K> | EntityRow<RefTargetOf<E[K]>>[]> {
-    this.log.check();
+    return this.#timed(() => this.#follow(entity, rowOrRows, field));
+  }
+
+  #follow<E extends EntityDef, K extends RefKeys<E>>(
+    entity: E,
+    rowOrRows: EntityRow<E> | readonly EntityRow<E>[],
+    field: K,
+  ): FollowOne<E, K> | EntityRow<RefTargetOf<E[K]>>[] {
     const builder = entity[field] as AnyFieldBuilder;
     const target = refTarget(builder);
     if (!target || builder.field.type !== "ref") {
