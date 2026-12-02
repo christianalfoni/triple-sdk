@@ -1063,3 +1063,17 @@ export async function executeFunctionQuery(options: {
     read,
   };
 }
+
+export {
+  MutationRejected,
+  defineMutations,
+  executeMutation,
+  isFunctionMutation,
+  mutation,
+  type AnyFunctionMutation,
+  type FunctionMutation,
+  type MutDb,
+  type MutationRegistry,
+  type MutationRow,
+  type MutationSeed,
+} from "./fnmutate.ts";

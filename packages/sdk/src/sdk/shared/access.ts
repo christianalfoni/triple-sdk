@@ -9,6 +9,7 @@
 
 import {
   modelAccess,
+  modelWrite,
   predicateOf,
   type AccessRule,
   type AppSchema,
@@ -53,6 +54,28 @@ export function accessGrants(
 export function accessAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id): boolean {
   const rules = modelAccess(entity);
   if (!rules || rules.length === 0) return true;
+  return grantsAllow(store, entity, actor, subject, rules);
+}
+
+/**
+ * May this actor write this subject? `.write()` wins when it is set, including
+ * an empty list (nobody). Otherwise the read rules apply. No rules means open.
+ */
+export function writeAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id): boolean {
+  const write = modelWrite(entity);
+  if (write) return write.length > 0 && grantsAllow(store, entity, actor, subject, write);
+  const read = modelAccess(entity);
+  if (!read || read.length === 0) return true;
+  return grantsAllow(store, entity, actor, subject, read);
+}
+
+function grantsAllow(
+  store: Readable,
+  entity: EntityDef,
+  actor: Id,
+  subject: Id,
+  rules: readonly AccessRule[],
+): boolean {
   return rules.some((rule) => ruleAllows(store, entity, actor, subject, rule));
 }
 

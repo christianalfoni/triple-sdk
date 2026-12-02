@@ -1,0 +1,65 @@
+# Query functions
+
+A query is an async function. The build hashes it. The client sends the hash and the arguments. The server runs the copy it registered under that hash.
+
+```ts
+export const openForMe = query(async (db, { me }: { me: Ref<typeof User> }) => {
+  const issues = await db.find(Issue, { owner: me });
+  return issues.filter((issue) => issue.status !== "done");
+});
+```
+
+The return value has to be JSON. `Date`, `undefined` inside an object, and class instances are errors.
+
+`client.watch(openForMe, { me })` stays subscribed. `client.run(openForMe, { me })` is one shot and returns the server's result. It does not fill the local store.
+
+## db
+
+Three reads. Each entity is loaded with one EAV scan. A proxy records the fields the function actually touches, so the read set is not "the whole row" unless the function enumerates it.
+
+| Call | What it does |
+| --- | --- |
+| `db.get(Issue, id)` | One entity, or null. A point get that then reads no field records the whole entity. |
+| `db.find(Issue, { owner: me })` | Equality. A value may be an array (`IN`) or a bound (`{ gte, lt }`). |
+| `db.find(Issue)` | Every entity of that type. This widens to attribute keys immediately. |
+| `db.follow(Issue, issue, "owner")` | The target of a ref. A list of refs follows to a list. |
+
+An entity the actor may not see is null or missing from the list. A field the actor may not read is absent on the row. The client does not re-check this: its store only contains triples it was allowed to hold.
+
+## Read sets
+
+The store has two indexes. EAV (`SPO`) answers "this entity". AVE (`POS`) answers "this attribute equals this value". There is no value-first index, because every read names the attribute. Range reads use a sorted view of the AVE keys for that attribute, built on demand and dropped on the next write to it.
+
+| Key | Recorded when | A write `(e, a, v → v')` wakes it when |
+| --- | --- | --- |
+| `(E, A)` | the function reads attribute `A` of entity `E` | `e` and `a` match. A title write does not wake a function that only read `status`. |
+| `(A, V)` | an equality scan (`owner = me`) | the attribute matches and the old or new value is `V` |
+| range on `A` | a range scan | the attribute matches and the old or new value falls inside |
+| `(E)` | the row is enumerated, or a point `get` names an id and then reads no field | any attribute of `e` changes |
+| `(Model, A)` | a scan of every value of an attribute, or the read set grew past `maxKeys` | any write of that attribute |
+
+Replacing a triple with the same value is not a write. The lookup is skipped.
+
+Past `maxKeys` (default 256) the noisiest attribute's fine keys collapse to one `(Model, A)` key. That wakes on writes the function did not actually touch. It does not miss an update. A function that only read `status` still does not wake on `title` after widening, because `title` was never a key.
+
+This is finer than Convex's document read sets, and coarser than a compound index. Two `find` constraints are two keys, so a write to either wakes the run. The comparison is in [comparison.md](comparison.md).
+
+## What is synced
+
+The triples behind those keys, and only the ones the actor may see: the equality or range triples that selected the rows, and the attributes the function then read. A watch remembers a cursor. A later re-run sends the added and removed triples. The server keeps the last 8 snapshots of that execution. An older cursor gets the whole set again.
+
+Triples are refcounted across the watches on one client. The last unwatch drops what nothing else needs, after a short grace (`fnGraceMs`, default 200ms), so a re-watch in that window is still local. A triple a re-run replaced is dropped immediately. Holding it for the grace would leave two values of one attribute in the store.
+
+## Limits
+
+Each run stops at `maxReads` triples fetched (default 20,000) or `maxMs` (default 100). Both are checked at every `db` call and when the function returns. The error names the cap.
+
+A synchronous infinite loop between reads is not preempted. The server only runs functions it registered, but a registered function can still spin. `maxMs` is not a sandbox.
+
+```ts
+new TripleServer({
+  schema,
+  queries,
+  fnLimits: { maxReads: 5_000, maxMs: 50, maxKeys: 128 },
+});
+```

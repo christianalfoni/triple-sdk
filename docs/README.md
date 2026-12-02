@@ -1,0 +1,16 @@
+# Docs
+
+The pitch is the [README](../README.md). These pages are the rest.
+
+1. [Getting started](getting-started.md) — schema, one query, one mutation, the server, the client.
+2. [Schema and access](schema-and-access.md) — fields, `.access()`, `.write()`, and what a closure policy still does.
+3. [Query functions](query-functions.md) — `db.get` / `db.find` / `db.follow`, read-set keys, limits.
+4. [Live queries and sharing](live-queries.md) — one execution per `(hash, args, access class)`.
+5. [Local-first and offline](local-first.md) — coverage, `local` / `confirmed` / `provisional`, `keep`, cursors.
+6. [Mutations](mutations.md) — optimistic run, the server transaction, seeds, rejections, the queue.
+7. [Build step and versioning](build-and-versioning.md) — AST hashes, `schema_mismatch`, `previous`.
+8. [Deployment](deployment.md) — Node, SQLite, Durable Objects, one writer per cell.
+9. [Performance](performance.md) — numbers from this tree, and what they do not say.
+10. [Comparison](comparison.md) — Convex, Zero, InstantDB, Triplit, Jazz, Replicache, LiveStore, ElectricSQL, Firestore, Meteor.
+
+[`SPEC.md`](../SPEC.md) is the contract those pages are describing. Where a page and the spec disagree, the spec wins.

@@ -1,0 +1,63 @@
+# Mutations
+
+A mutation is an async function, hashed and registered like a query. The client runs it for the optimistic paint. The server runs it again, inside one transaction, and that run is the one that is stored.
+
+```ts
+export const closeIssue = mutation(async (db, { id }: { id: Ref<typeof Issue> }) => {
+  const issue = await db.get(id);
+  if (!issue || issue.status === "done") return;
+  await db.set(id, { status: "done", closedAt: db.now() });
+});
+
+await client.mutate(closeIssue, { id });
+```
+
+`client.mutate` returns the function's return value. Online, that is the server's return value. Offline, it is the local one, and the call is queued.
+
+## What db can do
+
+| Call | Effect |
+| --- | --- |
+| `db.get(id)` | The row, or null. Sees this run's earlier writes. |
+| `db.set(id, patch)` | Sets fields. A list field replaces the list. |
+| `db.remove(id)` | Deletes the subject and inbound refs. |
+| `db.now()` | The seed's timestamp. Every call in the run returns the same number. |
+| `db.id(Issue)` | An id derived from the seed and a counter: `issue_<nonce>_0`, then `_1`. |
+
+The client picks the seed (`now` and a hex `nonce`) and sends it with the hash and the args. The server uses that seed. A function that takes the same branches mints the same ids and the same timestamps, so the optimistic rows and the committed rows are the same rows.
+
+If the server's reads differ — the issue was already closed, the owner changed — the branches differ. The server's delta is the one that commits. The ack also carries the post-commit triples of every subject the function read or wrote. The client replaces those subjects and drops the optimistic overlay in one step, so a server no-op does not flash the stale local value back and then forward again.
+
+## One writer
+
+Mutations on a cell run one at a time. The function is async, so two calls could otherwise interleave at an `await`. The server queues them. A Durable Object is already single-threaded; the queue is what gives a Node cell the same shape.
+
+There is no multi-writer optimistic concurrency control. The server does not compare a version the client read and reject on mismatch. It re-runs the function on the committed store. That is the authority. Two offline clients that both close an issue both replay; the second run sees the first run's commit and returns without writing.
+
+## Authorization
+
+With no closure policy, each subject the delta touches is checked against `.write()`, or against `.access()` when `.write()` was omitted. The check sees the row after the write, except for a delete, which sees the row before it. A failure is `MutationRejected` with `code: "access"`. The optimistic delta is removed and watches re-run on the previous rows.
+
+With a closure policy installed, that policy's `checkWrite` is the check, and the model rules are not consulted. The same rule as queries.
+
+The client does not enforce write rules itself. Its cache is partial, so a missing membership triple would look like a denial. The server decides, and a denial rolls the paint back.
+
+## Errors
+
+`MutationRejected` carries a `code`:
+
+| Code | When |
+| --- | --- |
+| `access` | A write rule or the policy refused the delta. |
+| `unknown_mutation` | The hash is not in this build's registry. |
+| `schema_mismatch` | The schema fingerprint is not accepted. The client freezes. |
+| `invalid` | The seed, the arguments, or the return value is not usable. |
+| `failed` | The function threw. |
+
+## Offline
+
+A network failure keeps the optimistic rows and queues `{ hash, args, seed }` plus the local delta. It does not queue a patch the client invented independently of the function. On reconnect the queue replays in order. The server runs each call with the original seed. The ack rebases, as above.
+
+The queue lives in the client's persistence, next to the triples and the cursors. A reload before the replay still has the call. If the schema generation changed underneath it, the server rejects the hash or the fingerprint and the optimistic rows come off.
+
+Ordinary `client.transact((tx) => { ... })` is still there for a draft that is not a function. A function mutation is the one that round-trips as code identity instead of as a list of operations.

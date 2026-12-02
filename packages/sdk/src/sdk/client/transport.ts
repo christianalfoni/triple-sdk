@@ -10,6 +10,7 @@ import {
   type FnRequestMessage,
   type FnResultMessage,
   type FnUnwatchMessage,
+  type MutateMessage,
   type QueryMessage,
   type QueryResultMessage,
   type RejectMessage,
@@ -26,6 +27,8 @@ export interface Transport {
   /** §6.11 — run or watch a registered function. Optional so older transports still typecheck. */
   fn?(message: FnRequestMessage): Promise<FnResultMessage>;
   fnUnwatch?(message: FnUnwatchMessage): Promise<void>;
+  /** Run a registered mutation. Optional so older transports still typecheck. */
+  mutate?(message: MutateMessage): Promise<AckMessage | RejectMessage>;
   /**
    * Open a live delta stream (SPEC §7.7). `getSince` is consulted on every
    * (re)connect so a reconnect resumes from the client's current version (§7.3);
@@ -71,6 +74,17 @@ export class HttpTransport implements Transport {
       throw error;
     }
     return (await res.json()) as FnResultMessage;
+  }
+
+  async mutate(message: MutateMessage): Promise<AckMessage | RejectMessage> {
+    const res = await fetch(`${this.baseUrl}/mutate`, {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
+    if (res.status === 409) throw new SchemaMismatchError();
+    if (!res.ok) throw new Error(`mutate failed: ${res.status}`);
+    return (await res.json()) as AckMessage | RejectMessage;
   }
 
   async fnUnwatch(message: FnUnwatchMessage): Promise<void> {

@@ -32,6 +32,8 @@ import type {
 import { withDelta } from "../shared/store.ts";
 import { isEmptyDelta, type Delta, type Readable, type Triple } from "../shared/types.ts";
 import { tripleKey } from "../shared/value.ts";
+import type { MutationRegistry } from "../shared/fnmutate.ts";
+import { MutationHost } from "./fnmutate.ts";
 import { FunctionQueryHost } from "./fnquery.ts";
 import type { QueryRegistry, FnLimits } from "../shared/fnquery.ts";
 
@@ -75,6 +77,8 @@ export type TripleServerOptions = {
    * function-query request is an unknown hash. The client never sends code.
    */
   queries?: QueryRegistry;
+  /** Registered mutations, keyed by source hash. Omit and every mutate is unknown. */
+  mutations?: MutationRegistry;
   /** Per-run caps for function queries. Defaults are in `defaultFnLimits`. */
   fnLimits?: Partial<FnLimits>;
 };
@@ -92,6 +96,8 @@ export class TripleServer {
   readonly storage: StorageAdapter;
   /** §6.11 — registered function queries. Always present; empty unless `queries` was passed. */
   readonly functions: FunctionQueryHost;
+  /** Registered function mutations. Always present; empty unless `mutations` was passed. */
+  readonly mutations: MutationHost;
   policy?: Policy;
 
   readonly epoch: number;
@@ -111,6 +117,7 @@ export class TripleServer {
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
     this.functions = new FunctionQueryHost(this, options.queries, options.fnLimits);
+    this.mutations = new MutationHost(this, options.mutations);
   }
 
   /**

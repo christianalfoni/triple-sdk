@@ -8,8 +8,12 @@
 /** An entity id. Globally meaningful, minted by whoever creates the entity (§0.4, §8.4). */
 export type Id = string;
 
-/** A pointer from one subject to another. */
-export type Ref = { id: Id };
+/**
+ * A pointer from one subject to another. `E` is a type-level brand so
+ * `db.get(issueId)` can return that entity's row. It is not stored.
+ */
+declare const refEntity: unique symbol;
+export type Ref<E = unknown> = { id: Id; readonly [refEntity]?: E };
 
 /**
  * §4.7 — a structured value WITHOUT identity: replaced whole, never addressed,

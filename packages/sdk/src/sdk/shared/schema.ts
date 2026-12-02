@@ -194,6 +194,7 @@ export type Entities = Record<string, EntityDef>;
  *   ])
  */
 const MODEL_ACCESS = Symbol("modelAccess");
+const MODEL_WRITE = Symbol("modelWrite");
 
 export type AccessWhen =
   | { field: string; equals: Value | readonly Value[] }
@@ -211,6 +212,11 @@ export type AccessRule = {
 
 export function modelAccess(entity: EntityDef): readonly AccessRule[] | undefined {
   return (entity as { [MODEL_ACCESS]?: readonly AccessRule[] })[MODEL_ACCESS];
+}
+
+/** Write grants. `undefined` means "not set" — writes then follow `.access()`. */
+export function modelWrite(entity: EntityDef): readonly AccessRule[] | undefined {
+  return (entity as { [MODEL_WRITE]?: readonly AccessRule[] })[MODEL_WRITE];
 }
 
 type FieldKey<E> = {
@@ -308,7 +314,13 @@ export class RuleBuilder<E extends EntityDef> {
 }
 
 export type Ruled<F extends EntityDef> = F & {
+  /** Who may read. Several rules are OR. */
   access(define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]): Ruled<F>;
+  /**
+   * Who may write. Omit it and writes use the read rules. An explicit empty
+   * list denies every write.
+   */
+  write(define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]): Ruled<F>;
 };
 
 /**
@@ -395,23 +407,31 @@ export const Schema = {
         throw new Error(`${what} names "${field}", which is not a field of this entity.`);
       }
     };
-    Object.defineProperty(fields, "access", {
-      enumerable: false,
-      configurable: true,
-      value: (define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]) => {
+    const install = (symbol: symbol, label: string) => {
+      return (define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]) => {
         const rules = define(new RuleBuilder<F>());
         for (const rule of rules) {
           const data = rule.data();
-          checkField(data.field, "Access rule");
-          for (const cond of data.when) checkField(cond.field, "Access condition");
+          checkField(data.field, label);
+          for (const cond of data.when) checkField(cond.field, label);
         }
-        Object.defineProperty(fields, MODEL_ACCESS, {
+        Object.defineProperty(fields, symbol, {
           value: rules.map((rule) => rule.data()),
           enumerable: false,
           configurable: true,
         });
         return fields;
-      },
+      };
+    };
+    Object.defineProperty(fields, "access", {
+      enumerable: false,
+      configurable: true,
+      value: install(MODEL_ACCESS, "Access rule"),
+    });
+    Object.defineProperty(fields, "write", {
+      enumerable: false,
+      configurable: true,
+      value: install(MODEL_WRITE, "Write rule"),
     });
     return fields as Ruled<F>;
   },
@@ -635,10 +655,24 @@ export function fieldOf(schema: Schema, predicate: Id): Field {
  * and server each compute it from the code they are running; a mismatch means the
  * two sides are different generations and must not talk past each other.
  */
+function ruleDigest(rules: readonly AccessRule[] | undefined): unknown {
+  if (!rules) return null;
+  return rules.map((rule) => ({
+    kind: rule.kind,
+    field: rule.field,
+    link: rule.link ? entityName(rule.link) : null,
+    keyField: rule.keyField ?? null,
+    userField: rule.userField ?? null,
+    when: rule.when,
+  }));
+}
+
 export function schemaHash(entities: Entities): string {
   const canonical = Object.entries(entities)
     .map(([entity, fields]) => ({
       name: entity,
+      access: ruleDigest(modelAccess(fields)),
+      write: ruleDigest(modelWrite(fields)),
       fields: eachField(fields)
         .map(([name, builder]) => ({
           name,

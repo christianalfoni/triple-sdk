@@ -45,6 +45,20 @@ export type TransactMessage = {
   operations: Operation[];
 };
 
+/**
+ * Run a registered mutation. The body is a hash and args, never code.
+ * `seed` makes `db.now()` and `db.id()` agree on both sides when the
+ * function takes the same path.
+ */
+export type MutateMessage = {
+  kind: "mutate";
+  schema: string;
+  hash: string;
+  args: Record<string, unknown>;
+  seed: { now: number; nonce: string };
+  mutationId: string;
+};
+
 // --- Server -> Client --------------------------------------------------------
 
 /**
@@ -133,6 +147,16 @@ export type AckMessage = {
   version: number;
   /** The EFFECTIVE delta — may be smaller than proposed if some triples existed. */
   delta: Delta;
+  /** Present for a function mutation: what the function returned. */
+  result?: unknown;
+  /**
+   * Present for a function mutation: every subject the function read, wrote,
+   * or minted. `subjects` is their post-commit triples (empty when deleted).
+   * The client replaces those subjects, so a server no-op still rebases a
+   * stale optimistic row and a delete clears it.
+   */
+  touched?: Id[];
+  subjects?: Triple[];
 };
 
 /** The proposed delta was refused. The client drops it from `pending` (§8.2). */
@@ -140,6 +164,8 @@ export type RejectMessage = {
   kind: "reject";
   mutationId: string;
   reason: string;
+  /** Set by function mutations. Absent on an ordinary `transact` reject. */
+  code?: "access" | "failed" | "invalid" | "unknown_mutation" | "schema_mismatch";
 };
 
 /**

@@ -24,6 +24,13 @@ import {
   type ValueOfField,
 } from "../shared/query.ts";
 import {
+  MutationRejected,
+  executeMutation,
+  type AnyFunctionMutation,
+  type FunctionMutation,
+  type MutationSeed,
+} from "../shared/fnmutate.ts";
+import {
   FnQueryError,
   coveredKeys,
   isFunctionQuery,
@@ -121,7 +128,13 @@ export class TripleClient {
    * is what makes a queue correct after days offline: the server compiles it
    * against present truth on arrival; replaying stale deltas would not be.
    */
-  #outbox: { mutationId: string; operations: Operation[]; delta: Delta }[] = [];
+  #outbox: {
+    mutationId: string;
+    operations: Operation[];
+    delta: Delta;
+    /** Set when the queued write is a function mutation. Replay sends hash, args, and seed. */
+    call?: { hash: string; args: Record<string, unknown>; seed: MutationSeed };
+  }[] = [];
   #draining = false;
   #drainTimer?: ReturnType<typeof setTimeout>;
   #persistence?: ClientPersistence;
@@ -167,7 +180,12 @@ export class TripleClient {
         epoch?: number;
         version: number;
         triples: Triple[];
-        outbox: { mutationId: string; operations: Operation[]; delta: Delta }[];
+        outbox: {
+          mutationId: string;
+          operations: Operation[];
+          delta: Delta;
+          call?: { hash: string; args: Record<string, unknown>; seed: MutationSeed };
+        }[];
         cursors?: [string, number][];
         covered?: string[];
       };
@@ -176,9 +194,11 @@ export class TripleClient {
         // WRITES are not (§13). Carry over every outbox entry whose intent still
         // compiles against the new schema; surface the rest, never drop silently.
         for (const entry of saved.outbox) {
-          const carriable = entry.operations.every((op) =>
-            op.op === "delete" ? true : this.schema[op.predicate] !== undefined,
-          );
+          const carriable =
+            entry.call !== undefined ||
+            entry.operations.every((op) =>
+              op.op === "delete" ? true : this.schema[op.predicate] !== undefined,
+            );
           if (carriable) {
             this.#outbox.push(entry);
             this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta });
@@ -847,6 +867,115 @@ export class TripleClient {
     return "committed";
   }
 
+  /**
+   * Run a registered mutation. The local function applies first and live
+   * queries re-run before the server answers. The server runs it again inside
+   * one transaction; its result replaces the optimistic one. A rejection rolls
+   * the optimistic delta back and throws `MutationRejected`. A network failure
+   * queues `{ hash, args, seed }` and replays it on reconnect.
+   */
+  async mutate<Args extends object, Result>(fn: FunctionMutation<Args, Result>, args: Args): Promise<Result> {
+    this.#assertCurrent();
+    const seed: MutationSeed = {
+      now: Date.now(),
+      nonce: Math.floor(Math.random() * 0xffffffff)
+        .toString(16)
+        .padStart(8, "0"),
+    };
+    const mutationId = `m${++this.#mutationCounter}`;
+    let local: Awaited<ReturnType<typeof executeMutation>> | undefined;
+    try {
+      local = await executeMutation({
+        mutation: fn as AnyFunctionMutation,
+        args,
+        store: this.#view(),
+        schema: this.#app,
+        seed,
+      });
+    } catch (cause) {
+      if (cause instanceof MutationRejected) throw cause;
+      throw new MutationRejected("failed", cause instanceof Error ? cause.message : String(cause));
+    }
+    this.#pending.push({ mutationId, delta: local.delta });
+    this.#notify(local.delta);
+
+    const call = {
+      hash: wireHash(fn.hash, this.#schemaHash),
+      args: args as Record<string, unknown>,
+      seed,
+    };
+    if (this.#outbox.length > 0) {
+      this.#outbox.push({ mutationId, operations: local.operations, delta: local.delta, call });
+      this.#persist();
+      this.#scheduleDrain();
+      return local.result as Result;
+    }
+
+    const sendFn = this.#transport.mutate;
+    if (!sendFn) {
+      this.#drop(mutationId);
+      throw new Error("This transport cannot run function mutations.");
+    }
+    const message = {
+      kind: "mutate" as const,
+      schema: this.#schemaHash,
+      hash: call.hash,
+      args: call.args,
+      seed,
+      mutationId,
+    };
+    const send = this.#sendChain.then(() => sendFn.call(this.#transport, message));
+    this.#sendChain = send.catch(() => {});
+
+    let response;
+    try {
+      response = await send;
+    } catch (cause) {
+      if (cause instanceof SchemaMismatchError) {
+        this.#drop(mutationId);
+        this.#outdate();
+        throw cause;
+      }
+      this.#outbox.push({ mutationId, operations: local.operations, delta: local.delta, call });
+      this.#persist();
+      this.#scheduleDrain();
+      return local.result as Result;
+    }
+
+    if (response.kind === "reject") {
+      this.#drop(mutationId);
+      throw new MutationRejected(response.code ?? "failed", response.reason);
+    }
+    this.#rebase(mutationId, response);
+    return (response.result === undefined ? local.result : response.result) as Result;
+  }
+
+  /**
+   * Swap the optimistic overlay for the server's post-state of the subjects
+   * the function touched, and re-run the watches those subjects affect. One
+   * notification, so a no-op on the server does not flash the stale value.
+   */
+  #rebase(mutationId: string, ack: { delta: Delta; touched?: string[]; subjects?: Triple[] }): void {
+    const index = this.#pending.findIndex((entry) => entry.mutationId === mutationId);
+    const pending = index === -1 ? undefined : this.#pending.splice(index, 1)[0];
+    const ids = new Set<string>(ack.touched ?? []);
+    for (const triple of ack.subjects ?? []) ids.add(triple[0]);
+    if (ids.size > 0) {
+      const removed = this.#confirmed.snapshot().filter((triple) => ids.has(triple[0]));
+      this.#confirmed.apply({ added: ack.subjects ?? [], removed });
+      this.#notify({
+        added: [...(pending?.delta.added ?? []), ...(ack.subjects ?? [])],
+        removed: [...(pending?.delta.removed ?? []), ...removed],
+      });
+      return;
+    }
+    this.#confirmed.apply(ack.delta);
+    this.#notify({
+      added: [...(pending?.delta.added ?? []), ...ack.delta.added],
+      removed: [...(pending?.delta.removed ?? []), ...ack.delta.removed],
+    });
+  }
+
   #scheduleDrain(): void {
     if (this.#drainTimer || this.#draining) return;
     this.#drainTimer = setTimeout(() => {
@@ -865,12 +994,22 @@ export class TripleClient {
         const entry = this.#outbox[0]!;
         let response;
         try {
-          response = await this.#transport.transact({
-            kind: "transact",
-            schema: this.#schemaHash,
-            mutationId: entry.mutationId,
-            operations: entry.operations,
-          });
+          response = entry.call
+            ? await this.#transport.mutate?.call(this.#transport, {
+                kind: "mutate",
+                schema: this.#schemaHash,
+                hash: entry.call.hash,
+                args: entry.call.args,
+                seed: entry.call.seed,
+                mutationId: entry.mutationId,
+              })
+            : await this.#transport.transact({
+                kind: "transact",
+                schema: this.#schemaHash,
+                mutationId: entry.mutationId,
+                operations: entry.operations,
+              });
+          if (!response) throw new Error("This transport cannot run function mutations.");
         } catch (cause) {
           if (cause instanceof SchemaMismatchError) this.#outdate();
           else this.#scheduleDrain();
@@ -881,11 +1020,14 @@ export class TripleClient {
           for (const listener of this.#rejectedListeners) {
             listener(entry.mutationId, response.reason);
           }
+          this.#drop(entry.mutationId);
+        } else if (entry.call) {
+          this.#rebase(entry.mutationId, response);
         } else {
           this.#confirmed.apply(response.delta);
           this.#notify(response.delta);
+          this.#drop(entry.mutationId);
         }
-        this.#drop(entry.mutationId);
         this.#persist();
       }
     } finally {

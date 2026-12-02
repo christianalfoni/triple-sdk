@@ -836,6 +836,24 @@ in `sync` starts that watch at startup, the same idea as `Sync.build`.
 returns. The error names the cap. A synchronous infinite loop between reads is
 not preempted.
 
+### 6.12 Function mutations
+
+A mutation is the same kind of function as a query, hashed and registered the
+same way. `client.mutate(fn, args)` runs it against the local store first.
+Affected watches re-run before the server answers. The server runs it again,
+serialized, inside one transaction: one cell, one writer. There is no
+multi-writer compare-and-swap. If the server saw different data, its delta
+wins and the client rebases.
+
+`db.now()` and `db.id(entity)` read a seed the client chose and sent. The same
+path mints the same values. A different path is the server's result.
+
+`.write()` is the write grant. Omit it and writes use `.access()`. An explicit
+empty list denies every write. A closure `Policy` still wins when one is
+installed. A rejection removes the optimistic delta and throws
+`MutationRejected`. A dropped connection queues `{ hash, args, seed }` and
+replays that call.
+
 ---
 
 ## 7. Sync

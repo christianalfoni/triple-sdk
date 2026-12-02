@@ -14,6 +14,7 @@ import type {
   BroadcastMessage,
   FnRequestMessage,
   FnUnwatchMessage,
+  MutateMessage,
   QueryMessage,
   TransactMessage,
 } from "../shared/protocol.ts";
@@ -42,6 +43,9 @@ export function createFetchHandler(server: TripleServer, resolveActor: ResolveFe
             ? await server.functions.watch(message, actor)
             : await server.functions.run(message, actor),
         );
+      }
+      if (request.method === "POST" && route === "/mutate") {
+        return json(200, await server.mutations.run((await request.json()) as MutateMessage, actor));
       }
       if (request.method === "POST" && route === "/query") {
         return json(200, server.query((await request.json()) as QueryMessage, actor));

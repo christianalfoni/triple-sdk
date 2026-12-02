@@ -13,6 +13,7 @@ import { TripleClient, takeLiveReruns, type Transport } from "../sdk/client/inde
 import { definePolicy } from "../sdk/server/policy.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { Query } from "../sdk/shared/query.ts";
+import { defineMutations, mutation } from "../sdk/shared/fnmutate.ts";
 import { defineRegistry, query } from "../sdk/shared/fnquery.ts";
 import type { FnResultMessage } from "../sdk/shared/protocol.ts";
 import { Schema } from "../sdk/shared/schema.ts";
@@ -414,4 +415,92 @@ async function benchCoverage(): Promise<void> {
   console.log(`wire bytes for one status update: ${updateBytes}`);
   console.log(`retained per client: ${tripleCount} triples, ${retained} JSON bytes`);
   client.disconnect();
+}
+
+await benchMutations();
+
+async function benchMutations(): Promise<void> {
+  const closeOne = mutation(async (db, args: { id: Ref<typeof Issue> }) => {
+    const issue = await db.get(args.id);
+    if (!issue || issue.status === "done") return;
+    await db.set(args.id, { status: "done" });
+  });
+  const mutations = defineMutations({ [closeOne.hash]: closeOne });
+  const server = new TripleServer({ schema, queries: registry, mutations });
+  seed(server);
+  const subscribers = 100;
+  for (let index = 0; index < subscribers; index++) {
+    const actor = `sub_${index}`;
+    await server.functions.watch(
+      {
+        kind: "fn",
+        schema: schema.hash,
+        hash: openCount.hash,
+        args: { me: { id: "user_0" } },
+        watch: true,
+      },
+      actor,
+    );
+    server.functions.attach(actor, () => {});
+  }
+  server.functions.resetStats();
+  const commitStart = performance.now();
+  await server.mutations.run(
+    {
+      kind: "mutate",
+      schema: schema.hash,
+      hash: closeOne.hash,
+      args: { id: { id: "issue_0_1" } },
+      seed: { now: 1, nonce: "abc123" },
+      mutationId: "bench",
+    },
+    "user_0",
+  );
+  const commitMs = performance.now() - commitStart;
+  await server.functions.idle();
+  const fanoutMs = performance.now() - commitStart;
+  const reruns = server.functions.stats.runs;
+
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const client = new TripleClient({
+    schema,
+    transport: {
+      query: async (message) => server.query(message, "user_0"),
+      transact: async (message) => server.transact(message, "user_0"),
+      broadcast: async () => {},
+      fn: async (message) =>
+        message.watch
+          ? server.functions.watch(message, "user_0")
+          : server.functions.run(message, "user_0"),
+      fnUnwatch: async (message) => {
+        server.functions.unwatch(message, "user_0");
+      },
+      mutate: async (message) => {
+        await held;
+        return server.mutations.run(message, "user_0");
+      },
+      deltas: () => () => {},
+    },
+  });
+  const live = client.watch(openCount, { me: { id: "user_0" } });
+  await live.ready;
+  const before = live.data;
+  const optimisticStart = performance.now();
+  const pending = client.mutate(closeOne, { id: { id: "issue_0_2" } });
+  for (let i = 0; i < 40 && live.data === before; i++) await Promise.resolve();
+  const optimisticMs = performance.now() - optimisticStart;
+  release();
+  await pending;
+  client.disconnect();
+
+  console.log("\nmutations — 100 subscribers on one open-count watch");
+  console.log(`| | ms |`);
+  console.log(`| --- | --- |`);
+  console.log(`| optimistic, until the local watch updates | ${optimisticMs.toFixed(2)} |`);
+  console.log(`| server commit | ${commitMs.toFixed(2)} |`);
+  console.log(`| server commit + function fan-out | ${fanoutMs.toFixed(2)} |`);
+  console.log(`function re-runs for that commit: ${reruns}`);
 }

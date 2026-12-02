@@ -33,6 +33,7 @@ import { seed as demoSeed } from "./server/seed.ts";
 import { Todo, schema as demoSchema } from "./shared/schema.ts";
 import { Issue, User, schema } from "./fn/schema.ts";
 import { openForMe } from "./fn/queries.ts";
+import { testMutations } from "./fnmutate.ts";
 
 const me: Ref = { id: "user_a" };
 
@@ -144,6 +145,7 @@ async function main(): Promise<void> {
   await testHashAndSchema();
   await testAccessClass();
   await testCoverage();
+  await testMutations();
   console.log("\nfunction queries: all checks passed");
 }
 

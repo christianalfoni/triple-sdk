@@ -20,6 +20,7 @@ import type {
   BroadcastMessage,
   FnRequestMessage,
   FnUnwatchMessage,
+  MutateMessage,
   QueryMessage,
   TransactMessage,
 } from "../shared/protocol.ts";
@@ -132,6 +133,22 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
         }
         throw cause;
       }
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/mutate") {
+      const actor = resolveActor(req);
+      if (actor === null) return json(res, 401, { error: "Not authenticated" });
+      let message: MutateMessage;
+      try {
+        message = JSON.parse(await readBody(req)) as MutateMessage;
+      } catch {
+        return json(res, 400, { error: "Malformed JSON body" });
+      }
+      const result = await server.mutations.run(message, actor);
+      if (result.kind === "reject" && result.code === "schema_mismatch") {
+        return json(res, 409, { error: result.reason, code: "schema-mismatch" });
+      }
+      return json(res, 200, result);
     }
 
     if (req.method === "POST" && url.pathname === "/api/query") {
