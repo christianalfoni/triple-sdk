@@ -98,8 +98,11 @@ clever data structure here.
 | `SPO` | `Map<subject, Map<predicate, Set<object>>>` | "all facts about entity X" |
 | `POS` | `Map<predicate, Map<object, Set<subject>>>` | "all entities where p = v" |
 
-These two cover essentially every query an app makes. A third (`OPS`) would only be
-needed for unbound-predicate reverse lookups, which we do not have.
+These two cover essentially every query an app makes. A third (`OPS` / VAE) would
+only be needed for unbound-predicate reverse lookups, which we do not have — function
+queries name the attribute too (§6.11). Range reads need the AVE keys in encoded
+order; that sorted view is cached from `POS` the first time a range asks and dropped
+on the next write to the attribute.
 
 ### 2.1 Interface
 
@@ -743,6 +746,77 @@ may seed the query — the root set is then the union of the branches' roots. Fo
 "one of these VALUES of one field", pass an array to `.where()` instead (§6.9);
 `whereEither` is for alternatives across DIFFERENT conditions. Branches carry
 constraints only — no windows, ids or subqueries inside.
+
+---
+
+### 6.11 Function queries
+
+A query may be an ordinary async function instead of a `Query` builder. The
+same function runs on the server and on the client.
+
+```ts
+export const openForMe = query(async (db, { me }: { me: Ref<User> }) => {
+  const issues = await db.find(Issue, { owner: me });
+  return issues.filter(i => i.status !== "done").map(i => ({ id: i.id, title: i.title }));
+});
+
+client.watch(openForMe, { me });       // live
+await client.run(openForMe, { me });   // one-off
+```
+
+**The build, not the wire, carries the code.** A Vite plugin (or
+`fn:extract`) hashes each `query()` function's source and stamps that hash
+into the call. It also emits a server registry: `hash → function`. The client
+sends `{ hash, args }`. An unknown hash is an error. Nothing on the server
+evaluates a string the client sent.
+
+**`db` is a small typed handle over the triple store.** `get` loads one entity
+by id. `find` filters by attribute equality, an `IN` list, or a range.
+`follow` loads the target of a ref. Each entity is fetched with one EAV read
+(every attribute in one call). The row is shaped from `Schema.from`, the same
+way a selection is. On the server every read is passed through the caller's
+policy (§10): an entity the actor may not see is absent, not an error, and a
+field the actor may not read is absent on the row.
+
+**Read sets are triple-index keys**, not "the whole document":
+
+| Key | When it is recorded | A write of `(e, a, v)` wakes it when |
+|---|---|---|
+| `(E, A)` | the function touches attribute `A` of entity `E` | `e` and `a` match. A title write does not wake a function that only read status |
+| `(A, V)` | an equality scan (`find` where `owner = me`) | the attribute matches and the old or new value is `V` |
+| range on `A` | a range scan | the attribute matches and the old or new value falls inside the interval |
+| `(E)` | the function enumerates the whole row, or a point `get` names an id and then touches no attribute | any attribute of `e` changes |
+| `(Model, A)` | a scan of every value of an attribute, or the read set grew past `maxKeys` and was widened | any write of that attribute |
+
+The store's indexes are EAV (`SPO`) and AVE (`POS`). There is no VAE index:
+every read names the attribute, which is the reason §2 skipped it. Range reads
+needed the AVE keys in encoded order; that sorted view is built from `POS` on
+demand (§2). A write is a hash lookup of the keys above. Ranges are the
+exception: only the intervals subscribed on that one attribute are tested.
+Replacing a triple with the same value is not a write (`old == new`).
+
+Past `maxKeys` (default 256), the noisiest attribute's fine keys collapse to
+one `(Model, A)` key. That wakes on writes the function did not actually
+touch — a false positive, never a missed update.
+
+**Re-runs are shared.** One execution serves every subscriber with the same
+hash, the same args, and the same access class. With no policy the class is
+everyone. With a policy it is the actor id: a `read` closure may branch on
+`ctx.actor.id`, and two actors are not assumed to see the same world. The new
+result is sent only when its canonical JSON changed. The facts the function
+read are sent when those changed, so the client can re-run locally.
+
+**What is synced.** The triples behind the keys the function touched — the
+equality or range triples that selected the rows, and the attributes the
+function then read — and only the ones the actor may see. The client holds
+those and re-runs the same function against confirmed + pending. A local write
+re-runs immediately when it overlaps the read set. The server result replaces
+it once nothing is still pending.
+
+**Caps.** Each run stops at `maxReads` triples fetched (default 20,000) or
+`maxMs` (default 100), checked at every `db` call and when the function
+returns. The error names the cap. A synchronous infinite loop between reads is
+not preempted.
 
 ---
 

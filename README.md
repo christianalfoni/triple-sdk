@@ -160,6 +160,33 @@ is inspectable JSON.
 > ✓ the wire is data — loggable, diffable, replayable · ✗ no planner: put the selective constraint first, there is no safety net
 > SPEC §6.1–§6.2 · §6.5 typing · §6.7–§6.10
 
+A second way to read, when the shape is easier as code than as a builder
+(§6.11). The function is authored once and runs on both sides. The client
+sends the hash the build stamped, plus the args; the server runs the copy it
+compiled.
+
+```ts
+export const openForMe = query(async (db, { me }: { me: Ref<User> }) => {
+  const issues = await db.find(Issue, { owner: me });
+  return issues.filter((issue) => issue.status !== "done").map((issue) => ({
+    id: issue.id,
+    title: issue.title,
+  }));
+});
+
+client.watch(openForMe, { me });
+await client.run(openForMe, { me });
+```
+
+`db.find` / `db.get` / `db.follow` are the whole handle. Rows come back typed
+from `Schema.from`, already filtered by the caller's policy. The read set is
+the triple index keys the function actually touched, so a title write does not
+wake a function that only read status. `fn:extract` (and the Vite plugin
+`functionQueries()`) hashes the source and writes the server registry.
+
+> ✓ the same function, client and server, no query language · ✗ the server will not run a hash it did not build; arbitrary `Date.now()` inside a function will not reconcile
+> SPEC §6.11
+
 ---
 
 ### 3. Transport — four requests and one stream
@@ -169,6 +196,7 @@ server derives it from the connection (§7.4).
 
 ```
 POST /api/query      { kind: "query",    schema: "ebfc1c47", payload }          → { triples, version }
+POST /api/fn         { kind: "fn", schema, hash, args, watch? }                  → { result, triples, version }
 POST /api/transact   { kind: "transact", schema, mutationId: "m17", operations } → ack | reject
 POST /api/broadcast  { kind: "broadcast", payload, about? }                      → 202
 GET  /api/subscribe?since=12   (SSE)   hello → presence → backlog → delta | repair | resync | ephemeral …

@@ -32,6 +32,8 @@ import type {
 import { withDelta } from "../shared/store.ts";
 import { isEmptyDelta, type Delta, type Readable, type Triple } from "../shared/types.ts";
 import { tripleKey } from "../shared/value.ts";
+import { FunctionQueryHost } from "./fnquery.ts";
+import type { QueryRegistry, FnLimits } from "../shared/fnquery.ts";
 
 export type TripleServerOptions = {
   /** The app's schema — `Schema.build({...})`, the same object clients hold. */
@@ -68,6 +70,13 @@ export type TripleServerOptions = {
    * Omit to retain the full log. Meaningless without an adapter `compact`.
    */
   retainLog?: number;
+  /**
+   * §6.11 — functions this build may run, keyed by source hash. Omit and every
+   * function-query request is an unknown hash. The client never sends code.
+   */
+  queries?: QueryRegistry;
+  /** Per-run caps for function queries. Defaults are in `defaultFnLimits`. */
+  fnLimits?: Partial<FnLimits>;
 };
 
 type Subscriber = {
@@ -78,7 +87,11 @@ type Subscriber = {
 export class TripleServer {
   /** The flat predicate map (`"todo/text" → Field`) the runtime layers consume. */
   schema!: Schema;
+  /** The entity registry function queries read rows through (§6.11). */
+  app!: AppSchema;
   readonly storage: StorageAdapter;
+  /** §6.11 — registered function queries. Always present; empty unless `queries` was passed. */
+  readonly functions: FunctionQueryHost;
   policy?: Policy;
 
   readonly epoch: number;
@@ -97,6 +110,7 @@ export class TripleServer {
     this.#retainLog = options.retainLog;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
+    this.functions = new FunctionQueryHost(this, options.queries, options.fnLimits);
   }
 
   /**
@@ -121,6 +135,7 @@ export class TripleServer {
 
   #adopt(options: Pick<TripleServerOptions, "schema" | "policy" | "compatibleSchemas">): void {
     const app = options.schema;
+    this.app = app;
     if (options.policy && options.policy.app !== app) {
       throw new Error(
         "This policy was built from a DIFFERENT schema — Policy.build(schema, …) " +
@@ -222,6 +237,7 @@ export class TripleServer {
     }
 
     this.#send(fanOut.subscribers, entry.version, actor);
+    this.functions.afterWrite(entry.delta, entry.version);
 
     // The ack's delta is the AUTHOR's visible view, including any visibility diffs
     // their own write caused (§10.6) — give an entity away and the ack carries the
@@ -258,6 +274,8 @@ export class TripleServer {
       schema: this.schemaHash,
       compatible: [...this.acceptedSchemas],
     });
+    // §6.11 — function-query updates ride this stream, after hello.
+    this.functions.attach(actor, send);
 
     // §13 — the newcomer gets the roster once; everyone else gets an O(1) diff.
     send({ kind: "presence", online: this.#online() });
@@ -273,7 +291,10 @@ export class TripleServer {
         // §7.3 — the cursor predates the retention floor. The gap cannot be
         // replayed, so the client must rebuild from state.
         send({ kind: "resync" });
-        return () => this.#unsubscribe(subscriber);
+        return () => {
+          this.functions.detach(actor, send);
+          this.#unsubscribe(subscriber);
+        };
       }
       const canRead = this.policy
         ? createReadFilter(this.storage, this.policy, actor)
@@ -322,7 +343,10 @@ export class TripleServer {
       }
     }
 
-    return () => this.#unsubscribe(subscriber);
+    return () => {
+      this.functions.detach(actor, send);
+      this.#unsubscribe(subscriber);
+    };
   }
 
   #online(): Id[] {
@@ -532,6 +556,7 @@ export class TripleServer {
     if (entry) {
       this.#compactIfDue(entry.version);
       this.#send(fanOut.subscribers, entry.version, actor);
+      this.functions.afterWrite(entry.delta, entry.version);
     }
     return entry;
   }

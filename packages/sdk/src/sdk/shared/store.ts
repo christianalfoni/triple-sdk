@@ -5,20 +5,33 @@
  * structure here. The point of an "index" is only this: a Map lets you jump straight
  * to the triples you want instead of scanning all of them.
  *
- *   SPO  Map<subject, Map<predicate, Set<encodedObject>>>   "all facts about X"
- *   POS  Map<predicate, Map<encodedObject, Set<subject>>>   "all entities where p = v"
+ *   SPO  Map<subject, Map<predicate, Set<encodedObject>>>   "all facts about X"     (EAV)
+ *   POS  Map<predicate, Map<encodedObject, Set<subject>>>   "all entities where p = v" (AVE)
  *
- * Every triple is stored in BOTH. That is the trade: writes cost 2x, reads get cheap.
+ * There is no VAE (value → attribute → entity). Every read in this SDK names the
+ * attribute, so a third index would only slow writes. Range reads need the AVE keys
+ * in encoded order; that sorted view is built lazily from POS the first time a
+ * range asks, and dropped on the next write to that attribute (§6.11).
+ *
+ * Every triple is stored in BOTH indexes. That is the trade: writes cost 2x, reads
+ * get cheap.
  */
 
 import type { Delta, Id, Pattern, Readable, Triple, Value } from "./types.ts";
 import { decodeValue, encodeValue, tripleKey } from "./value.ts";
 
 export class Store {
-  /** subject → predicate → set of encoded objects */
+  /** subject → predicate → set of encoded objects (EAV) */
   readonly #spo = new Map<Id, Map<Id, Set<string>>>();
-  /** predicate → encoded object → set of subjects */
+  /** predicate → encoded object → set of subjects (AVE) */
   readonly #pos = new Map<Id, Map<string, Set<Id>>>();
+  /**
+   * Sorted AVE keys per predicate, for range reads. Absent or dirty means "rebuild
+   * from POS". Writes only mark the predicate dirty — the sort is paid by the
+   * range read, not by the write.
+   */
+  readonly #ordered = new Map<Id, string[]>();
+  readonly #orderDirty = new Set<Id>();
 
   #size = 0;
 
@@ -105,6 +118,55 @@ export class Store {
     return results;
   }
 
+  /**
+   * Every triple of `predicate` whose encoded object falls in `range`. Bounds are
+   * encoded strings (the encoding is order-preserving, §6.6). Binary search on the
+   * sorted AVE keys, then a POS lookup per value — the subjects themselves are not
+   * re-sorted.
+   */
+  matchRange(
+    predicate: Id,
+    range: { gt?: string; gte?: string; lt?: string; lte?: string },
+  ): Triple[] {
+    const values = this.#sortedValues(predicate);
+    if (values.length === 0) return [];
+    const byObject = this.#pos.get(predicate);
+    if (!byObject) return [];
+    const start =
+      range.gte !== undefined
+        ? lowerBound(values, range.gte, true)
+        : range.gt !== undefined
+          ? lowerBound(values, range.gt, false)
+          : 0;
+    const end =
+      range.lte !== undefined
+        ? upperBound(values, range.lte, true)
+        : range.lt !== undefined
+          ? upperBound(values, range.lt, false)
+          : values.length;
+    const results: Triple[] = [];
+    for (let i = start; i < end; i++) {
+      const encoded = values[i]!;
+      const subjects = byObject.get(encoded);
+      if (!subjects) continue;
+      const value = decodeValue(encoded);
+      for (const subject of subjects) results.push([subject, predicate, value]);
+    }
+    return results;
+  }
+
+  #sortedValues(predicate: Id): string[] {
+    if (!this.#orderDirty.has(predicate)) {
+      const cached = this.#ordered.get(predicate);
+      if (cached) return cached;
+    }
+    const byObject = this.#pos.get(predicate);
+    const values = byObject ? [...byObject.keys()].sort() : [];
+    this.#ordered.set(predicate, values);
+    this.#orderDirty.delete(predicate);
+    return values;
+  }
+
   /** Every triple in the store. */
   snapshot(): Triple[] {
     return this.match([undefined, undefined, undefined]);
@@ -151,8 +213,10 @@ export class Store {
     let byObject = this.#pos.get(predicate);
     if (!byObject) this.#pos.set(predicate, (byObject = new Map()));
     let subjects = byObject.get(encoded);
+    const freshValue = subjects === undefined;
     if (!subjects) byObject.set(encoded, (subjects = new Set()));
     subjects.add(subject);
+    if (freshValue) this.#orderDirty.add(predicate);
 
     this.#size++;
     return true;
@@ -171,7 +235,10 @@ export class Store {
     const byObject = this.#pos.get(predicate);
     const subjects = byObject?.get(encoded);
     subjects?.delete(subject);
-    if (subjects?.size === 0) byObject!.delete(encoded);
+    if (subjects?.size === 0) {
+      byObject!.delete(encoded);
+      this.#orderDirty.add(predicate);
+    }
     if (byObject?.size === 0) this.#pos.delete(predicate);
 
     this.#size--;
@@ -217,7 +284,63 @@ export function withDelta(base: Readable, delta: Delta): Readable {
       }
       return results;
     },
+    matchRange(predicate, range) {
+      const removed = new Set(delta.removed.map(tripleKey));
+      const baseTriples = base.matchRange
+        ? base.matchRange(predicate, range)
+        : base
+            .match([undefined, predicate, undefined])
+            .filter((triple) => encodedInRange(encodeValue(triple[2]), range));
+      const results = baseTriples.filter((t) => !removed.has(tripleKey(t)));
+      const present = new Set(results.map(tripleKey));
+      for (const triple of delta.added) {
+        if (triple[1] !== predicate) continue;
+        if (!encodedInRange(encodeValue(triple[2]), range)) continue;
+        const key = tripleKey(triple);
+        if (present.has(key)) continue;
+        present.add(key);
+        results.push(triple);
+      }
+      return results;
+    },
   };
+}
+
+function encodedInRange(
+  encoded: string,
+  range: { gt?: string; gte?: string; lt?: string; lte?: string },
+): boolean {
+  if (range.gt !== undefined && !(encoded > range.gt)) return false;
+  if (range.gte !== undefined && !(encoded >= range.gte)) return false;
+  if (range.lt !== undefined && !(encoded < range.lt)) return false;
+  if (range.lte !== undefined && !(encoded <= range.lte)) return false;
+  return true;
+}
+
+/** First index whose value is >= target, or > target when `inclusive` is false. */
+function lowerBound(values: string[], target: string, inclusive: boolean): number {
+  let lo = 0;
+  let hi = values.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const value = values[mid]!;
+    if (value < target || (value === target && !inclusive)) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** First index AFTER the values included by the upper bound. */
+function upperBound(values: string[], target: string, inclusive: boolean): number {
+  let lo = 0;
+  let hi = values.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const value = values[mid]!;
+    if (value < target || (value === target && inclusive)) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 function matchesPattern([s, p, o]: Triple, [ps, pp, po]: Pattern): boolean {

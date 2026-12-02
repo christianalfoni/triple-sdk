@@ -23,6 +23,7 @@ import {
   type QueryBuilder,
   type ValueOfField,
 } from "../shared/query.ts";
+import { FnQueryError, isFunctionQuery, type FunctionQuery } from "../shared/fnquery.ts";
 import type { AppSchema, EntityDef, Schema } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
 import { tripleKey } from "../shared/value.ts";
@@ -30,6 +31,15 @@ import { Transaction } from "../shared/transaction.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
 import type { DeltaMessage, Operation, StreamMessage } from "../shared/protocol.ts";
 import { SchemaMismatchError, type Transport } from "./transport.ts";
+import { FunctionLive, type FnLiveHost } from "./fnlive.ts";
+
+/** Live-query re-executions since the last read. The benchmark uses this. */
+let liveReruns = 0;
+export function takeLiveReruns(): number {
+  const count = liveReruns;
+  liveReruns = 0;
+  return count;
+}
 
 /**
  * SPEC §13 — where the client survives a reload. Synchronous on purpose, so boot
@@ -57,6 +67,8 @@ export type TripleClientOptions = {
 export class TripleClient {
   /** The flat predicate map. The triple layer speaks predicates, not entities. */
   readonly schema: Schema;
+  /** The entity registry, kept so a function query can run locally (§6.11). */
+  readonly #app: AppSchema;
 
   /**
    * SPEC §8.1 — two layers, never merged.
@@ -100,8 +112,10 @@ export class TripleClient {
   #coalesced = new Map<string, { payload: unknown; about?: Id }>();
   #flushTimer?: ReturnType<typeof setTimeout>;
   #live = new Set<AnyLiveQuery>();
+  #fnLives = new Set<FunctionLive<any>>();
 
   constructor(options: TripleClientOptions) {
+    this.#app = options.schema;
     this.schema = options.schema.flat;
     this.#schemaHash = options.schema.hash;
     this.#transport = options.transport;
@@ -210,6 +224,7 @@ export class TripleClient {
     this.#outdated = true;
     this.disconnect();
     for (const live of this.#live) live.markOutdated();
+    for (const live of this.#fnLives) live.markOutdated();
   }
 
   #assertCurrent(): void {
@@ -341,6 +356,10 @@ export class TripleClient {
       this.#notify(effective);
       return;
     }
+    if (message.kind === "fn") {
+      for (const live of this.#fnLives) live.onServer(message);
+      return;
+    }
     if (message.kind === "hello") {
       // §7.3 — freeze unless this client's generation is one the server accepts.
       const accepted =
@@ -366,7 +385,9 @@ export class TripleClient {
   #resync(): void {
     this.#confirmed = new Store();
     this.#version = 0;
+    for (const live of this.#fnLives) live.facts = [];
     for (const live of this.#live) void live.refresh();
+    for (const live of this.#fnLives) void live.refresh();
   }
 
   /** SPEC §8.2 — a remote delta lands in confirmed; pending stays as-is. */
@@ -384,11 +405,30 @@ export class TripleClient {
   /**
    * Start watching a query: fetch what it needs, then keep its results current as
    * local writes land. Returns immediately with `status: "loading"`.
+   *
+   * A function query (§6.11) is the same call with its args:
+   * `client.watch(openForMe, { me })`.
    */
   watch<E extends EntityDef, Sel, K extends (keyof E & string) | undefined>(
     query: QueryBuilder<E, Sel, K>,
-  ): LiveQuery<E, Sel, K> {
+  ): LiveQuery<E, Sel, K>;
+  watch<Args extends object, Result>(
+    query: FunctionQuery<Args, Result>,
+    args: Args,
+  ): FunctionLive<Result>;
+  watch(
+    query: QueryBuilder<EntityDef, unknown, undefined> | FunctionQuery<object, unknown>,
+    args?: object,
+  ): LiveQuery<EntityDef, unknown, undefined> | FunctionLive<unknown> {
     this.#assertCurrent();
+    if (isFunctionQuery(query)) {
+      if (args === undefined) {
+        throw new FnQueryError("invalid_args", "A function query needs its args.");
+      }
+      const live = new FunctionLive(this.#fnHost(), query, args);
+      this.#fnLives.add(live as FunctionLive<any>);
+      return live;
+    }
     const live = new LiveQuery(this, query);
     this.#live.add(live as AnyLiveQuery);
     return live;
@@ -418,6 +458,9 @@ export class TripleClient {
       for (const triple of collectPayloadTriples(view, toPayload(live.query))) {
         needed.add(tripleKey(triple));
       }
+    }
+    for (const live of this.#fnLives) {
+      for (const triple of live.facts) needed.add(tripleKey(triple));
     }
     const removed = this.#confirmed
       .snapshot()
@@ -477,13 +520,76 @@ export class TripleClient {
     }
   }
 
-  /** Called by LiveQuery to re-run itself against the local cache. */
+  /**
+   * Re-run a declarative query against the local cache, or ask the server to run
+   * a function query once (§6.11): `await client.run(openForMe, { me })`.
+   */
   run<E extends EntityDef, Sel>(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     query: QueryBuilder<E, Sel, any>,
-  ): EntityResult<E, Sel>[] {
+  ): EntityResult<E, Sel>[];
+  run<Args extends object, Result>(query: FunctionQuery<Args, Result>, args: Args): Promise<Result>;
+  run(
+    query: QueryBuilder<EntityDef, unknown, undefined> | FunctionQuery<object, unknown>,
+    args?: object,
+  ): EntityResult<EntityDef, unknown>[] | Promise<unknown> {
     this.#assertCurrent();
+    if (isFunctionQuery(query)) {
+      if (args === undefined) {
+        throw new FnQueryError("invalid_args", "A function query needs its args.");
+      }
+      return this.#runFunction(query, args);
+    }
     return runQuery(this.#view(), this.schema, query);
+  }
+
+  async #runFunction(query: FunctionQuery<object, unknown>, args: object): Promise<unknown> {
+    const send = this.#transport.fn;
+    if (!send) throw new Error("This transport cannot run function queries.");
+    const response = await send.call(this.#transport, {
+      kind: "fn",
+      schema: this.#schemaHash,
+      hash: query.hash,
+      args: args as Record<string, unknown>,
+    });
+    return response.result;
+  }
+
+  #fnHost(): FnLiveHost {
+    return {
+      schema: this.#app,
+      schemaHash: this.#schemaHash,
+      view: () => this.#view(),
+      pendingCount: () => this.#pending.length,
+      connect: () => this.connect(),
+      request: (message) => {
+        const send = this.#transport.fn;
+        if (!send) return Promise.reject(new Error("This transport cannot run function queries."));
+        return send.call(this.#transport, message);
+      },
+      unwatch: (message) => {
+        const send = this.#transport.fnUnwatch;
+        if (!send) return Promise.resolve();
+        return send.call(this.#transport, message);
+      },
+      replaceFacts: (owner, triples, version) => this.#replaceFnFacts(owner, triples, version),
+      release: (live) => {
+        const fn = live as FunctionLive<any>;
+        fn.facts = [];
+        this.#fnLives.delete(fn);
+        this.#evict();
+      },
+    };
+  }
+
+  #replaceFnFacts(owner: { facts: Triple[] }, triples: Triple[], version: number): void {
+    // A snapshot from before the cursor would resurrect facts a later delta
+    // already replaced. Equal versions are the commit we just applied.
+    if (this.#version > version) return;
+    owner.facts = triples;
+    this.#confirmed.apply({ added: triples, removed: [] });
+    if (this.#version === 0) this.#version = version;
+    this.#evict();
   }
 
   // ---------------------------------------------------------------------------
@@ -644,6 +750,7 @@ export class TripleClient {
     for (const live of this.#live) {
       if (live.affectedBy(touched)) live.rematerialize();
     }
+    for (const live of this.#fnLives) live.onLocal(delta);
   }
 }
 
@@ -750,6 +857,7 @@ export class LiveQuery<
    * sequence; real incremental maintenance is still deferred (SPEC §11.1).
    */
   rematerialize(force = false): void {
+    liveReruns++;
     const fresh = this.#client.run(this.query);
     const rows = new Map<string, { fingerprint: string; row: EntityResult<E, Sel> }>();
     const sequence: string[] = [];

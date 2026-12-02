@@ -16,7 +16,14 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type {
+  BroadcastMessage,
+  FnRequestMessage,
+  FnUnwatchMessage,
+  QueryMessage,
+  TransactMessage,
+} from "../shared/protocol.ts";
+import { FnQueryError } from "../shared/fnquery.ts";
 import type { Id } from "../shared/types.ts";
 import type { TripleServer } from "./server.ts";
 
@@ -94,6 +101,36 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
         return json(res, 200, { ok: true });
       } catch {
         return json(res, 400, { error: "Malformed JSON body" });
+      }
+    }
+
+    if (req.method === "POST" && (url.pathname === "/api/fn" || url.pathname === "/api/fn/unwatch")) {
+      const actor = resolveActor(req);
+      if (actor === null) return json(res, 401, { error: "Not authenticated" });
+      let body: unknown;
+      try {
+        body = JSON.parse(await readBody(req)) as unknown;
+      } catch {
+        return json(res, 400, { error: "Malformed JSON body" });
+      }
+      try {
+        if (url.pathname === "/api/fn/unwatch") {
+          server.functions.unwatch(body as FnUnwatchMessage, actor);
+          return json(res, 200, { ok: true });
+        }
+        const message = body as FnRequestMessage;
+        const result = message.watch
+          ? await server.functions.watch(message, actor)
+          : await server.functions.run(message, actor);
+        return json(res, 200, result);
+      } catch (cause) {
+        if (cause instanceof SchemaMismatchError) {
+          return json(res, 409, { error: cause.message, code: "schema-mismatch" });
+        }
+        if (cause instanceof FnQueryError) {
+          return json(res, 400, { error: cause.message, code: cause.code });
+        }
+        throw cause;
       }
     }
 

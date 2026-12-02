@@ -8,6 +8,8 @@
     "invariant": "pnpm --filter triple-sdk invariant",
     "bench": "pnpm --filter triple-sdk bench",
     "hooks": "pnpm --filter triple-sdk hooks",
+    "fn": "pnpm --filter triple-sdk fn",
+    "fn:bench": "pnpm --filter triple-sdk fn:bench",
     "dev": "pnpm --filter triple-sdk dev",
     "service:dev": "pnpm --filter worker dev",
     "service:smoke": "pnpm --filter worker smoke",

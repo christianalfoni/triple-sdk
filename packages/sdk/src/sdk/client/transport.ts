@@ -7,6 +7,9 @@ import {
   SchemaMismatchError,
   type AckMessage,
   type BroadcastMessage,
+  type FnRequestMessage,
+  type FnResultMessage,
+  type FnUnwatchMessage,
   type QueryMessage,
   type QueryResultMessage,
   type RejectMessage,
@@ -20,6 +23,9 @@ export interface Transport {
   query(message: QueryMessage): Promise<QueryResultMessage>;
   transact(message: TransactMessage): Promise<AckMessage | RejectMessage>;
   broadcast(message: BroadcastMessage): Promise<void>;
+  /** §6.11 — run or watch a registered function. Optional so older transports still typecheck. */
+  fn?(message: FnRequestMessage): Promise<FnResultMessage>;
+  fnUnwatch?(message: FnUnwatchMessage): Promise<void>;
   /**
    * Open a live delta stream (SPEC §7.7). `getSince` is consulted on every
    * (re)connect so a reconnect resumes from the client's current version (§7.3);
@@ -49,6 +55,30 @@ export class HttpTransport implements Transport {
     if (res.status === 409) throw new SchemaMismatchError();
     if (!res.ok) throw new Error(`query failed: ${res.status}`);
     return (await res.json()) as QueryResultMessage;
+  }
+
+  async fn(message: FnRequestMessage): Promise<FnResultMessage> {
+    const res = await fetch(`${this.baseUrl}/fn`, {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
+    if (res.status === 409) throw new SchemaMismatchError();
+    if (!res.ok) {
+      const detail = (await res.json().catch(() => undefined)) as { error?: string; code?: string } | undefined;
+      const error = new Error(detail?.error ?? `function query failed: ${res.status}`);
+      (error as Error & { code?: string }).code = detail?.code;
+      throw error;
+    }
+    return (await res.json()) as FnResultMessage;
+  }
+
+  async fnUnwatch(message: FnUnwatchMessage): Promise<void> {
+    await fetch(`${this.baseUrl}/fn/unwatch`, {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
   }
 
   async broadcast(message: BroadcastMessage): Promise<void> {

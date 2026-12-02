@@ -60,6 +60,53 @@ export type QueryResultMessage = {
   triples: Triple[];
 };
 
+/**
+ * §6.11 — run or watch a registered function. The body is a hash, never code.
+ * `watch` registers the caller for re-runs; a one-off omits it.
+ */
+export type FnRequestMessage = {
+  kind: "fn";
+  schema: string;
+  hash: string;
+  args: Record<string, unknown>;
+  watch?: boolean;
+};
+
+export type FnResultMessage = {
+  kind: "fnResult";
+  hash: string;
+  argsKey: string;
+  version: number;
+  result: unknown;
+  resultHash: string;
+  /** Facts the function read, already access-filtered. Enough to re-run locally. */
+  triples: Triple[];
+  /** The read set was widened to attribute keys (§6.11). */
+  widened?: boolean;
+};
+
+/** Stop a watch. The same `{ hash, args }` the client subscribed with. */
+export type FnUnwatchMessage = {
+  kind: "fnUnwatch";
+  schema: string;
+  hash: string;
+  args: Record<string, unknown>;
+};
+
+/**
+ * A watched function's read set overlapped a commit. `result` is present only
+ * when it changed. `triples` is present when the facts the function holds changed.
+ */
+export type FnUpdateMessage = {
+  kind: "fn";
+  hash: string;
+  argsKey: string;
+  version: number;
+  resultHash: string;
+  result?: unknown;
+  triples?: Triple[];
+};
+
 /** The proposed delta was committed. The client drops it from `pending` (§8.2). */
 export type AckMessage = {
   kind: "ack";
@@ -163,7 +210,8 @@ export type StreamMessage =
   | ResyncMessage
   | RepairMessage
   | EphemeralMessage
-  | PresenceMessage;
+  | PresenceMessage
+  | FnUpdateMessage;
 
 /**
  * §10.6 — visibility repair on CATCH-UP. Backlog replay cannot reconstruct

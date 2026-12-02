@@ -67,6 +67,14 @@ export class MemoryStorage implements StorageAdapter {
     return this.store.match(pattern);
   }
 
+  /** §6.11 — delegate to the store's sorted AVE view. */
+  matchRange(
+    predicate: Id,
+    range: { gt?: string; gte?: string; lt?: string; lte?: string },
+  ): Triple[] {
+    return this.store.matchRange(predicate, range);
+  }
+
   matchSubjects(subjects: Id[], predicate: Id): Triple[] {
     const out: Triple[] = [];
     for (const subject of subjects) {
