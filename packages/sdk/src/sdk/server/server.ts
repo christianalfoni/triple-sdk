@@ -360,19 +360,24 @@ export class TripleServer {
       return;
     }
     const committed = applied.filter((entry): entry is LogEntry => entry !== null);
-    for (let index = 0; index < batch.length; index++) {
-      const entry = applied[index];
-      const item = batch[index]!;
-      if (!entry) continue;
-      this.#compactIfDue(entry.version);
-      this.#send(item.fanOut.subscribers, entry.version, item.actor);
-    }
+    for (const entry of committed) this.#compactIfDue(entry.version);
     if (committed.length > 0) {
       const merged = mergeDeltas(committed.map((entry) => entry.delta));
       const last = committed[committed.length - 1]!;
-      // After the acks resolve. The caller waited for the WAL flush, not for
-      // every query on the written teams to re-run.
-      if (!isEmptyDelta(merged)) this.functions.deferAfterWrite(merged, last.version);
+      const fan = this.#batchFanOut(batch, applied);
+      // The ack is the WAL flush. Subscribers and query re-runs follow, on
+      // later turns, so a writer is not stalled behind 200 sockets or the
+      // queries those writes wake. One merged delta per batch, not one frame
+      // per commit per socket.
+      if (!isEmptyDelta(merged)) this.functions.hold();
+      setImmediate(() => {
+        if (fan) this.#send(fan.subscribers, last.version, fan.actor);
+        if (isEmptyDelta(merged)) return;
+        setImmediate(() => {
+          this.functions.unhold();
+          this.functions.afterWrite(merged, last.version);
+        });
+      });
     }
     for (let index = 0; index < batch.length; index++) {
       const entry = applied[index];
@@ -812,16 +817,58 @@ export class TripleServer {
     if (version % retain === 0) this.storage.compact(version - retain);
   }
 
-  #send(outgoing: [Subscriber, Delta][], version: number, actor: Id): void {
+  /**
+   * One frame for the whole batch. Per-commit deltas to the same subscriber
+   * collapse to their net effect at the batch's last version. With no policy
+   * every subscriber gets that same delta, encoded once.
+   */
+  #batchFanOut(
+    batch: { actor: Id; delta: Delta; fanOut: { subscribers: [Subscriber, Delta][] } }[],
+    applied: (LogEntry | null)[],
+  ): { subscribers: [Subscriber, Delta][]; actor?: Id } | undefined {
+    const items: { actor: Id; delta: Delta; fanOut: { subscribers: [Subscriber, Delta][] } }[] = [];
+    for (let index = 0; index < batch.length; index++) {
+      if (!applied[index]) continue;
+      items.push(batch[index]!);
+    }
+    if (items.length === 0) return undefined;
+    const actors = new Set(items.map((item) => item.actor));
+    const actor = actors.size === 1 ? items[0]!.actor : undefined;
+    if (!this.policy) {
+      const merged = mergeDeltas(items.map((item) => item.delta));
+      return { subscribers: [...this.#subscribers].map((subscriber) => [subscriber, merged]), actor };
+    }
+    const lists = new Map<Subscriber, Delta[]>();
+    for (const item of items) {
+      for (const [subscriber, delta] of item.fanOut.subscribers) {
+        const list = lists.get(subscriber);
+        if (list) list.push(delta);
+        else lists.set(subscriber, [delta]);
+      }
+    }
+    return {
+      subscribers: [...lists].map(([subscriber, deltas]) => [subscriber, mergeDeltas(deltas)]),
+      actor,
+    };
+  }
+
+  #send(outgoing: [Subscriber, Delta][], version: number, actor?: Id): void {
+    let encoded: string | undefined;
+    let encodedDelta: Delta | undefined;
     for (const [subscriber, visible] of outgoing) {
       // An invisible commit still moves the cursor — but names no author: who
       // wrote something you cannot see is not yours to know either.
-      subscriber.send({
-        kind: "delta",
+      const message = {
+        kind: "delta" as const,
         version,
-        ...(isEmptyDelta(visible) ? {} : { actor }),
+        ...(isEmptyDelta(visible) || actor === undefined ? {} : { actor }),
         delta: visible,
-      });
+      };
+      if (encodedDelta !== visible || encoded === undefined) {
+        encodedDelta = visible;
+        encoded = JSON.stringify(message);
+      }
+      subscriber.send(message, encoded);
     }
   }
 }

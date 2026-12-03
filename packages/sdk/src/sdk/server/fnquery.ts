@@ -209,10 +209,20 @@ export class FunctionQueryHost {
    * still waits for it. The hold is taken now so a caller that awaits `idle()`
    * on the ack does not observe an empty in-flight set before the turn runs.
    */
-  deferAfterWrite(delta: Delta, version: number): void {
+  /** Count a re-run that has not been started yet, so `idle()` waits for it. */
+  hold(): void {
     this.#inflight++;
+  }
+
+  /** Drop a hold taken before the re-run was queued. Does not finish `idle()`. */
+  unhold(): void {
+    this.#inflight--;
+  }
+
+  deferAfterWrite(delta: Delta, version: number): void {
+    this.hold();
     setImmediate(() => {
-      this.#inflight--;
+      this.unhold();
       this.afterWrite(delta, version);
     });
   }
