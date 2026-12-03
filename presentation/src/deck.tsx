@@ -28,8 +28,8 @@ const slides: Slide[] = [
   { steps: 1, render: Roles },
   { steps: 1, render: Rules },
   { steps: 2, render: QuerySelect },
-  { steps: 1, triples: true, render: Invalidation },
-  { steps: 1, render: Shared },
+  { steps: 5, triples: true, render: Realtime },
+  { steps: 4, render: Shared },
   { steps: 1, render: MutationFn },
   { steps: 4, render: Seed },
   { steps: 1, render: Collab },
@@ -126,9 +126,9 @@ function Title() {
         <p className="lede">A triple store sync engine with query and mutation functions.</p>
       </div>
       <div className="marks three">
-        <Mark icon={Monitor} title="Optimistic" text="The function runs on the client first, against the triples already here." />
-        <Mark icon={RefreshCw} title="Realtime" text="A commit reaches the watches whose read set it touches." />
-        <Mark icon={Shield} title="Permissions" text="Roles and rules decide who can read and write a field." />
+        <Mark icon={Monitor} title="Optimistic" />
+        <Mark icon={RefreshCw} title="Realtime" />
+        <Mark icon={Shield} title="Safe" />
       </div>
     </div>
   );
@@ -200,7 +200,7 @@ function Store(step: number) {
     ["3", "The server commits 41, then 42.", "41 is A’s status. 42 is B’s title."],
     ["4", "Both commits are in the row.", "42 wrote title, and left status alone."],
     ["5", "Version 43 writes title again.", "That triple is replaced. Status stays."],
-    ["6", "What a field write avoids", "The unit is the attribute, not the row."],
+    ["6", "Why a field is its own triple", "What that keeps us from doing."],
   ];
   const title = step >= 4 ? "Login times out" : step >= 3 ? "Slow on Safari" : "Fix login";
   const status = step >= 3 ? "done" : "open";
@@ -238,20 +238,20 @@ function Store(step: number) {
         ) : (
           <div className="avoid">
             <article>
-              <strong>One field</strong>
-              <span>A status write replaces that triple. The other fields of the row are not rewritten.</span>
+              <strong>Subscriptions</strong>
+              <span>We avoid a subscription per row by waking a query only when a write hits a triple key it read. A title write leaves a status query alone.</span>
             </article>
             <article>
-              <strong>Different fields</strong>
-              <span>A and B both commit. The same field is the later version, which replaces the earlier triple.</span>
+              <strong>The rest of the row</strong>
+              <span>We avoid rewriting every field of an issue. A status write replaces that one triple.</span>
             </article>
             <article>
-              <strong>A new attribute</strong>
-              <span>Adding a field does not alter the triples table. The field is a new predicate.</span>
+              <strong>Edits of different fields</strong>
+              <span>We avoid rebasing two edits of different fields. Each commit replaces its own triple. The later version of the same field replaces the earlier one.</span>
             </article>
             <article>
-              <strong>Per field</strong>
-              <span>A title write does not wake a status read. A field can have its own read and write list.</span>
+              <strong>A new field</strong>
+              <span>We avoid altering the triples table. Adding a field adds a predicate. Existing triples are not rewritten.</span>
             </article>
           </div>
         )}
@@ -374,51 +374,91 @@ function QuerySelect(step: number) {
   );
 }
 
-function Invalidation() {
+function Realtime(step: number) {
+  const events = [
+    ["1", "The read set is triple keys", "(issue_17, status) and (issue_18, status)."],
+    ["2", "A write lands", "Version 42 replaces issue_17’s status triple."],
+    ["3", "The key matches", "(issue_17, status) is in the read set. The query is stale."],
+    ["4", "The query re-runs and pushes", "One execution. Every subscriber of that run gets the result."],
+    ["5", "A miss wakes nothing", "(issue_17, title) is not in this read set. No re-run."],
+  ];
+  const status = step >= 1 ? "done" : "open";
+  const rows: [string, string, string, boolean][] = [
+    ["issue_17", "status", status, step === 1 || step === 2],
+    ["issue_18", "status", "open", false],
+  ];
+  if (step >= 4) rows.push(["issue_17", "title", "Login times out", true]);
   return (
     <div className="frame tight">
-      <Head kicker="Invalidation" title="A write matches read sets on (entity, attribute)." />
-      <Code
-        lines={[
-          { code: "// recorded while the function runs" },
-          { code: "(issue_17, status)   // this query read status" },
-          { code: "(issue_17, title)    // this query read title" },
-          { code: "" },
-          { code: "// one committed triple" },
-          { code: "(issue_17, status)  \"open\" → \"done\"" },
-          { code: "" },
-          { code: "// hash lookup. The status execution re-runs." },
-          { code: "// the title execution does not. Version 42 wrote title." },
-          { code: "// an equality find is one key for the filter, not one per row." },
-          { code: "// a range is an interval on that attribute." },
-          { code: "// old value === new value is not a write." },
-        ]}
-      />
+      <Head kicker="Realtime" title="A write wakes the query whose keys it hits." />
+      <div className="story">
+        <ol className="timeline dense">
+          {events.map(([n, label, detail], index) => (
+            <li className={index === step ? "on" : ""} key={n}>
+              <i>{n}</i>
+              <div>
+                <strong>{label}</strong>
+                <span>{detail}</span>
+              </div>
+            </li>
+          ))}
+        </ol>
+        <div className="fact-table">
+          <div className="fact-head"><span>entity</span><span>attribute</span><span>value</span></div>
+          {rows.map(([entity, attribute, value, on]) => (
+            <div className={on ? "fact-row on" : "fact-row"} key={`${entity}-${attribute}`}>
+              <span>{entity}</span>
+              <span>{attribute}</span>
+              <span>{value}</span>
+            </div>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }
 
-function Shared() {
-  const rows: [string, string][] = [
-    ["hash + args + access class", "one execution"],
-    ["owner", "the caller id"],
-    ["team.members.user", "the sorted team ids"],
-    ["$me.isAdmin", "the boolean. Every admin shares it."],
-    ["the function reads me", "the caller is in the key too"],
-    ["no .rules()", "*"],
-    ["closure policy", "per actor, and it is the check"],
+function Shared(step: number) {
+  const events = [
+    ["1", "The execution key", "Hash, args, and the role inputs."],
+    ["2", "One run for that key", "The function runs once."],
+    ["3", "One payload", "The result is stringified once."],
+    ["4", "Every subscriber", "That same string is sent to each actor on the key."],
   ];
+  const mark = (n: number) => (step === n ? true : undefined);
   return (
-    <div className="frame">
-      <Head kicker="Sharing" title="Same role inputs share one execution." />
-      <dl className="kv">
-        {rows.map(([key, value]) => (
-          <div key={key}>
-            <dt>{key}</dt>
-            <dd>{value}</dd>
-          </div>
-        ))}
-      </dl>
+    <div className="frame tight">
+      <Head kicker="Sharing" title="Hash, args, and role inputs are one execution." />
+      <div className="story">
+        <ol className="timeline">
+          {events.map(([n, label, detail], index) => (
+            <li className={index === step ? "on" : ""} key={n}>
+              <i>{n}</i>
+              <div>
+                <strong>{label}</strong>
+                <span>{detail}</span>
+              </div>
+            </li>
+          ))}
+        </ol>
+        <Code
+          lines={[
+            { code: "// the execution key", focus: mark(0) },
+            { code: "hash + args + role inputs", focus: mark(0) },
+            { code: "// owner: the caller id", focus: mark(0) },
+            { code: "// team.members.user: the sorted team ids", focus: mark(0) },
+            { code: "// $me.isAdmin: the boolean. Every admin shares it.", focus: mark(0) },
+            { code: "// a function that reads me puts the caller in the key", focus: mark(0) },
+            { code: "// no .rules() is \"*\"", focus: mark(0) },
+            { code: "" },
+            { code: "// one run of the function for that key", focus: mark(1) },
+            { code: "" },
+            { code: "// one JSON.stringify of the result", focus: mark(2) },
+            { code: "" },
+            { code: "// the same string goes to every actor on that execution", focus: mark(3) },
+          ]}
+        />
+      </div>
     </div>
   );
 }
@@ -447,15 +487,15 @@ function MutationFn() {
 
 function Seed(step: number) {
   const events = [
-    ["1", "The client picks the seed once", "now and a nonce, sent with the call."],
-    ["2", "create() builds the id", "entity, the nonce, then a counter."],
-    ["3", "The server uses that seed", "both runs mint the same id and the same now."],
-    ["4", "A dropped ack is retried", "same nonce:now returns the first ack."],
+    ["1", "First mutate()", "now 1733250000000, nonce 9f2c41ab."],
+    ["2", "Second mutate()", "A new now, and a new nonce."],
+    ["3", "Third mutate()", "Each call mints its own ids."],
+    ["4", "Where the nonce comes from", "Math.random, once per call. A retry does not mint again."],
   ];
   const mark = (n: number) => (step === n ? true : undefined);
   return (
     <div className="frame tight">
-      <Head kicker="The seed" title="The id is the nonce plus a counter." />
+      <Head kicker="The seed" title="Each mutate() gets its own now and nonce." />
       <div className="story">
         <ol className="timeline">
           {events.map(([n, label, detail], index) => (
@@ -469,19 +509,25 @@ function Seed(step: number) {
           ))}
         </ol>
         <Code
+          dense
           lines={[
-            { code: "// once per mutate(), on the client", focus: mark(0) },
-            { code: "const seed = { now: 1733250000000, nonce: \"9f2c41ab\" };", focus: mark(0) },
+            { code: "// Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, \"0\")", focus: mark(3) },
+            { code: "// Date.now(). Once per client.mutate().", focus: mark(3) },
             { code: "" },
-            { code: "db.now(); // seed.now, on both runs", focus: mark(2) },
-            { code: "await db.comments.create({ issue, body, author: me });", focus: mark(1) },
-            { code: "// Comment_ + nonce + \"_\" + counter", focus: mark(1) },
-            { code: "// Comment_9f2c41ab_0, then Comment_9f2c41ab_1", focus: mark(1) },
+            { code: "await client.mutate(addComments, { issue });", focus: mark(0) },
+            { code: "// { now: 1733250000000, nonce: \"9f2c41ab\" }", focus: mark(0) },
+            { code: "// Comment_9f2c41ab_0", focus: mark(0) },
+            { code: "// Comment_9f2c41ab_1", focus: mark(0) },
             { code: "" },
-            { code: "// the server calls this function with the same seed", focus: mark(2) },
-            { code: "// and mints Comment_9f2c41ab_0", focus: mark(2) },
+            { code: "await client.mutate(addComments, { issue });", focus: mark(1) },
+            { code: "// { now: 1733250001840, nonce: \"04ab19e2\" }", focus: mark(1) },
+            { code: "// Comment_04ab19e2_0", focus: mark(1) },
             { code: "" },
-            { code: "// retry of nonce:now returns the stored ack", focus: mark(3) },
+            { code: "await client.mutate(addComments, { issue });", focus: mark(2) },
+            { code: "// { now: 1733250003102, nonce: \"c31d0aa7\" }", focus: mark(2) },
+            { code: "// Comment_c31d0aa7_0", focus: mark(2) },
+            { code: "" },
+            { code: "// retry of the same nonce:now returns the first ack", focus: mark(3) },
             { code: "// the function does not run, so no second row", focus: mark(3) },
           ]}
         />
@@ -583,7 +629,7 @@ function Offline(step: number) {
     ["1", "One read, then memory", "IndexedDB. await client.ready before the first paint."],
     ["2", "A triple lives while a watch holds it", "The last close waits 200ms, then the next flush deletes it."],
     ["3", "The outbox replays its seeds", "A write made before ready waits, then queues behind them."],
-    ["4", "A new schema drops the cache", "An unsent write that still compiles is carried."],
+    ["4", "A schema change keeps what still fits", "Cursors are cleared. Every watch resyncs."],
   ];
   const mark = (n: number) => (step === n ? true : undefined);
   return (
@@ -620,7 +666,10 @@ function Offline(step: number) {
             { code: "// a reload awaits ready, then sends each outbox call", focus: mark(2) },
             { code: "// with the seed it was queued with", focus: mark(2) },
             { code: "" },
-            { code: "// schema hash differs: the triples are not restored", focus: mark(3) },
+            { code: "// schema hash differs: a triple stays when its field exists", focus: mark(3) },
+            { code: "// and the value still matches the type. The rest are dropped.", focus: mark(3) },
+            { code: "// covered keys and cursors are cleared, so every watch resyncs", focus: mark(3) },
+            { code: "// a row the server does not return is removed", focus: mark(3) },
             { code: "// an outbox entry that still compiles is carried and replayed", focus: mark(3) },
           ]}
         />
@@ -670,7 +719,7 @@ function Mark({
 }: {
   icon: LucideIcon;
   title: string;
-  text: string;
+  text?: string;
   tone?: "mint" | "rose";
 }) {
   return (
@@ -678,7 +727,7 @@ function Mark({
       <Icon strokeWidth={1.2} />
       <figcaption>
         <strong>{title}</strong>
-        <span>{text}</span>
+        {text ? <span>{text}</span> : null}
       </figcaption>
     </figure>
   );

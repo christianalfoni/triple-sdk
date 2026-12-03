@@ -49,6 +49,8 @@ export type FnLiveHost = {
   unwatch(message: FnUnwatchMessage): Promise<void>;
   applySync(live: FunctionLive<any>, patch: FnSyncPatch): void;
   covers(read: SealedReadSet): boolean;
+  /** Schema change kept triples that the server has not reaffirmed yet. */
+  unconfirmed(): boolean;
   noteCovered(): void;
   cursorFor(hash: string, argsKey: string): number | undefined;
   rememberCursor(hash: string, argsKey: string, cursor: number): void;
@@ -186,13 +188,16 @@ export class FunctionLive<Result> {
     if (this.#closed) return;
     this.#host.connect();
     const local = this.#host.empty() ? undefined : await this.#execute();
-    if (!this.#closed && local && this.#host.covers(local.read)) {
+    const covered = local !== undefined && this.#host.covers(local.read);
+    // Unconfirmed triples from a schema change paint now. Covered keys were
+    // cleared, so this watch still asks the server, and that answer replaces them.
+    if (!this.#closed && local && (covered || this.#host.unconfirmed())) {
       this.#read = local.read;
       this.#host.reindex(this, local.read);
       this.#assign(local.result as Result, false);
-      this.status = "local";
+      this.status = covered ? "local" : "provisional";
       this.#emit();
-      this.#settle();
+      if (covered) this.#settle();
     } else if (!this.#serverJson) {
       this.status = "provisional";
     }

@@ -56,7 +56,7 @@ Flushes are debounced. Each one is a single IndexedDB transaction: a put or dele
 
 `mutate` and `transact` wait for `ready`. A write made while the cache is loading is ordered after the restored outbox, and a network failure queues it with the same seed.
 
-A different schema hash discards the triples and keeps every outbox entry whose intent still compiles. The rest are reported through `onRejected`. A different server epoch deletes the stored triples and refetches. The outbox stays. A corrupt read loses only the cache.
+A different schema hash keeps triples whose field still exists and whose value still validates, and drops the rest. Those kept triples are unconfirmed: they are visible immediately, and cursors and covered keys are cleared so every watch resyncs. A triple the server does not return is removed, including a row the user can no longer read. The outbox still carries every entry whose intent compiles. The rest are reported through `onRejected`. A different server epoch deletes the stored triples and refetches. The outbox stays. A corrupt read loses only the cache.
 
 ## Cursors and reconnect
 

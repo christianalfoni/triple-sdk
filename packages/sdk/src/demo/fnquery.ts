@@ -1176,6 +1176,144 @@ async function testWarm(server: TripleServer): Promise<void> {
   restored.disconnect();
 }
 
+async function testSchemaChange(): Promise<void> {
+  const Who = Schema.from({ name: Schema.string() });
+  const Item = Schema.from({
+    title: Schema.string(),
+    status: Schema.oneOf("open", "done"),
+    owner: Schema.ref(Who),
+    priority: Schema.number().optional(),
+  });
+  const evolved = Schema.define({ who: Who, item: Item }).schema;
+  const store = memoryPersistence({
+    schema: "00000000",
+    version: 4,
+    triples: [
+      ["item_1", "item/title", "Keep"],
+      ["item_1", "item/status", "open"],
+      ["item_1", "item/status", "draft"],
+      ["item_1", "item/notes", "old notes"],
+      ["item_1", "item/owner", { id: "who_1" }],
+      ["item_1", "item/owner", "who_1"],
+      ["item_2", "item/title", "Also"],
+    ],
+    outbox: [],
+    cursors: [["q", 3]],
+    covered: ["q"],
+  });
+  const client = new TripleClient({
+    schema: evolved,
+    persistence: store,
+    transport: {
+      query: async () => {
+        throw new Error("no query");
+      },
+      transact: async () => {
+        throw new Error("no transact");
+      },
+      broadcast: async () => {},
+      deltas: () => () => {},
+    },
+  });
+  await client.ready;
+  const has = (subject: string, predicate: string, value: unknown) =>
+    client.snapshot().some((triple) => triple[0] === subject && triple[1] === predicate && JSON.stringify(triple[2]) === JSON.stringify(value));
+  check(
+    "a field added keeps the old triples",
+    has("item_1", "item/title", "Keep") && has("item_2", "item/title", "Also") && has("item_1", "item/owner", { id: "who_1" }),
+  );
+  check("a field removed drops only those triples", !has("item_1", "item/notes", "old notes") && has("item_1", "item/title", "Keep"));
+  check("an enum narrowed drops invalid values", has("item_1", "item/status", "open") && !has("item_1", "item/status", "draft"));
+  check("a ref field drops a value that is not a ref", !has("item_1", "item/owner", "who_1"));
+  await settled(() => {
+    const snap = store.snapshot();
+    return snap?.schema === evolved.hash && snap.cursors.length === 0 && snap.covered.length === 0;
+  });
+  const snap = store.snapshot()!;
+  check(
+    "the rewritten cache is the kept triples, with empty cursors",
+    snap.version === 0 &&
+      snap.epoch === undefined &&
+      snap.cursors.length === 0 &&
+      snap.covered.length === 0 &&
+      snap.triples.length === 4,
+    `version=${snap.version} triples=${snap.triples.length} cursors=${snap.cursors.length}`,
+  );
+  client.disconnect();
+}
+
+async function testUnreadableResync(): Promise<void> {
+  const server = serverFor({ withPolicy: true });
+  seed(server);
+  let releaseNet: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseNet = resolve;
+  });
+  const seen: { since?: number }[] = [];
+  const cache = memoryPersistence({
+    schema: "00000000",
+    version: 9,
+    epoch: 4,
+    triples: [
+      ["issue_a1", "issue/title", "Ship it"],
+      ["issue_a1", "issue/status", "open"],
+      ["issue_a1", "issue/owner", { id: "user_a" }],
+      ["issue_b1", "issue/title", "Bea's"],
+      ["issue_b1", "issue/status", "open"],
+      ["issue_b1", "issue/owner", { id: "user_b" }],
+    ],
+    outbox: [],
+    cursors: [["old", 9]],
+    covered: ["old"],
+  });
+  const reader = new TripleClient({
+    schema,
+    actor: "user_a",
+    persistence: cache,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => server.transact(message, "user_a"),
+      broadcast: async () => {},
+      fn: async (message) => {
+        seen.push(message);
+        await gate;
+        return server.functions.watch(message, "user_a");
+      },
+      fnUnwatch: async (message) => {
+        server.functions.unwatch(message, "user_a");
+      },
+      deltas: () => () => {},
+    },
+  });
+  await reader.ready;
+  check(
+    "kept triples are in memory before the server answers",
+    reader.snapshot().some((triple) => triple[0] === "issue_a1") &&
+      reader.snapshot().some((triple) => triple[0] === "issue_b1"),
+  );
+  const live = reader.watch(openForMe);
+  await settled(() => live.data !== undefined && seen.length === 1);
+  const painted = live.data as { title: string }[] | undefined;
+  check(
+    "a watch paints the kept rows before the resync",
+    live.status === "provisional" && Array.isArray(painted) && painted.length === 1 && painted[0]?.title === "Ship it",
+    `${live.status} ${JSON.stringify(live.data)}`,
+  );
+  check("the resync request has no cursor", seen[0]?.since === undefined, JSON.stringify(seen[0]));
+  releaseNet();
+  await live.ready;
+  const after = reader.snapshot();
+  check(
+    "after a resync a row the user can't read anymore is removed",
+    !after.some((triple) => triple[0] === "issue_b1") &&
+      after.some((triple) => triple[0] === "issue_a1") &&
+      server.storage.match(["issue_b1", "issue/title", "Bea's"]).length === 1,
+    after.filter((triple) => triple[0] === "issue_b1" || triple[0] === "issue_a1").map((triple) => triple.join(" ")).join(" | "),
+  );
+  live.close();
+  reader.disconnect();
+}
+
 async function settled(ready: () => boolean): Promise<void> {
   for (let i = 0; i < 40 && !ready(); i++) await new Promise((resolve) => setTimeout(resolve, 20));
 }
@@ -1231,7 +1369,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
     schema: "00000000",
     epoch: 4,
     version: 9,
-    triples: [["issue_a1", predicate, "stale"]],
+    triples: [["issue_a1", "issue/title", "stale"]],
     outbox: [carried, dropped],
     cursors: [["watch", 3]],
     covered: ["watch"],
@@ -1252,13 +1390,29 @@ async function testPersistence(server: TripleServer): Promise<void> {
   await moved.ready;
   check("a schema change carries the outbox entry that still compiles", moved.outboxCount === 1, String(moved.outboxCount));
   check("a schema change reports the entry that does not", rejected.includes("m-drop"), rejected.join(","));
-  await settled(() => mismatched.snapshot()?.schema === schema.hash && mismatched.snapshot()?.triples.length === 0);
+  await settled(() => mismatched.snapshot()?.schema === schema.hash && mismatched.snapshot()?.triples.length === 1);
   const rewritten = mismatched.snapshot()!;
   check(
-    "the rewritten cache drops the old triples and keeps the carried call",
-    rewritten.triples.length === 0 && rewritten.outbox.length === 1 && rewritten.outbox[0]?.call?.seed.nonce === "abc12345",
+    "a schema change keeps a triple whose field still validates",
+    rewritten.triples.length === 1 &&
+      rewritten.triples[0]?.[0] === "issue_a1" &&
+      rewritten.triples[0]?.[1] === "issue/title" &&
+      rewritten.triples[0]?.[2] === "stale",
   );
+  check(
+    "a schema change clears cursors and covered keys and keeps the carried call",
+    rewritten.version === 0 &&
+      rewritten.epoch === undefined &&
+      rewritten.cursors.length === 0 &&
+      rewritten.covered.length === 0 &&
+      rewritten.outbox.length === 1 &&
+      rewritten.outbox[0]?.call?.seed.nonce === "abc12345",
+  );
+  check("the kept triple is visible before any resync", moved.snapshot().some((triple) => triple[2] === "stale"));
   moved.disconnect();
+
+  await testSchemaChange();
+  await testUnreadableResync();
 
   const seeds: { now: number; nonce: string }[] = [];
   const replayed = memoryPersistence({

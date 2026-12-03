@@ -45,7 +45,7 @@ import {
   type FunctionQuery,
   type SealedReadSet,
 } from "../shared/fnquery.ts";
-import { predicateOf, type AppSchema, type EntityDef, type Schema } from "../shared/schema.ts";
+import { predicateOf, validateValue, type AppSchema, type EntityDef, type Schema } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
 import { encodeValue, tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
@@ -171,6 +171,13 @@ export class TripleClient {
   #cursorsDirty = false;
   #coveredDirty = false;
   #metaDirty = false;
+  /**
+   * Triples kept across a schema hash change. They are in the store so a watch
+   * can paint, and unconfirmed: the next full resync drops any this answer
+   * does not include. A row the user can no longer read does not survive that.
+   */
+  #migrated = new Map<string, Triple>();
+  #unconfirmed = false;
   #writing = false;
   #writeQueued = false;
 
@@ -208,9 +215,11 @@ export class TripleClient {
 
   #install(saved: PersistedSnapshot): void {
     if (saved.schema !== this.#schemaHash) {
-      // The CACHE is disposable across schema generations — the user's unsent
-      // WRITES are not (§13). Carry over every outbox entry whose intent still
-      // compiles against the new schema; surface the rest, never drop silently.
+      // The user's unsent WRITES carry over (§13). The cache keeps a triple
+      // whose predicate still exists and whose value still validates. The
+      // server may have migrated data or changed rules, so what we keep is
+      // unconfirmed: show it, clear cursors and covered keys, and let the
+      // next full resync replace or remove it.
       for (const entry of saved.outbox) {
         if (this.#carriable(entry)) {
           this.#outbox.push(entry);
@@ -219,8 +228,15 @@ export class TripleClient {
           this.#surfaceUndelivered(entry.mutationId, "Unsent change could not be carried across a schema update.");
         }
       }
+      const kept = saved.triples.filter((triple) => this.#stillValid(triple));
+      if (kept.length > 0) {
+        this.#applyConfirmed({ added: kept, removed: [] });
+        for (const triple of kept) this.#migrated.set(tripleKey(triple), triple);
+        this.#unconfirmed = true;
+      }
+      // Rewrite storage to just the kept triples. Version, epoch, cursors,
+      // and covered keys stay empty so every watch asks the server with no since.
       this.#replaceTriples = true;
-      this.#tripleDiff.clear();
       this.#outboxDirty = true;
       this.#cursorsDirty = true;
       this.#coveredDirty = true;
@@ -244,6 +260,18 @@ export class TripleClient {
       return;
     }
     for (const listener of this.#rejectedListeners) listener(mutationId, reason);
+  }
+
+  /** Predicate still in the schema, and the value still matches the field type. */
+  #stillValid(triple: Triple): boolean {
+    const field = this.schema[triple[1]];
+    if (!field) return false;
+    try {
+      validateValue(field, triple[2], triple[1]);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   #carriable(entry: PersistedOutboxEntry): boolean {
@@ -657,6 +685,8 @@ export class TripleClient {
     this.#cursors.clear();
     this.#confirmed = new Store();
     this.#version = 0;
+    this.#migrated.clear();
+    this.#unconfirmed = false;
     this.#tripleDiff.clear();
     this.#replaceTriples = true;
     this.#cursorsDirty = true;
@@ -867,6 +897,7 @@ export class TripleClient {
       applySync: (live, patch) => this.#applyFnSync(live as FunctionLive<any>, patch),
       covers: (read) =>
         coveredKeys(read).every((key) => this.#covered.has(key) || this.#graceKeys.has(key)),
+      unconfirmed: () => this.#unconfirmed,
       noteCovered: () => {
         this.#rebuildCovered();
         this.#coveredDirty = true;
@@ -929,6 +960,21 @@ export class TripleClient {
   }
 
   #applyFnSync(live: FunctionLive<any>, patch: FnSyncPatch): void {
+    // A full resync is the server's answer for the unconfirmed cache. A kept
+    // triple this set does not include is removed, including a row the user
+    // can no longer read. Triples the answer does include stay, and the hold
+    // below refcounts them.
+    if (patch.triples && this.#migrated.size > 0) {
+      const affirmed = new Set(patch.triples.map((triple) => tripleKey(triple)));
+      const dropped: Triple[] = [];
+      for (const [key, triple] of this.#migrated) {
+        if (affirmed.has(key)) this.#migrated.delete(key);
+        else dropped.push(triple);
+      }
+      for (const triple of dropped) this.#migrated.delete(tripleKey(triple));
+      if (dropped.length > 0) this.#applyConfirmed({ added: [], removed: dropped });
+      if (this.#migrated.size === 0) this.#unconfirmed = false;
+    }
     if (patch.reset || patch.triples) {
       const next = patch.triples ?? [];
       const prevKeys = new Set(live.facts.map((triple) => tripleKey(triple)));

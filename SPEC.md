@@ -1489,9 +1489,15 @@ last-write-wins (§9.1); character-merging text needs a CRDT value type (§11.1)
   from the saved rows. Flushes are debounced into one transaction of per-triple
   puts and deletes, plus the outbox, cursors, and meta. The browser adapter is
   IndexedDB; tests use an in-memory adapter with the same batch. Across a schema
-  deploy the CACHE is discarded — but the outbox is not: entries whose intent
-  still compiles carry over; the rest surface through `onRejected`, never
-  silently. A different epoch deletes the stored triples and refetches; the
+  deploy a triple is kept when its predicate still exists and its value still
+  validates against the field (enum members, refs, objects). The rest are
+  dropped. Kept triples are unconfirmed: they are in memory immediately, and
+  covered keys and cursors are cleared so every watch resyncs with no `since`.
+  The server's full triple set replaces them. A triple that set does not
+  include is removed, so a row the user can no longer read does not survive
+  the resync. The outbox is unchanged: entries whose intent still compiles
+  carry over; the rest surface through `onRejected`, never silently. A
+  different epoch deletes the stored triples and refetches; the
   outbox stays. A corrupt read loses only the cache. `mutate` and `transact`
   wait for `ready`, so a write cannot land ahead of the restored outbox.
   `transact` reports `"committed"` or `"queued"`.

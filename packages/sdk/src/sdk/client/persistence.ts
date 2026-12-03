@@ -34,7 +34,8 @@ export type PersistedSnapshot = {
 /**
  * One flush. Triples are incremental. `outbox`, `cursors`, and `covered` are
  * present only when that set changed, and then they replace the stored set.
- * `replaceTriples` clears every stored triple first (epoch change, schema change).
+ * `replaceTriples` clears every stored triple first (epoch change, or a schema
+ * change that then puts back the triples that still validate).
  */
 export type PersistenceBatch = {
   meta: { schema: string; epoch?: number; version: number };
