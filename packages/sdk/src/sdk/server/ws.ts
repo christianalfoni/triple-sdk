@@ -14,6 +14,7 @@ import { FnQueryError } from "../shared/fnquery.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
 import type { TripleServer } from "./server.ts";
+import { resetWriteTrace, writeTraceSummary } from "./writetrace.ts";
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -79,15 +80,18 @@ export function listenTripleSockets(
       res.end("ok");
       return;
     }
-    if (req.url === "/stat") {
+    if (req.url === "/stat" || req.url === "/stat?take=1") {
       const usage = process.memoryUsage();
       const cpu = process.cpuUsage();
+      const trace = writeTraceSummary();
+      if (req.url === "/stat?take=1") resetWriteTrace();
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
           heapMb: usage.heapUsed / 1024 / 1024,
           rssMb: usage.rss / 1024 / 1024,
           cpuMs: (cpu.user + cpu.system) / 1000,
+          trace,
         }),
       );
       return;

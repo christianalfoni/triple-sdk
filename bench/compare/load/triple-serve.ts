@@ -22,6 +22,7 @@ import {
   schema,
 } from "./model.ts";
 
+process.env.WRITE_TRACE = "1";
 const port = Number(process.env.PORT ?? 8788);
 const file = process.env.TRIPLE_DB ?? "/tmp/triple-bench.db";
 mkdirSync(file.slice(0, file.lastIndexOf("/")) || ".", { recursive: true });

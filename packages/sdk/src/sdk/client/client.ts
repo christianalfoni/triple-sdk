@@ -1015,12 +1015,21 @@ export class TripleClient {
       seed,
       mutationId,
     };
-    const send = this.#sendChain.then(() => sendFn.call(this.#transport, message));
-    this.#sendChain = send.catch(() => {});
+    // The next call may send as soon as this frame is written. Waiting for
+    // the ack here is what kept a single writer at one batch per fsync.
+    let pending: ReturnType<typeof sendFn> | undefined;
+    const handed = this.#sendChain.then(() => {
+      pending = sendFn.call(this.#transport, message);
+    });
+    this.#sendChain = handed.then(
+      () => undefined,
+      () => undefined,
+    );
 
     let response;
     try {
-      response = await send;
+      await handed;
+      response = await pending!;
     } catch (cause) {
       if (cause instanceof SchemaMismatchError) {
         this.#drop(mutationId);

@@ -37,6 +37,7 @@ import type {
 import { withDelta } from "../shared/store.ts";
 import { isEmptyDelta, type Delta, type LogEntry, type Readable, type Triple } from "../shared/types.ts";
 import { tripleKey } from "../shared/value.ts";
+import { tracePhase } from "./writetrace.ts";
 import type { MutationRegistry } from "../shared/fnmutate.ts";
 import { MutationHost } from "./fnmutate.ts";
 import { FunctionQueryHost } from "./fnquery.ts";
@@ -278,8 +279,15 @@ export class TripleServer {
    * share one storage transaction and one query re-run. Each caller still waits
    * until that flush has landed, and each mutation still has its own version.
    */
+  /** Committed store plus writes already queued for the next flush. */
+  pendingReadable(): Readable {
+    return this.#pendingView();
+  }
+
   transactJoined(message: TransactMessage, actor: Id): Promise<AckMessage | RejectMessage> {
+    const prepareStarted = performance.now();
     const prepared = this.#prepareTransact(message, actor);
+    const prepareMs = performance.now() - prepareStarted;
     if (prepared.kind === "reject") return Promise.resolve(prepared);
     return new Promise((resolve) => {
       this.#group.push({
@@ -288,10 +296,13 @@ export class TripleServer {
         delta: prepared.delta,
         fanOut: prepared.fanOut,
         resolve,
+        enqueuedAt: performance.now(),
+        prepareMs,
       });
-      if (this.#groupScheduled) return;
-      this.#groupScheduled = true;
-      setImmediate(() => this.#flushGroup());
+      // Hold the flush a short moment so the other writers in this 50ms tick
+      // share one fsync and one re-run. A single writer was its own batch
+      // because the next write was not on the socket yet.
+      this.#armWalk();
     });
   }
 
@@ -301,8 +312,12 @@ export class TripleServer {
     delta: Delta;
     fanOut: { subscribers: [Subscriber, Delta][]; ackDelta?: Delta };
     resolve: (message: AckMessage | RejectMessage) => void;
+    enqueuedAt: number;
+    prepareMs: number;
   }[] = [];
-  #groupScheduled = false;
+  /** One re-run for every flush that landed before the walk starts. */
+  #deliver: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] } | undefined;
+  #walkArmed = false;
 
   #pendingView(): Readable {
     return this.#group.reduce((view, item) => withDelta(view, item.delta), this.storage as Readable);
@@ -344,9 +359,14 @@ export class TripleServer {
   }
 
   #flushGroup(): void {
-    this.#groupScheduled = false;
     const batch = this.#group.splice(0);
     if (batch.length === 0) return;
+    const started = performance.now();
+    const queueMs = batch.reduce((max, item) => Math.max(max, started - item.enqueuedAt), 0);
+    const prepareMs = batch.reduce((sum, item) => sum + item.prepareMs, 0);
+    tracePhase("queue", queueMs);
+    tracePhase("prepare", prepareMs);
+    tracePhase("batch", batch.length);
     let applied: (LogEntry | null)[];
     try {
       applied = this.storage.applyMany
@@ -361,21 +381,23 @@ export class TripleServer {
     }
     const committed = applied.filter((entry): entry is LogEntry => entry !== null);
     for (const entry of committed) this.#compactIfDue(entry.version);
-    let deliver: (() => void) | undefined;
     if (committed.length > 0) {
       const merged = mergeDeltas(committed.map((entry) => entry.delta));
       const last = committed[committed.length - 1]!;
       const fan = this.#batchFanOut(batch, applied);
-      // Acks are the WAL flush. Fan-out and re-runs are the next turn, so a
-      // writer is not stuck behind the query that walks the team.
-      if (!isEmptyDelta(merged)) this.functions.hold();
-      deliver = () => {
-        if (fan) this.#send(fan.subscribers, last.version, fan.actor);
-        if (!isEmptyDelta(merged)) {
-          this.functions.unhold();
-          this.functions.afterWrite(merged, last.version);
-        }
-      };
+      if (fan && !isEmptyDelta(merged)) {
+        // Acks below are the WAL flush. The walk waits until after the next
+        // poll, so writes that arrive on the ack join this re-run instead of
+        // each forcing their own.
+        this.#queueDeliver({
+          version: last.version,
+          actor: fan.actor,
+          delta: merged,
+          subscribers: fan.subscribers,
+        });
+      } else if (fan) {
+        this.#send(fan.subscribers, last.version, fan.actor);
+      }
     }
     for (let index = 0; index < batch.length; index++) {
       const entry = applied[index];
@@ -396,8 +418,40 @@ export class TripleServer {
         delta: item.fanOut.ackDelta ?? entry.delta,
       });
     }
-    if (deliver) setImmediate(deliver);
-    if (this.#group.length > 0) this.#flushGroup();
+  }
+
+  #queueDeliver(part: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] }): void {
+    if (this.#deliver) {
+      this.#deliver = mergeDeliver(this.#deliver, part);
+      return;
+    }
+    this.#deliver = part;
+    this.functions.hold();
+  }
+
+  /**
+   * Schedule the walk on the far side of a poll. `setTimeout(0)` lands in the
+   * next timers phase, and the `setImmediate` it queues runs in the check
+   * phase after that iteration's poll has read the writes the acks unblocked.
+   */
+  #armWalk(): void {
+    if (this.#walkArmed) return;
+    this.#walkArmed = true;
+    setTimeout(() => {
+      setImmediate(() => this.#walk());
+    }, 10);
+  }
+
+  #walk(): void {
+    this.#walkArmed = false;
+    while (this.#group.length > 0) this.#flushGroup();
+    const queued = this.#deliver;
+    this.#deliver = undefined;
+    if (!queued) return;
+    this.#send(queued.subscribers, queued.version, queued.actor);
+    this.functions.afterWrite(queued.delta, queued.version);
+    this.functions.unhold();
+    if (this.#deliver) this.#armWalk();
   }
 
   /**
@@ -857,8 +911,10 @@ export class TripleServer {
   }
 
   #send(outgoing: [Subscriber, Delta][], version: number, actor?: Id): void {
+    const started = performance.now();
     let encoded: string | undefined;
     let encodedDelta: Delta | undefined;
+    let encodeMs = 0;
     for (const [subscriber, visible] of outgoing) {
       // An invisible commit still moves the cursor — but names no author: who
       // wrote something you cannot see is not yours to know either.
@@ -870,11 +926,34 @@ export class TripleServer {
       };
       if (encodedDelta !== visible || encoded === undefined) {
         encodedDelta = visible;
+        const encodeStarted = performance.now();
         encoded = JSON.stringify(message);
+        encodeMs += performance.now() - encodeStarted;
       }
       subscriber.send(message, encoded);
     }
+    tracePhase("encode", encodeMs);
+    tracePhase("send", performance.now() - started - encodeMs);
+    tracePhase("sendN", outgoing.length);
   }
+}
+
+function mergeDeliver(
+  previous: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] },
+  next: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] },
+): { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] } {
+  const bySubscriber = new Map<Subscriber, Delta[]>();
+  for (const [subscriber, delta] of [...previous.subscribers, ...next.subscribers]) {
+    const list = bySubscriber.get(subscriber);
+    if (list) list.push(delta);
+    else bySubscriber.set(subscriber, [delta]);
+  }
+  return {
+    version: next.version,
+    actor: previous.actor !== undefined && previous.actor === next.actor ? next.actor : undefined,
+    delta: mergeDeltas([previous.delta, next.delta]),
+    subscribers: [...bySubscriber].map(([subscriber, deltas]) => [subscriber, mergeDeltas(deltas)]),
+  };
 }
 
 /** Net effect of several ordered commits, so one re-run sees the batch. */

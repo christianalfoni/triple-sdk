@@ -22,6 +22,7 @@ import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
 import { encodeValue, tripleKey } from "../shared/value.ts";
+import { tracePhase } from "./writetrace.ts";
 import {
   FnQueryError,
   KEY_ALL,
@@ -246,12 +247,16 @@ export class FunctionQueryHost {
     const execs = [...this.#affected(delta)].filter((exec) => !this.#fresh.delete(exec));
     this.#fresh.clear();
     this.stats.matched += execs.length;
-    // The ack was resolved before this turn. One yield lets that socket write
-    // leave, then every affected query runs. Yielding per query made each
-    // subscriber wait out a full event-loop turn (the list, then the count).
+    tracePhase("rerunN", execs.length);
+    // Acks already left, and the next poll already ran. Walk every affected
+    // query once for the whole burst. Yielding per query made each subscriber
+    // wait out the queries ahead of it.
     this.server.flushPending?.();
-    await new Promise((resolve) => setImmediate(resolve));
-    for (const exec of execs) await this.#rerun(exec, version, delta);
+    for (const exec of execs) {
+      const started = performance.now();
+      await this.#rerun(exec, version, delta);
+      tracePhase("rerun", performance.now() - started);
+    }
   }
 
   /** A membership write changes who an actor is. Move their watches onto the new class. */
@@ -612,7 +617,13 @@ export class FunctionQueryHost {
   #deliverAll(exec: Exec, message: FnUpdateMessage, only?: Id): void {
     const targets: Id[] = only ? [only] : [...exec.actors.keys()];
     let encoded: string | undefined;
-    const frame = (): string => (encoded ??= JSON.stringify(message));
+    const frame = (): string => {
+      if (encoded !== undefined) return encoded;
+      const started = performance.now();
+      encoded = JSON.stringify(message);
+      tracePhase("fnEncode", performance.now() - started);
+      return encoded;
+    };
     for (const actor of targets) {
       const sends = this.#sends.get(actor);
       if (!sends || sends.size === 0) {

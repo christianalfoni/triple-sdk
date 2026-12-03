@@ -23,9 +23,10 @@ import { SchemaMismatchError } from "../shared/protocol.ts";
 import { subjectEntityName } from "../shared/schema.ts";
 import { withDelta } from "../shared/store.ts";
 import { compileOperations } from "../shared/transaction.ts";
-import type { Id, Triple } from "../shared/types.ts";
+import type { Id, Readable, Triple } from "../shared/types.ts";
 import { createReadFilter } from "./policy.ts";
 import type { TripleServer } from "./server.ts";
+import { tracePhase } from "./writetrace.ts";
 
 const emptyRegistry: MutationRegistry = { get: () => undefined };
 
@@ -35,6 +36,8 @@ export class MutationHost {
   #tails = new Map<string, Promise<void>>();
   /** Recent successful calls per actor, keyed by the seed. A retry returns the original ack. */
   #done = new Map<string, Map<string, AckMessage>>();
+  /** Calls that have been queued but not acked. A retry of the same seed joins this promise. */
+  #flying = new Map<string, Map<string, Promise<AckMessage | RejectMessage>>>();
   static readonly RECENT = 128;
 
   constructor(
@@ -47,22 +50,47 @@ export class MutationHost {
   run(message: MutateMessage, actor: Id): Promise<AckMessage | RejectMessage> {
     const cached = this.#recall(actor, message.seed);
     if (cached) return Promise.resolve(cached);
+    const key = message.seed && typeof message.seed.nonce === "string" ? this.#key(message.seed) : undefined;
+    const flying = key ? this.#flying.get(actor)?.get(key) : undefined;
+    if (flying) return flying;
     const previous = this.#tails.get(actor) ?? Promise.resolve();
-    const job = previous.then(async () => {
+    let release = () => {};
+    const enqueued = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // The tail releases once this call is on the flush group, not when the
+    // fsync returns. The next mutation from the same actor can join that flush.
+    const finished = previous.then(async () => {
       const again = this.#recall(actor, message.seed);
-      if (again) return again;
-      const result = await this.#run(message, actor);
-      if (result.kind === "ack") this.#remember(actor, message.seed, result);
-      return result;
+      if (again) {
+        release();
+        return again;
+      }
+      try {
+        const { ack } = await this.#prepareAndJoin(message, actor);
+        release();
+        const result = await ack;
+        if (result.kind === "ack") this.#remember(actor, message.seed, result);
+        return result;
+      } catch (cause) {
+        release();
+        throw cause;
+      }
     });
     this.#tails.set(
       actor,
-      job.then(
+      enqueued.then(
         () => undefined,
         () => undefined,
       ),
     );
-    return job;
+    if (key) {
+      let table = this.#flying.get(actor);
+      if (!table) this.#flying.set(actor, (table = new Map()));
+      table.set(key, finished);
+      void finished.finally(() => table.delete(key));
+    }
+    return finished;
   }
 
   #key(seed: MutateMessage["seed"]): string {
@@ -87,58 +115,68 @@ export class MutationHost {
     }
   }
 
-  async #run(message: MutateMessage, actor: Id): Promise<AckMessage | RejectMessage> {
+  async #prepareAndJoin(message: MutateMessage, actor: Id): Promise<{ ack: Promise<AckMessage | RejectMessage> }> {
     if (!this.server.acceptedSchemas.has(message.schema)) {
-      return reject(message.mutationId, "schema_mismatch", new SchemaMismatchError().message);
+      return { ack: Promise.resolve(reject(message.mutationId, "schema_mismatch", new SchemaMismatchError().message)) };
     }
     let fn: AnyFunctionMutation | undefined;
     try {
       const parsed = parseWireHash(message.hash);
       if (parsed.schema && !this.server.acceptedSchemas.has(parsed.schema)) {
-        return reject(message.mutationId, "schema_mismatch", new SchemaMismatchError().message);
+        return { ack: Promise.resolve(reject(message.mutationId, "schema_mismatch", new SchemaMismatchError().message)) };
       }
       fn = this.#registry.get(parsed.ast);
     } catch (cause) {
-      return reject(message.mutationId, "invalid", cause instanceof Error ? cause.message : String(cause));
+      return { ack: Promise.resolve(reject(message.mutationId, "invalid", cause instanceof Error ? cause.message : String(cause))) };
     }
     if (!fn) {
-      return reject(
-        message.mutationId,
-        "unknown_mutation",
-        `Unknown mutation "${message.hash}". The server only runs mutations registered at build time.`,
-      );
+      return {
+        ack: Promise.resolve(
+          reject(
+            message.mutationId,
+            "unknown_mutation",
+            `Unknown mutation "${message.hash}". The server only runs mutations registered at build time.`,
+          ),
+        ),
+      };
     }
 
     let seed;
     try {
       seed = assertSeed(message.seed);
     } catch (cause) {
-      return reject(message.mutationId, "invalid", cause instanceof Error ? cause.message : String(cause));
+      return { ack: Promise.resolve(reject(message.mutationId, "invalid", cause instanceof Error ? cause.message : String(cause))) };
     }
 
+    const view = this.server.pendingReadable();
     let executed;
+    const mutationStarted = performance.now();
     try {
       executed = await executeMutation({
         mutation: fn,
         args: message.args,
-        store: this.server.storage,
+        store: view,
         schema: this.server.app,
         seed,
-        visible: (subject) => this.#visible(subject, actor),
+        visible: (subject) => this.#visible(subject, actor, view),
       });
     } catch (cause) {
-      if (cause instanceof MutationRejected) return reject(message.mutationId, cause.code, cause.message);
-      return reject(message.mutationId, "failed", cause instanceof Error ? cause.message : String(cause));
+      if (cause instanceof MutationRejected) {
+        return { ack: Promise.resolve(reject(message.mutationId, cause.code, cause.message)) };
+      }
+      return { ack: Promise.resolve(reject(message.mutationId, "failed", cause instanceof Error ? cause.message : String(cause))) };
     }
+    tracePhase("mutation", performance.now() - mutationStarted);
 
     if (!this.server.policy) {
+      const grantStarted = performance.now();
       let compiled;
       try {
-        compiled = compileOperations(this.server.storage, this.server.schema, executed.operations);
+        compiled = compileOperations(view, this.server.schema, executed.operations);
       } catch (cause) {
-        return reject(message.mutationId, "invalid", cause instanceof Error ? cause.message : String(cause));
+        return { ack: Promise.resolve(reject(message.mutationId, "invalid", cause instanceof Error ? cause.message : String(cause))) };
       }
-      const after = withDelta(this.server.storage, compiled.delta);
+      const after = withDelta(view, compiled.delta);
       const written = new Set<Id>();
       for (const triple of [...compiled.delta.added, ...compiled.delta.removed]) written.add(triple[0]);
       for (const subject of written) {
@@ -146,14 +184,16 @@ export class MutationHost {
         // A delete is authorized against the row that is going away. Creates and
         // updates are authorized against the row the write leaves behind, so
         // `me("owner")` can see the owner this mutation just set.
-        const store = compiled.deleted.has(subject) ? this.server.storage : after;
+        const store = compiled.deleted.has(subject) ? view : after;
         if (!subjectWriteAllowed(store, this.server.app, actor, subject)) {
-          return reject(message.mutationId, "access", `Not allowed to write ${subject}.`);
+          tracePhase("grant", performance.now() - grantStarted);
+          return { ack: Promise.resolve(reject(message.mutationId, "access", `Not allowed to write ${subject}.`)) };
         }
       }
+      tracePhase("grant", performance.now() - grantStarted);
     }
 
-    const committed = await this.server.transactJoined(
+    const committed = this.server.transactJoined(
       {
         kind: "transact",
         schema: message.schema,
@@ -162,29 +202,33 @@ export class MutationHost {
       },
       actor,
     );
-    if (committed.kind === "reject") {
-      const code = committed.reason.includes("different schema generation") ? "schema_mismatch" : "access";
-      return { ...committed, code };
-    }
     return {
-      ...committed,
-      result: executed.result,
-      touched: executed.subjects,
-      subjects: this.#snapshot(executed.subjects, actor),
+      ack: committed.then((result) => {
+        if (result.kind === "reject") {
+          const code = result.reason.includes("different schema generation") ? "schema_mismatch" : "access";
+          return { ...result, code };
+        }
+        return {
+          ...result,
+          result: executed.result,
+          touched: executed.subjects,
+          subjects: this.#snapshot(executed.subjects, actor),
+        };
+      }),
     };
   }
 
   /** A brand-new id has no triples yet, so it is not hidden. */
-  #visible(subject: Id, actor: Id): boolean {
-    const triples = this.server.storage.match([subject, undefined, undefined]);
+  #visible(subject: Id, actor: Id, view: Readable = this.server.storage): boolean {
+    const triples = view.match([subject, undefined, undefined]);
     if (triples.length === 0) return true;
     if (this.server.policy) {
-      const filter = createReadFilter(this.server.storage, this.server.policy, actor);
+      const filter = createReadFilter(view, this.server.policy, actor);
       return triples.some((triple) => filter(triple));
     }
     const entity = this.server.app.entities[subjectEntityName(subject)];
     if (!entity) return false;
-    return accessAllows(this.server.storage, entity, actor, subject);
+    return accessAllows(view, entity, actor, subject);
   }
 
   #snapshot(subjects: readonly Id[], actor: Id): Triple[] {

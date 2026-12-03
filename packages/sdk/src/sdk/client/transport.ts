@@ -247,8 +247,10 @@ export class WebSocketTransport implements Transport {
     socket.send(JSON.stringify({ op: "unwatch", body: message }));
   }
 
-  async mutate(message: MutateMessage): Promise<AckMessage | RejectMessage> {
-    return (await this.#rpc("mutate", message)) as AckMessage | RejectMessage;
+  mutate(message: MutateMessage): Promise<AckMessage | RejectMessage> {
+    // Send before yielding when the socket is already open, so a caller that
+    // does not wait for the ack can put the next mutation on the wire.
+    return this.#rpc("mutate", message) as Promise<AckMessage | RejectMessage>;
   }
 
   deltas(
@@ -269,8 +271,13 @@ export class WebSocketTransport implements Transport {
     };
   }
 
-  async #rpc(op: string, body: unknown): Promise<unknown> {
-    const socket = await this.#open();
+  #rpc(op: string, body: unknown): Promise<unknown> {
+    const open = this.#socket;
+    if (open && open.readyState === WebSocket.OPEN) return this.#sendNow(open, op, body);
+    return this.#open().then((socket) => this.#sendNow(socket, op, body));
+  }
+
+  #sendNow(socket: WebSocket, op: string, body: unknown): Promise<unknown> {
     const id = this.#next++;
     const result = new Promise((resolve, reject) => {
       this.#pending.set(id, { resolve, reject });

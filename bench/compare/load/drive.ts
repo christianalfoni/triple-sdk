@@ -60,6 +60,8 @@ type RunRow = {
   confirmP99?: number;
   error?: string;
   note: string;
+  /** Phase timings from the triple-sdk server, when WRITE_TRACE is on. */
+  trace?: Record<string, number>;
 };
 
 const FAST = { WRITE_EVERY_MS: "50", DURATION_MS: "8000", WARMUP_MS: "2000", OPEN_LOOP: "1" };
@@ -147,11 +149,11 @@ async function waitReady(child: ChildProcess, needle: string, ms: number): Promi
   throw new Error(`not ready: ${bag.text().slice(-1500)}`);
 }
 
-async function serverStat(): Promise<{ cpuMs: number; rssMb: number }> {
+async function serverStat(): Promise<{ cpuMs: number; rssMb: number; trace?: Record<string, number> }> {
   try {
     const response = await fetch("http://127.0.0.1:8788/stat", { signal: AbortSignal.timeout(2_000) });
-    const body = (await response.json()) as { cpuMs?: number; rssMb?: number };
-    return { cpuMs: body.cpuMs ?? 0, rssMb: body.rssMb ?? 0 };
+    const body = (await response.json()) as { cpuMs?: number; rssMb?: number; trace?: Record<string, number> };
+    return { cpuMs: body.cpuMs ?? 0, rssMb: body.rssMb ?? 0, trace: body.trace };
   } catch {
     return { cpuMs: 0, rssMb: 0 };
   }
@@ -346,20 +348,21 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
       );
     }
     if (profile === "loopback") {
+      await fetch("http://127.0.0.1:8788/stat?take=1").catch(() => undefined);
       const before = await serverStat();
       const samples = await workers("triple", url, resolve(outDir, `go-${grant}-fast`), { ...FAST, COUNTER_BASE: "140", GRANT: grant });
       const after = await serverStat();
-      rows.push(
-        summarize(samples, Math.max(0, after.cpuMs - before.cpuMs), after.rssMb, {
-          system,
-          profile: "loopback-fast",
-          run: 1,
-          version: process.version,
-          subscribers: SUBSCRIBERS,
-          issues: TEAMS * PER_TEAM,
-          note: `${note} Open-loop probe: 4 writers issue a write every 50ms for 8s without waiting for the previous confirm (about 80 writes/s). triple-sdk uses client.mutate. Not a saturation curve.`,
-        }),
-      );
+      const row = summarize(samples, Math.max(0, after.cpuMs - before.cpuMs), after.rssMb, {
+        system,
+        profile: "loopback-fast",
+        run: 1,
+        version: process.version,
+        subscribers: SUBSCRIBERS,
+        issues: TEAMS * PER_TEAM,
+        note: `${note} Open-loop probe: 4 writers issue a write every 50ms for 8s without waiting for the previous confirm (about 80 writes/s). triple-sdk uses client.mutate. Not a saturation curve.`,
+      });
+      row.trace = after.trace;
+      rows.push(row);
     }
     return rows;
   } catch (error) {
@@ -639,8 +642,22 @@ function markdown(rows: RunRow[]): string {
     "",
     "### Still not the same",
     "",
-    "triple-sdk commits wait for a SQLite WAL flush (`synchronous=FULL`). Convex and Triplit use their image defaults; this harness does not set their pragmas. Convex's query concurrency cap is raised from 16 to 2048, and mutations from the image default to 128. Each Convex client presents an RS256 JWT. The queries and the status mutation look up that user in the members table and refuse a team they are not in. Each Triplit client presents a user token whose `sub` is that user. The issues permission rule is an exists-check against members for that `sub` and the issue's team. The seed still uses a service token, which bypasses those rules. triple-sdk's query grant checks team membership the same way. The delayed profile is a proxy: about 15ms ± 5ms on the way out and again on the way back (~30ms extra RTT), not a delay on the server's own NIC. Dataset is 10,000 issues and 200 subscribers. A 100,000-issue herd with thousands of sockets did not fit the runner last time Convex was measured. The faster row is one 8s probe at 50ms between writes (about 80 writes/s), not a measured saturation point. Client processes are four Node workers for every system. triple-sdk CPU is the process.cpuUsage delta over the run, in milliseconds of user plus system time. Container CPU is the peak `docker stats` percentage during the run, and container RSS is the peak of those samples.",
+    "triple-sdk commits wait for a SQLite WAL flush (`journal_mode=WAL`, `synchronous=FULL`, so every commit fsyncs). Triplit's server SQLite adapter sets `journal_mode=WAL` and `synchronous=NORMAL`: in WAL mode that fsyncs at checkpoint, not on each commit, so a power loss can roll back recent commits. Convex's self-hosted `SqlitePersistence::new` does not set either pragma, so it keeps SQLite's default rollback journal and `synchronous=FULL` (an fsync of the journal on commit). This harness does not change their pragmas. Convex's query concurrency cap is raised from 16 to 2048, and mutations from the image default to 128. Each Convex client presents an RS256 JWT. The queries and the status mutation look up that user in the members table and refuse a team they are not in. Each Triplit client presents a user token whose `sub` is that user. The issues permission rule is an exists-check against members for that `sub` and the issue's team. The seed still uses a service token, which bypasses those rules. triple-sdk's query grant checks team membership the same way. The delayed profile is a proxy: about 15ms ± 5ms on the way out and again on the way back (~30ms extra RTT), not a delay on the server's own NIC. Dataset is 10,000 issues and 200 subscribers. A 100,000-issue herd with thousands of sockets did not fit the runner last time Convex was measured. The faster row is one 8s probe at 50ms between writes (about 80 writes/s), not a measured saturation point. Client processes are four Node workers for every system. triple-sdk CPU is the process.cpuUsage delta over the run, in milliseconds of user plus system time. Container CPU is the peak `docker stats` percentage during the run, and container RSS is the peak of those samples.",
     "",
+    "### Write breakdown",
+    "",
+    "triple-sdk only, from the server process. `queue` is how long a write sat before its flush. `wal` is the SQLite COMMIT, which is the fsync under synchronous=FULL. `batch` is how many writes shared that flush. `rerun` is one affected query. `send` is the fan-out socket writes.",
+    "",
+  );
+  for (const row of rows) {
+    if (!row.trace) continue;
+    const t = row.trace;
+    lines.push(
+      `**${row.system} ${row.profile}.** flushes ${t.batchN ?? 0}, batch p50 ${t.batchP50 ?? 0} (max ${t.batchMax ?? 0}), queue p50 ${t.queueP50 ?? 0} ms p99 ${t.queueP99 ?? 0} ms, wal p50 ${t.walP50 ?? 0} ms p99 ${t.walP99 ?? 0} ms, prepare p50 ${t.prepareP50 ?? 0} ms, mutation p50 ${t.mutationP50 ?? 0} ms, grant p50 ${t.grantP50 ?? 0} ms, reruns ${t.rerunN ?? 0} at p50 ${t.rerunP50 ?? 0} ms p99 ${t.rerunP99 ?? 0} ms (${t.rerunNP50 ?? 0} queries per walk), fn encode p50 ${t.fnEncodeP50 ?? 0} ms p99 ${t.fnEncodeP99 ?? 0} ms, delta encode p50 ${t.encodeP50 ?? 0} ms, send p50 ${t.sendP50 ?? 0} ms to ${t.sendNP50 ?? 0} sockets.`,
+      "",
+    );
+  }
+  lines.push(
     "### Failures",
     "",
   );

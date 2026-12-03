@@ -21,6 +21,7 @@ import type { StorageAdapter } from "../shared/storage.ts";
 import { isEmptyDelta } from "../shared/types.ts";
 import type { Delta, Id, LogEntry, Pattern, Triple } from "../shared/types.ts";
 import { decodeValue, encodeValue } from "../shared/value.ts";
+import { tracePhase } from "./writetrace.ts";
 
 export class SqliteStorage implements StorageAdapter {
   readonly #db: DatabaseSync;
@@ -150,6 +151,7 @@ export class SqliteStorage implements StorageAdapter {
    * together share a single WAL flush. Each delta still gets its own version.
    */
   applyMany(items: readonly { delta: Delta; actor: Id }[]): (LogEntry | null)[] {
+    const began = performance.now();
     this.#db.exec("BEGIN");
     try {
       const out: (LogEntry | null)[] = [];
@@ -176,7 +178,10 @@ export class SqliteStorage implements StorageAdapter {
         this.#stmt.appendLog!.run(entry.version, item.actor, entry.at, JSON.stringify(effective));
         out.push(entry);
       }
+      const wrote = performance.now();
       this.#db.exec("COMMIT");
+      tracePhase("wal", performance.now() - wrote);
+      tracePhase("sql", wrote - began);
       return out;
     } catch (cause) {
       this.#db.exec("ROLLBACK");
