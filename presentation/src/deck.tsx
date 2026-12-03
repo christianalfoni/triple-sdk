@@ -37,6 +37,7 @@ type Slide = {
 
 const slides: Slide[] = [
   { steps: 1, render: Title },
+  { steps: 1, render: TriplesVsDocuments },
   { steps: 1, render: Problem },
   { steps: 1, render: Feel },
   { steps: 1, render: Model },
@@ -56,6 +57,7 @@ const slides: Slide[] = [
   { steps: 1, render: WhyFast },
   { steps: 1, render: Benchmarks },
   { steps: 1, render: Recap },
+  { steps: 1, render: Sources },
 ];
 
 export function Deck() {
@@ -139,13 +141,47 @@ export function Deck() {
 function Title() {
   return (
     <div className="fill">
-      <p className="kicker">triple-sdk</p>
+      <Kicker source="both">triple-sdk</Kicker>
       <h1>Apps that feel instant, and stay live.</h1>
       <div className="icon-row three bottom">
         <Mark icon={Monitor} title="Already there" text="Open a screen and the list is on it." />
         <Mark icon={Users} title="Seen together" text="Change it, and the people who care see it." />
         <Mark icon={CornerUpLeft} title="No wait on return" text="Come back, and you do not wait." />
       </div>
+    </div>
+  );
+}
+
+function TriplesVsDocuments() {
+  return (
+    <div className="fill">
+      <header>
+        <p className="kicker">The unit of a fact</p>
+        <h2>A document is one blob. A triple is one field.</h2>
+      </header>
+      <div className="versus">
+        <div>
+          <FileText strokeWidth={1.15} className="versus-icon rose" />
+          <h3>A document</h3>
+          <ul>
+            <li><strong>One blob.</strong> Any field change rewrites the row.</li>
+            <li><strong>Whole reads.</strong> Asking for a title still loads the document.</li>
+            <li><strong>One conflict.</strong> Two edits of different fields still collide.</li>
+            <li><strong>One permission.</strong> You can see the row, or you cannot.</li>
+          </ul>
+        </div>
+        <div>
+          <Database strokeWidth={1.15} className="versus-icon" />
+          <h3>A triple</h3>
+          <ul>
+            <li><strong>Entity, attribute, value.</strong> Each field is its own fact.</li>
+            <li><strong>Select.</strong> A read loads that field, and the read set stays that narrow.</li>
+            <li><strong>Per field.</strong> Last write wins on that triple. Rules can hide one field.</li>
+            <li><strong>The log.</strong> Sync sends the changed facts, not a new copy of the row.</li>
+          </ul>
+        </div>
+      </div>
+      <p className="cost">The cost is more rows, and a screen has to assemble them back into the thing a person reads.</p>
     </div>
   );
 }
@@ -171,14 +207,14 @@ function Feel() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">What people should feel</p>
+        <Kicker source="both">What people should feel</Kicker>
         <h2>Instant. Live. Correct. Still there.</h2>
       </header>
       <div className="icon-row four">
-        <Mark icon={Zap} title="Instant" text="The list paints from rows this screen already has." />
-        <Mark icon={Radio} title="Live" text="A change shows up on the other screens that read it." />
-        <Mark icon={Lock} title="Correct" text="You only see rows the rules allow. The server is the authority." />
-        <Mark icon={WifiOff} title="Resilient" text="A dropped connection does not lose the write you just made." />
+        <Mark source="functions" icon={Zap} title="Instant" text="The same function runs on rows this screen already has." />
+        <Mark source="both" icon={Radio} title="Live" text="A write wakes the function that read that fact." />
+        <Mark source="triples" icon={Lock} title="Correct" text="A field rule can hide one field. The server is the authority." />
+        <Mark source="functions" icon={WifiOff} title="Resilient" text="A dropped connection retries the same call." />
       </div>
     </div>
   );
@@ -188,7 +224,7 @@ function Model() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">Safe access, written on the model</p>
+        <Kicker source="triples">Safe access, written on the model</Kicker>
         <h2>A role is a path. The rules name it.</h2>
       </header>
       <div className="split">
@@ -216,7 +252,7 @@ function SelectFields() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">Ask for the fields</p>
+        <Kicker source="triples">Ask for the fields</Kicker>
         <h2>What you select is what can wake the query.</h2>
       </header>
       <div className="split">
@@ -243,13 +279,13 @@ function BestOfBoth() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">Two neighbors</p>
+        <Kicker source="both">Two neighbors</Kicker>
         <h2>The use case from one. The approach from the other.</h2>
       </header>
       <div className="icon-row three">
-        <Mark icon={FileCode} title="From Convex" text="Functions in a tracking context. Identity from the connection. Named calls. Deterministic writes." />
-        <Mark icon={Database} title="From Triplit" text="A typed schema, relations, Select and Include, and the index doing the work. Optimistic on the device." />
-        <Mark icon={Columns2} title="Neither has" text="Typed role paths and per-field rules. One shared run per team. Unselected fields never re-run." />
+        <Mark source="functions" icon={FileCode} title="From Convex" text="Functions in a tracking context. Identity from the connection. Named calls. Deterministic writes." />
+        <Mark source="triples" icon={Database} title="From Triplit" text="A typed schema, relations, Select and Include, and the index doing the work." />
+        <Mark source="both" icon={Columns2} title="Neither has" text="Typed role paths and per-field rules, one shared run, and a select that narrows the read set." />
       </div>
     </div>
   );
@@ -259,7 +295,7 @@ function Functions() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">The list is a function</p>
+        <Kicker source="functions">The list is a function</Kicker>
         <h2>You write it once. Both sides run it.</h2>
       </header>
       <div className="split">
@@ -271,11 +307,11 @@ function Functions() {
           </>,
         )}</pre>
         <div className="flow tall">
-          <Node icon={FileCode} on label="The function" text="Written in the app." />
+          <Node source="functions" icon={FileCode} on label="The function" text="Written in the app." />
           <Arrow on down />
-          <Node icon={Hash} on label="A hash" text="The build stamps it. The source stays home." />
+          <Node source="functions" icon={Hash} on label="A hash" text="The build stamps it. The source stays home." />
           <Arrow on down />
-          <Node icon={Server} on label="The server" text="Runs the function it already has." />
+          <Node source="functions" icon={Server} on label="The server" text="Runs the function it already has." />
         </div>
       </div>
     </div>
@@ -286,15 +322,15 @@ function WhyReads() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">Why a function</p>
+        <Kicker source="both">Why a function</Kicker>
         <h2>It records exactly what it reads.</h2>
       </header>
       <div className="flow">
-        <Node icon={Eye} on label="The run" text="Every read happens inside a tracking context." />
+        <Node source="functions" icon={Eye} on label="The run" text="Every read happens inside a tracking context." />
         <Arrow on />
-        <Node icon={List} on label="The facts" text="Status, not the whole row, if that is all you touched." />
+        <Node source="triples" icon={List} on label="The facts" text="Status, not the whole row, if that is all you touched." />
         <Arrow on />
-        <Node icon={Type} on label="A title write" text="Does not re-run a count that never read the title." />
+        <Node source="triples" icon={Type} on label="A title write" text="Does not re-run a count that never read the title." />
       </div>
       <p className="step-line">Live updates, without waking every screen that happens to be open.</p>
     </div>
@@ -305,15 +341,15 @@ function WhyOptimistic() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">Why a function</p>
+        <Kicker source="functions">Why a function</Kicker>
         <h2>The same function paints first, then the server decides.</h2>
       </header>
       <div className="flow">
-        <Node icon={Monitor} on label="Your screen" text="Runs it on rows already here. The list updates immediately." />
+        <Node source="functions" icon={Monitor} on label="Your screen" text="Runs it on rows already here. The list updates immediately." />
         <Arrow on />
-        <Node icon={Server} on label="The server" text="Runs it again. That result is the authority." />
+        <Node source="functions" icon={Server} on label="The server" text="Runs it again. That result is the authority." />
         <Arrow on />
-        <Node icon={RotateCcw} on label="Confirm or roll back" text="If the server says no, the optimistic change comes off the screen." />
+        <Node source="functions" icon={RotateCcw} on label="Confirm or roll back" text="If the server says no, the optimistic change comes off the screen." />
       </div>
       <p className="step-line">Instant UI, and you are not stuck with a guess.</p>
     </div>
@@ -324,7 +360,7 @@ function WhyShared() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">Why a function</p>
+        <Kicker source="functions">Why a function</Kicker>
         <h2>People with the same inputs share one run.</h2>
       </header>
       <div className="icon-row three">
@@ -340,7 +376,7 @@ function WhySecure() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">Why a function</p>
+        <Kicker source="functions">Why a function</Kicker>
         <h2>The client never gets the database.</h2>
       </header>
       <div className="icon-row three">
@@ -356,15 +392,15 @@ function WhyRetry() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">Why a function</p>
+        <Kicker source="functions">Why a function</Kicker>
         <h2>A retry after a drop is the same write.</h2>
       </header>
       <div className="flow">
-        <Node icon={WifiOff} on label="The connection drops" text="The close is still on your screen." />
+        <Node source="functions" icon={WifiOff} on label="The connection drops" text="The close is still on your screen." />
         <Arrow on />
-        <Node icon={RefreshCw} on label="The same call" text="db.now and db.id come from a seed chosen once." />
+        <Node source="functions" icon={RefreshCw} on label="The same call" text="db.now and db.id come from a seed chosen once." />
         <Arrow on />
-        <Node icon={Server} on label="The original result" text="The server returns the ack it already made. It does not apply the mutation twice." />
+        <Node source="functions" icon={Server} on label="The original result" text="The server returns the ack it already made. It does not apply the mutation twice." />
       </div>
       <p className="step-line">Mutations are deterministic, so a shaky network does not duplicate the write.</p>
     </div>
@@ -382,15 +418,15 @@ const querySteps = [
 function QueryFlow(step: number) {
   return (
     <div className="fill">
-      <p className="kicker">Opening a list</p>
+      <Kicker source="both">Opening a list</Kicker>
       <div className="flow">
-        <Node icon={User} on={step >= 0} label="You" text="Open the issue list." />
+        <Node source="functions" icon={User} on={step >= 0} label="You" text="Open the issue list." />
         <Arrow on={step >= 1} />
-        <Node icon={Monitor} on={step >= 1} label="This screen" text="Run it on rows already here." />
+        <Node source="functions" icon={Monitor} on={step >= 1} label="This screen" text="Run it on rows already here." />
         <Arrow on={step >= 2} />
-        <Node icon={Server} on={step >= 2} label="Server" text={step >= 3 ? "Filter by the rules. Record the read set." : "Run it on rows the rules allow."} />
+        <Node source="both" icon={Server} on={step >= 2} label="Server" text={step >= 3 ? "Field rules hide facts. The run records each read." : "Run it on rows the rules allow."} />
         <Arrow on={step >= 4} />
-        <Node icon={Users} on={step >= 4} label="Teammates" text="Same access. One run. One answer." />
+        <Node source="functions" icon={Users} on={step >= 4} label="Teammates" text="Same access. One run. One answer." />
       </div>
       <p className="step-line">{querySteps[step] ?? ""}</p>
     </div>
@@ -402,7 +438,7 @@ function LiveUpdates(step: number) {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">A change reaches the right screens</p>
+        <Kicker source="triples">A change reaches the right screens</Kicker>
         <h2>{status ? "You change a status." : "You change a title."}</h2>
       </header>
       <div className="pair">
@@ -441,13 +477,13 @@ const mutationSteps = [
 function MutationFlow(step: number) {
   return (
     <div className="fill">
-      <p className="kicker">Closing an issue</p>
+      <Kicker source="functions">Closing an issue</Kicker>
       <div className="flow">
-        <Node icon={Monitor} on={step >= 0} label="Your screen" text={step >= 1 ? "The list already shows it closed." : "You press close."} />
+        <Node source="functions" icon={Monitor} on={step >= 0} label="Your screen" text={step >= 1 ? "The list already shows it closed." : "You press close."} />
         <Arrow on={step >= 2} />
-        <Node icon={HardDrive} on={step >= 2} label="Server" text={step >= 4 ? "Ack sent. Affected queries run again." : "One flush, then the disk."} />
+        <Node source="functions" icon={HardDrive} on={step >= 2} label="Server" text={step >= 4 ? "Ack sent. Affected queries run again." : "One flush, then the disk."} />
         <Arrow on={step >= 4} />
-        <Node icon={Users} on={step >= 4} label="Other screens" text={step >= 5 ? "They show the same close. Yours confirms, or rolls back." : "One encoded update."} />
+        <Node source="functions" icon={Users} on={step >= 4} label="Other screens" text={step >= 5 ? "They show the same close. Yours confirms, or rolls back." : "One encoded update."} />
       </div>
       <p className="step-line">{mutationSteps[step] ?? ""}</p>
     </div>
@@ -458,15 +494,15 @@ function Keep() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">Coming back</p>
+        <Kicker source="functions">Coming back</Kicker>
         <h2>The list is still here.</h2>
       </header>
       <div className="flow">
-        <Node icon={List} on label="The list" text="You leave it. That watch closes." />
+        <Node source="functions" icon={List} on label="The list" text="You leave it. That watch closes." />
         <Arrow on />
-        <Node icon={FileText} on label="The detail" text="You open one issue." />
+        <Node source="functions" icon={FileText} on label="The detail" text="You open one issue." />
         <Arrow on />
-        <Node icon={CornerUpLeft} on label="Back" text="The list paints at once." />
+        <Node source="functions" icon={CornerUpLeft} on label="Back" text="The list paints at once." />
       </div>
       <div className="held">
         <Database strokeWidth={1.25} />
@@ -480,7 +516,7 @@ function Shaky() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">The connection drops</p>
+        <Kicker source="functions">The connection drops</Kicker>
         <h2>The write you made is still on screen.</h2>
       </header>
       <div className="drop">
@@ -489,15 +525,15 @@ function Shaky() {
         <div className="drop-list">
           <div className="drop-row">
             <Arrow on />
-            <Mark icon={RefreshCw} title="It retries" text="It waits, with jitter, from a fraction of a second up to 30 seconds, and connects again." />
+            <Mark source="functions" icon={RefreshCw} title="It retries" text="It waits, with jitter, from a fraction of a second up to 30 seconds, and connects again." />
           </div>
           <div className="drop-row">
             <Arrow on />
-            <Mark icon={RotateCcw} title="It resumes" text="It sends the cursor it already has, so the server continues that watch." />
+            <Mark source="functions" icon={RotateCcw} title="It resumes" text="It sends the cursor it already has, so the server continues that watch." />
           </div>
           <div className="drop-row">
             <Arrow on />
-            <Mark icon={Send} title="It replays" text="A mutation still waiting is sent again with the same seed. The server returns the original result." />
+            <Mark source="functions" icon={Send} title="It replays" text="The same seed is sent again. The server returns the original result." />
           </div>
         </div>
       </div>
@@ -508,14 +544,14 @@ function Shaky() {
 function WhyFast() {
   return (
     <div className="fill">
-      <p className="kicker">Why that feels fast</p>
+      <Kicker source="both">Why that feels fast</Kicker>
       <ul className="rows">
-        <li><Monitor strokeWidth={1.25} /> Rows already on the device paint before the server answers, so a familiar screen has no spinner.</li>
-        <li><List strokeWidth={1.25} /> A write wakes only queries that read it, so a title edit does not redraw a status count.</li>
-        <li><Users strokeWidth={1.25} /> People with the same access share one run, so a team does not pay once per person.</li>
-        <li><Share2 strokeWidth={1.25} /> That result is encoded once, so everyone receives the same update together.</li>
-        <li><Database strokeWidth={1.25} /> <span><code>keep</code> holds the list while you are on a detail, so coming back is instant.</span></li>
-        <li><HardDrive strokeWidth={1.25} /> Writes that arrive together share one disk flush, so a burst of edits can keep up.</li>
+        <li><Tag source="functions" /><span>Rows already on the device paint before the server answers, so a familiar screen has no spinner.</span></li>
+        <li><Tag source="triples" /><span>A title edit does not redraw a status count, because that query never read the title.</span></li>
+        <li><Tag source="functions" /><span>People with the same access share one run, so a team does not pay once per person.</span></li>
+        <li><Tag source="functions" /><span>That result is encoded once, so everyone receives the same update together.</span></li>
+        <li><Tag source="functions" /><span><code>keep</code> holds the list while you are on a detail, so coming back is instant.</span></li>
+        <li><Tag source="triples" /><span>A sync sends the changed facts. Writes that arrive together still share one disk flush.</span></li>
       </ul>
     </div>
   );
@@ -531,7 +567,7 @@ function Benchmarks() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">Two neighbors</p>
+        <Kicker source="both">Two neighbors</Kicker>
         <h2>How long until someone else sees a write.</h2>
       </header>
       <div className="bars" aria-label="Typical update time">
@@ -574,15 +610,67 @@ function Recap() {
   return (
     <div className="fill">
       <header>
-        <p className="kicker">Take it with you</p>
+        <Kicker source="both">Take it with you</Kicker>
         <h2>Instant when you know the rows. Live for the people who share them. The server decides.</h2>
       </header>
       <div className="icon-row four">
-        <Mark icon={Monitor} title="Already here" text="The list paints from what is on the device, and keep holds it while you step away." />
-        <Mark icon={List} title="Only what changed" text="A write moves the screens that read those facts." />
-        <Mark icon={Lock} title="The server decides" text="Rules on the model hide rows, and the server’s answer replaces yours." />
-        <Mark icon={WifiOff} title="Still yours" text="A dropped connection retries, resumes, and sends a waiting write once." />
+        <Mark source="functions" icon={Monitor} title="Already here" text="The list paints from what is on the device, and keep holds it while you step away." />
+        <Mark source="triples" icon={List} title="Only what changed" text="A write moves the screens that read those facts." />
+        <Mark source="both" icon={Lock} title="The server decides" text="Field rules hide facts, and the server’s answer replaces yours." />
+        <Mark source="functions" icon={WifiOff} title="Still yours" text="A dropped connection retries, resumes, and sends a waiting write once." />
       </div>
+    </div>
+  );
+}
+
+function Sources() {
+  return (
+    <div className="fill">
+      <header>
+        <p className="kicker">Where it comes from</p>
+        <h2>Two reasons the screen stays honest.</h2>
+      </header>
+      <div className="versus">
+        <div>
+          <Tag source="triples" />
+          <h3>The facts are small</h3>
+          <ul>
+            <li>Select reads one field at a time.</li>
+            <li>A title edit leaves a status query alone.</li>
+            <li>A rule can hide one field.</li>
+            <li>Last write wins on that field.</li>
+            <li>Sync carries the changed facts.</li>
+          </ul>
+        </div>
+        <div>
+          <Tag source="functions" />
+          <h3>The call is a function</h3>
+          <ul>
+            <li>The run records what it read.</li>
+            <li>The same function paints on the client first.</li>
+            <li>Same inputs share one execution.</li>
+            <li>The client calls a hash. Me comes from the connection.</li>
+            <li>A retry is the same write.</li>
+          </ul>
+        </div>
+      </div>
+      <p className="cost">Some of it needs both. The function records the read. The triple is what that read is.</p>
+    </div>
+  );
+}
+
+type Source = "triples" | "functions" | "both";
+
+function Tag({ source }: { source: Source }) {
+  const label = source === "triples" ? "Triples" : source === "functions" ? "Functions" : "Both";
+  return <span className={`tag ${source}`}>{label}</span>;
+}
+
+function Kicker({ children, source }: { children: ReactNode; source?: Source }) {
+  return (
+    <div className="kicker-row">
+      <p className="kicker">{children}</p>
+      {source ? <Tag source={source} /> : null}
     </div>
   );
 }
@@ -592,16 +680,19 @@ function Mark({
   title,
   text,
   tone = "mint",
+  source,
 }: {
   icon: LucideIcon;
   title: string;
   text: string;
   tone?: "mint" | "rose" | "amber" | "blue" | "dim";
+  source?: Source;
 }) {
   return (
     <figure className={`mark ${tone}`}>
       <Icon strokeWidth={1.15} />
       <figcaption>
+        {source ? <Tag source={source} /> : null}
         <strong>{title}</strong>
         <span>{text}</span>
       </figcaption>
@@ -614,16 +705,19 @@ function Node({
   on,
   label,
   text,
+  source,
 }: {
   icon: LucideIcon;
   on: boolean;
   label: string;
   text: string;
+  source?: Source;
 }) {
   return (
     <figure className={on ? "node on" : "node"}>
       <Icon strokeWidth={1.15} />
       <figcaption>
+        {source ? <Tag source={source} /> : null}
         <strong>{label}</strong>
         <span>{text}</span>
       </figcaption>
