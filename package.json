@@ -16,7 +16,9 @@
     "service:smoke": "pnpm --filter worker smoke",
     "console:dev": "pnpm --filter console dev",
     "console:build": "pnpm --filter console build",
-    "ops": "pnpm --filter worker ops"
+    "ops": "pnpm --filter worker ops",
+    "presentation:dev": "pnpm --filter presentation dev",
+    "presentation:build": "pnpm --filter presentation build"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

@@ -1,5 +1,6 @@
 packages:
   - packages/*
+  - presentation
 allowBuilds:
   esbuild: set this to true or false
   workerd: set this to true or false
