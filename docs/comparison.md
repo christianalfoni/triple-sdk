@@ -38,7 +38,7 @@ An honest map, not a ranking. The column values are what those projects' own doc
 
 **The sandbox is a hash.** The server runs code it imported. It does not run code in an isolate, and `maxMs` is checked at `db` calls, not continuously. A registered function can spin. Convex, by running your code on their servers, has the same class of problem with a longer operational history.
 
-**No hosted multi-tenant service, and no production traffic in this repository.** The numbers are in-process. Firestore, Convex's cloud, and Instant's cloud have failure modes we have not met. Self-hosting a cell is the whole deployment story. That is an advantage if you wanted a cell, and a gap if you wanted an account, a dashboard, and a status page.
+**No hosted multi-tenant service, and no production traffic in this repository.** The head-to-head numbers are one GitHub-hosted runner, [run 47054344072](https://github.com/christianalfoni/triple-sdk/actions/runs/47054344072), written up in [Performance](performance.md#same-runner). The in-process rows are a function call. The WebSocket rows are a second process on that same machine. Convex, Electric, and Triplit ran in containers there. Zero's container started and never delivered a result. Instant's official compose did not finish pulling. Firestore, Convex's cloud, and Instant's cloud have failure modes this run did not meet. Self-hosting a cell is the whole deployment story. That is an advantage if you wanted a cell, and a gap if you wanted an account, a dashboard, and a status page.
 
 **Schema change is a fingerprint.** `previous` hashes are a list you maintain. There is no online migration framework. Electric and Zero sit on Postgres, which already has one.
 

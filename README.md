@@ -31,6 +31,28 @@ await client.mutate(closeIssue, { id: issueId });
 
 `client.watch` paints from local data when every key that run read is already here (`local`, then `confirmed`). A key that was never synced stays `provisional` instead of flashing an empty list. `client.mutate` applies on the client first, so the watch moves before the server answers. The server runs the mutation once, in one transaction, and its result replaces the optimistic one.
 
+## Why it's fast
+
+A write should wake the queries that read that fact, and nobody else. The details and the measurements are in [Performance](docs/performance.md#how-it-works).
+
+**The read set is the triple keys the function touched.** A `get` or `find` records `(entity)`, `(entity, attribute)`, `(attribute, value)`, or a range on one attribute. A write looks those keys up. It does not scan the subscriber list. A function that read `status` does not re-run when `title` changes.
+
+**A no-op is not a write.** Replacing a triple with the same value never enters the fan-out.
+
+**One execution per query, arguments, and access class.** `.access()` is data, so two people with the same grants share one run. The result is computed once and handed to every subscriber of that execution. A closure policy cannot share, because the server will not guess that two functions agree.
+
+**Joining is not a broadcast.** A new watcher attaches to the execution that is already running, or to the one in flight, and receives the cached result. Other connections are not told that someone connected. Room presence notifies only the members of that room.
+
+**The update is encoded once.** When a shared execution changes, the JSON frame is built once and that same string is written to every subscriber.
+
+**The query is hashed at build time.** The client sends the hash and the arguments. The server looks the function up in a registry it imported. Nothing parses a query language on the request.
+
+**The client runs the same function.** If every key that run needs is already synced, the watch paints before the server answers, then confirms. A mutation paints the same way, and the server's transaction replaces that optimistic result.
+
+**One writer per workspace.** The commit is one transaction on a SQLite file or one Durable Object. There is no lock across a cluster inside the cell.
+
+On one GitHub-hosted runner ([run 47054344072](https://github.com/christianalfoni/triple-sdk/actions/runs/47054344072)), 1,000 WebSocket subscribers were ready in 408 ms p50, and a write reached that team's subscribers in 35 ms p50. The same herd in-process, no socket, was 246 ms and 26 ms. Those are the whole herd, not one warm client. Convex on that runner delivered the write in 11 ms p50. The rest of the table is in [Performance](docs/performance.md#same-runner).
+
 The Vite plugin stamps the source hash at bundle time. Point the server at the registry that import produces.
 
 ```ts

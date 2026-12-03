@@ -1,5 +1,27 @@
 # Performance
 
+## How it works
+
+These are the techniques in the code. A number below is from a bench in this file. Where a technique has no published timing, it is described without one.
+
+**Exact read sets.** `db.get`, `db.find`, and `db.follow` record the index keys they touch: `(entity)` when a row is enumerated, `(entity, attribute)` when one field is read, `(attribute, value)` for an equality scan, and a range on one attribute for a range scan. A write is a lookup in those maps. The subscribers of a query are not scanned to decide who cares. Past 256 keys the noisiest attribute widens to one `(model, attribute)` key, which can wake a run that did not need it and cannot miss one that did. The first table on this page is that lookup: 1,000 subscribers, a function that read `status` only, a title write, 0 re-runs and 0.03 ms. The same write against a query that selected `title` re-ran all 1,000.
+
+**No-op writes.** If the new value of a triple is the value already stored, the commit is not a write. The read-set lookup does not run, and no execution is scheduled. The tests cover this as "old value equals new value does not re-run." There is no separate latency number for it.
+
+**Shared executions.** A watched function is keyed by the query hash, the arguments, and the access class. The class is the grants: the actor id for each `me` rule, and the sorted link keys for each `via` rule. Everyone with the same key shares one execution. A write that overlaps that execution re-runs it once, and the new result is delivered to every subscriber. The access-class table is 1,000 subscribers, 20 teams: `.access(via team)` re-runs once in 2.57 ms, and the same rule written as a closure re-runs 50 times in 24.15 ms. The 50 are the members of the team that was written. The closure cannot share, because the server will not prove two arbitrary functions equivalent.
+
+**Joining does not broadcast.** A new watch looks up that key. If an execution is already there, or one is in flight, the watcher is attached and sent the cached result. No other connection is notified. Presence is separate: `client.presence(room)` tells the members of that room, and it is not written to the log. On the GitHub runner below, commit `2e024c2`, the in-process herd of 1,000 was ready in 246 ms p50, and 5,000 finished. The earlier join path told every existing subscriber about every new connection, and 5,000 did not finish.
+
+**One encoded frame.** When a shared execution's result or triple diff changes, the server builds the JSON once. Each subscriber is handed that string. The HTTP and WebSocket bindings write it. They do not call `JSON.stringify` again per socket. The compare harness times that against a path that stringifies once per subscriber, and labels the rows `frames once` and `frames each`.
+
+**The registry is built, not parsed.** `query()` and `mutation()` are hashed from their AST when the bundle is built, comments and whitespace ignored. The client sends `{ hash, args }`. The server runs the function stored under that hash. An unknown hash is an error. A schema fingerprint the server does not accept is `schema_mismatch`. The request does not carry source, and the server does not parse a query language to decide what to run.
+
+**The client runs the function too.** `client.watch` executes the same function on the synced triples before the server answers. If every key that run read is already local, the status is `local`, then `confirmed` when the server agrees. A missing key stays `provisional`, and an empty result is not flashed. `client.mutate` applies the same way: the watch moves, the call is still in flight, and the server's transaction replaces the optimistic result. On this page that optimistic paint is 0.56 ms for 100 subscribers on one shared watch, with the server call blocked. The server commit in that bench is 1.48 ms in memory, not an fsync.
+
+**One writer.** A workspace is one SQLite file or one Durable Object. Mutations and commits are serialized there. The server re-runs the mutation inside that transaction. There is no multi-writer merge for an ordinary field. `Field.collabText()` is the exception, and it is one Yjs document, not a second database.
+
+The tables under this section are the measurements. In-process rows are a function call, not a socket. WebSocket rows are a second process. Container rows include that process, and Electric and Zero also include Postgres. Do not add those columns together.
+
 These numbers are from `pnpm --filter triple-sdk fn:bench` in this tree, in one process. The transport is a function call, not a socket. They are a ceiling on CPU, not a prediction of production latency. The machine was otherwise idle and the runs are single-shot, so treat the milliseconds as order of magnitude.
 
 20 owners, 25 issues each. No policy. Main's live query selects `title` and `status`, so either write re-runs every subscriber. The function only reads `status`.
@@ -69,33 +91,45 @@ Node v22.23.5, on the machine that produced this file. `yjs` is installed for co
 
 ### Same runner
 
-[Run 46977195967](https://github.com/christianalfoni/triple-sdk/actions/runs/46977195967) on `ubuntu-latest`, commit `d104281`, Node v22.23.5. The job succeeded. Systems ran one after another, not at the same time. triple-sdk is an in-process function call: no socket, no Postgres. ElectricSQL and the Zero attempt commit through Postgres. Triplit is its own server process. Heap is the harness after the subscribers are ready. Service is the container's memory at that moment. A blank latency cell was not measured.
+[Run 47054344072](https://github.com/christianalfoni/triple-sdk/actions/runs/47054344072) on `ubuntu-latest`, commit `2e024c2`, Node v22.23.5. The job succeeded. Systems ran one after another. The in-process row is a function call. The websocket row is a second Node process on `127.0.0.1`, and the write is a `transact` frame from a member of the team. Convex, Electric, Triplit, Zero, and Instant are containers. Electric and the Zero attempt also commit through Postgres. Heap is the client process after subscribe. Service is the server container, or the WebSocket server process RSS. A blank latency cell was not measured. Every measured row had all of its samples update.
 
 | system | subscribers | started | TTFR p50 | TTFR p99 | write p50 | write p99 | heap | service | samples |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| triple-sdk | 100 | yes | 49.63 ms | 56.65 ms | 3.56 ms | 5.22 ms | 16.7 MB (RSS 20.6) | | 25 / 25 |
-| triple-sdk | 1,000 | yes | 294.89 ms | 313.72 ms | 30.05 ms | 48.95 ms | 122.7 MB (RSS 142.4) | | 250 / 250 |
-| triple-sdk | 5,000 | yes | 1,222.61 ms | 1,298.89 ms | 147.08 ms | 174.53 ms | 619.3 MB (RSS 638.4) | | 1,250 / 1,250 |
-| ElectricSQL 1.8.1 | 100 | yes | 238.35 ms | 265.65 ms | 87.06 ms | 94.05 ms | 9.4 MB (RSS 18.4) | 277.4 MB, Postgres 108.3 MB | 25 / 25 |
-| ElectricSQL 1.8.1 | 1,000 | no | | | | | | | |
+| triple-sdk, in-process | 100 | yes | 38.68 ms | 45.70 ms | 2.81 ms | 4.09 ms | 19.0 MB (RSS 20.7) | | 25 / 25 |
+| triple-sdk, in-process | 1,000 | yes | 246.30 ms | 262.84 ms | 26.25 ms | 38.27 ms | 130.5 MB (RSS 139.4) | | 250 / 250 |
+| triple-sdk, in-process | 5,000 | yes | 1,141.01 ms | 1,205.66 ms | 128.44 ms | 149.02 ms | 621.9 MB (RSS 638.4) | | 1,250 / 1,250 |
+| triple-sdk, WebSocket | 100 | yes | 79.55 ms | 101.99 ms | 3.88 ms | 8.46 ms | 17.6 MB (RSS 38.4) | server RSS 147.8 MB | 25 / 25 |
+| triple-sdk, WebSocket | 1,000 | yes | 408.08 ms | 514.44 ms | 34.90 ms | 42.22 ms | 114.1 MB (RSS 140.3) | server RSS 154.1 MB | 250 / 250 |
+| triple-sdk, WebSocket | 5,000 | yes | 1,560.52 ms | 2,082.90 ms | 83.32 ms | 154.63 ms | 502.2 MB (RSS 552.7) | server RSS 187.8 MB | 1,250 / 1,250 |
+| Convex `latest` | 100 | yes | 130.40 ms | 139.44 ms | 8.48 ms | 8.93 ms | 0.6 MB (RSS 9.3) | 150.8 MB | 25 / 25 |
+| Convex `latest` | 1,000 | yes | 579.18 ms | 646.53 ms | 11.06 ms | 13.15 ms | 40.8 MB (RSS 56.3) | 617.1 MB | 250 / 250 |
+| Convex `latest` | 5,000 | yes | 2,305.83 ms | 2,592.99 ms | 721.39 ms | 1,485.32 ms | 169.3 MB (RSS 249.6) | 2,676.7 MB | 1,250 / 1,250 |
+| ElectricSQL 1.8.1 | 100 | yes | 200.18 ms | 215.29 ms | 78.65 ms | 83.56 ms | 10.7 MB (RSS 16.8) | 291.8 MB, Postgres 108.2 MB | 25 / 25 |
+| ElectricSQL 1.8.1 | 1,000 | yes | 592.35 ms | 916.21 ms | 83.62 ms | 91.47 ms | 40.0 MB (RSS 72.4) | 454.7 MB, Postgres 108.5 MB | 250 / 250 |
+| ElectricSQL 1.8.1 | 5,000 | no | | | | | | | |
+| Triplit 1.0.50 | 100 | yes | 225.94 ms | 265.70 ms | 28.47 ms | 32.34 ms | 5.3 MB (RSS 4.8) | 52.1 MB | 25 / 25 |
+| Triplit 1.0.50 | 1,000 | yes | 1,253.32 ms | 1,561.60 ms | 29.25 ms | 37.61 ms | 118.3 MB (RSS 113.0) | 92.2 MB | 250 / 250 |
+| Triplit 1.0.50 | 5,000 | yes | 5,649.88 ms | 6,838.53 ms | 58.93 ms | 67.57 ms | 75.5 MB (RSS 468.3) | 262.5 MB | 1,250 / 1,250 |
 | Zero 1.12.0 | 100 | no | | | | | | | |
 | Zero 1.12.0 | 1,000 | no | | | | | | | |
-| Convex `latest` | 100 | no | | | | | | | |
-| Convex `latest` | 1,000 | no | | | | | | | |
-| Triplit 1.0.50 | 100 | yes | 271.52 ms | 309.10 ms | 29.98 ms | 31.69 ms | 15.0 MB (RSS 14.4) | 51.7 MB | 25 / 25 |
-| Triplit 1.0.50 | 1,000 | yes | 1,260.41 ms | 1,386.29 ms | 30.95 ms | 42.49 ms | 79.3 MB (RSS 98.1) | 88.4 MB | 250 / 250 |
-| Triplit 1.0.50 | 5,000 | yes | 5,888.85 ms | 7,231.63 ms | 58.68 ms | 67.58 ms | 370.7 MB (RSS 378.4) | 254 MB | 1,250 / 1,250 |
-| InstantDB | | no | | | | | | | |
+| InstantDB | 100 | no | | | | | | | |
+| InstantDB | 1,000 | no | | | | | | | |
 
-Triplit at 5,000 ran because its 1,000-subscriber containers stayed under 800 MB. Electric, Zero, and Convex were not asked for 5,000: their 1,000 row did not succeed.
+Encode-once against per-subscriber `JSON.stringify`, same in-process herd, same runner. Both paths still `JSON.parse` once per subscriber, so this is the server encode, not the whole fan-out. Encode-once was not faster here.
 
-- **ElectricSQL at 1,000.** The server answered the initial sync with HTTP 503 `concurrent_request_limit_exceeded`: "Concurrent initial request limit exceeded (limit: 300)". No latency was recorded.
-- **Zero.** `rocicorp/zero:1.12.0` started, and Postgres held the issues, but one probe subscriber never saw 25 open issues. zero-cache logged `ProtocolError: shut down before initialization completed` while stopping a view-syncer. The 100 and 1,000 rows are that same probe failure. No latency was recorded.
-- **Convex.** `ghcr.io/convex/convex-backend:latest` exited on startup: `Couldn't hexdecode key: odd number of digits`. `http://127.0.0.1:3210/version` never answered, so no digest and no latency were recorded. The compose file set `INSTANCE_SECRET` to `bench-compare-instance-secret`, which is not even-length hex.
-- **InstantDB.** No container. Docker Hub returned HTTP 404 for `instantlabs/instant` on 2 Dec 2026. A search returned no official image. The [self-hosting guide](https://www.instantdb.com/docs/self-hosting) describes a multi-service deploy.
+| subscribers | each, write p50 | each, write p99 | once, write p50 | once, write p99 | each CPU | once CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 28.87 ms | 39.35 ms | 25.72 ms | 41.13 ms | 52.61 ms | 49.07 ms |
+| 5,000 | 131.97 ms | 151.32 ms | 132.43 ms | 150.77 ms | 194.94 ms | 195.23 ms |
+| 10,000 | 259.36 ms | 288.60 ms | 309.91 ms | 329.29 ms | 373.96 ms | 457.16 ms |
 
-The workflow is `.github/workflows/bench-compare.yml`. `workflow_dispatch` is refused until that file is on the default branch; this run was the `bench-compare` label on pull request 5. The artifact is `bench-compare` on the run. `pnpm bench:compare` is the same harness locally when Docker is available.
+- **Convex.** The backend started after `INSTANCE_SECRET` was set to 64 hex digits. The artifact names `ghcr.io/convex/convex-backend:latest` and does not record a digest. `APPLICATION_MAX_CONCURRENT_QUERIES` was 2048. The image default is 16. At 1,000 subscribers its write p50 was 11.06 ms, faster than the WebSocket row. At 5,000 the service was 2,676.7 MB and the write p99 was 1,485.32 ms.
+- **ElectricSQL.** `ELECTRIC_MAX_CONCURRENT_REQUESTS` was `{"initial":8000,"existing":20000}`. The image default initial cap is 300. 100 and 1,000 completed. 5,000 failed with `fetch failed` and no latency. Postgres stayed near 108 MB.
+- **Zero.** `rocicorp/zero:1.12.0` started. The query host reported no error, and one probe subscriber stayed at count 0 with connection state `error`. zero-cache logged `ProtocolError: shut down before initialization completed`. No latency at 100 or 1,000.
+- **InstantDB.** The official compose was requested (`ghcr.io/instantdb/server`, `ghcr.io/instantdb/postgresql`, MinIO). The pull stopped on `minio/minio:latest`: `pull access denied for minio/minio, repository does not exist or may require docker login`. The server image was interrupted with it. No container finished starting, and no latency was measured. [Self-hosting](https://www.instantdb.com/docs/self-hosting) is documented upstream.
+
+The workflow is `.github/workflows/bench-compare.yml`. `workflow_dispatch` is refused until that file is on the default branch. This run was the `bench-compare` label on pull request 5. The artifact is `bench-compare` on the run. `pnpm bench:compare` is the same harness locally when Docker is available. An earlier runner table, from [run 46977195967](https://github.com/christianalfoni/triple-sdk/actions/runs/46977195967), is superseded by this one.
 
 ## What this does not show
 
-No network on the in-process tables. No SQLite fsync on the mutation bench (the function bench's server is in-memory). No contended cell. The older `pnpm --filter triple-sdk bench` numbers for the declarative query path and the fan-out of a plain transact are a different harness; don't add them to these tables. The 1,000-subscriber time-to-first-result is the whole herd becoming ready, not one client connecting to a warm server. One client against a warm store is the 0.35–6.98 ms table higher up. The GitHub runner table is a separate measurement, with a process hop for every system other than triple-sdk.
+No network on the in-process tables. No SQLite fsync on the mutation bench (the function bench's server is in-memory). No contended cell. The older `pnpm --filter triple-sdk bench` numbers for the declarative query path and the fan-out of a plain transact are a different harness; don't add them to these tables. The 1,000-subscriber time-to-first-result is the whole herd becoming ready, not one client connecting to a warm server. One client against a warm store is the 0.35–6.98 ms table higher up. The GitHub runner table is a separate measurement. Its in-process rows have no socket. Its WebSocket row and every container do.
