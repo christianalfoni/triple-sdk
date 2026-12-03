@@ -33,6 +33,7 @@ type Watch = {
   kind: "count" | "list" | "detail";
   /** Latest payload. Count is the number as text. List and detail include titles. */
   read: () => string;
+  status?: () => string;
   seen: Set<string>;
   /** Open-issue count at the moment writes start. Each write marks one more issue done. */
   baseline: number;
@@ -125,7 +126,8 @@ async function main(): Promise<void> {
     const token = tokenOf(seq);
     const at = performance.now() - started;
     try {
-      await write(key, token, `issue_${writerTeam}_${20 + seq}`, "done");
+      const counterBase = Number(process.env.COUNTER_BASE ?? 20);
+      await write(key, token, `issue_${writerTeam}_${counterBase + seq}`, "done");
       pending.push({ at, token, detail });
       writes++;
     } catch {
@@ -158,7 +160,14 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
       void live.ready.then(() => {
         ready = true;
       });
-      watches.push({ kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => (ready ? String(live.data ?? "") : "") });
+      watches.push({
+        kind,
+        seen: new Set(),
+        baseline: Number.NaN,
+        matched: 0,
+        status: () => `${live.status}${live.error ? ` ${live.error.message}` : ""}`,
+        read: () => (ready ? String(live.data ?? "") : ""),
+      });
     } else if (kind === "list") {
       const live = client.watch(openList, { team: { id: `team_${team}` } });
       let ready = false;
@@ -224,13 +233,17 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
   closes.push(() => {
     for (const client of clients) client.disconnect();
   });
-  const deadline = Date.now() + 90_000;
+  const deadline = Date.now() + 150_000;
   while (Date.now() < deadline) {
     const ready = watches.every((watch) => watch.read() !== "" && watch.read() !== "undefined");
     if (ready) return;
     await sleep(50);
   }
-  throw new Error(`worker ${worker} triple watches not ready`);
+  const stuck = watches
+    .map((watch, index) => ({ index, text: watch.read(), status: watch.status?.() ?? "" }))
+    .filter((watch) => watch.text === "" || watch.text === "undefined")
+    .slice(0, 4);
+  throw new Error(`worker ${worker} triple watches not ready ${JSON.stringify(stuck)}`);
 }
 
 async function convex(watches: Watch[], closes: (() => void)[]): Promise<void> {

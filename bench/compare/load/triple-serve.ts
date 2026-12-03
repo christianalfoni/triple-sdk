@@ -23,7 +23,7 @@ const file = process.env.TRIPLE_DB ?? "/tmp/triple-bench.db";
 mkdirSync(file.slice(0, file.lastIndexOf("/")) || ".", { recursive: true });
 
 const storage = new SqliteStorage(file);
-const server = new TripleServer({ schema, queries: registry, storage });
+const server = new TripleServer({ schema, queries: registry, storage, fnLimits: { maxMs: 1_000 } });
 const tx = server.transaction();
 for (let team = 0; team < TEAMS; team++) {
   tx.edit(TeamModel, `team_${team}`).name = `Team ${team}`;
@@ -44,4 +44,4 @@ for (let index = 0; index < SUBSCRIBERS; index++) {
 }
 server.commit(tx);
 await listenTripleSockets(server, port);
-process.stdout.write(`ready ${port} sqlite=${file} synchronous=FULL wal=on issues=${TEAMS * PER_TEAM}\n`);
+process.stdout.write(`ready ${port} sqlite=${file} synchronous=FULL wal=on maxMs=1000 issues=${TEAMS * PER_TEAM}\n`);

@@ -287,7 +287,9 @@ async function triple(profile: "loopback" | "netem"): Promise<RunRow[]> {
       const cpu0 = cpuOf(server.pid ?? 0);
       const rss: number[] = [];
       const sampler = setInterval(() => rss.push(rssOf(server.pid ?? 0)), 500);
-      const samples = await workers("triple", url, resolve(outDir, `go-${profile}-${run}`));
+      const samples = await workers("triple", url, resolve(outDir, `go-${profile}-${run}`), {
+        COUNTER_BASE: String(20 + (run - 1) * 40),
+      });
       clearInterval(sampler);
       const cpu1 = cpuOf(server.pid ?? 0);
       rows.push(
@@ -303,7 +305,7 @@ async function triple(profile: "loopback" | "netem"): Promise<RunRow[]> {
       );
     }
     if (profile === "loopback") {
-      const samples = await workers("triple", url, resolve(outDir, "go-fast"), FAST);
+      const samples = await workers("triple", url, resolve(outDir, "go-fast"), { ...FAST, COUNTER_BASE: "140" });
       rows.push(
         summarize(samples, 0, 0, {
           system: "triple-sdk",
@@ -449,7 +451,10 @@ async function serviceRuns(
       });
     }, 1000);
     try {
-      const samples = await workers(system, base, resolve(outDir, `go-${system}-${profile}-${run}`));
+      const counterBase = (profile === "netem" ? 360 : 20) + (run - 1) * 40;
+      const samples = await workers(system, base, resolve(outDir, `go-${system}-${profile}-${run}`), {
+        COUNTER_BASE: String(counterBase),
+      });
       clearInterval(sampler);
       const row = summarize(samples, 0, Math.max(...rss, 0), {
         system,
@@ -482,7 +487,7 @@ async function serviceRuns(
   }
   if (profile === "loopback" && rows.some((row) => !row.error)) {
     try {
-      const samples = await workers(system, base, resolve(outDir, `go-${system}-fast`), FAST);
+      const samples = await workers(system, base, resolve(outDir, `go-${system}-fast`), { ...FAST, COUNTER_BASE: "140" });
       rows.push(
         summarize(samples, 0, 0, {
           system,
@@ -608,7 +613,7 @@ const docker = await dockerOk();
 if (!docker) {
   rows.push(missed("convex", "loopback", new Error("docker info failed"), "No containers were started."));
 } else {
-  const tripleNote = "SQLite file, WAL, synchronous=FULL (commit waits for the WAL flush). WebSocket. Clients are four Node processes.";
+  const tripleNote = "SQLite file, WAL, synchronous=FULL (commit waits for the WAL flush). WebSocket. Clients are four Node processes. Function-query maxMs is 1000 for this harness (the library default is 100).";
   try {
     const measured = await phaseStep("triple-sdk loopback", 6 * 60 * 1000, triple("loopback"));
     rows.push(...measured.map((row) => ({ ...row, note: tripleNote })));
@@ -623,8 +628,8 @@ if (!docker) {
       (async () => {
         await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"], 150_000);
         await waitPort(8790, 60_000);
-        const delayLog = await logs(composeFile, "delay");
-        if (!delayLog.includes("netem ready")) throw new Error(`tc netem did not install. ${delayLog.slice(-500)}`);
+        const status = await runKill("docker", ["compose", "-f", composeFile, "exec", "-T", "delay", "cat", "/tmp/netem-status"], 20_000);
+        if (!status.includes("netem ready")) throw new Error(`tc netem did not install. ${status.slice(-500)}`);
       })(),
     );
     netemUp = true;
@@ -674,6 +679,8 @@ if (!docker) {
       await phaseStep("netem proxy for convex", 3 * 60 * 1000, (async () => {
         await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"], 150_000);
         await waitPort(3212, 60_000);
+        const status = await runKill("docker", ["compose", "-f", composeFile, "exec", "-T", "delay", "cat", "/tmp/netem-status"], 20_000);
+        if (!status.includes("netem ready")) throw new Error(`tc netem did not install. ${status.slice(-500)}`);
       })());
       rows.push(
         ...(await phaseStep(
@@ -717,6 +724,8 @@ if (!docker) {
       await phaseStep("netem proxy for triplit", 3 * 60 * 1000, (async () => {
         await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"], 150_000);
         await waitPort(6544, 60_000);
+        const status = await runKill("docker", ["compose", "-f", composeFile, "exec", "-T", "delay", "cat", "/tmp/netem-status"], 20_000);
+        if (!status.includes("netem ready")) throw new Error(`tc netem did not install. ${status.slice(-500)}`);
       })());
       rows.push(
         ...(await phaseStep(

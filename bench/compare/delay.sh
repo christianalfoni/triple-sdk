@@ -10,7 +10,8 @@ if tc qdisc add dev eth0 root netem delay 15ms 5ms distribution normal; then
 else
   echo "netem failed" > /tmp/netem-status
 fi
-cat /tmp/netem-status
+# stderr is unbuffered enough for `docker logs` to see this before socat listens.
+echo "$(cat /tmp/netem-status)" >&2
 socat TCP-LISTEN:8790,fork,reuseaddr TCP:host.docker.internal:8788 &
 socat TCP-LISTEN:3212,fork,reuseaddr TCP:host.docker.internal:3210 &
 socat TCP-LISTEN:6544,fork,reuseaddr TCP:host.docker.internal:6543 &
