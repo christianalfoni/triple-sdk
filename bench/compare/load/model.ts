@@ -1,0 +1,62 @@
+/** Issue tracker used by the sustained-load WebSocket server and its workers. */
+
+import { defineRegistry, query } from "../../../packages/sdk/src/sdk/shared/fnquery.ts";
+import { Schema } from "../../../packages/sdk/src/sdk/shared/schema.ts";
+import type { Ref } from "../../../packages/sdk/src/sdk/shared/types.ts";
+
+export const TEAMS = 20;
+export const PER_TEAM = 500;
+export const SUBSCRIBERS = 200;
+export const WORKERS = 4;
+export const WRITER_TEAMS = [0, 1, 2, 3];
+export const WARMUP_MS = 4_000;
+export const DURATION_MS = 12_000;
+export const WRITE_EVERY_MS = 500;
+export const RUNS = 3;
+
+const User = Schema.from({ name: Schema.string() });
+const Team = Schema.from({ name: Schema.string() });
+export const Member = Schema.from({
+  team: Schema.ref(Team),
+  user: Schema.ref(User),
+});
+export const Issue = Schema.from({
+  title: Schema.string(),
+  status: Schema.string(),
+  team: Schema.ref(Team),
+}).query((rules) => [rules.via("team", Member, "user")]);
+export const TeamModel = Team;
+export const UserModel = User;
+export const schema = Schema.build({ user: User, team: Team, member: Member, issue: Issue });
+
+export const openCount = query(async (db, args: { team: Ref<typeof Team> }) => {
+  const issues = await db.find(Issue, { team: args.team });
+  return issues.filter((issue) => issue.status !== "done").length;
+});
+
+export const openList = query(async (db, args: { team: Ref<typeof Team> }) => {
+  const issues = await db.find(Issue, { team: args.team });
+  return issues
+    .filter((issue) => issue.status !== "done")
+    .map((issue) => ({ id: issue.id, title: issue.title, status: issue.status }));
+});
+
+export const issueDetail = query(async (db, args: { id: string }) => {
+  const issue = await db.get(Issue, args.id);
+  if (!issue) return null;
+  return { id: issue.id, title: issue.title, status: issue.status };
+});
+
+export const registry = defineRegistry({
+  [openCount.hash]: openCount,
+  [openList.hash]: openList,
+  [issueDetail.hash]: issueDetail,
+});
+
+export function teamOf(index: number): number {
+  return index % TEAMS;
+}
+
+export function workerOf(index: number): number {
+  return teamOf(index) % WORKERS;
+}

@@ -4,6 +4,7 @@
  * The same four-method contract as MemoryStorage, made durable: a `triples` table
  * (the STORE), a `log` table (the LOG), and `apply()` as ONE SQL transaction across
  * both — the atomicity the interface demands, now enforced by the database.
+ * `synchronous = FULL` makes a commit wait for the WAL to be flushed.
  *
  * `node:sqlite` is synchronous, which is why this adapter exists before Postgres:
  * it slots into the synchronous StorageAdapter contract untouched. Postgres forces
@@ -31,6 +32,7 @@ export class SqliteStorage implements StorageAdapter {
     this.#db = new DatabaseSync(path);
     this.#db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
       CREATE TABLE IF NOT EXISTS triples (
         subject TEXT NOT NULL, predicate TEXT NOT NULL, object TEXT NOT NULL,
         PRIMARY KEY (subject, predicate, object)

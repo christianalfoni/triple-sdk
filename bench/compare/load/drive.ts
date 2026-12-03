@@ -1,0 +1,605 @@
+/**
+ * Sustained-load comparison: triple-sdk (SQLite WAL, synchronous=FULL),
+ * Convex self-hosted, Triplit. Four client processes. Loopback, then a
+ * tc-netem proxy. Three runs. No estimated numbers.
+ */
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpus } from "node:os";
+import { connect } from "node:net";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { compose, dockerOk, logs, waitHttp } from "../docker.ts";
+import { DURATION_MS, RUNS, SUBSCRIBERS, TEAMS, WARMUP_MS, WORKERS, WRITE_EVERY_MS, PER_TEAM } from "./model.ts";
+import { percentile, round } from "../stats.ts";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const compare = resolve(here, "..");
+const repo = resolve(compare, "../..");
+const composeFile = resolve(compare, "docker-compose.yml");
+const outDir = resolve(compare, "results");
+
+type Sample = {
+  latencies: number[];
+  writes: number;
+  writeErrors: number;
+  shapes: { count: number; list: number; detail: number };
+};
+
+type RunRow = {
+  system: string;
+  profile: "loopback" | "netem" | "loopback-fast";
+  run: number;
+  version?: string;
+  subscribers: number;
+  issues: number;
+  writes: number;
+  writeErrors: number;
+  samples: number;
+  p50?: number;
+  p95?: number;
+  p99?: number;
+  shapes?: Sample["shapes"];
+  serverCpuMs?: number;
+  serverCpuPct?: number;
+  serverRssMb?: number;
+  error?: string;
+  note: string;
+};
+
+const FAST = { WRITE_EVERY_MS: "50", DURATION_MS: "8000", WARMUP_MS: "2000" };
+
+function tsx(script: string, env: Record<string, string>): ChildProcess {
+  return spawn("pnpm", ["--filter", "triple-sdk", "exec", "tsx", script], {
+    cwd: repo,
+    env: { ...process.env, ...env, NODE_PATH: resolve(compare, "node_modules") },
+  });
+}
+
+function linesOf(child: ChildProcess): { text: () => string; json: () => unknown[] } {
+  let out = "";
+  child.stdout?.on("data", (chunk: Buffer) => {
+    out += chunk.toString();
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    out += chunk.toString();
+  });
+  return {
+    text: () => out,
+    json: () =>
+      out
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith("{"))
+        .map((line) => JSON.parse(line) as unknown),
+  };
+}
+
+async function waitReady(child: ChildProcess, needle: string, ms: number): Promise<string> {
+  const bag = linesOf(child);
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (bag.text().includes(needle)) return bag.text();
+    if (child.exitCode !== null) throw new Error(bag.text().slice(-1500));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(`not ready: ${bag.text().slice(-1500)}`);
+}
+
+function cpuOf(pid: number): number {
+  try {
+    const parts = readFileSync(`/proc/${pid}/stat`, "utf8").split(" ");
+    return Number(parts[13]) + Number(parts[14]);
+  } catch {
+    return 0;
+  }
+}
+
+function rssOf(pid: number): number {
+  try {
+    const text = readFileSync(`/proc/${pid}/status`, "utf8");
+    const match = text.match(/VmRSS:\s+(\d+)/);
+    return match ? Number(match[1]) / 1024 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function waitPort(port: number, ms: number): Promise<void> {
+  const deadline = Date.now() + ms;
+  return new Promise((resolve, reject) => {
+    const attempt = () => {
+      const socket = connect(port, "127.0.0.1", () => {
+        socket.end();
+        resolve();
+      });
+      socket.on("error", () => {
+        socket.destroy();
+        if (Date.now() > deadline) reject(new Error(`port ${port} did not open`));
+        else setTimeout(attempt, 200);
+      });
+    };
+    attempt();
+  });
+}
+
+async function dockerSample(namePart: string): Promise<{ rssMb: number; cpuPct: number }> {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const exec = promisify(execFile);
+  const { stdout } = await exec("docker", ["stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}"], {
+    timeout: 20_000,
+  });
+  for (const line of stdout.split("\n")) {
+    if (!line.includes(namePart)) continue;
+    const parts = line.split("\t");
+    const mem = parts[1] ?? "";
+    const match = mem.match(/^([0-9.]+)\s*([KMG]i?B)/i);
+    let rssMb = 0;
+    if (match) {
+      const value = Number(match[1]);
+      rssMb = match[2]!.toLowerCase().startsWith("g") ? value * 1024 : value;
+    }
+    const cpuPct = Number((parts[2] ?? "").replace("%", "")) || 0;
+    return { rssMb, cpuPct };
+  }
+  return { rssMb: 0, cpuPct: 0 };
+}
+
+function summarize(samples: Sample[], cpuMs: number, rssMb: number, base: Omit<RunRow, "p50" | "p95" | "p99" | "samples" | "writes" | "writeErrors" | "shapes">): RunRow {
+  const latencies = samples.flatMap((sample) => sample.latencies);
+  const shapes = samples.reduce(
+    (sum, sample) => ({
+      count: sum.count + sample.shapes.count,
+      list: sum.list + sample.shapes.list,
+      detail: sum.detail + sample.shapes.detail,
+    }),
+    { count: 0, list: 0, detail: 0 },
+  );
+  return {
+    ...base,
+    writes: samples.reduce((sum, sample) => sum + sample.writes, 0),
+    writeErrors: samples.reduce((sum, sample) => sum + sample.writeErrors, 0),
+    samples: latencies.length,
+    p50: latencies.length ? round(percentile(latencies, 50)) : undefined,
+    p95: latencies.length ? round(percentile(latencies, 95)) : undefined,
+    p99: latencies.length ? round(percentile(latencies, 99)) : undefined,
+    shapes,
+    serverCpuMs: round(cpuMs),
+    serverRssMb: round(rssMb),
+  };
+}
+
+async function workers(system: string, baseUrl: string, goFile: string, extra: Record<string, string> = {}): Promise<Sample[]> {
+  mkdirSync(dirname(goFile), { recursive: true });
+  rmSync(goFile, { force: true });
+  const kids = Array.from({ length: WORKERS }, (_, worker) => {
+    const child = tsx("../../bench/compare/load/worker.ts", {
+      WORKER: String(worker),
+      SYSTEM: system,
+      BASE: baseUrl,
+      GO_FILE: goFile,
+      ...extra,
+    });
+    return { child, bag: linesOf(child) };
+  });
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    const ready = kids.filter(({ bag }) => bag.json().some((row) => (row as { ready?: boolean }).ready));
+    const failed = kids.find(({ bag }) => bag.json().some((row) => (row as { error?: string }).error));
+    if (failed) {
+      const error = failed.bag.json().find((row) => (row as { error?: string }).error) as { error: string };
+      for (const kid of kids) kid.child.kill("SIGTERM");
+      throw new Error(error.error);
+    }
+    if (ready.length === WORKERS) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  if (kids.some(({ bag }) => !bag.json().some((row) => (row as { ready?: boolean }).ready))) {
+    for (const kid of kids) kid.child.kill("SIGTERM");
+    throw new Error(kids.map(({ bag }) => bag.text().slice(-400)).join("\n"));
+  }
+  writeFileSync(goFile, "go\n");
+  await Promise.all(
+    kids.map(
+      ({ child }) =>
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            child.kill("SIGTERM");
+            resolve();
+          }, Number(extra.WARMUP_MS ?? WARMUP_MS) + Number(extra.DURATION_MS ?? DURATION_MS) + 30_000);
+          child.on("close", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        }),
+    ),
+  );
+  return kids.map(({ bag }) => {
+    const row = [...bag.json()].reverse().find((item) => (item as { latencies?: number[] }).latencies) as Sample | undefined;
+    if (!row) throw new Error(bag.text().slice(-800));
+    return row;
+  });
+}
+
+async function triple(profile: "loopback" | "netem"): Promise<RunRow[]> {
+  const port = profile === "loopback" ? "8788" : "8790";
+  const url = `ws://127.0.0.1:${port}/api/ws`;
+  const db = `/tmp/triple-bench-${profile}.db`;
+  rmSync(db, { force: true });
+  rmSync(`${db}-wal`, { force: true });
+  rmSync(`${db}-shm`, { force: true });
+  const server = tsx("../../bench/compare/load/triple-serve.ts", { PORT: "8788", TRIPLE_DB: db });
+  const note = "SQLite on disk, journal_mode=WAL, synchronous=FULL. WebSocket. Four client processes. 20 teams × 500 issues. 200 subscribers. 4 writers, one every 500ms, for 12s after 4s warmup.";
+  try {
+    await waitReady(server, "ready ", 60_000);
+    const rows: RunRow[] = [];
+    for (let run = 1; run <= RUNS; run++) {
+      const cpu0 = cpuOf(server.pid ?? 0);
+      const rss: number[] = [];
+      const sampler = setInterval(() => rss.push(rssOf(server.pid ?? 0)), 500);
+      const samples = await workers("triple", url, resolve(outDir, `go-${profile}-${run}`));
+      clearInterval(sampler);
+      const cpu1 = cpuOf(server.pid ?? 0);
+      rows.push(
+        summarize(samples, ((cpu1 - cpu0) / cpus().length) * 10, Math.max(...rss, 0), {
+          system: "triple-sdk",
+          profile,
+          run,
+          version: process.version,
+          subscribers: SUBSCRIBERS,
+          issues: TEAMS * PER_TEAM,
+          note,
+        }),
+      );
+    }
+    if (profile === "loopback") {
+      const samples = await workers("triple", url, resolve(outDir, "go-fast"), FAST);
+      rows.push(
+        summarize(samples, 0, 0, {
+          system: "triple-sdk",
+          profile: "loopback-fast",
+          run: 1,
+          version: process.version,
+          subscribers: SUBSCRIBERS,
+          issues: TEAMS * PER_TEAM,
+          note: `${note} Faster probe: 4 writers every 50ms for 8s (about 80 writes/s). This is not a saturation curve. If writes succeed, the system was not pushed until it failed.`,
+        }),
+      );
+    }
+    return rows;
+  } catch (error) {
+    return [
+      {
+        system: "triple-sdk",
+        profile,
+        run: 0,
+        subscribers: SUBSCRIBERS,
+        issues: TEAMS * PER_TEAM,
+        writes: 0,
+        writeErrors: 0,
+        samples: 0,
+        error: error instanceof Error ? error.message : String(error),
+        note,
+      },
+    ];
+  } finally {
+    server.kill("SIGTERM");
+  }
+}
+
+async function deployConvex(): Promise<void> {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const exec = promisify(execFile);
+  const { stdout } = await exec("docker", ["compose", "-f", composeFile, "exec", "-T", "convex", "./generate_admin_key.sh"], {
+    timeout: 30_000,
+  });
+  const adminKey = stdout.split("\n").map((line) => line.trim()).filter(Boolean).at(-1);
+  if (!adminKey) throw new Error(stdout.slice(0, 400));
+  const env = { ...process.env, CONVEX_SELF_HOSTED_URL: "http://127.0.0.1:3210", CONVEX_SELF_HOSTED_ADMIN_KEY: adminKey };
+  await exec("npx", ["convex", "codegen", "--typecheck", "disable"], { cwd: compare, env, timeout: 120_000 });
+  await exec("npx", ["convex", "dev", "--once", "--typecheck", "disable", "--tail-logs", "disable"], {
+    cwd: compare,
+    env,
+    timeout: 180_000,
+  });
+  const { ConvexHttpClient } = await import("convex/browser");
+  const { anyApi } = await import("convex/server");
+  const http = new ConvexHttpClient("http://127.0.0.1:3210");
+  for (let team = 0; team < TEAMS; team++) {
+    for (let start = 0; start < PER_TEAM; start += 100) {
+      await http.mutation(anyApi.issues.seedBatch, { team, start });
+    }
+  }
+}
+
+async function seedTriplit(): Promise<void> {
+  const { Schema, TriplitClient } = await import("@triplit/client");
+  const { createHmac } = await import("node:crypto");
+  const secret = "bench-compare-triplit-hs256-secret-32b";
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const body = Buffer.from(JSON.stringify({ "x-triplit-token-type": "secret" })).toString("base64url");
+  const signature = createHmac("sha256", secret).update(`${header}.${body}`).digest("base64url");
+  const client = new TriplitClient({
+    serverUrl: "http://127.0.0.1:6543",
+    token: `${header}.${body}.${signature}`,
+    schema: {
+      issues: {
+        schema: Schema.Schema({
+          id: Schema.String(),
+          team: Schema.String(),
+          title: Schema.String(),
+          status: Schema.String(),
+        }),
+      },
+    },
+    storage: "memory",
+    clientId: "seed",
+    logLevel: "error",
+  });
+  for (let team = 0; team < TEAMS; team++) {
+    for (let index = 0; index < PER_TEAM; index++) {
+      await client.insert("issues", {
+        id: `issue_${team}_${index}`,
+        team: `team_${team}`,
+        title: `Issue ${team}.${index}`,
+        status: "open",
+      });
+    }
+  }
+}
+
+async function serviceRuns(
+  system: "convex" | "triplit",
+  profile: "loopback" | "netem",
+  base: string,
+  version: string,
+  note: string,
+): Promise<RunRow[]> {
+  const rows: RunRow[] = [];
+  for (let run = 1; run <= RUNS; run++) {
+    const rss: number[] = [];
+    const cpu: number[] = [];
+    const sampler = setInterval(() => {
+      void dockerSample(system).then((value) => {
+        rss.push(value.rssMb);
+        cpu.push(value.cpuPct);
+      });
+    }, 1000);
+    try {
+      const samples = await workers(system, base, resolve(outDir, `go-${system}-${profile}-${run}`));
+      clearInterval(sampler);
+      const row = summarize(samples, 0, Math.max(...rss, 0), {
+        system,
+        profile,
+        run,
+        version,
+        subscribers: SUBSCRIBERS,
+        issues: TEAMS * PER_TEAM,
+        note,
+      });
+      row.serverCpuPct = cpu.length ? Math.max(...cpu) : undefined;
+      rows.push(row);
+    } catch (error) {
+      clearInterval(sampler);
+      rows.push({
+        system,
+        profile,
+        run,
+        version,
+        subscribers: SUBSCRIBERS,
+        issues: TEAMS * PER_TEAM,
+        writes: 0,
+        writeErrors: 0,
+        samples: 0,
+        error: `${error instanceof Error ? error.message : String(error)}\n${await logs(composeFile, system)}`.slice(0, 2000),
+        note,
+      });
+      break;
+    }
+  }
+  if (profile === "loopback" && rows.some((row) => !row.error)) {
+    try {
+      const samples = await workers(system, base, resolve(outDir, `go-${system}-fast`), FAST);
+      rows.push(
+        summarize(samples, 0, 0, {
+          system,
+          profile: "loopback-fast",
+          run: 1,
+          version,
+          subscribers: SUBSCRIBERS,
+          issues: TEAMS * PER_TEAM,
+          note: `${note} Faster probe: 4 writers every 50ms for 8s (about 80 writes/s). Not a saturation curve.`,
+        }),
+      );
+    } catch (error) {
+      rows.push({
+        system,
+        profile: "loopback-fast",
+        run: 1,
+        version,
+        subscribers: SUBSCRIBERS,
+        issues: TEAMS * PER_TEAM,
+        writes: 0,
+        writeErrors: 0,
+        samples: 0,
+        error: error instanceof Error ? error.message : String(error),
+        note,
+      });
+    }
+  }
+  return rows;
+}
+
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)] ?? Number.NaN;
+}
+
+function markdown(rows: RunRow[]): string {
+  const lines = [
+    "## Sustained load",
+    "",
+    `20 teams × ${PER_TEAM} issues (${TEAMS * PER_TEAM} issues). ${SUBSCRIBERS} subscribers in ${WORKERS} processes. Each subscriber watches a count, a filtered list, or one issue. Four writers (2% of users), one write every ${WRITE_EVERY_MS} ms, for ${DURATION_MS / 1000}s after ${WARMUP_MS / 1000}s warmup. ${RUNS} runs. Loopback, then a proxy that adds about 30ms RTT with tc netem.`,
+    "",
+    "| system | profile | runs | median p50 | p50 spread | median p95 | median p99 | median samples | server CPU | server RSS |",
+    "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: |",
+  ];
+  const groups = new Map<string, RunRow[]>();
+  for (const row of rows) {
+    const key = `${row.system}|${row.profile}`;
+    groups.set(key, [...(groups.get(key) ?? []), row]);
+  }
+  for (const group of groups.values()) {
+    const ok = group.filter((row) => !row.error && row.p50 !== undefined);
+    const head = group[0]!;
+    if (ok.length === 0) {
+      lines.push(`| ${head.system} | ${head.profile} | 0 | | | | | | | error |`);
+      continue;
+    }
+    const p50s = ok.map((row) => row.p50!);
+    const p95s = ok.map((row) => row.p95!);
+    const p99s = ok.map((row) => row.p99!);
+    lines.push(
+      `| ${head.system} | ${head.profile} | ${ok.length} | ${round(median(p50s))} ms | ${round(Math.min(...p50s))}–${round(Math.max(...p50s))} | ${round(median(p95s))} ms | ${round(median(p99s))} ms | ${Math.round(median(ok.map((row) => row.samples)))} | ${ok.some((row) => row.serverCpuPct) ? `${round(median(ok.map((row) => row.serverCpuPct ?? 0)))}% peak` : `${round(median(ok.map((row) => row.serverCpuMs ?? 0)))} ms`} | ${round(median(ok.map((row) => row.serverRssMb ?? 0)))} MB |`,
+    );
+  }
+  lines.push(
+    "",
+    "### Still not the same",
+    "",
+    "triple-sdk commits wait for a SQLite WAL flush (`synchronous=FULL`). Convex and Triplit use their image defaults; this harness does not set their pragmas. Convex's query concurrency cap is raised from 16 to 2048, and mutations from the image default to 128. Convex visibility is the team argument on the query, with no per-user session. Triplit uses a service token, so permission rules are not what filters the rows; the client query's team filter does. triple-sdk's query grant checks team membership. The delayed profile is a proxy: about 15ms ± 5ms on the way out and again on the way back (~30ms extra RTT), not a delay on the server's own NIC. Dataset is 10,000 issues and 200 subscribers. A 100,000-issue herd with thousands of sockets did not fit the runner last time Convex was measured. The faster row is one 8s probe at 50ms between writes (about 80 writes/s), not a measured saturation point. Client processes are four Node workers for every system. triple-sdk CPU is process CPU time over the run, divided by the core count. Container CPU is the peak `docker stats` percentage during the run, and container RSS is the peak of those samples.",
+    "",
+    "### Failures",
+    "",
+  );
+  for (const row of rows) {
+    if (!row.error) continue;
+    lines.push(`**${row.system} ${row.profile} run ${row.run}.** ${row.error}`, "");
+  }
+  lines.push("### Durability and what is still unfair", "");
+  lines.push(rows.find((row) => row.note)?.note ?? "");
+  return lines.join("\n");
+}
+
+mkdirSync(outDir, { recursive: true });
+const rows: RunRow[] = [];
+const docker = await dockerOk();
+if (!docker) {
+  rows.push({
+    system: "convex",
+    profile: "loopback",
+    run: 0,
+    subscribers: SUBSCRIBERS,
+    issues: TEAMS * PER_TEAM,
+    writes: 0,
+    writeErrors: 0,
+    samples: 0,
+    error: "docker info failed",
+    note: "No containers were started.",
+  });
+} else {
+  const tripleNote = "SQLite file, WAL, synchronous=FULL (commit waits for the WAL flush). WebSocket. Clients are four Node processes.";
+  rows.push(...(await triple("loopback")).map((row) => ({ ...row, note: tripleNote })));
+  try {
+    await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"]);
+    await waitPort(8790, 90_000);
+    const delayLog = await logs(composeFile, "delay");
+    if (!delayLog.includes("netem ready")) {
+      throw new Error(`tc netem did not install. ${delayLog.slice(-500)}`);
+    }
+  } catch (error) {
+    rows.push({
+      system: "triple-sdk",
+      profile: "netem",
+      run: 0,
+      subscribers: SUBSCRIBERS,
+      issues: TEAMS * PER_TEAM,
+      writes: 0,
+      writeErrors: 0,
+      samples: 0,
+      error: error instanceof Error ? error.message : String(error),
+      note: "tc netem proxy did not start",
+    });
+  }
+  if (!rows.some((row) => row.profile === "netem" && row.error)) {
+    try {
+      rows.push(...(await triple("netem")).map((row) => ({ ...row, note: `${tripleNote} Clients connect through the netem proxy on port 8790. tc reported ready: 15ms ± 5ms each way on the proxy egress.` })));
+    } catch (error) {
+      rows.push({
+        system: "triple-sdk",
+        profile: "netem",
+        run: 0,
+        subscribers: SUBSCRIBERS,
+        issues: TEAMS * PER_TEAM,
+        writes: 0,
+        writeErrors: 0,
+        samples: 0,
+        error: error instanceof Error ? error.message : String(error),
+        note: "netem",
+      });
+    }
+  }
+  await compose(composeFile, ["--profile", "netem", "stop", "delay"]).catch(() => undefined);
+
+  const convexVersion = "ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4";
+  const convexNote =
+    "Image pinned to that digest (the latest tag on 2026-12-03). SQLite inside the container, Convex's own default pragmas (this harness does not set them). APPLICATION_MAX_CONCURRENT_QUERIES=2048, image default 16. APPLICATION_MAX_CONCURRENT_MUTATIONS=128. Visibility is the team argument, not an authenticated session.";
+  try {
+    await compose(composeFile, ["--profile", "convex", "up", "-d", "convex"]);
+    await waitHttp("http://127.0.0.1:3210/version", 90_000);
+    await deployConvex();
+    rows.push(...(await serviceRuns("convex", "loopback", "http://127.0.0.1:3210", convexVersion, convexNote)));
+    await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"]);
+    rows.push(...(await serviceRuns("convex", "netem", "http://127.0.0.1:3212", convexVersion, `${convexNote} Through the netem proxy.`)));
+    await compose(composeFile, ["--profile", "netem", "stop", "delay"]).catch(() => undefined);
+    await compose(composeFile, ["--profile", "convex", "stop", "convex"]).catch(() => undefined);
+  } catch (error) {
+    rows.push({
+      system: "convex",
+      profile: "loopback",
+      run: 0,
+      version: convexVersion,
+      subscribers: SUBSCRIBERS,
+      issues: TEAMS * PER_TEAM,
+      writes: 0,
+      writeErrors: 0,
+      samples: 0,
+      error: `${error instanceof Error ? error.message : String(error)}\n${await logs(composeFile, "convex")}`.slice(0, 2000),
+      note: convexNote,
+    });
+  }
+
+  const triplitVersion = "aspencloud/triplit-server@sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992";
+  const triplitNote =
+    "aspencloud/triplit-server:1.0.50, LOCAL_DATABASE_URL=/tmp/triplit.db. No extra durability flags. Service token bypasses permission rules. Visibility is the team filter in the client query.";
+  try {
+    await compose(composeFile, ["--profile", "triplit", "up", "-d", "triplit"]);
+    await waitHttp("http://127.0.0.1:6543/", 60_000);
+    await seedTriplit();
+    rows.push(...(await serviceRuns("triplit", "loopback", "http://127.0.0.1:6543", triplitVersion, triplitNote)));
+    await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"]);
+    rows.push(...(await serviceRuns("triplit", "netem", "http://127.0.0.1:6544", triplitVersion, `${triplitNote} Through the netem proxy.`)));
+  } catch (error) {
+    rows.push({
+      system: "triplit",
+      profile: "loopback",
+      run: 0,
+      version: triplitVersion,
+      subscribers: SUBSCRIBERS,
+      issues: TEAMS * PER_TEAM,
+      writes: 0,
+      writeErrors: 0,
+      samples: 0,
+      error: `${error instanceof Error ? error.message : String(error)}\n${await logs(composeFile, "triplit")}`.slice(0, 2000),
+      note: triplitNote,
+    });
+  }
+  await compose(composeFile, ["down"]).catch(() => undefined);
+}
+
+const summary = markdown(rows);
+writeFileSync(resolve(outDir, "results.json"), JSON.stringify(rows, null, 2));
+writeFileSync(resolve(outDir, "summary.md"), summary);
+process.stdout.write(summary + "\n");

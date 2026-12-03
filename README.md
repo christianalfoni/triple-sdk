@@ -51,7 +51,7 @@ A write should wake the queries that read that fact, and nobody else. The detail
 
 **One writer per workspace.** The commit is one transaction on a SQLite file or one Durable Object. There is no lock across a cluster inside the cell.
 
-On one GitHub-hosted runner ([run 47054344072](https://github.com/christianalfoni/triple-sdk/actions/runs/47054344072)), 1,000 WebSocket subscribers were ready in 408 ms p50, and a write reached that team's subscribers in 35 ms p50. The same herd in-process, no socket, was 246 ms and 26 ms. Those are the whole herd, not one warm client. Convex on that runner delivered the write in 11 ms p50. The rest of the table is in [Performance](docs/performance.md#same-runner).
+The sustained comparison (separate client processes, SQLite with the WAL flushed, Convex and Triplit) is in [Performance](docs/performance.md). A single herd-connect number is a different measurement.
 
 The Vite plugin stamps the source hash at bundle time. Point the server at the registry that import produces.
 

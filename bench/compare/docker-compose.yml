@@ -1,69 +1,27 @@
-# Pinned images for `pnpm bench:compare`.
-# triple-sdk's WebSocket server is a second Node process, not a container.
-# The others start only with `--docker`.
+# Convex and Triplit only. Electric, Zero, and Instant are not started.
+# triple-sdk's server is a Node process on the host (SQLite on disk).
+# The delay service is the ~30ms RTT profile: tc netem on its egress, then socat.
 
 name: triple-compare
 
 services:
-  postgres:
-    image: postgres:16.8-alpine
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: password
-      POSTGRES_DB: electric
-    ports:
-      - "54321:5432"
-    command: ["postgres", "-c", "listen_addresses=*", "-c", "wal_level=logical"]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d electric"]
-      interval: 2s
-      timeout: 5s
-      retries: 30
-    tmpfs:
-      - /var/lib/postgresql/data
-
-  electric:
-    image: electricsql/electric:1.8.1
-    environment:
-      DATABASE_URL: postgresql://postgres:password@postgres:5432/electric?sslmode=disable
-      ELECTRIC_INSECURE: "true"
-      # Default initial cap is 300. A herd of 1,000 or 5,000 shape requests
-      # is rejected with HTTP 503 unless this is raised. Documented at
-      # https://electric.ax/docs/sync/api/config
-      ELECTRIC_MAX_CONCURRENT_REQUESTS: '{"initial":8000,"existing":20000}'
-    ports:
-      - "3000:3000"
-    depends_on:
-      postgres:
-        condition: service_healthy
-
-  # Zero 1.12's published single-node compose. The query URL is a process on
-  # the host (bench/compare/zero.ts). host-gateway is how Linux runners reach
-  # it; Docker Desktop resolves the same name.
-  zero:
-    image: rocicorp/zero:1.12.0
-    profiles: ["zero"]
+  delay:
+    image: alpine:3.21
+    profiles: ["netem"]
+    cap_add:
+      - NET_ADMIN
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    environment:
-      ZERO_UPSTREAM_DB: postgresql://postgres:password@postgres:5432/zero
-      ZERO_CVR_DB: postgresql://postgres:password@postgres:5432/zero
-      ZERO_CHANGE_DB: postgresql://postgres:password@postgres:5432/zero
-      ZERO_REPLICA_FILE: /tmp/sync.db
-      ZERO_ADMIN_PASSWORD: bench-admin
-      ZERO_QUERY_URL: http://host.docker.internal:3999/query
-      ZERO_MUTATE_URL: http://host.docker.internal:3999/mutate
-      ZERO_ENABLE_CRUD_MUTATIONS: "false"
     ports:
-      - "4848:4848"
-    depends_on:
-      postgres:
-        condition: service_healthy
+      - "8790:8790"
+      - "3212:3212"
+      - "6544:6544"
+    volumes:
+      - ./delay.sh:/delay.sh:ro
+    command: ["sh", "/delay.sh"]
 
-  # Convex publishes `latest` from their self-host compose. The job records
-  # the image digest it actually pulled. `latest` is not a version pin.
   convex:
-    image: ghcr.io/convex/convex-backend:latest
+    image: ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4
     profiles: ["convex"]
     stop_grace_period: 10s
     stop_signal: SIGINT
@@ -72,87 +30,22 @@ services:
       - "3211:3211"
     environment:
       INSTANCE_NAME: bench
-      # Must be even-length hex. The backend hex-decodes this and exits on an odd length.
       INSTANCE_SECRET: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
       CONVEX_CLOUD_ORIGIN: http://127.0.0.1:3210
       CONVEX_SITE_ORIGIN: http://127.0.0.1:3211
       DISABLE_BEACON: "1"
       DISABLE_METRICS_ENDPOINT: "true"
       APPLICATION_MAX_CONCURRENT_QUERIES: "2048"
-      APPLICATION_MAX_CONCURRENT_MUTATIONS: "64"
+      APPLICATION_MAX_CONCURRENT_MUTATIONS: "128"
       RUST_LOG: info
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:3210/version"]
       interval: 2s
       timeout: 5s
-      retries: 30
-
-  # Client package on npm stops at 1.0.50, so the server image is that tag
-  # rather than a newer server the published client may not speak.
-  # Official Instant images (github.com/instantdb/instant/self-hosting).
-  # No host port on its Postgres. The server is published on 8888.
-  instant-postgres:
-    image: ghcr.io/instantdb/postgresql:postgresql-17-pg-hint-plan
-    profiles: ["instant"]
-    environment:
-      POSTGRES_PASSWORD: pass
-      POSTGRES_USER: instant
-      POSTGRES_DB: instant
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U instant"]
-      interval: 2s
-      timeout: 5s
-      retries: 30
-    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10", "-c", "shared_preload_libraries=pg_hint_plan", "-c", "random_page_cost=1.1"]
-    tmpfs:
-      - /var/lib/postgresql/data
-
-  instant-minio:
-    image: minio/minio:latest
-    profiles: ["instant"]
-    environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
-    command: ["server", "/data", "--console-address", ":9001", "--address", ":9000"]
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 2s
-      timeout: 5s
-      retries: 20
-
-  instant-buckets:
-    image: minio/mc
-    profiles: ["instant"]
-    depends_on:
-      instant-minio:
-        condition: service_healthy
-    entrypoint: ["/bin/sh", "-c", "/usr/bin/mc alias set local http://instant-minio:9000 minioadmin minioadmin && /usr/bin/mc mb --ignore-existing local/instant-bucket"]
-
-  instant:
-    image: ghcr.io/instantdb/server:latest
-    profiles: ["instant"]
-    depends_on:
-      instant-postgres:
-        condition: service_healthy
-      instant-buckets:
-        condition: service_completed_successfully
-    environment:
-      WAL_HISTORY_STORAGE: pg
-      DATABASE_URL: postgresql://instant:pass@instant-postgres:5432/instant?sslmode=disable
-      CONNECTION_POOL_SIZE: "20"
-      INSTANT_BACKEND_URL: http://127.0.0.1:8888
-      INSTANT_DASHBOARD_URL: http://127.0.0.1:3000
-      AWS_ACCESS_KEY_ID: minioadmin
-      AWS_SECRET_ACCESS_KEY: minioadmin
-      AWS_REGION: us-east-1
-      S3_ENDPOINT: http://instant-minio:9000
-      S3_PUBLIC_ENDPOINT: http://127.0.0.1:9000
-      S3_BUCKET: instant-bucket
-    ports:
-      - "8888:8888"
+      retries: 40
 
   triplit:
-    image: aspencloud/triplit-server:1.0.50
+    image: aspencloud/triplit-server@sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992
     profiles: ["triplit"]
     environment:
       JWT_SECRET: bench-compare-triplit-hs256-secret-32b

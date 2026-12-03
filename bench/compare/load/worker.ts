@@ -1,0 +1,359 @@
+/**
+ * One process, one slice of subscribers (everyone on the same teams).
+ * Prints one JSON line: { ready } then { latencies, writes, writeErrors, shapes }.
+ */
+import { readFileSync } from "node:fs";
+import { createHmac } from "node:crypto";
+import { TripleClient } from "../../../packages/sdk/src/sdk/client/index.ts";
+import { WebSocketTransport } from "../../../packages/sdk/src/sdk/client/transport.ts";
+import {
+  DURATION_MS,
+  SUBSCRIBERS,
+  TEAMS,
+  WARMUP_MS,
+  WORKERS,
+  WRITE_EVERY_MS,
+  WRITER_TEAMS,
+  issueDetail,
+  openCount,
+  openList,
+  schema,
+  teamOf,
+  workerOf,
+} from "./model.ts";
+
+const worker = Number(process.env.WORKER);
+const system = process.env.SYSTEM ?? "triple";
+const base = process.env.BASE ?? "ws://127.0.0.1:8788/api/ws";
+const goFile = process.env.GO_FILE ?? "";
+const mine = Array.from({ length: SUBSCRIBERS }, (_, index) => index).filter((index) => workerOf(index) === worker);
+const writerTeam = WRITER_TEAMS[worker]!;
+
+type Watch = {
+  kind: "count" | "list" | "detail";
+  /** Latest payload. Count is the number as text. List and detail include titles. */
+  read: () => string;
+  seen: Set<string>;
+  /** Open-issue count at the moment writes start. Each write marks one more issue done. */
+  baseline: number;
+  matched: number;
+};
+
+function shapeOf(index: number): Watch["kind"] {
+  const slot = Math.floor(index / TEAMS) % 3;
+  return slot === 0 ? "detail" : slot === 1 ? "list" : "count";
+}
+
+function tokenOf(seq: number): string {
+  return `w${worker}-${seq}`;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitGo(): Promise<void> {
+  while (true) {
+    try {
+      if (readFileSync(goFile, "utf8").includes("go")) return;
+    } catch {
+      // not created yet
+    }
+    await sleep(20);
+  }
+}
+
+async function main(): Promise<void> {
+  const watches: Watch[] = [];
+  const closes: (() => void)[] = [];
+  if (system === "triple") await triple(watches, closes);
+  else if (system === "convex") await convex(watches, closes);
+  else await triplit(watches, closes);
+  process.stdout.write(`${JSON.stringify({ ready: true, worker, clients: mine.length })}\n`);
+  await waitGo();
+  const started = performance.now();
+  const warmupMs = Number(process.env.WARMUP_MS ?? WARMUP_MS);
+  const durationMs = Number(process.env.DURATION_MS ?? DURATION_MS);
+  const writeEveryMs = Number(process.env.WRITE_EVERY_MS ?? WRITE_EVERY_MS);
+  const pending: { at: number; token: string; detail: boolean }[] = [];
+  const latencies: number[] = [];
+  const shapes = { count: 0, list: 0, detail: 0 };
+  let writes = 0;
+  let writeErrors = 0;
+  let seq = 0;
+  for (const watch of watches) {
+    if (watch.kind !== "count") continue;
+    const initial = Number(watch.read());
+    watch.baseline = Number.isFinite(initial) ? initial : Number.NaN;
+  }
+  const timer = setInterval(() => {
+    for (const watch of watches) {
+      const text = watch.read();
+      if (watch.kind === "count") {
+        const current = Number(text);
+        if (!Number.isFinite(current) || !Number.isFinite(watch.baseline)) continue;
+        const visible = watch.baseline - current;
+        while (watch.matched < visible && watch.matched < pending.length) {
+          const item = pending[watch.matched]!;
+          watch.matched++;
+          if (item.at >= warmupMs) {
+            latencies.push(performance.now() - started - item.at);
+            shapes.count++;
+          }
+        }
+        continue;
+      }
+      for (const item of pending) {
+        if (watch.seen.has(item.token)) continue;
+        if (watch.kind === "detail" && !item.detail) continue;
+        if (!text.includes(item.token)) continue;
+        watch.seen.add(item.token);
+        if (item.at >= warmupMs) {
+          latencies.push(performance.now() - started - item.at);
+          shapes[watch.kind]++;
+        }
+      }
+    }
+  }, 10);
+  const writeUntil = started + warmupMs + durationMs;
+  while (performance.now() < writeUntil) {
+    const slot = started + seq * writeEveryMs;
+    const wait = slot - performance.now();
+    if (wait > 0) await sleep(wait);
+    const detail = seq % 5 === 0;
+    const key = detail ? `issue_${writerTeam}_0` : `issue_${writerTeam}_${1 + (seq % 19)}`;
+    const token = tokenOf(seq);
+    const at = performance.now() - started;
+    try {
+      await write(key, token, `issue_${writerTeam}_${20 + seq}`, "done");
+      pending.push({ at, token, detail });
+      writes++;
+    } catch {
+      writeErrors++;
+    }
+    seq++;
+  }
+  await sleep(5_000);
+  clearInterval(timer);
+  process.stdout.write(`${JSON.stringify({ latencies, writes, writeErrors, shapes, worker })}\n`);
+  for (const close of closes) close();
+  process.exit(0);
+}
+
+let write: (key: string, token: string, counterKey: string, counterStatus: string) => Promise<void> = async () => {
+  throw new Error("no writer");
+};
+
+async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
+  const clients: TripleClient[] = [];
+  for (const index of mine) {
+    const team = teamOf(index);
+    const transport = new WebSocketTransport(`${base}?actor=${encodeURIComponent(`user_${index}`)}`);
+    const client = new TripleClient({ schema, transport });
+    client.connect();
+    const kind = shapeOf(index);
+    if (kind === "count") {
+      const live = client.watch(openCount, { team: { id: `team_${team}` } });
+      let ready = false;
+      void live.ready.then(() => {
+        ready = true;
+      });
+      watches.push({ kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => (ready ? String(live.data ?? "") : "") });
+    } else if (kind === "list") {
+      const live = client.watch(openList, { team: { id: `team_${team}` } });
+      let ready = false;
+      void live.ready.then(() => {
+        ready = true;
+      });
+      let snap = "";
+      let prev: unknown;
+      watches.push({
+        kind,
+        seen: new Set(),
+        baseline: Number.NaN,
+        matched: 0,
+        read: () => {
+          if (!ready) return "";
+          if (live.data !== prev) {
+            prev = live.data;
+            snap = JSON.stringify(live.data ?? []);
+          }
+          return snap;
+        },
+      });
+    } else {
+      const live = client.watch(issueDetail, { id: `issue_${team}_0` });
+      let ready = false;
+      void live.ready.then(() => {
+        ready = true;
+      });
+      let snap = "";
+      let prev: unknown;
+      watches.push({
+        kind,
+        seen: new Set(),
+        baseline: Number.NaN,
+        matched: 0,
+        read: () => {
+          if (!ready) return "";
+          if (live.data !== prev) {
+            prev = live.data;
+            snap = JSON.stringify(live.data ?? null);
+          }
+          return snap;
+        },
+      });
+    }
+    clients.push(client);
+    if (team === writerTeam && index === writerTeam) {
+      write = async (key, token, counterKey, counterStatus) => {
+        const result = await transport.transact({
+          kind: "transact",
+          schema: schema.hash,
+          mutationId: token,
+          operations: [
+            { op: "set", subject: key, predicate: "issue/status", value: "open" },
+            { op: "set", subject: key, predicate: "issue/title", value: token },
+            { op: "set", subject: counterKey, predicate: "issue/status", value: counterStatus },
+          ],
+        });
+        if (result.kind === "reject") throw new Error(result.reason);
+      };
+    }
+  }
+  closes.push(() => {
+    for (const client of clients) client.disconnect();
+  });
+  const deadline = Date.now() + 90_000;
+  while (Date.now() < deadline) {
+    const ready = watches.every((watch) => watch.read() !== "" && watch.read() !== "undefined");
+    if (ready) return;
+    await sleep(50);
+  }
+  throw new Error(`worker ${worker} triple watches not ready`);
+}
+
+async function convex(watches: Watch[], closes: (() => void)[]): Promise<void> {
+  const { ConvexClient, ConvexHttpClient } = await import("convex/browser");
+  const { anyApi } = await import("convex/server");
+  const url = base;
+  const http = new ConvexHttpClient(url);
+  const clients: InstanceType<typeof ConvexClient>[] = [];
+  for (const index of mine) {
+    const team = `team_${teamOf(index)}`;
+    const client = new ConvexClient(url);
+    const kind = shapeOf(index);
+    let text = "";
+    if (kind === "count") {
+      client.onUpdate(anyApi.issues.openCount, { team }, (count: number) => {
+        text = String(count);
+      });
+    } else if (kind === "list") {
+      client.onUpdate(anyApi.issues.openList, { team }, (rows: unknown) => {
+        text = JSON.stringify(rows);
+      });
+    } else {
+      client.onUpdate(anyApi.issues.detail, { key: `issue_${teamOf(index)}_0`, team }, (row: unknown) => {
+        text = JSON.stringify(row);
+      });
+    }
+    watches.push({ kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => text });
+    clients.push(client);
+  }
+  write = async (key, token, counterKey, counterStatus) => {
+    await http.mutation(anyApi.issues.setStatus, { key, title: token, counterKey, counterStatus });
+  };
+  closes.push(() => {
+    for (const client of clients) void client.close();
+  });
+  const deadline = Date.now() + 120_000;
+  while (Date.now() < deadline) {
+    if (watches.every((watch) => watch.read().length > 0)) return;
+    await sleep(50);
+  }
+  throw new Error(`worker ${worker} convex watches not ready`);
+}
+
+function triplitToken(): string {
+  const secret = "bench-compare-triplit-hs256-secret-32b";
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const body = Buffer.from(JSON.stringify({ "x-triplit-token-type": "secret" })).toString("base64url");
+  const signature = createHmac("sha256", secret).update(`${header}.${body}`).digest("base64url");
+  return `${header}.${body}.${signature}`;
+}
+
+async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> {
+  const { Schema, TriplitClient } = await import("@triplit/client");
+  const triplitSchema = {
+    issues: {
+      schema: Schema.Schema({
+        id: Schema.String(),
+        team: Schema.String(),
+        title: Schema.String(),
+        status: Schema.String(),
+      }),
+    },
+  };
+  const clients = [];
+  for (const index of mine) {
+    const team = `team_${teamOf(index)}`;
+    const client = new TriplitClient({
+      serverUrl: base,
+      token: triplitToken(),
+      schema: triplitSchema,
+      storage: "memory",
+      clientId: `user_${index}`,
+      logLevel: "error",
+    });
+    const kind = shapeOf(index);
+    let text = "";
+    if (kind === "detail") {
+      const query = client.query("issues").Id(`issue_${teamOf(index)}_0`);
+      client.subscribe(query, (row: unknown) => {
+        text = JSON.stringify(row ?? null);
+      });
+    } else {
+      const query = client.query("issues").Where("team", "=", team);
+      client.subscribe(query, (rows: unknown) => {
+        const list = rows instanceof Map ? [...rows.values()] : Array.isArray(rows) ? rows : [];
+        if (kind === "count") {
+          text = String(list.filter((row) => (row as { status?: string }).status !== "done").length);
+        } else {
+          text = JSON.stringify(list);
+        }
+      });
+    }
+    watches.push({ kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => text });
+    clients.push(client);
+  }
+  const writer = new TriplitClient({
+    serverUrl: base,
+    token: triplitToken(),
+    schema: triplitSchema,
+    storage: "memory",
+    clientId: `writer_${worker}`,
+    logLevel: "error",
+  });
+  write = async (key, token, counterKey, counterStatus) => {
+    await writer.transact(async (tx) => {
+      await tx.update("issues", key, { status: "open", title: token });
+      await tx.update("issues", counterKey, { status: counterStatus });
+    });
+  };
+  closes.push(() => {
+    void writer.disconnect?.();
+  });
+  const deadline = Date.now() + 120_000;
+  while (Date.now() < deadline) {
+    if (watches.every((watch) => watch.read().length > 0)) return;
+    await sleep(50);
+  }
+  throw new Error(`worker ${worker} triplit watches not ready`);
+}
+
+void TEAMS;
+void WORKERS;
+main().catch((error: unknown) => {
+  process.stdout.write(`${JSON.stringify({ error: error instanceof Error ? error.message : String(error), worker })}\n`);
+  process.exit(1);
+});

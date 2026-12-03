@@ -89,9 +89,9 @@ Joining a stream does not message the other streams. Presence notifies only the 
 
 Node v22.23.5, on the machine that produced this file. `yjs` is installed for collaborative text and is not on this path. Every subscriber became ready. Every team-0 sample updated. Re-runs stay 1 because the 50 members of the written team share one execution. The table below is a different machine: one GitHub-hosted runner.
 
-### Same runner
+### Same runner, one-write herd
 
-[Run 47054344072](https://github.com/christianalfoni/triple-sdk/actions/runs/47054344072) on `ubuntu-latest`, commit `2e024c2`, Node v22.23.5. The job succeeded. Systems ran one after another. The in-process row is a function call. The websocket row is a second Node process on `127.0.0.1`, and the write is a `transact` frame from a member of the team. Convex, Electric, Triplit, Zero, and Instant are containers. Electric and the Zero attempt also commit through Postgres. Heap is the client process after subscribe. Service is the server container, or the WebSocket server process RSS. A blank latency cell was not measured. Every measured row had all of its samples update.
+This table is the earlier herd: one warmup write, then five writes, clients in one process, loopback, 25 issues per team. It is not the sustained comparison. [Run 47054344072](https://github.com/christianalfoni/triple-sdk/actions/runs/47054344072) on `ubuntu-latest`, commit `2e024c2`, Node v22.23.5. The job succeeded. Systems ran one after another. The in-process row is a function call. The websocket row is a second Node process on `127.0.0.1`, and the write is a `transact` frame from a member of the team. Convex, Electric, Triplit, Zero, and Instant are containers. Electric and the Zero attempt also commit through Postgres. Heap is the client process after subscribe. Service is the server container, or the WebSocket server process RSS. A blank latency cell was not measured. Every measured row had all of its samples update. Electric, Zero, and Instant are no longer in the harness.
 
 | system | subscribers | started | TTFR p50 | TTFR p99 | write p50 | write p99 | heap | service | samples |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
