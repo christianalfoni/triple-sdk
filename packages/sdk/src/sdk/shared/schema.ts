@@ -29,6 +29,8 @@
  * lazily, with interface annotations breaking the TYPE cycle (§4.4).
  */
 
+import type { FunctionQuery, QueryCtx, QuerySets } from "./fnquery.ts";
+import type { FunctionMutation, MutSets } from "./fnmutate.ts";
 import type { Id, Ref, Value } from "./types.ts";
 import type { ValueOfField } from "./query.ts";
 
@@ -404,10 +406,36 @@ type Uncap<S extends string> = S extends `${infer Head}${infer Tail}` ? `${Lower
 /** `Issue` and `issue` both name the collection `issues`. */
 export type Collection<S extends string> = Plural<Uncap<S>>;
 
-/** Models grouped by `Schema.define`, plus the built schema. */
+/** Models grouped by `Schema.define`, plus the built schema and its functions. */
 export type Defined<Es extends Entities> = {
   readonly schema: AppSchema<Es>;
+  query<Args extends object, Result>(
+    fn: (db: QuerySets<Es>, ctx: QueryCtx, args: Args) => Result | Promise<Result>,
+    hash?: string,
+  ): FunctionQuery<Args, Result>;
+  mutation<Args extends object, Result>(
+    fn: (db: MutSets<Es>, ctx: QueryCtx, args: Args) => Result | Promise<Result>,
+    hash?: string,
+  ): FunctionMutation<Args, Result, MutSets<Es>>;
 } & Es;
+
+type FunctionBuilder = (fn: (...args: never[]) => unknown, hash?: string) => unknown;
+let buildQuery: FunctionBuilder | undefined;
+let buildMutation: FunctionBuilder | undefined;
+
+/** Called once when the function runtime loads. `app.query` uses it. */
+export function registerFunctionBuilders(builders: { query: FunctionBuilder; mutation: FunctionBuilder }): void {
+  buildQuery = builders.query;
+  buildMutation = builders.mutation;
+}
+
+function functionBuilder(kind: "query" | "mutation"): FunctionBuilder {
+  const builder = kind === "query" ? buildQuery : buildMutation;
+  if (!builder) {
+    throw new Error(`app.${kind} needs the function runtime. Import the module that defines Query.`);
+  }
+  return builder;
+}
 
 /** Plural of a `Schema.build` key. `issue` → `issues`, `issueClaim` → `issueClaims`. */
 export function pluralize(name: string): string {
@@ -558,6 +586,12 @@ export const Schema = {
       get schema(): AppSchema<Es> {
         if (!built) built = new AppSchema(entities);
         return built;
+      },
+      query(fn: (...args: never[]) => unknown, hash?: string) {
+        return functionBuilder("query")(fn, hash);
+      },
+      mutation(fn: (...args: never[]) => unknown, hash?: string) {
+        return functionBuilder("mutation")(fn, hash);
       },
     };
     return Object.assign(api, entities) as Defined<Es>;

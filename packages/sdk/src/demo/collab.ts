@@ -5,8 +5,8 @@
 
 import { TripleClient, reconnectDelay, type Transport } from "../sdk/client/index.ts";
 import { TripleServer } from "../sdk/server/server.ts";
-import { Mutation, defineMutations } from "../sdk/shared/fnmutate.ts";
-import { Query, defineRegistry } from "../sdk/shared/fnquery.ts";
+import { defineMutations } from "../sdk/shared/fnmutate.ts";
+import { defineRegistry } from "../sdk/shared/fnquery.ts";
 import { Field, Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 
@@ -16,21 +16,22 @@ const Doc = Schema.from({
   body: Field.collabText(),
   owner: Schema.ref(User),
 });
-const schema = Schema.build({ user: User, doc: Doc });
+const app = Schema.define({ user: User, doc: Doc });
+const schema = app.schema;
 
-const bump = Mutation.from(schema)(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
+const bump = app.mutation(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
   const doc = await db.docs.get(args.id);
   const next = (doc?.title === "one" ? 2 : 1);
   await db.docs.update(args.id, { title: next === 1 ? "one" : "two" });
   return next;
 });
 
-const titleOf = Query.from(schema)(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
+const titleOf = app.query(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
   const doc = await db.docs.get(args.id);
   return doc?.title ?? null;
 });
 
-const bodyOf = Query.from(schema)(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
+const bodyOf = app.query(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
   const doc = await db.docs.get(args.id);
   return doc?.body ?? "";
 });

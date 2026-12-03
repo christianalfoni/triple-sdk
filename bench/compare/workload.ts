@@ -29,7 +29,7 @@ export const UserModel = User;
 
 export const schema = app.schema;
 
-export const openCount = Query.from(schema)(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+export const openCount = app.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
   const open = await db.issues.where({ team: args.team, status: Query.not("done") });
   return open.length;
 });

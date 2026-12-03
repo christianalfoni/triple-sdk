@@ -13,4 +13,5 @@ export const Issue = Schema.from({
   updatedAt: Schema.number(),
 });
 
-export const schema = Schema.build({ user: User, issue: Issue });
+export const app = Schema.define({ user: User, issue: Issue });
+export const schema = app.schema;

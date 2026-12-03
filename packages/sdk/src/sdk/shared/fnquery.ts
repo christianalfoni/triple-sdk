@@ -847,8 +847,6 @@ export type QuerySets<Es> = {
   [K in keyof ModelsOf<Es> as Collection<K & string>]: QueryModel<ModelsOf<Es>[K]>;
 };
 
-type SchemaEntities<S> = S extends AppSchema<infer Es> ? Es : S;
-
 /**
  * The handle a function query receives. `get` / `find` load a whole entity in
  * one EAV read; the read set records the attributes the function then touches.
@@ -1523,20 +1521,12 @@ export class FunctionQuery<Args extends object, Result> {
 }
 
 /**
- * `Query.from(schema)(async (db, { me }) => db.issues.where(...).select(...))`.
- * The schema value types `db` and is not read. `me` is the signed-in caller.
- * `Query.not` keeps the literal, so a `oneOf` rejects `Query.not("dne")`.
+ * `Query.not("done")` keeps the literal, so a `oneOf` rejects `Query.not("dne")`.
+ * A function query is `app.query`, on the value `Schema.define` returns.
  */
 export const Query = {
   not<const T extends string | number | boolean>(value: T | readonly T[]): { readonly not: T | readonly T[] } {
     return { not: value };
-  },
-  from<S extends AppSchema<any>>(schema: S) {
-    void schema;
-    return <Args extends object, Result>(
-      fn: (db: QuerySets<SchemaEntities<S>>, ctx: QueryCtx, args: Args) => Result | Promise<Result>,
-      hash?: string,
-    ): FunctionQuery<Args, Result> => new FunctionQuery(fn as never, hash);
   },
 };
 
@@ -1584,7 +1574,7 @@ export function defineRegistry(
   const map = new Map<string, AnyFunctionQuery>();
   const add = (hash: string, fn: AnyFunctionQuery, stamp: boolean) => {
     if (!isFunctionQuery(fn)) {
-      throw new Error(`Registry entry "${hash}" is not a Query.from() function.`);
+      throw new Error(`Registry entry "${hash}" is not an app.query() function.`);
     }
     if (stamp) fn.stamp(hash);
     if (map.has(hash)) throw new Error(`Duplicate function query hash "${hash}".`);
@@ -1672,11 +1662,18 @@ export async function executeFunctionQuery(options: {
   };
 }
 
+import { FunctionMutation } from "./fnmutate.ts";
+import { registerFunctionBuilders } from "./schema.ts";
+
+registerFunctionBuilders({
+  query: (fn, hash) => new FunctionQuery(fn as never, hash),
+  mutation: (fn, hash) => new FunctionMutation(fn as never, hash),
+});
+
 export {
   MutationRejected,
   defineMutations,
   executeMutation,
-  Mutation,
   isFunctionMutation,
   type AnyFunctionMutation,
   type FunctionMutation,

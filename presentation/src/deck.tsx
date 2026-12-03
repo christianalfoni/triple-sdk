@@ -265,7 +265,7 @@ function Functions() {
       <div className="split">
         <pre>{code(
           <>
-            <span className="c-key">export const</span> openForMe = <span className="c-fn">Query.from</span>(schema)(<span className="c-key">async</span> (db, {"{"} me {"}"}) =&gt;
+            <span className="c-key">export const</span> openForMe = app.<span className="c-fn">query</span>(<span className="c-key">async</span> (db, {"{"} me {"}"}) =&gt;
             {"\n"}  db.issues.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-fn">Query.not</span>(<span className="c-str">&quot;done&quot;</span>) {"}"})
             {"\n"}    .<span className="c-fn">select</span>({ "{"} title: <span className="c-key">true</span>, status: <span className="c-key">true</span> {"}"}));
           </>,

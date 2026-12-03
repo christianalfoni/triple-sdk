@@ -34,7 +34,7 @@ export const schema = app.schema;
 import { Query } from "triple-sdk/fn";
 import type { Ref } from "triple-sdk/types";
 
-export const openForMe = Query.from(schema)(async (db, { me }) => {
+export const openForMe = app.query(async (db, { me }) => {
   const open = await db.issues.where({ owner: me, status: Query.not("done") }).select({ title: true, status: true });
   return open.map((row) => ({ title: row.title, status: row.status }));
 });
@@ -45,16 +45,14 @@ export const openForMe = Query.from(schema)(async (db, { me }) => {
 ## A mutation
 
 ```ts
-import { Mutation } from "triple-sdk/fn";
-
-export const closeIssue = Mutation.from(schema)(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) => {
+export const closeIssue = app.mutation(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) => {
   const issue = await db.issues.get(id);
   if (!issue || issue.status === "done") return;
   await db.issues.update(id, { status: "done", closedAt: db.now() });
 });
 ```
 
-`db.get` takes the ref. `db.now()` is the seed the client sent, so the client and the server write the same `closedAt` when they take the same path. `db.id(Issue)` mints an id from that same seed. See [Mutations](mutations.md).
+`db.issues.get` takes the ref. `db.now()` is the seed the client sent, so the client and the server write the same `closedAt` when they take the same path. `db.id(Issue)` mints an id from that same seed. See [Mutations](mutations.md).
 
 ## Server
 

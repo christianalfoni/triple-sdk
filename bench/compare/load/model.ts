@@ -1,6 +1,6 @@
 /** Issue tracker used by the sustained-load WebSocket server and its workers. */
 
-import { Mutation, defineMutations } from "../../../packages/sdk/src/sdk/shared/fnmutate.ts";
+import { defineMutations } from "../../../packages/sdk/src/sdk/shared/fnmutate.ts";
 import { Query, defineRegistry } from "../../../packages/sdk/src/sdk/shared/fnquery.ts";
 import { Schema } from "../../../packages/sdk/src/sdk/shared/schema.ts";
 import type { Ref } from "../../../packages/sdk/src/sdk/shared/types.ts";
@@ -47,17 +47,17 @@ export const UserModel = User;
 export const schema = app.schema;
 export const claimSchema = claimApp.schema;
 
-export const openCount = Query.from(schema)(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+export const openCount = app.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
   const open = await db.issues.where({ team: args.team, status: Query.not("done") });
   return open.length;
 });
 
-export const openList = Query.from(schema)(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+export const openList = app.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
   const open = await db.issues.where({ team: args.team, status: Query.not("done") }).select({ title: true, status: true });
   return open.map((row) => ({ title: row.title, status: row.status }));
 });
 
-export const issueDetail = Query.from(schema)(async (db, _ctx, args: { id: string }) => {
+export const issueDetail = app.query(async (db, _ctx, args: { id: string }) => {
   const row = await db.issues.get(args.id);
   if (!row) return null;
   return { id: row.id, title: row.title, status: row.status };
@@ -69,17 +69,17 @@ export const registry = defineRegistry({
   [issueDetail.hash]: issueDetail,
 });
 
-export const claimCount = Query.from(claimSchema)(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+export const claimCount = claimApp.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
   const open = await db.issues.where({ team: args.team, status: Query.not("done") });
   return open.length;
 });
 
-export const claimList = Query.from(claimSchema)(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+export const claimList = claimApp.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
   const open = await db.issues.where({ team: args.team, status: Query.not("done") }).select({ title: true, status: true });
   return open.map((row) => ({ title: row.title, status: row.status }));
 });
 
-export const claimDetail = Query.from(claimSchema)(async (db, _ctx, args: { id: string }) => {
+export const claimDetail = claimApp.query(async (db, _ctx, args: { id: string }) => {
   const row = await db.issues.get(args.id);
   if (!row) return null;
   return { id: row.id, title: row.title, status: row.status };
@@ -91,7 +91,7 @@ export const claimRegistry = defineRegistry({
   [claimDetail.hash]: claimDetail,
 });
 
-export const setIssue = Mutation.from(schema)(
+export const setIssue = app.mutation(
   async (db, _ctx, args: { key: string; title: string; counterKey: string; counterStatus: string }) => {
     await db.issues.update(args.key, { status: "open", title: args.title });
     await db.issues.update(args.counterKey, { status: args.counterStatus });

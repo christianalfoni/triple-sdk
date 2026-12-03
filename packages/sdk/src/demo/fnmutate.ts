@@ -6,7 +6,7 @@
 import { TripleClient, type Transport } from "../sdk/client/index.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { hashQueryAst } from "../sdk/fn/extract.ts";
-import { Mutation, MutationRejected, defineMutations } from "../sdk/shared/fnmutate.ts";
+import { MutationRejected, defineMutations } from "../sdk/shared/fnmutate.ts";
 import { Query, defineRegistry, wireHash } from "../sdk/shared/fnquery.ts";
 import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
@@ -23,7 +23,7 @@ const IssueM = Schema.from({
 const app = Schema.define({ user: UserM, issue: IssueM });
 const schema = app.schema;
 
-const closeIssue = Mutation.from(schema)(async (db, _ctx, args: { id: Ref<typeof IssueM> }) => {
+const closeIssue = app.mutation(async (db, _ctx, args: { id: Ref<typeof IssueM> }) => {
   const issue = await db.issues.get(args.id);
   if (!issue || issue.status === "done") return null;
   const closedAt = db.now();
@@ -31,12 +31,12 @@ const closeIssue = Mutation.from(schema)(async (db, _ctx, args: { id: Ref<typeof
   return closedAt;
 });
 
-const mintIssue = Mutation.from(schema)(async (db, _ctx, args: { owner: Ref<typeof UserM> }) => {
+const mintIssue = app.mutation(async (db, _ctx, args: { owner: Ref<typeof UserM> }) => {
   const id = await db.issues.create({ title: "minted", status: "open", owner: args.owner });
   return id.id;
 });
 
-const openCount = Query.from(schema)(async (db, { me }) => {
+const openCount = app.query(async (db, { me }) => {
   const open = await db.issues.where({ owner: me, status: Query.not("done") });
   return open.length;
 });

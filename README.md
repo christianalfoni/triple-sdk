@@ -41,16 +41,16 @@ const Comment = Schema.from({ body: Schema.string(), author: Schema.ref(User), i
   .roles({ author: "author", reader: "issue.team.members.user" })
   .rules({ read: ["author", "reader"], write: ["author"] });
 
-const app = Schema.define({ User, Team, Member, Issue, Comment });
+export const app = Schema.define({ User, Team, Member, Issue, Comment });
 export const schema = app.schema;
 
-export const openForMe = Query.from(schema)(async (db, { me }) =>
+export const openForMe = app.query(async (db, { me }) =>
   db.issues.where({ owner: me, status: Query.not("done") }).select({ title: true, status: true }));
 
-export const myTeams = Query.from(schema)(async (db, { me }) =>
+export const myTeams = app.query(async (db, { me }) =>
   db.teams.where({ members: { user: me } }).select({ name: true, members: { user: { name: true } } }));
 
-export const issueDetail = Query.from(schema)(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) =>
+export const issueDetail = app.query(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) =>
   db.issues.get(id).select({
     title: true, status: true, notes: true,
     owner: { name: true },
@@ -58,11 +58,11 @@ export const issueDetail = Query.from(schema)(async (db, _ctx, { id }: { id: Ref
     comments: { body: true, author: { name: true } },
   }));
 
-export const closeIssue = Mutation.from(schema)(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) => {
+export const closeIssue = app.mutation(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) => {
   await db.issues.update(id, { status: "done" });
 });
 
-export const addComment = Mutation.from(schema)(async (db, { me }, { issue, body }: { issue: Ref<typeof Issue>; body: string }) => {
+export const addComment = app.mutation(async (db, { me }, { issue, body }: { issue: Ref<typeof Issue>; body: string }) => {
   await db.comments.create({ issue, body, author: me });
 });
 
@@ -72,7 +72,7 @@ client.watch(issueDetail, { id });
 await client.mutate(closeIssue, { id });
 ```
 
-A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each side. TypeScript cannot infer it. That is the same constraint a mutual `Schema.ref` already has, and the compiling version is `packages/sdk/src/sdk/shared/roles.type-test.ts`. `Query.from(schema)` takes the schema so `db.issues` is typed. The value is not read.
+A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each side. TypeScript cannot infer it. That is the same constraint a mutual `Schema.ref` already has, and the compiling version is `packages/sdk/src/sdk/shared/roles.type-test.ts`. `app.query` and `app.mutation` type `db` from the models passed to `Schema.define`. `Query.not` is the negative comparison. `Query.from(Todo)` is still the declarative query, a different entry point.
 
 | Form | What it allows | Shared execution |
 | --- | --- | --- |

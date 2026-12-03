@@ -137,7 +137,7 @@ export function functionQueries(): Plugin {
     transform(code, id) {
       if (id.includes("node_modules")) return null;
       if (!/\.[cm]?tsx?$/.test(id)) return null;
-      if (!code.includes("query(") && !code.includes("mutation(") && !code.includes("Query.from") && !code.includes("Mutation.from")) {
+      if (!code.includes(".query(") && !code.includes(".mutation(") && !code.includes("query(") && !code.includes("mutation(")) {
         return null;
       }
       const transformed = transformQueryModule(code, id);
@@ -151,36 +151,28 @@ function isRegisteredCallee(expression: ts.Expression): boolean {
   return ts.isIdentifier(expression) && (expression.text === "query" || expression.text === "mutation");
 }
 
-/** `Query.from(schema)(fn)`, `Mutation.from(schema)(fn)`, and the older `query(fn)` form. */
+/** `app.query(fn)`, `app.mutation(fn)`, and the older `query(fn)` / `mutation(fn)` forms. */
 function isRegisteredCall(node: ts.CallExpression): boolean {
-  if (isNamespaceFrom(node.expression)) return true;
-  if (ts.isCallExpression(node.expression) && isNamespaceFrom(node.expression.expression)) return true;
+  if (isAppFunction(node.expression)) return true;
   if (isRegisteredCallee(node.expression)) return true;
   return ts.isCallExpression(node.expression) && isRegisteredCallee(node.expression.expression);
 }
 
-function isNamespaceFrom(expression: ts.Expression): boolean {
-  if (!ts.isPropertyAccessExpression(expression) || expression.name.text !== "from") return false;
+function isAppFunction(expression: ts.Expression): boolean {
   return (
-    ts.isIdentifier(expression.expression) &&
-    (expression.expression.text === "Query" || expression.expression.text === "Mutation")
+    ts.isPropertyAccessExpression(expression) &&
+    (expression.name.text === "query" || expression.name.text === "mutation")
   );
 }
 
 function callKind(call: ts.CallExpression): "query" | "mutation" {
-  const name = namespaceOf(call);
-  if (name === "mutation" || name === "Mutation") return "mutation";
-  return "query";
-}
-
-function namespaceOf(call: ts.CallExpression): string | undefined {
-  let expression: ts.Expression = call.expression;
-  if (ts.isCallExpression(expression)) expression = expression.expression;
-  if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)) {
-    return expression.expression.text;
+  const expression = call.expression;
+  if (ts.isIdentifier(expression) && expression.text === "mutation") return "mutation";
+  if (ts.isPropertyAccessExpression(expression) && expression.name.text === "mutation") return "mutation";
+  if (ts.isCallExpression(expression) && isRegisteredCallee(expression.expression) && ts.isIdentifier(expression.expression) && expression.expression.text === "mutation") {
+    return "mutation";
   }
-  if (ts.isIdentifier(expression)) return expression.text;
-  return undefined;
+  return "query";
 }
 
 function registeredFunction(node: ts.CallExpression): ts.ArrowFunction | ts.FunctionExpression | undefined {

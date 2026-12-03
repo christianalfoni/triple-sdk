@@ -3,11 +3,11 @@
 A query is an async function. The build hashes it. The client sends the hash and the arguments. The server runs the copy it registered under that hash.
 
 ```ts
-export const openForMe = Query.from(schema)(async (db, { me }) =>
+export const openForMe = app.query(async (db, { me }) =>
   db.issues.where({ owner: me, status: Query.not("done") }).select({ title: true, status: true }));
 ```
 
-`Query.from(schema)` types `db`. The schema value is not read. The second argument is the context. `me` is the signed-in caller, from the connection on the server and from the client's `actor` on a local run. It is not a query argument, and a function that reads it is not shared across callers. The third argument is the client's arguments.
+`app` is what `Schema.define` returns, and `app.query` types `db` from those models. The second argument is the context. `me` is the signed-in caller, from the connection on the server and from the client's `actor` on a local run. It is not a query argument, and a function that reads it is not shared across callers. The third argument is the client's arguments. `Query.not` is the negative comparison.
 
 `where` runs: an equality, `Query.not`, a range, or a many-relation used as a semi-join (`where({ members: { user: me } })`), by index. A `where` with no equality reads the whole model and warns. `.select({ title: true, owner: { name: true } })` reads only those triples. A field you leave out is not in the read set.
 

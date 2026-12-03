@@ -13,18 +13,18 @@ import { TripleClient, takeLiveReruns, type Transport } from "../sdk/client/inde
 import { definePolicy } from "../sdk/server/policy.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { Query as Rows } from "../sdk/shared/query.ts";
-import { Mutation, defineMutations } from "../sdk/shared/fnmutate.ts";
+import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { Query, defineRegistry } from "../sdk/shared/fnquery.ts";
 import type { FnResultMessage } from "../sdk/shared/protocol.ts";
 import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
-import { Issue, User, schema } from "./fn/schema.ts";
+import { Issue, User, app, schema } from "./fn/schema.ts";
 
 const OWNERS = 20;
 const PER_OWNER = 25;
 const SUBSCRIBERS = [100, 1000];
 
-const openCount = Query.from(schema)(async (db, _ctx, args: { owner: Ref }) => {
+const openCount = app.query(async (db, _ctx, args: { owner: Ref }) => {
   const open = await db.issues.where({ owner: args.owner, status: Query.not("done") });
   return open.length;
 });
@@ -228,7 +228,7 @@ const accessApp = Schema.define({
   issue: BenchIssue,
 });
 const accessSchema = accessApp.schema;
-const teamTitles = Query.from(accessSchema)(async (db, _ctx, args: { team: Ref }) => {
+const teamTitles = accessApp.query(async (db, _ctx, args: { team: Ref }) => {
   const rows = await db.issues.where({ team: args.team });
   return rows.map((issue) => issue.title);
 });
@@ -436,7 +436,7 @@ async function benchCoverage(): Promise<void> {
 await benchMutations();
 
 async function benchMutations(): Promise<void> {
-  const closeOne = Mutation.from(schema)(async (db, _ctx, args: { id: Ref<typeof Issue> }) => {
+  const closeOne = app.mutation(async (db, _ctx, args: { id: Ref<typeof Issue> }) => {
     const issue = await db.issues.get(args.id);
     if (!issue || issue.status === "done") return;
     await db.issues.update(args.id, { status: "done" });

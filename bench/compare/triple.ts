@@ -40,7 +40,7 @@ const Issue = Schema.from({
 const app = Schema.define({ user: User, team: Team, member: Member, issue: Issue });
 const schema = app.schema;
 
-const openCount = Query.from(schema)(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+const openCount = app.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
   const open = await db.issues.where({ team: args.team, status: Query.not("done") });
   return open.length;
 });

@@ -24,40 +24,40 @@ import {
 } from "../sdk/shared/fnquery.ts";
 import { SchemaMismatchError, type FnResultMessage } from "../sdk/shared/protocol.ts";
 import { hashQueryAst } from "../sdk/fn/extract.ts";
-import { Mutation, defineMutations } from "../sdk/shared/fnmutate.ts";
+import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { renderRegistry, transformQueryModule } from "../sdk/fn/extract.ts";
 import { policy as demoPolicy } from "./server/policy.ts";
 import { seed as demoSeed } from "./server/seed.ts";
-import { schema as demoSchema } from "./shared/schema.ts";
-import { Issue, User, schema } from "./fn/schema.ts";
+import { app as demoApp, schema as demoSchema } from "./shared/schema.ts";
+import { Issue, User, app, schema } from "./fn/schema.ts";
 import { openForMe } from "./fn/queries.ts";
 import { testMutations } from "./fnmutate.ts";
 import { testCollab } from "./collab.ts";
 
-const openCount = Query.from(schema)(async (db, { me }) => {
+const openCount = app.query(async (db, { me }) => {
   const open = await db.issues.where({ owner: me, status: Query.not("done") });
   return open.length;
 });
 
-const openByStatus = Query.from(schema)(async (db) => {
+const openByStatus = app.query(async (db) => {
   const open = await db.issues.where({ status: "open" });
   return open.length;
 });
 
-const inWindow = Query.from(schema)(async (db) => {
+const inWindow = app.query(async (db) => {
   const rows = await db.issues.where({ updatedAt: { gte: 10, lt: 20 } });
   return rows.map((issue) => issue.id).sort();
 });
 
-const statusOf = Query.from(schema)(async (db, _ctx, args: { id: string }) => {
+const statusOf = app.query(async (db, _ctx, args: { id: string }) => {
   const issue = await db.issues.get(args.id);
   return issue ? issue.status : null;
 });
 
-const ownerNames = Query.from(schema)(async (db, { me }) => {
+const ownerNames = app.query(async (db, { me }) => {
   const open = await db.issues.where({ owner: me, status: Query.not("done") });
   const names: string[] = [];
   for (const issue of open) {
@@ -395,7 +395,7 @@ async function testAccess(): Promise<void> {
 }
 
 async function testDemoPolicy(): Promise<void> {
-  const texts = Query.from(demoSchema)(async (db) => {
+  const texts = demoApp.query(async (db) => {
     const rows = await db.todos.where({});
     return rows.map((todo) => todo.text).sort();
   });
@@ -415,7 +415,7 @@ async function testDemoPolicy(): Promise<void> {
 
   const [subject] = server.storage.match([undefined, "todo/text", "Ada's private todo"])[0] ?? [];
   check("private id is in the store", typeof subject === "string");
-  const one = Query.from(demoSchema)(async (db, _ctx, args: { id: string }) => db.todos.get(args.id));
+  const one = demoApp.query(async (db, _ctx, args: { id: string }) => db.todos.get(args.id));
   const server2 = new TripleServer({
     schema: demoSchema,
     policy: demoPolicy,
@@ -677,7 +677,7 @@ async function testAccessClass(): Promise<void> {
     .rules({ read: "member", write: "member" });
   const accessApp = Schema.define({ user: AUser, team: ATeam, member: AMember, issue: AIssue });
   const accessSchema = accessApp.schema;
-  const titles = Query.from(accessSchema)(async (db, _ctx, args: { team: Ref }) => {
+  const titles = accessApp.query(async (db, _ctx, args: { team: Ref }) => {
     const rows = await db.issues.where({ team: args.team });
     return rows.map((issue) => issue.title).sort();
   });
@@ -788,11 +788,11 @@ async function testFieldRules(): Promise<void> {
     });
   const fieldApp = Schema.define({ user: Owner, team: Team, member: Mate, issue: Item });
   const fieldSchema = fieldApp.schema;
-  const detail = Query.from(fieldSchema)(async (db, _ctx, args: { id: string }) => {
+  const detail = fieldApp.query(async (db, _ctx, args: { id: string }) => {
     const row = await db.issues.get(args.id).select({ title: true, notes: true, status: true });
     return row;
   });
-  const teams = Query.from(fieldSchema)(async (db, { me }) => {
+  const teams = fieldApp.query(async (db, { me }) => {
     const rows = await db.teams.where({ members: { user: me } }).select({ name: true });
     return rows.map((row) => row.name);
   });
@@ -838,10 +838,10 @@ async function testFieldRules(): Promise<void> {
   );
   check("where on a many-relation is the teams you belong to", JSON.stringify(named.result) === JSON.stringify(["Platform"]), JSON.stringify(named.result));
 
-  const setStatus = Mutation.from(fieldSchema)(async (db, _ctx, args: { id: string; status: string }) => {
+  const setStatus = fieldApp.mutation(async (db, _ctx, args: { id: string; status: string }) => {
     await db.issues.update(args.id, { status: args.status });
   });
-  const setTitle = Mutation.from(fieldSchema)(async (db, _ctx, args: { id: string; title: string }) => {
+  const setTitle = fieldApp.mutation(async (db, _ctx, args: { id: string; title: string }) => {
     await db.issues.update(args.id, { title: args.title });
   });
   const host = new TripleServer({

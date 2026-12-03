@@ -103,8 +103,6 @@ export class FunctionMutation<Args extends object, Result, Db = MutDb> {
 // sit in one registry and be passed to `client.mutate`.
 export type AnyFunctionMutation = FunctionMutation<any, any, any>;
 
-type SchemaEntities<S> = S extends AppSchema<infer Es> ? Es : S;
-
 type MutModels<Es> = {
   [K in keyof Es as string extends K ? never : number extends K ? never : Collection<K & string>]: Es[K] extends EntityDef
     ? MutModel<Es[K]>
@@ -120,26 +118,6 @@ type MutModel<E extends EntityDef> = {
 
 /** `db` in a mutation: `db.issues.update`, plus `db.now()` and `db.id()`. */
 export type MutSets<Es extends Entities = Entities> = MutDb & MutModels<Es>;
-
-type MutFn<S extends AppSchema<any>, Args extends object, Result> = (
-  db: MutSets<SchemaEntities<S>>,
-  ctx: QueryCtx,
-  args: Args,
-) => Result | Promise<Result>;
-
-/**
- * `Mutation.from(schema)(async (db, { me }, args) => db.issues.update(...))`.
- * The schema value types `db` and is not read. `me` is the signed-in caller.
- */
-export const Mutation = {
-  from<S extends AppSchema<any>>(schema: S) {
-    void schema;
-    return <Args extends object, Result>(
-      fn: MutFn<S, Args, Result>,
-      hash?: string,
-    ): FunctionMutation<Args, Result, MutSets<SchemaEntities<S>>> => new FunctionMutation(fn, hash);
-  },
-};
 
 export function isFunctionMutation(value: unknown): value is FunctionMutation<object, unknown> {
   return (
@@ -161,7 +139,7 @@ export function defineMutations(
   const map = new Map<string, AnyFunctionMutation>();
   const add = (hash: string, fn: AnyFunctionMutation, stamp: boolean) => {
     if (!isFunctionMutation(fn)) {
-      throw new Error(`Registry entry "${hash}" is not a Mutation.from() function.`);
+      throw new Error(`Registry entry "${hash}" is not an app.mutation() function.`);
     }
     if (stamp) fn.stamp(hash);
     if (map.has(hash)) throw new Error(`Duplicate function mutation hash "${hash}".`);

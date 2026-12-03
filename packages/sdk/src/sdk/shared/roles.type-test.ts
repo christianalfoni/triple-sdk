@@ -2,7 +2,7 @@
  * Type-level tests for roles, rules, and select. `npm run typecheck` is the assertion.
  */
 
-import { Mutation, Query, type Selected } from "./fnquery.ts";
+import { Query, type Selected } from "./fnquery.ts";
 import { Schema, type FieldBuilder, type FieldReads, type ManyBuilder } from "./schema.ts";
 import type { Ref } from "./types.ts";
 
@@ -84,17 +84,16 @@ const Comment: CommentFields = Schema.from({
   .rules({ read: ["author", "reader"], write: ["author"] });
 
 const app = Schema.define({ User, Team, Member, Issue, Comment });
-const schema = app.schema;
 
-const openForMe = Query.from(schema)(async (db, { me }) =>
+const openForMe = app.query(async (db, { me }) =>
   db.issues.where({ owner: me, status: Query.not("done") }).select({ title: true, status: true }),
 );
 
-const myTeams = Query.from(schema)(async (db, { me }) =>
+const myTeams = app.query(async (db, { me }) =>
   db.teams.where({ members: { user: me } }).select({ name: true, members: { user: { name: true } } }),
 );
 
-const issueDetail = Query.from(schema)(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) =>
+const issueDetail = app.query(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) =>
   db.issues.get(id).select({
     title: true,
     status: true,
@@ -105,11 +104,11 @@ const issueDetail = Query.from(schema)(async (db, _ctx, { id }: { id: Ref<typeof
   }),
 );
 
-const closeIssue = Mutation.from(schema)(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) => {
+const closeIssue = app.mutation(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) => {
   await db.issues.update(id, { status: "done" });
 });
 
-const addComment = Mutation.from(schema)(async (db, { me }, { issue, body }: { issue: Ref<typeof Issue>; body: string }) => {
+const addComment = app.mutation(async (db, { me }, { issue, body }: { issue: Ref<typeof Issue>; body: string }) => {
   await db.comments.create({ issue, body, author: me });
 });
 
@@ -124,7 +123,7 @@ type _ownerName = Expect<Equal<Detail["owner"], { name: string } | null>>;
 type _comments = Expect<Equal<Detail["comments"][number]["body"], string>>;
 
 const kept = Query.not("done");
-export const keptStatus = Query.from(schema)(async (db) => db.issues.where({ status: kept }));
+export const keptStatus = app.query(async (db) => db.issues.where({ status: kept }));
 
 export type _anchors = [_openTitle, _openStatus, _notes, _detailTitle, _ownerName, _comments, typeof closeIssue, typeof addComment, typeof myTeams, Selected<IssueFields, { title: true }>];
 
@@ -146,7 +145,7 @@ BadRules.rules({ read: ["nope"] });
 BadRules.rules({ read: "owner", fields: { missing: { read: ["owner"] } } });
 
 // @ts-expect-error "dne" is not one of draft | open | done
-Query.from(schema)(async (db) => db.issues.where({ status: Query.not("dne") }));
+app.query(async (db) => db.issues.where({ status: Query.not("dne") }));
 
 // @ts-expect-error unknown select field
-Query.from(schema)(async (db) => db.issues.where({}).select({ nope: true }));
+app.query(async (db) => db.issues.where({}).select({ nope: true }));
