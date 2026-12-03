@@ -569,6 +569,21 @@ function markdown(rows: RunRow[]): string {
   return lines.join("\n");
 }
 
+async function netemStatus(): Promise<string> {
+  const deadline = Date.now() + 60_000;
+  let last = "";
+  while (Date.now() < deadline) {
+    try {
+      last = await runKill("docker", ["compose", "-f", composeFile, "exec", "-T", "delay", "cat", "/tmp/netem-status"], 10_000);
+      if (last.includes("netem")) return last;
+    } catch (error) {
+      last = error instanceof Error ? error.message : String(error);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error(`tc netem did not install. ${last.slice(-500)}`);
+}
+
 function missed(system: string, profile: RunRow["profile"], error: unknown, note: string, version?: string): RunRow {
   return {
     system,
@@ -628,7 +643,7 @@ if (!docker) {
       (async () => {
         await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"], 150_000);
         await waitPort(8790, 60_000);
-        const status = await runKill("docker", ["compose", "-f", composeFile, "exec", "-T", "delay", "cat", "/tmp/netem-status"], 20_000);
+        const status = await netemStatus();
         if (!status.includes("netem ready")) throw new Error(`tc netem did not install. ${status.slice(-500)}`);
       })(),
     );
@@ -679,7 +694,7 @@ if (!docker) {
       await phaseStep("netem proxy for convex", 3 * 60 * 1000, (async () => {
         await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"], 150_000);
         await waitPort(3212, 60_000);
-        const status = await runKill("docker", ["compose", "-f", composeFile, "exec", "-T", "delay", "cat", "/tmp/netem-status"], 20_000);
+        const status = await netemStatus();
         if (!status.includes("netem ready")) throw new Error(`tc netem did not install. ${status.slice(-500)}`);
       })());
       rows.push(
@@ -724,7 +739,7 @@ if (!docker) {
       await phaseStep("netem proxy for triplit", 3 * 60 * 1000, (async () => {
         await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"], 150_000);
         await waitPort(6544, 60_000);
-        const status = await runKill("docker", ["compose", "-f", composeFile, "exec", "-T", "delay", "cat", "/tmp/netem-status"], 20_000);
+        const status = await netemStatus();
         if (!status.includes("netem ready")) throw new Error(`tc netem did not install. ${status.slice(-500)}`);
       })());
       rows.push(
