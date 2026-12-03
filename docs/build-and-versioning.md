@@ -23,7 +23,7 @@ The generated file imports the functions and passes them to `defineRegistry` and
 
 ## Schema fingerprint
 
-The fingerprint covers entity names, field names, types, cardinality, optionality, ref targets, and the query grant and mutate grant. Order of fields does not matter. Changing a rule is a new generation, on purpose: the two sides would otherwise disagree about who may see a row. `.access()` and `.write()` are the old names of those grants and hash the same rules.
+The fingerprint covers entity names, field names, types, cardinality, optionality, ref targets, reverse relations, and the roles and rules. Order of fields does not matter. Changing a rule is a new generation, on purpose: the two sides would otherwise disagree about who may see a row.
 
 ## Previous hashes
 

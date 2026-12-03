@@ -728,6 +728,21 @@ const watchdog = setTimeout(() => {
 const docker = await dockerOk();
 if (!docker) {
   rows.push(missed("convex", "loopback", new Error("docker info failed"), "No containers were started."));
+  rows.push(missed("triplit", "loopback", new Error("docker info failed"), "No containers were started."));
+  const tripleNote = "SQLite file, WAL, synchronous=FULL (commit waits for the WAL flush). WebSocket. Clients are four Node processes. Function-query maxMs is the library default, 100.";
+  try {
+    const measured = await phaseStep("triple-sdk loopback", 6 * 60 * 1000, triple("loopback", "member"));
+    rows.push(...measured.map((row) => ({ ...row, note: `${tripleNote} Grant reads team membership.` })));
+    const claimed = await phaseStep("triple-sdk claim loopback", 6 * 60 * 1000, triple("loopback", "claim"));
+    rows.push(
+      ...claimed.map((row) => ({
+        ...row,
+        note: `${tripleNote} Grant is the session team (the connection actor), with no membership read.`,
+      })),
+    );
+  } catch (error) {
+    rows.push(missed("triple-sdk", "loopback", error, tripleNote));
+  }
 } else {
   const tripleNote = "SQLite file, WAL, synchronous=FULL (commit waits for the WAL flush). WebSocket. Clients are four Node processes. Function-query maxMs is the library default, 100.";
   try {

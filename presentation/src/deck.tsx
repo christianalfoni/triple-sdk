@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import {
+  Columns2,
   CornerUpLeft,
   Database,
   Eye,
@@ -39,7 +40,9 @@ const slides: Slide[] = [
   { steps: 1, render: Problem },
   { steps: 1, render: Feel },
   { steps: 1, render: Model },
+  { steps: 1, render: SelectFields },
   { steps: 1, render: Functions },
+  { steps: 1, render: BestOfBoth },
   { steps: 1, render: WhyReads },
   { steps: 1, render: WhyOptimistic },
   { steps: 1, render: WhyShared },
@@ -186,26 +189,67 @@ function Model() {
     <div className="fill">
       <header>
         <p className="kicker">Safe access, written on the model</p>
-        <h2>Who can see a row lives next to the row.</h2>
+        <h2>A role is a path. The rules name it.</h2>
       </header>
       <div className="split">
         <pre>{code(
           <>
-            app.issue.<span className="c-fn">query</span>((db, me) =&gt; [
-            {"\n"}  db.issues.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-str">&quot;draft&quot;</span> {"}"}),
-            {"\n"}  db.issues.<span className="c-fn">where</span>({ "{"}
-            {"\n"}    team: db.members.<span className="c-fn">where</span>({ "{"} user: me {"}"}).<span className="c-fn">pick</span>(<span className="c-str">&quot;team&quot;</span>),
-            {"\n"}    status: <span className="c-fn">not</span>(<span className="c-str">&quot;draft&quot;</span>),
-            {"\n"}  {"}"}),
-            {"\n"}]).<span className="c-fn">mutate</span>((db, me) =&gt;
-            {"\n"}  db.issues.<span className="c-fn">where</span>({ "{"} owner: me {"}"}))
+            .<span className="c-fn">roles</span>({ "{"} owner: <span className="c-str">&quot;owner&quot;</span>, teammate: <span className="c-str">&quot;team.members.user&quot;</span> {"}"})
+            {"\n"}.<span className="c-fn">rules</span>({ "{"}
+            {"\n"}  read: [<span className="c-str">&quot;owner&quot;</span>, {"{"} role: <span className="c-str">&quot;teammate&quot;</span>, when: {"{"} status: <span className="c-fn">Schema.not</span>(<span className="c-str">&quot;draft&quot;</span>) {"}"} {"}"}],
+            {"\n"}  write: [<span className="c-str">&quot;owner&quot;</span>],
+            {"\n"}  fields: {"{"} notes: {"{"} read: [<span className="c-str">&quot;owner&quot;</span>] {"}"} {"}"},
+            {"\n"}{"}"})
           </>,
         )}</pre>
         <div className="legend">
           <Mark icon={Lock} title="Your drafts" text="A draft is visible only to its owner." />
-          <Mark icon={Users} title="Your team" text="Once it leaves draft, teammates see it. pick is the membership check." />
-          <Mark icon={PenLine} title="Owner writes" text="Someone who can see an issue still cannot change it." />
+          <Mark icon={Users} title="Your team" text="team.members.user is an index lookup, not a scan." />
+          <Mark icon={PenLine} title="One field" text="Notes stay with the owner. A teammate can still read the title." />
         </div>
+      </div>
+    </div>
+  );
+}
+
+function SelectFields() {
+  return (
+    <div className="fill">
+      <header>
+        <p className="kicker">Ask for the fields</p>
+        <h2>What you select is what can wake the query.</h2>
+      </header>
+      <div className="split">
+        <pre>{code(
+          <>
+            db.issues.<span className="c-fn">get</span>(id).<span className="c-fn">select</span>({ "{"}
+            {"\n"}  title: <span className="c-key">true</span>, status: <span className="c-key">true</span>,
+            {"\n"}  owner: {"{"} name: <span className="c-key">true</span> {"}"},
+            {"\n"}  comments: {"{"} body: <span className="c-key">true</span> {"}"},
+            {"\n"}{"}"})
+          </>,
+        )}</pre>
+        <div className="legend">
+          <Mark icon={List} title="One triple each" text="true reads that field. A nested object follows a ref or a many-relation." />
+          <Mark icon={EyeOff} title="Left out" text="A title write does not re-run a query that never selected title." />
+          <Mark icon={Lock} title="Still ruled" text="A field you cannot read comes back undefined, and is not loaded." />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function BestOfBoth() {
+  return (
+    <div className="fill">
+      <header>
+        <p className="kicker">Two neighbors</p>
+        <h2>The use case from one. The approach from the other.</h2>
+      </header>
+      <div className="icon-row three">
+        <Mark icon={FileCode} title="From Convex" text="Functions in a tracking context. Identity from the connection. Named calls. Deterministic writes." />
+        <Mark icon={Database} title="From Triplit" text="A typed schema, relations, Select and Include, and the index doing the work. Optimistic on the device." />
+        <Mark icon={Columns2} title="Neither has" text="Typed role paths and per-field rules. One shared run per team. Unselected fields never re-run." />
       </div>
     </div>
   );
@@ -221,8 +265,9 @@ function Functions() {
       <div className="split">
         <pre>{code(
           <>
-            <span className="c-key">export const</span> openForMe = <span className="c-fn">query</span>(<span className="c-key">async</span> (db, {"{"} me {"}"}) =&gt;
-            {"\n"}  db.issues.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-fn">not</span>(<span className="c-str">&quot;done&quot;</span>) {"}"}));
+            <span className="c-key">export const</span> openForMe = <span className="c-fn">Query.from</span>(schema)(<span className="c-key">async</span> (db, {"{"} me {"}"}) =&gt;
+            {"\n"}  db.issues.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-fn">Query.not</span>(<span className="c-str">&quot;done&quot;</span>) {"}"})
+            {"\n"}    .<span className="c-fn">select</span>({ "{"} title: <span className="c-key">true</span>, status: <span className="c-key">true</span> {"}"}));
           </>,
         )}</pre>
         <div className="flow tall">

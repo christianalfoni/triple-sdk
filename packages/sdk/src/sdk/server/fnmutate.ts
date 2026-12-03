@@ -7,13 +7,12 @@
  * that result is the one that is stored.
  */
 
-import { accessAllows } from "../shared/access.ts";
+import { accessAllows, fieldsWriteAllowed, writeAllows } from "../shared/access.ts";
 import {
   MutationRejected,
   assertSeed,
   executeMutation,
   subjectSnapshot,
-  subjectWriteAllowed,
   type AnyFunctionMutation,
   type MutationRegistry,
 } from "../shared/fnmutate.ts";
@@ -158,6 +157,7 @@ export class MutationHost {
         store: view,
         schema: this.server.app,
         seed,
+        actor,
         visible: (subject) => this.#visible(subject, actor, view),
       });
     } catch (cause) {
@@ -180,12 +180,24 @@ export class MutationHost {
       const written = new Set<Id>();
       for (const triple of [...compiled.delta.added, ...compiled.delta.removed]) written.add(triple[0]);
       for (const subject of written) {
-        if (!this.server.app.entities[subjectEntityName(subject)]) continue;
-        // A delete is authorized against the row that is going away. Creates and
-        // updates are authorized against the row the write leaves behind, so
-        // `me("owner")` can see the owner this mutation just set.
-        const store = compiled.deleted.has(subject) ? view : after;
-        if (!subjectWriteAllowed(store, this.server.app, actor, subject)) {
+        const entity = this.server.app.entities[subjectEntityName(subject)];
+        if (!entity) continue;
+        // A delete is authorized against the row that is going away. A create or
+        // update is authorized per field against the row the write leaves behind.
+        if (compiled.deleted.has(subject)) {
+          if (!writeAllows(view, entity, actor, subject)) {
+            tracePhase("grant", performance.now() - grantStarted);
+            return { ack: Promise.resolve(reject(message.mutationId, "access", `Not allowed to write ${subject}.`)) };
+          }
+          continue;
+        }
+        const fields = new Set<string>();
+        for (const triple of [...compiled.delta.added, ...compiled.delta.removed]) {
+          if (triple[0] !== subject) continue;
+          const slash = triple[1].indexOf("/");
+          if (slash !== -1) fields.add(triple[1].slice(slash + 1));
+        }
+        if (!fieldsWriteAllowed(after, entity, actor, subject, [...fields])) {
           tracePhase("grant", performance.now() - grantStarted);
           return { ack: Promise.resolve(reject(message.mutationId, "access", `Not allowed to write ${subject}.`)) };
         }

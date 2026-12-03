@@ -14,46 +14,58 @@ done: Schema.boolean()
 
 A value that does not match the field is rejected at the write, on the client draft and again when the server compiles the operation.
 
-## Query grant
+## Roles and rules
 
 ```ts
-const app = Schema.define({ user, team, member, issue });
-
-app.issue.query((db, me) => [
-  db.issues.where({ owner: me, status: "draft" }),
-  db.issues.where({
-    team: db.members.where({ user: me }).pick("team"),
-    status: not("draft"),
-  }),
-]);
+const Issue = Schema.from({
+  title: Schema.string(),
+  status: Schema.oneOf("draft", "open", "done"),
+  notes: Schema.string(),
+  owner: Schema.ref(User),
+  team: Schema.ref(Team),
+})
+  .roles({ owner: "owner", teammate: "team.members.user", admin: "$me.isAdmin" })
+  .rules({
+    read: ["owner", { role: "teammate", when: { status: Schema.not("draft") } }, "admin"],
+    write: ["owner", "admin"],
+    fields: {
+      notes: { read: ["owner", "admin"] },
+      status: { write: ["owner", "teammate", "admin"] },
+    },
+  });
 ```
 
-A policy describes rows. It does not run a query. `where` is equalities. `pick` is a semi-join: the row's `team` is in the teams of `member` rows whose `user` is the caller, checked by an index lookup, not by loading every issue. An array of descriptions is a union. Names are the plurals of the `Schema.build` keys (`issue` → `issues`). The description is compiled against the unfiltered store, so it does not call another model's policy.
+A role is a path. `"owner"` means the caller is that user. `"team.members.user"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, and ends at the user. `"$me"` means this row is the caller. `"$me.isAdmin"` is a boolean on the caller. The path is checked as you type it: a bad segment is an error, a row path must end at the caller entity, and `$me.x` must end at a boolean.
 
-`not("draft")` is still an index check on that field. There is no callback over rows. `Policy.from` remains the escape hatch for a rule this cannot say.
+`read` and `write` name those roles, or `"everyone"`. `{ role, when }` adds a condition. `when` is a literal, `Schema.not(...)`, or a `$me` path. Several entries are a union.
 
-No `.query()` means the entity is public to every caller. That is the right default for a fixture and the wrong default for a user table. `.query(() => [])` is the opposite: nobody can read.
+No `.rules()` means anyone can read and write. That is the right default for a fixture and the wrong default for a user table. `read: []` is the opposite: nobody. If you omit `write`, it uses `read`. An empty write list denies every client write.
 
-The sharing key is what the policy reads that varies by caller. `owner: me` keys by the actor id. A `pick` keys by the ids it yields, the team ids the caller belongs to. Two callers with the same inputs share one function execution. A membership write changes those ids and moves that caller's watches onto the new class. See [Live queries and sharing](live-queries.md).
+`fields` replaces the model list for that field. `notes` is visible to the owner and an admin even when a teammate can read the row. The value is `string | undefined`, and the triple is not loaded for a caller who fails the field rule. `status` has its own write list, so a teammate can set status and cannot set title.
 
-## Mutate grant
+A create or update is checked per field on the row the write leaves behind. A field with a write list uses that list. Every other field uses the model write list. A delete uses the model write list on the row that is about to disappear.
 
-```ts
-.mutate((db, me) => db.issues.where({ owner: me }))
-```
+Every path is an index lookup. The sharing key is the resolved input: the caller id for `"owner"`, the team ids for `"team.members.user"`, the boolean for `"$me.isAdmin"`. Callers with the same inputs share one execution. See [Live queries and sharing](live-queries.md).
 
-`.mutate()` uses the same row set. It is checked against the row the write leaves behind, so a create that sets `owner` to the actor passes `where({ owner: me })`. A delete is checked against the row that is about to disappear.
-
-- Omit `.mutate()` and writes use the query grant.
-- `.mutate(() => [])` denies every write. An empty list is not "public".
-- A read the actor fails is absent (`db.get` returns null). A write the actor fails rejects the mutation. The client's optimistic delta is removed.
+`Schema.many(() => Member, "team")` stores nothing. It is the rows of Member whose `team` is this row, which is the index that field already has. It can appear in a role path, in `where({ members: { user: me } })` as a semi-join, and in `select`.
 
 Rules are part of the schema fingerprint. Changing who may read or write is a new generation. See [Build step and versioning](build-and-versioning.md).
 
+## Select
+
+```ts
+db.issues.get(id).select({
+  title: true,
+  notes: true,
+  owner: { name: true },
+  comments: { body: true, author: { name: true } },
+})
+```
+
+`true` reads one triple. A nested object follows a ref or a many-relation. The result type is that shape. A field with its own read rule is `T | undefined`. Fields you leave out are not in the read set, so a write to one of them does not re-run the query.
+
 ## Closure policies
 
-`Policy.build` is the escape hatch for a rule `.query()` cannot express. It is a function, so two actors cannot be proved equivalent, and executions are not shared across them. When a policy is installed it wins: the query grant and the mutate grant are not consulted.
+`Policy.build` is the escape hatch for a rule a path cannot say. It is a function, so two actors cannot be proved equivalent, and executions are not shared across them. When a policy is installed it wins: the roles are not consulted.
 
-Use `.query()` / `.mutate()` when the rule is "owner" or "member of the linked team". Use a policy when the rule is anything else. The cost of the policy is in [Performance](performance.md): at 1,000 subscribers a shared access class re-ran once, and the same write behind a closure re-ran 50 times, once per member of the team that was written.
-
-`.access()` is a deprecated alias of `.query()`. `.write()` is a deprecated alias of `.mutate()`.
+The cost is in [Performance](performance.md): at 1,000 subscribers a shared role re-ran once, and the same write behind a closure re-ran once per subscriber.

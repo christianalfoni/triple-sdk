@@ -10,8 +10,8 @@
 
 import { TripleClient, type Transport } from "../../packages/sdk/src/sdk/client/index.ts";
 import { TripleServer } from "../../packages/sdk/src/sdk/server/server.ts";
-import { defineRegistry, query } from "../../packages/sdk/src/sdk/shared/fnquery.ts";
-import { Schema, not } from "../../packages/sdk/src/sdk/shared/schema.ts";
+import { defineRegistry, Query } from "../../packages/sdk/src/sdk/shared/fnquery.ts";
+import { Schema } from "../../packages/sdk/src/sdk/shared/schema.ts";
 import type { Ref } from "../../packages/sdk/src/sdk/shared/types.ts";
 
 const TEAMS = 20;
@@ -21,23 +21,27 @@ const SIZES = (process.env.SIZES ?? "100,1000,5000").split(",").map((n) => Numbe
 const FRAMES = process.env.FRAMES;
 const RUNS = 5;
 
-const User = Schema.from({ name: Schema.string() });
-const Team = Schema.from({ name: Schema.string() });
+const User = Schema.from({ name: Schema.string() }).roles({ self: "$me" });
+const Team = Schema.from({
+  name: Schema.string(),
+  members: Schema.many(() => Member, "team"),
+});
 const Member = Schema.from({
   team: Schema.ref(Team),
   user: Schema.ref(User),
 });
-const issue = Schema.from({
+const Issue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
-});
-const app = Schema.define({ user: User, team: Team, member: Member, issue });
-const Issue = app.issue.query((db, me) => db.issues.where({ team: db.members.where({ user: me }).pick("team") }));
+})
+  .roles({ member: "team.members.user" })
+  .rules({ read: "member", write: "member" });
+const app = Schema.define({ user: User, team: Team, member: Member, issue: Issue });
 const schema = app.schema;
 
-const openCount = query<typeof schema>()(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
-  const open = await db.issues.where({ team: args.team, status: not("done") });
+const openCount = Query.from(schema)(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+  const open = await db.issues.where({ team: args.team, status: Query.not("done") });
   return open.length;
 });
 const registry = defineRegistry({ [openCount.hash]: openCount });

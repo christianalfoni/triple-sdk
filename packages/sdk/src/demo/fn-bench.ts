@@ -12,11 +12,11 @@
 import { TripleClient, takeLiveReruns, type Transport } from "../sdk/client/index.ts";
 import { definePolicy } from "../sdk/server/policy.ts";
 import { TripleServer } from "../sdk/server/server.ts";
-import { Query } from "../sdk/shared/query.ts";
-import { defineMutations, mutation } from "../sdk/shared/fnmutate.ts";
-import { defineRegistry, query } from "../sdk/shared/fnquery.ts";
+import { Query as Rows } from "../sdk/shared/query.ts";
+import { Mutation, defineMutations } from "../sdk/shared/fnmutate.ts";
+import { Query, defineRegistry } from "../sdk/shared/fnquery.ts";
 import type { FnResultMessage } from "../sdk/shared/protocol.ts";
-import { Schema, not } from "../sdk/shared/schema.ts";
+import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { Issue, User, schema } from "./fn/schema.ts";
 
@@ -24,8 +24,8 @@ const OWNERS = 20;
 const PER_OWNER = 25;
 const SUBSCRIBERS = [100, 1000];
 
-const openCount = query<typeof schema>()(async (db, _ctx, args: { owner: Ref }) => {
-  const open = await db.issues.where({ owner: args.owner, status: not("done") });
+const openCount = Query.from(schema)(async (db, _ctx, args: { owner: Ref }) => {
+  const open = await db.issues.where({ owner: args.owner, status: Query.not("done") });
   return open.length;
 });
 
@@ -90,7 +90,7 @@ async function benchMain(subscribers: number): Promise<void> {
     const client = new TripleClient({ schema, transport: mainTransport(server, `sub_${index}`) });
     client.connect();
     const live = client.watch(
-      Query.from(Issue).where("owner", { id: owner }).select({ title: true, status: true }),
+      Rows.from(Issue).where("owner", { id: owner }).select({ title: true, status: true }),
     );
     clients.push(client);
     ready.push(live.ready);
@@ -195,28 +195,40 @@ async function timed(fn: () => void | Promise<void>, writes: number): Promise<nu
   return (performance.now() - start) / writes;
 }
 
-const BenchUser = Schema.from({ name: Schema.string() });
-const BenchTeam = Schema.from({ name: Schema.string(), member: Schema.ref(BenchUser).multiple() });
-const BenchMember = Schema.from({
-  team: Schema.ref(BenchTeam),
+const BenchUser = Schema.from({ name: Schema.string() }).roles({ self: "$me" });
+type BenchTeamFields = {
+  name: FieldBuilder<"string", false, false>;
+  member: FieldBuilder<"ref", true, false, typeof BenchUser>;
+  members: ManyBuilder<BenchMemberFields, "team">;
+};
+type BenchMemberFields = {
+  team: FieldBuilder<"ref", false, false, BenchTeamFields>;
+  user: FieldBuilder<"ref", false, false, typeof BenchUser>;
+};
+const BenchTeam: BenchTeamFields = Schema.from({
+  name: Schema.string(),
+  member: Schema.ref(BenchUser).multiple(),
+  members: Schema.many((): BenchMemberFields => BenchMember, "team"),
+});
+const BenchMember: BenchMemberFields = Schema.from({
+  team: Schema.ref((): BenchTeamFields => BenchTeam),
   user: Schema.ref(BenchUser),
 });
-const benchIssue = Schema.from({
+const BenchIssue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
-});
+})
+  .roles({ member: "team.members.user" })
+  .rules({ read: "member", write: "member" });
 const accessApp = Schema.define({
   user: BenchUser,
   team: BenchTeam,
   member: BenchMember,
-  issue: benchIssue,
+  issue: BenchIssue,
 });
-const BenchIssue = accessApp.issue.query((db, me) =>
-  db.issues.where({ team: db.members.where({ user: me }).pick("team") }),
-);
 const accessSchema = accessApp.schema;
-const teamTitles = query<typeof accessSchema>()(async (db, _ctx, args: { team: Ref }) => {
+const teamTitles = Query.from(accessSchema)(async (db, _ctx, args: { team: Ref }) => {
   const rows = await db.issues.where({ team: args.team });
   return rows.map((issue) => issue.title);
 });
@@ -424,10 +436,10 @@ async function benchCoverage(): Promise<void> {
 await benchMutations();
 
 async function benchMutations(): Promise<void> {
-  const closeOne = mutation(async (db, args: { id: Ref<typeof Issue> }) => {
-    const issue = await db.get(args.id);
+  const closeOne = Mutation.from(schema)(async (db, _ctx, args: { id: Ref<typeof Issue> }) => {
+    const issue = await db.issues.get(args.id);
     if (!issue || issue.status === "done") return;
-    await db.set(args.id, { status: "done" });
+    await db.issues.update(args.id, { status: "done" });
   });
   const mutations = defineMutations({ [closeOne.hash]: closeOne });
   const server = new TripleServer({ schema, queries: registry, mutations });

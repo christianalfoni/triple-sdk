@@ -6,40 +6,38 @@
 import { TripleClient, type Transport } from "../sdk/client/index.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { hashQueryAst } from "../sdk/fn/extract.ts";
-import { MutationRejected, defineMutations, mutation } from "../sdk/shared/fnmutate.ts";
-import { defineRegistry, query, wireHash } from "../sdk/shared/fnquery.ts";
-import { Schema, not } from "../sdk/shared/schema.ts";
+import { Mutation, MutationRejected, defineMutations } from "../sdk/shared/fnmutate.ts";
+import { Query, defineRegistry, wireHash } from "../sdk/shared/fnquery.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
-const UserM = Schema.from({ name: Schema.string() });
-const issueM = Schema.from({
+const UserM = Schema.from({ name: Schema.string() }).roles({ self: "$me" });
+const IssueM = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   owner: Schema.ref(UserM),
   assignee: Schema.ref(UserM).optional(),
   closedAt: Schema.number().optional(),
-});
-const app = Schema.define({ user: UserM, issue: issueM });
-const IssueM = app.issue
-  .query((db, me) => [db.issues.where({ owner: me }), db.issues.where({ assignee: me })])
-  .mutate((db, me) => db.issues.where({ owner: me }));
+})
+  .roles({ owner: "owner", assignee: "assignee" })
+  .rules({ read: ["owner", "assignee"], write: "owner" });
+const app = Schema.define({ user: UserM, issue: IssueM });
 const schema = app.schema;
 
-const closeIssue = mutation(async (db, args: { id: Ref<typeof IssueM> }) => {
-  const issue = await db.get(args.id);
+const closeIssue = Mutation.from(schema)(async (db, _ctx, args: { id: Ref<typeof IssueM> }) => {
+  const issue = await db.issues.get(args.id);
   if (!issue || issue.status === "done") return null;
   const closedAt = db.now();
-  await db.set(args.id, { status: "done", closedAt });
+  await db.issues.update(args.id, { status: "done", closedAt });
   return closedAt;
 });
 
-const mintIssue = mutation(async (db, args: { owner: Ref<typeof UserM> }) => {
-  const id = db.id(IssueM);
-  await db.set(id, { title: "minted", status: "open", owner: args.owner });
+const mintIssue = Mutation.from(schema)(async (db, _ctx, args: { owner: Ref<typeof UserM> }) => {
+  const id = await db.issues.create({ title: "minted", status: "open", owner: args.owner });
   return id.id;
 });
 
-const openCount = query<typeof schema>()(async (db, { me }) => {
-  const open = await db.issues.where({ owner: me, status: not("done") });
+const openCount = Query.from(schema)(async (db, { me }) => {
+  const open = await db.issues.where({ owner: me, status: Query.not("done") });
   return open.length;
 });
 

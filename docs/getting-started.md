@@ -9,50 +9,48 @@ Names come from the keys in `Schema.build`. A ref's id prefix is that name: `iss
 ```ts
 import { Schema } from "triple-sdk/schema";
 
-const user = Schema.from({
+const User = Schema.from({
   name: Schema.string(),
-});
+}).roles({ self: "$me" });
 
-const issue = Schema.from({
+const Issue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
-  owner: Schema.ref(user),
+  owner: Schema.ref(User),
   closedAt: Schema.number().optional(),
-});
+})
+  .roles({ owner: "owner" })
+  .rules({ read: "owner", write: "owner" });
 
-const app = Schema.define({ user, issue });
-app.issue
-  .query((db, me) => db.issues.where({ owner: me }))
-  .mutate((db, me) => db.issues.where({ owner: me }));
-
+const app = Schema.define({ user: User, issue: Issue });
 export const schema = app.schema;
 ```
 
-`.query()` describes the rows a caller may read. It does not run a query. `.mutate()` describes the rows they may write. Omit `.mutate()` and writes use the query grant. An array of descriptions is a union. `where({ owner: me })` is the rows whose `owner` is the signed-in caller. The name `issues` is the plural of the `issue` key. `.access()` and `.write()` are the old names and still work. See [Schema and access](schema-and-access.md).
+`.roles()` names paths. `"owner"` means the caller is that user. `"$me"` means the row is the caller. `.rules()` lists those names for read and write. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
 
 ## A query
 
 ```ts
-import { query } from "triple-sdk/fn";
+import { Query } from "triple-sdk/fn";
 import type { Ref } from "triple-sdk/types";
 
-export const openForMe = query<typeof schema>()(async (db, { me }) => {
-  const open = await db.issues.where({ owner: me, status: not("done") });
-  return open.map((row) => ({ id: row.id, title: row.title }));
+export const openForMe = Query.from(schema)(async (db, { me }) => {
+  const open = await db.issues.where({ owner: me, status: Query.not("done") }).select({ title: true, status: true });
+  return open.map((row) => ({ title: row.title, status: row.status }));
 });
 ```
 
-`issues.where` is an indexed read. `me` is the signed-in caller, taken from the connection, not from the arguments. `not("done")` stays on that index. Mapping the rows in JS is fine. On the server, a row the caller may not see is absent, not an error.
+`where` is an indexed read. `select` reads only those fields. `me` is the signed-in caller, taken from the connection, not from the arguments. `Query.not("done")` stays on that index. On the server, a row the caller may not see is absent, not an error.
 
 ## A mutation
 
 ```ts
-import { mutation } from "triple-sdk/fn";
+import { Mutation } from "triple-sdk/fn";
 
-export const closeIssue = mutation(async (db, { id }: { id: Ref<typeof Issue> }) => {
-  const issue = await db.get(id);
+export const closeIssue = Mutation.from(schema)(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) => {
+  const issue = await db.issues.get(id);
   if (!issue || issue.status === "done") return;
-  await db.set(id, { status: "done", closedAt: db.now() });
+  await db.issues.update(id, { status: "done", closedAt: db.now() });
 });
 ```
 

@@ -969,7 +969,7 @@ export class TripleClient {
    * the optimistic delta back and throws `MutationRejected`. A network failure
    * queues `{ hash, args, seed }` and replays it on reconnect.
    */
-  async mutate<Args extends object, Result>(fn: FunctionMutation<Args, Result>, args: Args): Promise<Result> {
+  async mutate<Args extends object, Result>(fn: FunctionMutation<Args, Result, any>, args: Args): Promise<Result> {
     this.#assertCurrent();
     const seed: MutationSeed = {
       now: Date.now(),
@@ -986,6 +986,7 @@ export class TripleClient {
         store: this.#view(),
         schema: this.#app,
         seed,
+        actor: this.#actor,
       });
     } catch (cause) {
       if (cause instanceof MutationRejected) throw cause;

@@ -6,7 +6,7 @@
  * its problem — see ./http.ts for the Node HTTP binding.
  */
 
-import { writeAllows } from "../shared/access.ts";
+import { fieldsWriteAllowed } from "../shared/access.ts";
 import { mergeCollabUpdate, collabPlainText } from "../shared/collab.ts";
 import { FieldBuilder, predicateOf, subjectEntityName, type AppSchema, type Schema } from "../shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
@@ -576,7 +576,7 @@ export class TripleServer {
     if (!entity || !(builder instanceof FieldBuilder) || builder.field.type !== "collab") {
       return { kind: "reject", mutationId: "collab", reason: `${message.field} is not collaborative text.`, code: "invalid" };
     }
-    if (!this.policy && !writeAllows(this.storage, entity, actor, message.subject)) {
+    if (!this.policy && !fieldsWriteAllowed(this.storage, entity, actor, message.subject, [message.field])) {
       return { kind: "reject", mutationId: "collab", reason: `Not allowed to write ${message.subject}.`, code: "access" };
     }
     const predicate = predicateOf(entity, message.field);

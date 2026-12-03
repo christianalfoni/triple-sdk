@@ -8,7 +8,7 @@ These are the techniques in the code. A number below is from a bench in this fil
 
 **No-op writes.** If the new value of a triple is the value already stored, the commit is not a write. The read-set lookup does not run, and no execution is scheduled. The tests cover this as "old value equals new value does not re-run." There is no separate latency number for it.
 
-**Shared executions.** A watched function is keyed by the query hash, the arguments, and the access class. The class is what the policy reads for that caller: the actor id where a field is `me`, and the sorted ids a `pick` yields. Everyone with the same key shares one execution. A write that overlaps that execution re-runs it once, and the new result is delivered to every subscriber. The access-class table is 1,000 subscribers, 20 teams: a membership query grant re-runs once in 2.57 ms, and the same rule written as a closure re-runs 50 times in 24.15 ms. The 50 are the members of the team that was written. The closure cannot share, because the server will not prove two arbitrary functions equivalent.
+**Shared executions.** A watched function is keyed by the query hash, the arguments, and the access class. The class is what the roles resolve for that caller: the actor id for a direct user path, and the sorted team ids for `team.members.user`. Everyone with the same key shares one execution. A write that overlaps that execution re-runs it once, and the new result is delivered to every subscriber. The access-class table is 1,000 subscribers, 20 teams: a membership role re-runs once in 2.57 ms, and the same rule written as a closure re-runs 50 times in 24.15 ms. The 50 are the members of the team that was written. The closure cannot share, because the server will not prove two arbitrary functions equivalent.
 
 **Joining does not broadcast.** A new watch looks up that key. If an execution is already there, or one is in flight, the watcher is attached and sent the cached result. No other connection is notified. Presence is separate: `client.presence(room)` tells the members of that room, and it is not written to the log. On the GitHub runner below, commit `2e024c2`, the in-process herd of 1,000 was ready in 246 ms p50, and 5,000 finished. The earlier join path told every existing subscriber about every new connection, and 5,000 did not finish.
 
@@ -45,7 +45,7 @@ The function number is shared server executions, not client renders. Main's numb
 
 | system | re-runs | ms / write |
 | --- | ---: | ---: |
-| query grant, membership `pick` | 1 | 2.57 |
+| membership role `team.members.user` | 1 | 2.57 |
 | closure policy, per actor | 50 | 24.15 |
 
 The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. The access class turns those 50 into one execution. The closure cannot, because the server will not guess that two functions agree.

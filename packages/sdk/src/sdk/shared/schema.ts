@@ -29,7 +29,7 @@
  * lazily, with interface annotations breaking the TYPE cycle (§4.4).
  */
 
-import type { Id, Value } from "./types.ts";
+import type { Id, Ref, Value } from "./types.ts";
 import type { ValueOfField } from "./query.ts";
 
 export type FieldType = "string" | "number" | "boolean" | "ref" | "object" | "collab";
@@ -152,6 +152,34 @@ export class FieldBuilder<
 
 export type AnyFieldBuilder = FieldBuilder<FieldType, boolean, boolean, unknown>;
 
+/**
+ * A reverse relation. Nothing is stored. `Schema.many(() => Member, "team")`
+ * is the rows of Member whose `team` is this row, which is the index that
+ * field already has.
+ */
+export class ManyBuilder<E, FK extends string = string> {
+  /** Type-level anchors so two many-relations are not identical. */
+  declare readonly entity?: E;
+  declare readonly fk?: FK;
+
+  constructor(
+    readonly target: E | (() => E),
+    readonly field: FK,
+  ) {}
+}
+
+export type AnyMany = ManyBuilder<EntityDef, string>;
+
+export function isMany(value: unknown): value is AnyMany {
+  return value instanceof ManyBuilder;
+}
+
+/** The model a many-relation points at, resolving the thunk. */
+export function manyTarget(builder: AnyMany): EntityDef {
+  const raw = builder.target;
+  return typeof raw === "function" ? (raw as () => EntityDef)() : (raw as EntityDef);
+}
+
 /** The value types a union's members produce, e.g. `string | number`. */
 type UnionOf<Members extends readonly AnyFieldBuilder[]> =
   Members[number] extends FieldBuilder<infer T, boolean, boolean, unknown>
@@ -165,11 +193,10 @@ export type ObjectShape = Record<
 >;
 
 /**
- * One entity: its fields, plus the optional `.query()` / `.mutate()` chain
- * `Schema.from` attaches. The chain is non-enumerable and is never a field.
- * The NAME is the key in `Schema.build` (§4.6).
+ * One entity: its fields, plus a many-relation or the non-enumerable
+ * `.roles()` / `.rules()` chain. The NAME is the key in `Schema.build` (§4.6).
  */
-export type EntityDef = Record<string, AnyFieldBuilder | ((...args: any[]) => any)>;
+export type EntityDef = Record<string, AnyFieldBuilder | AnyMany | ((...args: any[]) => any)>;
 
 /** Field builders only. Skips the non-enumerable query-grant chain. */
 export function eachField(entity: EntityDef): [string, AnyFieldBuilder][] {
@@ -184,106 +211,184 @@ export function eachField(entity: EntityDef): [string, AnyFieldBuilder][] {
 export type Entities = Record<string, EntityDef>;
 
 /**
- * A query policy is a description of rows (§6.11), not a query that runs.
- * `where` is an equality, `pick` is a semi-join, an array is a union.
- * The engine compiles that description over the unfiltered store.
- * There is no JS predicate. Names are the plurals of the `Schema.define` keys
- * (`issue` → `issues`). `db.issues.where` describes rows. It does not run.
- *
- *   app.issue.query((db, me) => [
- *     db.issues.where({ owner: me, status: "draft" }),
- *     db.issues.where({
- *       team: db.members.where({ user: me }).pick("team"),
- *       status: not("draft"),
- *     }),
- *   ])
+ * Roles and rules live on the model. A role is a path. A path from the row
+ * (`"owner"`, `"team.members.user"`) means the caller is the user at the end.
+ * `"$me"` means this row is the caller. `"$me.isAdmin"` is a boolean on the
+ * caller. `.rules()` names those roles. No `.rules()` means the model is public.
  */
-const MODEL_ACCESS = Symbol("modelAccess");
-const MODEL_WRITE = Symbol("modelWrite");
+const ROLES = Symbol("roles");
+const RULES = Symbol("rules");
 
-/** The caller, inside a policy. Compared to a string or ref field by index. */
-export const ACTOR: unique symbol = Symbol("actor");
-export type Actor = { readonly [ACTOR]: true };
-const actor: Actor = { [ACTOR]: true };
+declare const ACTOR_MODEL: unique symbol;
+/** Present on a model that has a role of exactly `"$me"`: this entity is the caller. */
+export type ActorModel = { readonly [ACTOR_MODEL]?: true };
 
-export function isActor(value: unknown): value is Actor {
-  return typeof value === "object" && value !== null && ACTOR in value;
-}
+declare const FIELD_READ: unique symbol;
 
-/** A value the row must not hold. Still an index check on that field. */
-export type NotCmp = { readonly not: Value | readonly Value[] };
+export type NotCmp = { readonly not: string | number | boolean | readonly (string | number | boolean)[] };
 
 export function isNotCmp(value: unknown): value is NotCmp {
-  return typeof value === "object" && value !== null && "not" in value && !("kind" in value) && !(ACTOR in value);
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "not" in value &&
+    Object.keys(value).length === 1
+  );
 }
 
-/** `members.where({ user: me }).pick("team")` — a semi-join description, not a loaded list. */
-export type PickCmp = {
-  readonly kind: "pick";
-  readonly entity: EntityDef;
-  readonly where: Readonly<Record<string, unknown>>;
-  readonly field: string;
-};
-
-export function isPickCmp(value: unknown): value is PickCmp {
-  return typeof value === "object" && value !== null && (value as { kind?: string }).kind === "pick";
+/** `Schema.not("done")` / `Query.not("done")`. The literal is kept, including through a const variable. */
+export function not<const T extends string | number | boolean>(
+  value: T | readonly T[],
+): { readonly not: T | readonly T[] } {
+  return { not: value };
 }
 
-/** One `where` on a model. Every field is an equality, a `not`, or a `pick`. */
-export type RowSet = {
-  readonly kind: "rows";
-  readonly entity: EntityDef;
-  readonly where: Readonly<Record<string, unknown>>;
+type Depth = 0 | 1 | 2 | 3 | 4 | 5;
+type DecDepth = { 0: 0; 1: 0; 2: 1; 3: 2; 4: 3; 5: 4 };
+
+type ModelKey<E> = {
+  [K in keyof E]-?: E[K] extends AnyFieldBuilder | AnyMany ? K & string : never;
+}[keyof E];
+
+type StoredKey<E> = {
+  [K in keyof E]-?: E[K] extends AnyFieldBuilder ? K & string : never;
+}[keyof E];
+
+type RefKey<E> = {
+  [K in keyof E]-?: E[K] extends FieldBuilder<"ref", boolean, boolean, any> ? K & string : never;
+}[keyof E];
+
+type TargetOf<B> = B extends ManyBuilder<infer R, any>
+  ? R
+  : B extends FieldBuilder<"ref", boolean, boolean, infer R>
+    ? R
+    : never;
+
+type IsActor<E> = E extends ActorModel ? true : false;
+
+type RowPaths<E, D extends Depth> = [D] extends [0]
+  ? never
+  : {
+      [K in ModelKey<E>]: E[K] extends FieldBuilder<"ref", boolean, boolean, infer R>
+        ? IsActor<NonNullable<R>> extends true
+          ? K
+          : R extends object
+            ? `${K}.${RowPaths<R, DecDepth[D]>}`
+            : never
+        : E[K] extends ManyBuilder<infer R, any>
+          ? R extends object
+            ? `${K}.${RowPaths<R, DecDepth[D]>}`
+            : never
+          : never;
+    }[ModelKey<E>];
+
+type BoolKey<E> = {
+  [K in keyof E]-?: E[K] extends FieldBuilder<"boolean", boolean, boolean, any> ? K & string : never;
+}[keyof E];
+
+type ReachActor<E, D extends Depth> = [D] extends [0]
+  ? never
+  : {
+      [K in ModelKey<E>]: TargetOf<E[K]> extends infer R
+        ? [R] extends [object]
+          ? IsActor<R> extends true
+            ? R
+            : ReachActor<R, DecDepth[D]>
+          : never
+        : never;
+    }[ModelKey<E>];
+
+type MeBool<E> = BoolKey<E> | (BoolKey<ReachActor<E, 5>> & string);
+
+/** Every path `.roles()` accepts on this model. */
+export type RolePath<E> = "$me" | (MeBool<E> extends never ? never : `$me.${MeBool<E>}`) | RowPaths<E, 5>;
+
+type HasSelf<R> = {
+  [K in keyof R]: R[K] extends "$me" ? ("$me" extends R[K] ? true : never) : never;
+}[keyof R] extends never
+  ? false
+  : true;
+
+type LitOf<B> = ValueOfField<B>;
+
+type WhenValue<E, B> = B extends FieldBuilder<"boolean", boolean, boolean, any>
+  ? boolean | { readonly not: boolean | readonly boolean[] } | (MeBool<E> extends never ? never : `$me.${MeBool<E>}`)
+  : B extends FieldBuilder<"ref", boolean, boolean, any>
+    ? "$me" | Id | Ref | { readonly not: "$me" | Id | Ref | readonly ("$me" | Id | Ref)[] }
+    : LitOf<B> | readonly LitOf<B>[] | { readonly not: LitOf<B> | readonly LitOf<B>[] };
+
+/** Row conditions on a rule. Values are literals, `Schema.not(...)`, or a `$me` path. */
+export type When<E> = {
+  [K in StoredKey<E>]?: WhenValue<E, E[K]>;
 };
 
-type PolicySlot = {
-  compile: () => readonly RowSet[];
+type RoleName<R> = keyof R & string;
+
+type Clause<R, E> =
+  | "everyone"
+  | RoleName<R>
+  | { role: "everyone" | RoleName<R>; when: When<E> };
+
+export type RulesSpec<E, R> = {
+  read: Clause<R, E> | readonly Clause<R, E>[];
+  write?: Clause<R, E> | readonly Clause<R, E>[];
+  fields?: {
+    [K in StoredKey<E>]?: {
+      read?: Clause<R, E> | readonly Clause<R, E>[];
+      write?: Clause<R, E> | readonly Clause<R, E>[];
+    };
+  };
 };
 
-export function modelAccess(entity: EntityDef): readonly RowSet[] | undefined {
-  return readPolicy(entity, MODEL_ACCESS);
+type ReadKeys<Fields> = {
+  [K in keyof Fields]: Fields[K] extends { read: unknown } ? K : never;
+}[keyof Fields];
+
+type FieldMarks<U> = U extends { fields?: infer Fields }
+  ? [ReadKeys<Fields>] extends [never]
+    ? {}
+    : FieldReads<ReadKeys<Fields> & string>
+  : {};
+
+/** A model whose named fields come back as `T | undefined`, because a read rule can hide them. */
+export type FieldReads<Keys extends string> = { readonly [FIELD_READ]: { readonly [K in Keys]: true } };
+
+export type ReadGuarded<E, K> = E extends { readonly [FIELD_READ]: infer FR }
+  ? [K] extends [keyof FR]
+    ? true
+    : false
+  : false;
+
+type Branded<F, R> = HasSelf<R> extends true ? F & ActorModel : F;
+
+export type Model<F> = F & {
+  roles<const R extends Record<string, RolePath<F>>>(spec: R): Branded<F, R> & {
+    rules<const U extends RulesSpec<F, R>>(spec: U): Branded<F, R> & FieldMarks<U>;
+  };
+  rules<const U extends RulesSpec<F, Record<never, never>>>(spec: U): F & FieldMarks<U>;
+};
+
+/** A clause as stored. A string is a role name or `"everyone"`. */
+export type RuleClause =
+  | "everyone"
+  | string
+  | { readonly role: string; readonly when?: Readonly<Record<string, unknown>> };
+
+export type StoredRules = {
+  readonly read: RuleClause | readonly RuleClause[];
+  readonly write?: RuleClause | readonly RuleClause[];
+  readonly fields?: Readonly<
+    Record<string, { readonly read?: RuleClause | readonly RuleClause[]; readonly write?: RuleClause | readonly RuleClause[] }>
+  >;
+};
+
+export function modelRoles(entity: EntityDef): Readonly<Record<string, string>> | undefined {
+  return (entity as { [ROLES]?: Readonly<Record<string, string>> })[ROLES];
 }
 
-/** Mutate grant. `undefined` means "not set" — writes then follow the query grant. */
-export function modelWrite(entity: EntityDef): readonly RowSet[] | undefined {
-  return readPolicy(entity, MODEL_WRITE);
+export function modelRules(entity: EntityDef): StoredRules | undefined {
+  return (entity as { [RULES]?: StoredRules })[RULES];
 }
-
-function readPolicy(entity: EntityDef, symbol: symbol): readonly RowSet[] | undefined {
-  const slot = (entity as { [key: symbol]: PolicySlot | undefined })[symbol];
-  if (!slot) return undefined;
-  return slot.compile();
-}
-
-type FieldKey<E> = {
-  [K in keyof E]-?: E[K] extends AnyFieldBuilder ? K : never;
-}[keyof E] &
-  string;
-
-type PolicyCmp<B> =
-  | Actor
-  | ValueOfField<B>
-  | readonly ValueOfField<B>[]
-  | { not: ValueOfField<B> | readonly ValueOfField<B>[] }
-  | (B extends FieldBuilder<"ref", boolean, boolean, unknown> ? PickCmp : never);
-
-/** Equality map. A value is a literal, the caller (`me`), `not(...)`, or a `pick`. */
-export type PolicyWhere<E extends EntityDef> = {
-  [K in FieldKey<E>]?: PolicyCmp<E[K]>;
-};
-
-/**
- * A description of rows. Compiling a policy does not run it and does not
- * load the rows. A function query's `where` has the same shape and does run,
- * as an indexed read.
- */
-export type RowSelection<E extends EntityDef = EntityDef> = RowSet & {
-  pick<K extends FieldKey<E>>(field: K): PickCmp;
-};
-
-export type PolicyModel<E extends EntityDef> = {
-  where(where: PolicyWhere<E>): RowSelection<E>;
-};
 
 /** `issue` → `issues`. The last word only, so `issueClaim` → `issueClaims`. */
 export type Plural<S extends string> = S extends `${string}${"a" | "e" | "i" | "o" | "u"}y`
@@ -294,48 +399,15 @@ export type Plural<S extends string> = S extends `${string}${"a" | "e" | "i" | "
       ? `${S}es`
       : `${S}s`;
 
-type ModelsOf<Es> = {
-  [K in keyof Es as string extends K ? never : number extends K ? never : K & string]: Es[K] extends EntityDef
-    ? Es[K]
-    : never;
-};
+type Uncap<S extends string> = S extends `${infer Head}${infer Tail}` ? `${Lowercase<Head>}${Tail}` : S;
 
-/** `db` inside a policy. `db.issues.where(...)` describes rows. It does not run. */
-export type PolicyDb<Es extends Entities> = {
-  [K in keyof ModelsOf<Es> as Plural<K & string>]: PolicyModel<ModelsOf<Es>[K]>;
-};
+/** `Issue` and `issue` both name the collection `issues`. */
+export type Collection<S extends string> = Plural<Uncap<S>>;
 
-type GrantFn<Es extends Entities> = (
-  db: PolicyDb<Es>,
-  me: Actor,
-) => RowSet | readonly RowSet[];
-
-/** Models whose `.query()` / `.mutate()` callbacks see every model as `db.issues`, `db.members`, …. */
+/** Models grouped by `Schema.define`, plus the built schema. */
 export type Defined<Es extends Entities> = {
-  /** Built on first read, after policies attached above this line have been stored. */
   readonly schema: AppSchema<Es>;
-} & {
-  [K in keyof Es]: WithGrants<Es[K], Es>;
-};
-
-export type WithGrants<E extends EntityDef, Es extends Entities> = E & {
-  query(define: GrantFn<Es>): WithGrants<E, Es>;
-  mutate(define: GrantFn<Es>): WithGrants<E, Es>;
-  /** @deprecated Use `.query()`. */
-  access(define: GrantFn<Es>): WithGrants<E, Es>;
-  /** @deprecated Use `.mutate()`. */
-  write(define: GrantFn<Es>): WithGrants<E, Es>;
-};
-
-type LooseGrant = (sets: { [name: string]: PolicyModel<EntityDef> }, me: Actor) => RowSet | readonly RowSet[];
-
-/** The fields object. `.query()` / `.mutate()` are typed by `Schema.define`. */
-export type Ruled<F extends EntityDef> = F;
-
-/** `not("done")` — the field must not hold that value. Still an index check. */
-export function not<T extends string | number | boolean>(value: T | readonly T[]): { readonly not: T | readonly T[] } {
-  return { not: value };
-}
+} & Es;
 
 /** Plural of a `Schema.build` key. `issue` → `issues`, `issueClaim` → `issueClaims`. */
 export function pluralize(name: string): string {
@@ -343,6 +415,12 @@ export function pluralize(name: string): string {
   if (/[^aeiou]y$/.test(name)) return `${name.slice(0, -1)}ies`;
   return `${name}s`;
 }
+
+/** `Issue` → `issues`, `issue` → `issues`. The name queries use on `db`. */
+export function collectionName(name: string): string {
+  return pluralize(name.slice(0, 1).toLowerCase() + name.slice(1));
+}
+
 
 /**
  * Where a stamped entity keeps its name. A symbol, and non-enumerable, so
@@ -356,6 +434,11 @@ const MODELS = Symbol("schemaModels");
  * the query builder, transactions, policy assembly — resolves names through this,
  * so the object key in `Schema.build` is the ONLY place a name is ever written.
  */
+/** The models `Schema.define` grouped this entity with, if it has been grouped. */
+export function entityModels(entity: EntityDef): Entities | undefined {
+  return (entity as { [MODELS]?: Entities })[MODELS];
+}
+
 export function entityName(entity: EntityDef): string {
   const name = (entity as { [ENTITY_NAME]?: string })[ENTITY_NAME];
   if (name === undefined) {
@@ -426,56 +509,30 @@ export const Schema = {
    * through `from` checks every value is a field builder AT THE DEFINITION, not
    * three files away where the registry assembles.
    */
-  from<F extends EntityDef>(fields: F): Ruled<F> {
+  from<F extends EntityDef>(fields: F): Model<F> {
     for (const [field, builder] of Object.entries(fields)) {
-      if (!(builder instanceof FieldBuilder)) {
-        throw new Error(
-          `Field "${field}" is not a field builder — use Schema.string(), Schema.ref(…), ….`,
-        );
+      if (builder instanceof FieldBuilder || builder instanceof ManyBuilder) continue;
+      throw new Error(
+        `Field "${field}" is not a field builder — use Schema.string(), Schema.ref(…), Schema.many(…), ….`,
+      );
+    }
+    const roles = (spec: Record<string, string>) => {
+      for (const [name, path] of Object.entries(spec)) {
+        if (typeof path !== "string" || path.length === 0) {
+          throw new Error(`Role "${name}" needs a path.`);
+        }
       }
-    }
-    const install = (symbol: symbol, label: string) => {
-      return (define: LooseGrant) => {
-        let cached: readonly RowSet[] | undefined;
-        const slot: PolicySlot = {
-          compile() {
-            if (cached) return cached;
-            const models = (fields as { [MODELS]?: Entities })[MODELS];
-            if (!models) {
-              throw new Error("Schema.build these models before a policy runs.");
-            }
-            const sets: { [name: string]: PolicyModel<EntityDef> } = {};
-            for (const [name, entity] of Object.entries(models)) {
-              sets[pluralize(name)] = policyModel(entity);
-            }
-            const built = define(sets, actor);
-            cached = normalizePolicy(built, fields, label);
-            return cached;
-          },
-        };
-        Object.defineProperty(fields, symbol, {
-          value: slot,
-          enumerable: false,
-          configurable: true,
-        });
-        return fields;
-      };
+      Object.defineProperty(fields, ROLES, { value: spec, enumerable: false, configurable: true });
+      return fields;
     };
-    const queryGrant = install(MODEL_ACCESS, "Query grant");
-    const mutateGrant = install(MODEL_WRITE, "Mutate grant");
-    for (const [name, value] of [
-      ["query", queryGrant],
-      ["access", queryGrant],
-      ["mutate", mutateGrant],
-      ["write", mutateGrant],
-    ] as const) {
-      Object.defineProperty(fields, name, {
-        enumerable: false,
-        configurable: true,
-        value,
-      });
-    }
-    return fields as Ruled<F>;
+    const rules = (spec: StoredRules) => {
+      if (spec.read === undefined) throw new Error("rules() needs a read list.");
+      Object.defineProperty(fields, RULES, { value: spec, enumerable: false, configurable: true });
+      return fields;
+    };
+    Object.defineProperty(fields, "roles", { enumerable: false, configurable: true, value: roles });
+    Object.defineProperty(fields, "rules", { enumerable: false, configurable: true, value: rules });
+    return fields as Model<F>;
   },
 
   /** Assemble the app's schema: `Schema.build({ user: User, team: Team, todo: Todo })`. */
@@ -484,9 +541,9 @@ export const Schema = {
   },
 
   /**
-   * Group the models so a policy can say `db.issues` and `db.members`.
-   * Keys are singular. The callback sees the plurals. Attach `.query()` and
-   * `.mutate()` before reading `.schema`: that is when the fingerprint is taken.
+   * Group the models. A query sees each key as a plural on `db`: `Issue` and
+   * `issue` are both `db.issues`. Attach `.roles()` and `.rules()` before
+   * reading `.schema`: that is when the fingerprint is taken.
    */
   define<Es extends { [K in keyof Es]: EntityDef }>(entities: Es): Defined<Es> {
     for (const entity of Object.values(entities)) {
@@ -596,6 +653,21 @@ export const Schema = {
   ref<E extends EntityDef>(target: E | (() => E)): FieldBuilder<"ref", false, false, E> {
     return new FieldBuilder({ type: "ref", multiple: false, optional: false }, target);
   },
+
+  /**
+   * A reverse relation. Nothing is stored. `Schema.many(() => Member, "team")`
+   * is every Member whose `team` points here, read through that field's index.
+   * The field name is checked against the related model.
+   */
+  many<E extends EntityDef, const FK extends RefKey<E>>(
+    target: E | (() => E),
+    field: FK,
+  ): ManyBuilder<E, FK> {
+    return new ManyBuilder(target, field);
+  },
+
+  /** A value the row must not hold. Generic, so `Schema.not("dne")` fails against a `oneOf`. */
+  not,
 
   /**
    * A field holding any of several scalar types: `Schema.union(Schema.string(),
@@ -731,94 +803,23 @@ export function fieldOf(schema: Schema, predicate: Id): Field {
  * and server each compute it from the code they are running; a mismatch means the
  * two sides are different generations and must not talk past each other.
  */
-function policyModel<E extends EntityDef>(entity: E): PolicyModel<E> {
-  return {
-    where(where: PolicyWhere<E>): RowSelection<E> {
-      const spec = { ...(where as Record<string, unknown>) };
-      for (const [field, value] of Object.entries(spec)) {
-        if (!(entity[field] instanceof FieldBuilder)) {
-          throw new Error(`where names "${field}", which is not a field.`);
-        }
-        assertCmp(value, field);
-      }
-      const set: RowSet = { kind: "rows", entity, where: spec };
-      return Object.assign(set, {
-        pick(field: string): PickCmp {
-          if (!(entity[field] instanceof FieldBuilder)) {
-            throw new Error(`pick names "${field}", which is not a field.`);
-          }
-          if (!hasIndexedBound(spec)) {
-            throw new Error(`pick("${field}") needs a where equality, so it stays a semi-join.`);
-          }
-          return { kind: "pick", entity, where: spec, field };
-        },
-      });
-    },
-  };
-}
-
-function hasIndexedBound(where: Readonly<Record<string, unknown>>): boolean {
-  return Object.values(where).some((value) => isActor(value) || isScalarCmp(value) || (Array.isArray(value) && value.every(isScalarCmp)));
-}
-
-function assertCmp(value: unknown, field: string): void {
-  if (isActor(value) || isNotCmp(value) || isPickCmp(value) || isScalarCmp(value)) return;
-  if (Array.isArray(value) && value.every(isScalarCmp)) return;
-  throw new Error(
-    `where.${field} must be a value, me, not(...), or .pick(). A policy cannot filter rows with a function.`,
-  );
-}
-
-function isScalarCmp(value: unknown): boolean {
-  if (value === null || value === undefined) return false;
-  const kind = typeof value;
-  if (kind === "string" || kind === "number" || kind === "boolean") return true;
-  if (typeof value === "object" && value !== null && "id" in value && Object.keys(value).length === 1) return true;
-  return false;
-}
-
-function normalizePolicy(built: RowSet | readonly RowSet[], self: EntityDef, label: string): readonly RowSet[] {
-  const list = Array.isArray(built) ? built : [built];
-  for (const set of list) {
-    if (!set || set.kind !== "rows") {
-      throw new Error(`${label} must return where() rows, or an array of them.`);
-    }
-    if (set.entity !== self) {
-      throw new Error(`${label} must return rows of this model, not another one.`);
-    }
+function relationsOf(entity: EntityDef): { name: string; target: string; field: string }[] {
+  const out: { name: string; target: string; field: string }[] = [];
+  for (const [name, builder] of Object.entries(entity)) {
+    if (!(builder instanceof ManyBuilder)) continue;
+    out.push({ name, target: entityName(manyTarget(builder)), field: builder.field });
   }
-  return list;
-}
-
-function ruleDigest(rules: readonly RowSet[] | undefined): unknown {
-  if (!rules) return null;
-  return rules.map((set) => ({
-    entity: entityName(set.entity),
-    where: digestWhere(set.where),
-  }));
-}
-
-function digestWhere(where: Readonly<Record<string, unknown>>): unknown[] {
-  return Object.keys(where)
-    .sort()
-    .map((field) => ({ field, value: digestCmp(where[field]) }));
-}
-
-function digestCmp(value: unknown): unknown {
-  if (isActor(value)) return { actor: true };
-  if (isNotCmp(value)) return { not: value.not };
-  if (isPickCmp(value)) {
-    return { pick: entityName(value.entity), field: value.field, where: digestWhere(value.where) };
-  }
-  return value ?? null;
+  out.sort((a, b) => a.name.localeCompare(b.name));
+  return out;
 }
 
 export function schemaHash(entities: Entities): string {
   const canonical = Object.entries(entities)
     .map(([entity, fields]) => ({
       name: entity,
-      access: ruleDigest(modelAccess(fields)),
-      write: ruleDigest(modelWrite(fields)),
+      roles: modelRoles(fields) ?? null,
+      rules: modelRules(fields) ?? null,
+      many: relationsOf(fields),
       fields: eachField(fields)
         .map(([name, builder]) => ({
           name,

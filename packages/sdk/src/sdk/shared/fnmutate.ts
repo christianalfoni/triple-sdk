@@ -8,19 +8,22 @@
  * delta and its subject snapshots win and the client rebases.
  */
 
-import { writeAllows } from "./access.ts";
+import { fieldsWriteAllowed, writeAllows } from "./access.ts";
 import { collabPlainText } from "./collab.ts";
-import { hashText } from "./fnquery.ts";
+import { hashText, type QueryCtx } from "./fnquery.ts";
 import type { ValueOfField } from "./query.ts";
 import type { MutateMessage } from "./protocol.ts";
 import {
+  collectionName,
   eachField,
   entityName,
   predicateOf,
   subjectEntityName,
   type AnyFieldBuilder,
   type AppSchema,
+  type Collection,
   type EntityDef,
+  type Entities,
   FieldBuilder,
   type FieldType,
 } from "./schema.ts";
@@ -54,7 +57,19 @@ export type MutationRow<E extends EntityDef> = { readonly id: string } & {
       : ValueOfField<E[K]>;
 };
 
-type PatchOf<E extends EntityDef> = Partial<Omit<MutationRow<E>, "id">>;
+type Writable<B> = B extends FieldBuilder<"ref", boolean, boolean, unknown> ? Ref | Id : ValueOfField<B>;
+
+/** A patch. A ref accepts the caller's id, which is a string, or a `{ id }`. */
+type PatchOf<E extends EntityDef> = Partial<{
+  [K in keyof E as E[K] extends AnyFieldBuilder ? K : never]: E[K] extends FieldBuilder<
+    FieldType,
+    true,
+    boolean,
+    unknown
+  >
+    ? Writable<E[K]>[]
+    : Writable<E[K]>;
+}>;
 
 /**
  * What a mutation is allowed to do. Reads see the store plus this run's own
@@ -68,12 +83,12 @@ export type MutDb = {
   id<E extends EntityDef>(entity: E): Ref<E>;
 };
 
-export class FunctionMutation<Args extends object, Result> {
+export class FunctionMutation<Args extends object, Result, Db = MutDb> {
   readonly kind = "function-mutation" as const;
-  readonly fn: (db: MutDb, args: Args) => Result | Promise<Result>;
+  readonly fn: (db: Db, ctx: QueryCtx, args: Args) => Result | Promise<Result>;
   hash: string;
 
-  constructor(fn: (db: MutDb, args: Args) => Result | Promise<Result>, hash?: string) {
+  constructor(fn: (db: Db, ctx: QueryCtx, args: Args) => Result | Promise<Result>, hash?: string) {
     this.fn = fn;
     this.hash = hash ?? hashText(fn.toString());
   }
@@ -84,14 +99,47 @@ export class FunctionMutation<Args extends object, Result> {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type AnyFunctionMutation = FunctionMutation<any, any>;
+// The db type parameter is contravariant. `any` lets every schema's mutation
+// sit in one registry and be passed to `client.mutate`.
+export type AnyFunctionMutation = FunctionMutation<any, any, any>;
 
-export function mutation<Args extends object, Result>(
-  fn: (db: MutDb, args: Args) => Result | Promise<Result>,
-  hash?: string,
-): FunctionMutation<Args, Result> {
-  return new FunctionMutation(fn, hash);
-}
+type SchemaEntities<S> = S extends AppSchema<infer Es> ? Es : S;
+
+type MutModels<Es> = {
+  [K in keyof Es as string extends K ? never : number extends K ? never : Collection<K & string>]: Es[K] extends EntityDef
+    ? MutModel<Es[K]>
+    : never;
+};
+
+type MutModel<E extends EntityDef> = {
+  get(id: Ref<E> | Id): Promise<MutationRow<E> | null>;
+  update(id: Ref<E> | Id, patch: PatchOf<E>): Promise<void>;
+  create(data: PatchOf<E> & Record<string, unknown>): Promise<Ref<E>>;
+  remove(id: Ref<E> | Id): Promise<void>;
+};
+
+/** `db` in a mutation: `db.issues.update`, plus `db.now()` and `db.id()`. */
+export type MutSets<Es extends Entities = Entities> = MutDb & MutModels<Es>;
+
+type MutFn<S extends AppSchema<any>, Args extends object, Result> = (
+  db: MutSets<SchemaEntities<S>>,
+  ctx: QueryCtx,
+  args: Args,
+) => Result | Promise<Result>;
+
+/**
+ * `Mutation.from(schema)(async (db, { me }, args) => db.issues.update(...))`.
+ * The schema value types `db` and is not read. `me` is the signed-in caller.
+ */
+export const Mutation = {
+  from<S extends AppSchema<any>>(schema: S) {
+    void schema;
+    return <Args extends object, Result>(
+      fn: MutFn<S, Args, Result>,
+      hash?: string,
+    ): FunctionMutation<Args, Result, MutSets<SchemaEntities<S>>> => new FunctionMutation(fn, hash);
+  },
+};
 
 export function isFunctionMutation(value: unknown): value is FunctionMutation<object, unknown> {
   return (
@@ -113,7 +161,7 @@ export function defineMutations(
   const map = new Map<string, AnyFunctionMutation>();
   const add = (hash: string, fn: AnyFunctionMutation, stamp: boolean) => {
     if (!isFunctionMutation(fn)) {
-      throw new Error(`Registry entry "${hash}" is not a mutation() function.`);
+      throw new Error(`Registry entry "${hash}" is not a Mutation.from() function.`);
     }
     if (stamp) fn.stamp(hash);
     if (map.has(hash)) throw new Error(`Duplicate function mutation hash "${hash}".`);
@@ -161,6 +209,8 @@ export async function executeMutation(options: {
   store: Readable;
   schema: AppSchema;
   seed: MutationSeed;
+  /** The connection's caller. Writes are checked against the rules when this is set. */
+  actor?: Id;
   visible?: (subject: Id) => boolean;
 }): Promise<ExecutedMutation> {
   const subjects = new Set<Id>();
@@ -227,9 +277,23 @@ export async function executeMutation(options: {
     },
   };
 
+  for (const [name, entity] of Object.entries(options.schema.entities)) {
+    const model = collectionName(name);
+    (db as unknown as Record<string, unknown>)[model] = {
+      get: (id: Ref | Id) => db.get(id as Ref<EntityDef>),
+      update: (id: Ref | Id, patch: PatchOf<EntityDef>) => db.set(id as Ref<EntityDef>, patch),
+      create: async (data: PatchOf<EntityDef>) => {
+        const id = db.id(entity);
+        await db.set(id, data);
+        return id;
+      },
+      remove: (id: Ref | Id) => db.remove(id),
+    };
+  }
+
   let returned: unknown;
   try {
-    returned = await options.mutation.fn(db, options.args as never);
+    returned = await options.mutation.fn(db as never, { me: options.actor ?? "" }, options.args as never);
   } catch (cause) {
     if (cause instanceof MutationRejected) throw cause;
     const detail = cause instanceof Error ? cause.message : String(cause);
@@ -242,6 +306,36 @@ export async function executeMutation(options: {
     throw new MutationRejected("invalid", "A mutation must return JSON.");
   }
   const built = tx.build();
+  if (options.actor) {
+    const after = withDelta(options.store, built.delta);
+    const deleted = new Set<Id>();
+    for (const operation of built.operations) {
+      if (operation.op === "delete") deleted.add(operation.subject);
+    }
+    const fieldsBySubject = new Map<Id, Set<string>>();
+    for (const triple of [...built.delta.added, ...built.delta.removed]) {
+      const slash = triple[1].indexOf("/");
+      if (slash === -1) continue;
+      let fields = fieldsBySubject.get(triple[0]);
+      if (!fields) fieldsBySubject.set(triple[0], (fields = new Set()));
+      fields.add(triple[1].slice(slash + 1));
+    }
+    for (const subject of deleted) {
+      const entity = options.schema.entities[subjectEntityName(subject)];
+      if (!entity) continue;
+      if (!writeAllows(options.store, entity, options.actor, subject)) {
+        throw new MutationRejected("access", `Not allowed to write ${subject}.`);
+      }
+    }
+    for (const [subject, fields] of fieldsBySubject) {
+      if (deleted.has(subject)) continue;
+      const entity = options.schema.entities[subjectEntityName(subject)];
+      if (!entity) continue;
+      if (!fieldsWriteAllowed(after, entity, options.actor, subject, [...fields])) {
+        throw new MutationRejected("access", `Not allowed to write ${subject}.`);
+      }
+    }
+  }
   return { result, operations: built.operations, delta: built.delta, subjects: [...subjects] };
 }
 

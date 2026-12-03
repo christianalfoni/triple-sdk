@@ -18,13 +18,14 @@ import {
   defineRegistry,
   keep,
   overlapsReadSet,
-  query,
+  Query,
   wireHash,
   type SealedReadSet,
 } from "../sdk/shared/fnquery.ts";
 import { SchemaMismatchError, type FnResultMessage } from "../sdk/shared/protocol.ts";
 import { hashQueryAst } from "../sdk/fn/extract.ts";
-import { Schema, not } from "../sdk/shared/schema.ts";
+import { Mutation, defineMutations } from "../sdk/shared/fnmutate.ts";
+import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { renderRegistry, transformQueryModule } from "../sdk/fn/extract.ts";
@@ -36,28 +37,28 @@ import { openForMe } from "./fn/queries.ts";
 import { testMutations } from "./fnmutate.ts";
 import { testCollab } from "./collab.ts";
 
-const openCount = query<typeof schema>()(async (db, { me }) => {
-  const open = await db.issues.where({ owner: me, status: not("done") });
+const openCount = Query.from(schema)(async (db, { me }) => {
+  const open = await db.issues.where({ owner: me, status: Query.not("done") });
   return open.length;
 });
 
-const openByStatus = query<typeof schema>()(async (db) => {
+const openByStatus = Query.from(schema)(async (db) => {
   const open = await db.issues.where({ status: "open" });
   return open.length;
 });
 
-const inWindow = query<typeof schema>()(async (db) => {
+const inWindow = Query.from(schema)(async (db) => {
   const rows = await db.issues.where({ updatedAt: { gte: 10, lt: 20 } });
   return rows.map((issue) => issue.id).sort();
 });
 
-const statusOf = query<typeof schema>()(async (db, _ctx, args: { id: string }) => {
+const statusOf = Query.from(schema)(async (db, _ctx, args: { id: string }) => {
   const issue = await db.issues.get(args.id);
   return issue ? issue.status : null;
 });
 
-const ownerNames = query<typeof schema>()(async (db, { me }) => {
-  const open = await db.issues.where({ owner: me, status: not("done") });
+const ownerNames = Query.from(schema)(async (db, { me }) => {
+  const open = await db.issues.where({ owner: me, status: Query.not("done") });
   const names: string[] = [];
   for (const issue of open) {
     const owner = await db.issues.follow(issue, "owner");
@@ -149,6 +150,7 @@ async function main(): Promise<void> {
   await testExtract();
   await testHashAndSchema();
   await testAccessClass();
+  await testFieldRules();
   await testCoverage();
   await testMutations();
   await testCollab();
@@ -165,8 +167,8 @@ async function testReads(): Promise<void> {
   check(
     "projection drops done issues",
     JSON.stringify(projected.result) === JSON.stringify([
-      { id: "issue_a1", title: "Ship it" },
-      { id: "issue_a3", title: "Later" },
+      { status: "open", title: "Ship it" },
+      { status: "open", title: "Later" },
     ]),
     JSON.stringify(projected.result),
   );
@@ -393,7 +395,7 @@ async function testAccess(): Promise<void> {
 }
 
 async function testDemoPolicy(): Promise<void> {
-  const texts = query<typeof demoSchema>()(async (db) => {
+  const texts = Query.from(demoSchema)(async (db) => {
     const rows = await db.todos.where({});
     return rows.map((todo) => todo.text).sort();
   });
@@ -413,7 +415,7 @@ async function testDemoPolicy(): Promise<void> {
 
   const [subject] = server.storage.match([undefined, "todo/text", "Ada's private todo"])[0] ?? [];
   check("private id is in the store", typeof subject === "string");
-  const one = query<typeof demoSchema>()(async (db, _ctx, args: { id: string }) => db.todos.get(args.id));
+  const one = Query.from(demoSchema)(async (db, _ctx, args: { id: string }) => db.todos.get(args.id));
   const server2 = new TripleServer({
     schema: demoSchema,
     policy: demoPolicy,
@@ -649,23 +651,33 @@ async function testHashAndSchema(): Promise<void> {
 }
 
 async function testAccessClass(): Promise<void> {
-  const AUser = Schema.from({ name: Schema.string() });
-  const ATeam = Schema.from({ name: Schema.string() });
-  const AMember = Schema.from({
-    team: Schema.ref(ATeam),
+  const AUser = Schema.from({ name: Schema.string() }).roles({ self: "$me" });
+  type ATeamFields = {
+    name: FieldBuilder<"string", false, false>;
+    members: ManyBuilder<AMemberFields, "team">;
+  };
+  type AMemberFields = {
+    team: FieldBuilder<"ref", false, false, ATeamFields>;
+    user: FieldBuilder<"ref", false, false, typeof AUser>;
+  };
+  const ATeam: ATeamFields = Schema.from({
+    name: Schema.string(),
+    members: Schema.many((): AMemberFields => AMember, "team"),
+  });
+  const AMember: AMemberFields = Schema.from({
+    team: Schema.ref((): ATeamFields => ATeam),
     user: Schema.ref(AUser),
   });
-  const aIssue = Schema.from({
+  const AIssue = Schema.from({
     title: Schema.string(),
     status: Schema.string(),
     team: Schema.ref(ATeam),
-  });
-  const accessApp = Schema.define({ user: AUser, team: ATeam, member: AMember, issue: aIssue });
-  const AIssue = accessApp.issue.query((db, me) =>
-    db.issues.where({ team: db.members.where({ user: me }).pick("team") }),
-  );
+  })
+    .roles({ member: "team.members.user" })
+    .rules({ read: "member", write: "member" });
+  const accessApp = Schema.define({ user: AUser, team: ATeam, member: AMember, issue: AIssue });
   const accessSchema = accessApp.schema;
-  const titles = query<typeof accessSchema>()(async (db, _ctx, args: { team: Ref }) => {
+  const titles = Query.from(accessSchema)(async (db, _ctx, args: { team: Ref }) => {
     const rows = await db.issues.where({ team: args.team });
     return rows.map((issue) => issue.title).sort();
   });
@@ -735,6 +747,132 @@ async function testAccessClass(): Promise<void> {
     "user_a",
   );
   check("another team's issue stays hidden", JSON.stringify(hidden.result) === "[]", JSON.stringify(hidden.result));
+}
+
+async function testFieldRules(): Promise<void> {
+  type TeamFields = {
+    name: FieldBuilder<"string", false, false>;
+    members: ManyBuilder<MemberFields, "team">;
+  };
+  type MemberFields = {
+    team: FieldBuilder<"ref", false, false, TeamFields>;
+    user: FieldBuilder<"ref", false, false, typeof Owner>;
+  };
+  const Owner = Schema.from({ name: Schema.string(), isAdmin: Schema.boolean() }).roles({
+    self: "$me",
+    admin: "$me.isAdmin",
+  });
+  const Team: TeamFields = Schema.from({
+    name: Schema.string(),
+    members: Schema.many((): MemberFields => Mate, "team"),
+  });
+  const Mate: MemberFields = Schema.from({
+    team: Schema.ref((): TeamFields => Team),
+    user: Schema.ref(Owner),
+  });
+  const Item = Schema.from({
+    title: Schema.string(),
+    status: Schema.string(),
+    notes: Schema.string(),
+    owner: Schema.ref(Owner),
+    team: Schema.ref(Team),
+  })
+    .roles({ owner: "owner", teammate: "team.members.user", admin: "$me.isAdmin" })
+    .rules({
+      read: ["owner", "teammate", "admin"],
+      write: ["owner", "admin"],
+      fields: {
+        notes: { read: ["owner", "admin"] },
+        status: { write: ["owner", "teammate", "admin"] },
+      },
+    });
+  const fieldApp = Schema.define({ user: Owner, team: Team, member: Mate, issue: Item });
+  const fieldSchema = fieldApp.schema;
+  const detail = Query.from(fieldSchema)(async (db, _ctx, args: { id: string }) => {
+    const row = await db.issues.get(args.id).select({ title: true, notes: true, status: true });
+    return row;
+  });
+  const teams = Query.from(fieldSchema)(async (db, { me }) => {
+    const rows = await db.teams.where({ members: { user: me } }).select({ name: true });
+    return rows.map((row) => row.name);
+  });
+  const server = new TripleServer({
+    schema: fieldSchema,
+    queries: defineRegistry({ [detail.hash]: detail, [teams.hash]: teams }),
+    mutations: defineMutations({}),
+  });
+  const tx = server.transaction();
+  tx.edit(Owner, "user_owner").name = "Ada";
+  tx.edit(Owner, "user_owner").isAdmin = false;
+  tx.edit(Owner, "user_team").name = "Bea";
+  tx.edit(Owner, "user_team").isAdmin = false;
+  tx.edit(Owner, "user_admin").name = "Cy";
+  tx.edit(Owner, "user_admin").isAdmin = true;
+  tx.edit(Team, "team_1").name = "Platform";
+  tx.edit(Mate, "member_team").team = { id: "team_1" };
+  tx.edit(Mate, "member_team").user = { id: "user_team" };
+  const issue = tx.edit(Item, "issue_1");
+  issue.title = "Secret title";
+  issue.status = "open";
+  issue.notes = "private";
+  issue.owner = { id: "user_owner" };
+  issue.team = { id: "team_1" };
+  server.commit(tx);
+
+  const request = {
+    kind: "fn" as const,
+    schema: fieldSchema.hash,
+    hash: detail.hash,
+    args: { id: "issue_1" },
+  };
+  const ownerView = await server.functions.run(request, "user_owner");
+  const teamView = await server.functions.run(request, "user_team");
+  const adminView = await server.functions.run(request, "user_admin");
+  check("the owner reads notes", JSON.stringify(ownerView.result) === JSON.stringify({ notes: "private", status: "open", title: "Secret title" }), JSON.stringify(ownerView.result));
+  check("a teammate does not receive notes", JSON.stringify(teamView.result) === JSON.stringify({ status: "open", title: "Secret title" }), JSON.stringify(teamView.result));
+  check("an admin reads notes", (adminView.result as { notes?: string }).notes === "private");
+
+  const named = await server.functions.run(
+    { kind: "fn", schema: fieldSchema.hash, hash: teams.hash, args: {} },
+    "user_team",
+  );
+  check("where on a many-relation is the teams you belong to", JSON.stringify(named.result) === JSON.stringify(["Platform"]), JSON.stringify(named.result));
+
+  const setStatus = Mutation.from(fieldSchema)(async (db, _ctx, args: { id: string; status: string }) => {
+    await db.issues.update(args.id, { status: args.status });
+  });
+  const setTitle = Mutation.from(fieldSchema)(async (db, _ctx, args: { id: string; title: string }) => {
+    await db.issues.update(args.id, { title: args.title });
+  });
+  const host = new TripleServer({
+    schema: fieldSchema,
+    queries: defineRegistry({}),
+    mutations: defineMutations({ [setStatus.hash]: setStatus, [setTitle.hash]: setTitle }),
+  });
+  const copy = host.transaction();
+  copy.edit(Owner, "user_owner").name = "Ada";
+  copy.edit(Owner, "user_team").name = "Bea";
+  copy.edit(Team, "team_1").name = "Platform";
+  copy.edit(Mate, "member_team").team = { id: "team_1" };
+  copy.edit(Mate, "member_team").user = { id: "user_team" };
+  const copied = copy.edit(Item, "issue_1");
+  copied.title = "Secret title";
+  copied.status = "open";
+  copied.notes = "private";
+  copied.owner = { id: "user_owner" };
+  copied.team = { id: "team_1" };
+  host.commit(copy);
+  const seed = { now: 5, nonce: "abcd1234" };
+  const statusWrite = await host.mutations.run(
+    { kind: "mutate", schema: fieldSchema.hash, hash: setStatus.hash, args: { id: "issue_1", status: "done" }, seed, mutationId: "s1" },
+    "user_team",
+  );
+  check("a teammate may set status", statusWrite.kind === "ack", JSON.stringify(statusWrite));
+  const titleWrite = await host.mutations.run(
+    { kind: "mutate", schema: fieldSchema.hash, hash: setTitle.hash, args: { id: "issue_1", title: "nope" }, seed: { now: 6, nonce: "abcd1235" }, mutationId: "s2" },
+    "user_team",
+  );
+  check("a teammate may not set title", titleWrite.kind === "reject" && titleWrite.code === "access", JSON.stringify(titleWrite));
 }
 
 async function testCoverage(): Promise<void> {
