@@ -31,7 +31,7 @@
 
 import { collabPlainText } from "./collab.ts";
 import { FieldBuilder, type AppSchema, type AnyFieldBuilder, type EntityDef } from "./schema.ts";
-import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
+import { entityName, modelAccess, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
 import type { EntityResult, ValueOfField } from "./query.ts";
 import type { Delta, Id, Pattern, Readable, Ref, Triple, Value } from "./types.ts";
 import { isRef, encodeValue, tripleKey } from "./value.ts";
@@ -929,13 +929,15 @@ class QueryDb {
     for (const equality of equalities) this.log.noteEquality(equality.predicate, equality.encoded);
     const rows: EntityRow<E>[] = [];
     const returned: string[] = [];
+    const uniform = this.#uniformGrant(entity, equalities, idList);
+    if (uniform === false) return [];
     for (const id of idList) this.log.scoped.set(id, equalities);
     for (const id of idList) {
       const grouped = fromCache ? this.cache?.rows.get(id) : prefetched?.get(id);
-      // Cached rows already passed the query grant. Membership and the equality
-      // fields are unchanged on this path, so the grant is not re-checked per row.
+      // A team-scoped find has one grant answer for every row. Cached rows
+      // already passed it, and membership did not change.
       const row = grouped
-        ? fromCache
+        ? fromCache || uniform === true
           ? this.#proxy(entity, id, grouped)
           : this.#fromGrouped(entity, id, grouped)
         : this.#get(entity, id, false);
@@ -951,6 +953,25 @@ class QueryDb {
     }
     this.log.shipCandidates(returned);
     return rows;
+  }
+
+  /**
+   * True when every row of this equality find is visible, false when none are,
+   * and undefined when each row still has to be asked. `via team` with
+   * `find({ team })` is one answer, not one per row.
+   */
+  #uniformGrant<E extends EntityDef>(
+    entity: E,
+    equalities: { predicate: string; encoded: string }[],
+    ids: string[],
+  ): boolean | undefined {
+    const rules = modelAccess(entity);
+    if (!rules || rules.length === 0) return true;
+    if (ids.length === 0 || equalities.length === 0) return undefined;
+    if (rules.some((rule) => rule.when.length > 0)) return undefined;
+    const fields = new Set(equalities.map((equality) => equality.predicate));
+    if (!rules.every((rule) => fields.has(predicateOf(entity, rule.field)))) return undefined;
+    return this.#visibleTo(ids[0]!);
   }
 
   /** One query per attribute for the whole id list, instead of one query per row. */

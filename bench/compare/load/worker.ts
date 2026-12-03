@@ -181,6 +181,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
         seen: new Set(),
         baseline: Number.NaN,
         matched: 0,
+        status: () => `${live.status}${live.error ? ` ${live.error.message}` : ""}`,
         read: () => {
           if (!ready) return "";
           if (live.data !== prev) {
@@ -203,6 +204,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
         seen: new Set(),
         baseline: Number.NaN,
         matched: 0,
+        status: () => `${live.status}${live.error ? ` ${live.error.message}` : ""}`,
         read: () => {
           if (!ready) return "";
           if (live.data !== prev) {
@@ -235,6 +237,8 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
   });
   const deadline = Date.now() + 150_000;
   while (Date.now() < deadline) {
+    const failed = watches.find((watch) => (watch.status?.() ?? "").startsWith("error"));
+    if (failed) throw new Error(`worker ${worker} ${failed.kind} ${failed.status?.()}`);
     const ready = watches.every((watch) => watch.read() !== "" && watch.read() !== "undefined");
     if (ready) return;
     await sleep(50);
