@@ -217,7 +217,7 @@ await client.ready; // one read, then the cache is in memory
 const open = client.watch(openForMe);
 ```
 
-Reads stay on the in-memory store. `client.ready` resolves after that one load, so a watch opened next paints from the saved rows. Later flushes are debounced IndexedDB transactions: a put or delete per triple that changed, plus the outbox, cursors, and meta. `mutate` waits for `ready`, then a queued call replays with the same seed. `Field.collabText()` is the one Yjs field. `client.presence(room)` is cursors and who's viewing, and it is never written to the log.
+Reads stay on the in-memory store. `client.ready` resolves after that one load, so a watch opened next paints from the saved rows. Later flushes are debounced IndexedDB transactions: a put or delete per triple that changed, plus the outbox, cursors, and meta. `mutate` waits for `ready`, then a queued call replays with the same seed. `Schema.collabText()` is the one Yjs field. `client.presence(room)` is cursors and who's viewing, and it is never written to the log.
 
 ## Docs
 

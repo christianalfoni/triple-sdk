@@ -747,6 +747,90 @@ async function testAccessClass(): Promise<void> {
     "user_a",
   );
   check("another team's issue stays hidden", JSON.stringify(hidden.result) === "[]", JSON.stringify(hidden.result));
+
+  const fresh = new TripleServer({
+    schema: accessSchema,
+    queries: defineRegistry({ [titles.hash]: titles }),
+  });
+  const seedTx = fresh.transaction();
+  seedTx.edit(AUser, "user_a").name = "Ada";
+  seedTx.edit(AUser, "user_b").name = "Bea";
+  seedTx.edit(AUser, "user_d").name = "Dee";
+  seedTx.edit(ATeam, "team_0").name = "Zero";
+  seedTx.edit(ATeam, "team_1").name = "One";
+  seedTx.edit(AMember, "member_a").team = { id: "team_0" };
+  seedTx.edit(AMember, "member_a").user = { id: "user_a" };
+  seedTx.edit(AMember, "member_b").team = { id: "team_0" };
+  seedTx.edit(AMember, "member_b").user = { id: "user_b" };
+  seedTx.edit(AMember, "member_d").team = { id: "team_1" };
+  seedTx.edit(AMember, "member_d").user = { id: "user_d" };
+  const sharedIssue = seedTx.edit(AIssue, "issue_0");
+  sharedIssue.title = "Shared";
+  sharedIssue.status = "open";
+  sharedIssue.team = { id: "team_0" };
+  const otherIssue = seedTx.edit(AIssue, "issue_1");
+  otherIssue.title = "Elsewhere";
+  otherIssue.status = "open";
+  otherIssue.team = { id: "team_1" };
+  fresh.commit(seedTx);
+  await fresh.functions.idle();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const watchTeam = (team: string) => ({
+    kind: "fn" as const,
+    schema: accessSchema.hash,
+    hash: titles.hash,
+    args: { team: { id: team } },
+    watch: true,
+  });
+  await fresh.functions.watch(watchTeam("team_0"), "user_a");
+  await fresh.functions.watch(watchTeam("team_0"), "user_b");
+  await fresh.functions.watch(watchTeam("team_1"), "user_d");
+  const frames = new Map<string, string>();
+  const stops = ["user_a", "user_b", "user_d"].map((actor) =>
+    fresh.subscribe(actor, (message, bytes) => {
+      if (message.kind === "fn" && bytes !== undefined) frames.set(actor, bytes);
+    }),
+  );
+  const both = fresh.transaction();
+  both.edit(AIssue, "issue_0").title = "Shared bytes";
+  both.edit(AIssue, "issue_1").title = "Other bytes";
+  fresh.commit(both);
+  await fresh.functions.idle();
+  const ada = frames.get("user_a");
+  const bea = frames.get("user_b");
+  const dee = frames.get("user_d");
+  check(
+    "two actors on one execution get the same bytes",
+    ada !== undefined && ada === bea,
+    ada?.slice(0, 80),
+  );
+  check(
+    "a different role input does not get those bytes",
+    dee !== undefined && dee !== ada && !dee.includes("Shared bytes") && dee.includes("Other bytes"),
+    dee?.slice(0, 160),
+  );
+  for (const stop of stops) stop();
+
+  let pushed = false;
+  const stopPush = fresh.subscribe("user_a", (message) => {
+    if (message.kind === "delta") pushed = true;
+  });
+  const after = fresh.transaction();
+  after.edit(AIssue, "issue_0").title = "After ack";
+  const ack = fresh.transact(
+    {
+      kind: "transact",
+      schema: accessSchema.hash,
+      mutationId: "ack-before-fanout",
+      operations: after.build().operations,
+    },
+    "user_a",
+  );
+  check("the ack returns before the fan-out", ack.kind === "ack" && pushed === false);
+  await new Promise((resolve) => setImmediate(resolve));
+  check("the fan-out arrives on the next turn", pushed);
+  stopPush();
 }
 
 async function testFieldRules(): Promise<void> {

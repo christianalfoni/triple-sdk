@@ -2,14 +2,14 @@
 
 Every field except this one is last-write-wins per triple. A title, a status, an owner: the server transaction decides, and a retry does not double-apply.
 
-`Field.collabText()` is the exception. The value stored in the triple is a Yjs document (`yjs:` plus the base64 state). Clients send updates. The server merges the update into the stored document, writes that one triple, and broadcasts the update on the same stream as deltas. The broadcast is not its own log entry. The merged document is.
+`Schema.collabText()` is the exception. The value stored in the triple is a Yjs document (`yjs:` plus the base64 state). Clients send updates. The server merges the update into the stored document, writes that one triple, and broadcasts the update on the same stream as deltas. The broadcast is not its own log entry. The merged document is.
 
 ```ts
-import { Field, Schema } from "triple-sdk/schema";
+import { Schema } from "triple-sdk/schema";
 
 export const Doc = Schema.from({
   title: Schema.string(),
-  body: Field.collabText(),
+  body: Schema.collabText(),
 });
 
 const body = client.collabText(Doc, docId, "body");

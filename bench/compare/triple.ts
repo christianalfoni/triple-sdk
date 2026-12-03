@@ -11,6 +11,7 @@
 import { TripleClient, type Transport } from "../../packages/sdk/src/sdk/client/index.ts";
 import { TripleServer } from "../../packages/sdk/src/sdk/server/server.ts";
 import { defineRegistry, Query } from "../../packages/sdk/src/sdk/shared/fnquery.ts";
+import { profileDump, profileOn, profileReset } from "../../packages/sdk/src/sdk/shared/profile.ts";
 import { Schema } from "../../packages/sdk/src/sdk/shared/schema.ts";
 import type { Ref } from "../../packages/sdk/src/sdk/shared/types.ts";
 
@@ -136,6 +137,8 @@ async function measure(subscribers: number): Promise<void> {
   const latencies: number[] = [];
   const reruns: number[] = [];
   const cpuMs: number[] = [];
+  const commitMs: number[] = [];
+  const idleMs: number[] = [];
   let updated = 0;
   for (let run = 0; run < RUNS + 1; run++) {
     const status = run % 2 === 0 ? "done" : "open";
@@ -156,11 +159,19 @@ async function measure(subscribers: number): Promise<void> {
     const cpuStart = process.cpuUsage();
     const tx = server.transaction();
     tx.edit(Issue, "issue_0_1").status = status;
+    const commitStarted = performance.now();
     server.commit(tx);
+    const committedMs = performance.now() - commitStarted;
+    const idleStarted = performance.now();
     await server.functions.idle();
+    const idledMs = performance.now() - idleStarted;
     await until(() => pending === 0, 30_000);
     clearInterval(timer);
     const cpu = process.cpuUsage(cpuStart);
+    // The delta push is the next turn. Wait for it so the following write is
+    // not folded into this one, without counting it in the watch latency above.
+    await new Promise((resolve) => setImmediate(resolve));
+    if (profileOn() && run === 0) profileReset();
     if (run === 0) continue;
     for (const time of times) {
       if (time !== undefined) latencies.push(time);
@@ -168,6 +179,13 @@ async function measure(subscribers: number): Promise<void> {
     updated += team0.length - pending;
     reruns.push(server.functions.stats.runs);
     cpuMs.push((cpu.user + cpu.system) / 1000);
+    commitMs.push(committedMs);
+    idleMs.push(idledMs);
+  }
+  if (profileOn()) {
+    profileDump(
+      `${subscribers} commitP50=${percentile(commitMs, 50).toFixed(2)} idleP50=${percentile(idleMs, 50).toFixed(2)}`,
+    );
   }
 
   for (const client of clients) client.disconnect();

@@ -498,7 +498,7 @@ function Collab() {
         lines={[
           { code: "const Doc = Schema.from({" },
           { code: "  title: Schema.string()," },
-          { code: "  body: Field.collabText(), // one triple. The value is a Yjs document." },
+          { code: "  body: Schema.collabText(), // one triple. The value is a Yjs document." },
           { code: "});" },
           { code: "" },
           { code: "const body = client.collabText(Doc, docId, \"body\");" },
@@ -536,10 +536,10 @@ function Presence() {
 
 function Scale() {
   const herd: [string, string, string][] = [
-    ["100", "1", "3.57 ms"],
-    ["1,000", "1", "29.65 ms"],
-    ["5,000", "1", "178.65 ms"],
-    ["10,000", "1", "378.73 ms"],
+    ["100", "1", "2.21 ms"],
+    ["1,000", "1", "4.66 ms"],
+    ["5,000", "1", "4.20 ms"],
+    ["10,000", "1", "10.27 ms"],
   ];
   return (
     <div className="frame tight">

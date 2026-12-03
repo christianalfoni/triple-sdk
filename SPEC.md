@@ -863,7 +863,7 @@ running the function again.
 
 ### 6.13 Collaborative text and presence
 
-`Field.collabText()` stores a Yjs document in one triple. Clients send
+`Schema.collabText()` stores a Yjs document in one triple. Clients send
 updates. The server merges them into that document, commits the new triple
 (so a watch of that field wakes, and a watch of another field does not), and
 broadcasts the update. The update itself is not a log entry. No other field
@@ -1062,7 +1062,10 @@ names no `actor` — who wrote something you cannot see is not yours to know
 either. The same holds for the backlog on reconnect.
 
 Every committed delta is pushed to every subscriber — filtered to what that
-subscriber's actor may read, and computed BEFORE the delta is applied:
+subscriber's actor may read, and computed BEFORE the delta is applied. The
+ack returns before the push. The push runs on the next turn, and commits that
+landed in that turn share one frame per subscriber at the latest version.
+Each subscriber still receives only the delta computed for their actor:
 
 | Half | Filtered against | Because |
 |---|---|---|

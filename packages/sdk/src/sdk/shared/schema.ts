@@ -518,11 +518,6 @@ export class AppSchema<Es extends Entities = Entities> {
   }
 }
 
-/** `Field.collabText()` — the one CRDT field. Everything else is `Schema.*`. */
-export const Field = {
-  collabText: (): FieldBuilder<"collab", false, true> => Schema.collabText(),
-};
-
 export const Schema = {
   /**
    * Define ONE entity: `Schema.from({ text: Schema.string(), … })`. Runtime-wise

@@ -62,6 +62,7 @@ import {
 import { reconnectDelay, SchemaMismatchError, type Transport } from "./transport.ts";
 import { applyCollabUpdateTo, collabPlainText, localCollabEdit } from "../shared/collab.ts";
 import { FunctionLive, type FnLiveHost, type FnSyncPatch } from "./fnlive.ts";
+import { profileAdd, profileOn } from "../shared/profile.ts";
 
 /** Live-query re-executions since the last read. The benchmark uses this. */
 let liveReruns = 0;
@@ -595,7 +596,10 @@ export class TripleClient {
       return;
     }
     if (message.kind === "fn") {
+      const profiling = profileOn();
+      const started = profiling ? performance.now() : 0;
       for (const live of this.#fnLives) live.onServer(message);
+      if (profiling) profileAdd("clientFn", performance.now() - started);
       return;
     }
     if (message.kind === "collab") {
@@ -671,12 +675,17 @@ export class TripleClient {
   /** SPEC §8.2 — a remote delta lands in confirmed; pending stays as-is. */
   #applyRemote(message: DeltaMessage): void {
     if (message.version <= this.#version) return;
+    const profiling = profileOn();
+    const appliedAt = profiling ? performance.now() : 0;
     const effective = this.#applyConfirmed(message.delta);
+    if (profiling) profileAdd("clientApply", performance.now() - appliedAt);
     if (this.#version !== message.version) {
       this.#version = message.version;
       this.#metaDirty = true;
     }
+    const notifiedAt = profiling ? performance.now() : 0;
     this.#notify(effective, true);
+    if (profiling) profileAdd("clientNotify", performance.now() - notifiedAt);
   }
 
   // ---------------------------------------------------------------------------
@@ -920,17 +929,22 @@ export class TripleClient {
   }
 
   #applyFnSync(live: FunctionLive<any>, patch: FnSyncPatch): void {
-    const next = patch.reset || patch.triples
-      ? (patch.triples ?? [])
-      : mergeFacts(live.facts, patch.added ?? [], patch.removed ?? []);
-    const prevKeys = new Set(live.facts.map((triple) => tripleKey(triple)));
-    const nextKeys = new Set(next.map((triple) => tripleKey(triple)));
-    this.#releaseFacts(
-      live.facts.filter((triple) => !nextKeys.has(tripleKey(triple))),
-      false,
-    );
-    this.#holdFacts(next.filter((triple) => !prevKeys.has(tripleKey(triple))));
-    live.facts = next;
+    if (patch.reset || patch.triples) {
+      const next = patch.triples ?? [];
+      const prevKeys = new Set(live.facts.map((triple) => tripleKey(triple)));
+      const nextKeys = new Set(next.map((triple) => tripleKey(triple)));
+      this.#releaseFacts(
+        live.facts.filter((triple) => !nextKeys.has(tripleKey(triple))),
+        false,
+      );
+      this.#holdFacts(next.filter((triple) => !prevKeys.has(tripleKey(triple))));
+      live.facts = next;
+    } else {
+      const diff = diffFacts(live.facts, patch.added ?? [], patch.removed ?? []);
+      this.#releaseFacts(diff.release, false);
+      this.#holdFacts(diff.hold);
+      live.facts = diff.next;
+    }
     if (this.#version === 0) this.#version = patch.cursor;
     this.#persist();
   }
@@ -1299,15 +1313,22 @@ export class TripleClient {
     for (const live of this.#live) {
       if (live.affectedBy(touched)) live.rematerialize();
     }
+    // A remote commit is followed by the function result. `onLocal` ignores
+    // that delta, so matching every function live here is wasted work.
+    if (remote) return;
     const hit = new Set<FunctionLive<any>>();
+    const profiling = profileOn();
     for (const change of writeChanges(delta)) {
+      const avaAt = profiling ? performance.now() : 0;
+      const ava = this.#avaKeys(change.entity, change.attribute, delta);
+      if (profiling) profileAdd("clientAva", performance.now() - avaAt);
       const keys = [
         KEY_ALL,
         keyE(change.entity),
         keyEA(change.entity, change.attribute),
         keyMA(change.attribute),
         ...change.values.map((value) => keyAV(change.attribute, value)),
-        ...this.#avaKeys(change.entity, change.attribute, delta),
+        ...ava,
       ];
       for (const key of keys) {
         for (const live of this.#byKey.get(key) ?? []) hit.add(live);
@@ -1561,15 +1582,30 @@ export class Room<S = unknown> {
   }
 }
 
-function mergeFacts(current: Triple[], added: Triple[], removed: Triple[]): Triple[] {
+function diffFacts(
+  current: Triple[],
+  added: Triple[],
+  removed: Triple[],
+): { next: Triple[]; hold: Triple[]; release: Triple[] } {
   const drop = new Set(removed.map((triple) => tripleKey(triple)));
-  const kept = current.filter((triple) => !drop.has(tripleKey(triple)));
-  const have = new Set(kept.map((triple) => tripleKey(triple)));
+  const next: Triple[] = [];
+  const release: Triple[] = [];
+  const have = new Set<string>();
+  for (const triple of current) {
+    const key = tripleKey(triple);
+    if (drop.has(key)) release.push(triple);
+    else {
+      next.push(triple);
+      have.add(key);
+    }
+  }
+  const hold: Triple[] = [];
   for (const triple of added) {
     const key = tripleKey(triple);
     if (have.has(key)) continue;
     have.add(key);
-    kept.push(triple);
+    next.push(triple);
+    hold.push(triple);
   }
-  return kept;
+  return { next, hold, release };
 }

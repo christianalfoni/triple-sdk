@@ -7,13 +7,13 @@ import { TripleClient, reconnectDelay, type Transport } from "../sdk/client/inde
 import { TripleServer } from "../sdk/server/server.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { defineRegistry } from "../sdk/shared/fnquery.ts";
-import { Field, Schema } from "../sdk/shared/schema.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 
 const User = Schema.from({ name: Schema.string() });
 const Doc = Schema.from({
   title: Schema.string(),
-  body: Field.collabText(),
+  body: Schema.collabText(),
   owner: Schema.ref(User),
 });
 const app = Schema.define({ user: User, doc: Doc });

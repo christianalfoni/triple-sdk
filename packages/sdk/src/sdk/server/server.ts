@@ -37,6 +37,7 @@ import type {
 import { withDelta } from "../shared/store.ts";
 import { isEmptyDelta, type Delta, type LogEntry, type Readable, type Triple } from "../shared/types.ts";
 import { tripleKey } from "../shared/value.ts";
+import { profileAdd, profileCount, profileOn } from "../shared/profile.ts";
 import { tracePhase } from "./writetrace.ts";
 import type { MutationRegistry } from "../shared/fnmutate.ts";
 import { MutationHost } from "./fnmutate.ts";
@@ -260,8 +261,10 @@ export class TripleServer {
       };
     }
 
-    this.#send(fanOut.subscribers, entry.version, actor);
+    // The ack is the commit. Subscribers are pushed on the next turn, and
+    // several commits in this turn share one frame per subscriber.
     this.functions.afterWrite(entry.delta, entry.version);
+    this.#enqueueSend(fanOut.subscribers, entry.version, actor, entry.delta);
 
     // The ack's delta is the AUTHOR's visible view, including any visibility diffs
     // their own write caused (§10.6) — give an entity away and the ack carries the
@@ -318,6 +321,12 @@ export class TripleServer {
   /** One re-run for every flush that landed before the walk starts. */
   #deliver: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] } | undefined;
   #walkArmed = false;
+  /**
+   * Delta fan-out waiting for the next turn. Commits that land before it
+   * runs collapse to one frame per subscriber at the latest version.
+   */
+  #outbound: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] } | undefined;
+  #outboundArmed = false;
 
   #pendingView(): Readable {
     return this.#group.reduce((view, item) => withDelta(view, item.delta), this.storage as Readable);
@@ -396,7 +405,9 @@ export class TripleServer {
           subscribers: fan.subscribers,
         });
       } else if (fan) {
-        this.#send(fan.subscribers, last.version, fan.actor);
+        // Nothing changed, but every subscriber's cursor still moves. That
+        // frame joins any real push already waiting for this turn.
+        this.#enqueueSend(fan.subscribers, last.version, fan.actor, merged);
       }
     }
     for (let index = 0; index < batch.length; index++) {
@@ -448,8 +459,10 @@ export class TripleServer {
     const queued = this.#deliver;
     this.#deliver = undefined;
     if (!queued) return;
-    this.#send(queued.subscribers, queued.version, queued.actor);
+    // Queries first, then one push. A commit that landed during the walk
+    // joins that push instead of going out ahead of it.
     this.functions.afterWrite(queued.delta, queued.version);
+    this.#enqueueSend(queued.subscribers, queued.version, queued.actor, queued.delta);
     this.functions.unhold();
     if (this.#deliver) this.#armWalk();
   }
@@ -849,12 +862,19 @@ export class TripleServer {
     // is not (§7.7): a migration or seed reaches every subscriber, each seeing only
     // what they may. This is what makes a data migration land live on connected
     // clients instead of waiting for their next reconnect.
+    const profiling = profileOn();
+    const preparedAt = profiling ? performance.now() : 0;
     const fanOut = this.#prepareFanOut(delta);
+    if (profiling) profileAdd("prepareFanOut", performance.now() - preparedAt);
+    const appliedAt = profiling ? performance.now() : 0;
     const entry = this.storage.apply(delta, actor);
+    if (profiling) profileAdd("storageApply", performance.now() - appliedAt);
     if (entry) {
       this.#compactIfDue(entry.version);
-      this.#send(fanOut.subscribers, entry.version, actor);
+      const kickedAt = profiling ? performance.now() : 0;
       this.functions.afterWrite(entry.delta, entry.version);
+      if (profiling) profileAdd("afterWriteKick", performance.now() - kickedAt);
+      this.#enqueueSend(fanOut.subscribers, entry.version, actor, entry.delta);
     }
     return entry;
   }
@@ -910,11 +930,52 @@ export class TripleServer {
     };
   }
 
+  /**
+   * Push after the commit returns. `setImmediate` is the check phase, so the
+   * function re-run's microtasks (the watch update) finish before any subscriber
+   * applies the raw delta. Permission filtering already happened in
+   * `#prepareFanOut`: each pair is that subscriber's own visible delta.
+   */
+  #enqueueSend(
+    subscribers: [Subscriber, Delta][],
+    version: number,
+    actor: Id | undefined,
+    delta: Delta,
+  ): void {
+    const part = { version, actor, delta, subscribers };
+    this.#outbound = this.#outbound ? mergeDeliver(this.#outbound, part) : part;
+    if (this.#outboundArmed) return;
+    this.#outboundArmed = true;
+    setImmediate(() => this.#flushOutbound());
+  }
+
+  #flushOutbound(): void {
+    const queued = this.#outbound;
+    this.#outbound = undefined;
+    this.#outboundArmed = false;
+    if (!queued) return;
+    const live: [Subscriber, Delta][] = [];
+    for (const pair of queued.subscribers) {
+      if (this.#subscribers.has(pair[0])) live.push(pair);
+    }
+    this.#send(live, queued.version, queued.actor);
+    if (this.#outbound) this.#armOutbound();
+  }
+
+  #armOutbound(): void {
+    if (this.#outboundArmed) return;
+    this.#outboundArmed = true;
+    setImmediate(() => this.#flushOutbound());
+  }
+
   #send(outgoing: [Subscriber, Delta][], version: number, actor?: Id): void {
     const started = performance.now();
+    const profiling = profileOn();
     let encoded: string | undefined;
     let encodedDelta: Delta | undefined;
     let encodeMs = 0;
+    let callbackMs = 0;
+    let encodes = 0;
     for (const [subscriber, visible] of outgoing) {
       // An invisible commit still moves the cursor — but names no author: who
       // wrote something you cannot see is not yours to know either.
@@ -929,12 +990,25 @@ export class TripleServer {
         const encodeStarted = performance.now();
         encoded = JSON.stringify(message);
         encodeMs += performance.now() - encodeStarted;
+        encodes++;
       }
-      subscriber.send(message, encoded);
+      if (profiling) {
+        const callbackStarted = performance.now();
+        subscriber.send(message, encoded);
+        callbackMs += performance.now() - callbackStarted;
+      } else {
+        subscriber.send(message, encoded);
+      }
     }
     tracePhase("encode", encodeMs);
     tracePhase("send", performance.now() - started - encodeMs);
     tracePhase("sendN", outgoing.length);
+    if (profiling) {
+      profileAdd("deltaEncode", encodeMs);
+      profileAdd("deltaCallbacks", callbackMs);
+      profileCount("deltaEncodeN", encodes);
+      profileCount("deltaCallbackN", outgoing.length);
+    }
   }
 }
 
