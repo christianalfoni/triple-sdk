@@ -81,8 +81,15 @@ export function listenTripleSockets(
     }
     if (req.url === "/stat") {
       const usage = process.memoryUsage();
+      const cpu = process.cpuUsage();
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ heapMb: usage.heapUsed / 1024 / 1024, rssMb: usage.rss / 1024 / 1024 }));
+      res.end(
+        JSON.stringify({
+          heapMb: usage.heapUsed / 1024 / 1024,
+          rssMb: usage.rss / 1024 / 1024,
+          cpuMs: (cpu.user + cpu.system) / 1000,
+        }),
+      );
       return;
     }
     res.writeHead(404);
@@ -179,7 +186,7 @@ async function onClient(
       return;
     }
     if (message.op === "transact") {
-      const result = server.transact(message.body as TransactMessage, actor);
+      const result = await server.transactJoined(message.body as TransactMessage, actor);
       send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
     }
   } catch (cause) {

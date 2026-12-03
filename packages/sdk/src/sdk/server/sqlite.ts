@@ -141,33 +141,43 @@ export class SqliteStorage implements StorageAdapter {
   }
 
   apply(delta: Delta, actor: Id): LogEntry | null {
+    const [entry] = this.applyMany([{ delta, actor }]);
+    return entry ?? null;
+  }
+
+  /**
+   * One BEGIN/COMMIT for every delta in the batch, so callers that arrived
+   * together share a single WAL flush. Each delta still gets its own version.
+   */
+  applyMany(items: readonly { delta: Delta; actor: Id }[]): (LogEntry | null)[] {
     this.#db.exec("BEGIN");
     try {
-      const removed: Triple[] = [];
-      const added: Triple[] = [];
-      // `changes` tells us what ACTUALLY happened — the effective delta (§2.1).
-      for (const t of delta.removed) {
-        if (this.#stmt.remove!.run(t[0], t[1], encodeValue(t[2])).changes > 0) removed.push(t);
+      const out: (LogEntry | null)[] = [];
+      for (const item of items) {
+        const removed: Triple[] = [];
+        const added: Triple[] = [];
+        for (const triple of item.delta.removed) {
+          if (this.#stmt.remove!.run(triple[0], triple[1], encodeValue(triple[2])).changes > 0) removed.push(triple);
+        }
+        for (const triple of item.delta.added) {
+          if (this.#stmt.insert!.run(triple[0], triple[1], encodeValue(triple[2])).changes > 0) added.push(triple);
+        }
+        const effective = { added, removed };
+        if (isEmptyDelta(effective)) {
+          out.push(null);
+          continue;
+        }
+        const entry: LogEntry = {
+          version: this.version + 1,
+          delta: effective,
+          actor: item.actor,
+          at: Date.now(),
+        };
+        this.#stmt.appendLog!.run(entry.version, item.actor, entry.at, JSON.stringify(effective));
+        out.push(entry);
       }
-      for (const t of delta.added) {
-        if (this.#stmt.insert!.run(t[0], t[1], encodeValue(t[2])).changes > 0) added.push(t);
-      }
-
-      const effective = { added, removed };
-      if (isEmptyDelta(effective)) {
-        this.#db.exec("COMMIT");
-        return null;
-      }
-
-      const entry: LogEntry = {
-        version: this.version + 1,
-        delta: effective,
-        actor,
-        at: Date.now(),
-      };
-      this.#stmt.appendLog!.run(entry.version, actor, entry.at, JSON.stringify(effective));
       this.#db.exec("COMMIT");
-      return entry;
+      return out;
     } catch (cause) {
       this.#db.exec("ROLLBACK");
       throw cause;

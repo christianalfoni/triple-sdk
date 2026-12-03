@@ -132,6 +132,16 @@ async function waitReady(child: ChildProcess, needle: string, ms: number): Promi
   throw new Error(`not ready: ${bag.text().slice(-1500)}`);
 }
 
+async function serverStat(): Promise<{ cpuMs: number; rssMb: number }> {
+  try {
+    const response = await fetch("http://127.0.0.1:8788/stat", { signal: AbortSignal.timeout(2_000) });
+    const body = (await response.json()) as { cpuMs?: number; rssMb?: number };
+    return { cpuMs: body.cpuMs ?? 0, rssMb: body.rssMb ?? 0 };
+  } catch {
+    return { cpuMs: 0, rssMb: 0 };
+  }
+}
+
 function cpuOf(pid: number): number {
   try {
     const parts = readFileSync(`/proc/${pid}/stat`, "utf8").split(" ");
@@ -284,16 +294,16 @@ async function triple(profile: "loopback" | "netem"): Promise<RunRow[]> {
     await waitReady(server, "ready ", 60_000);
     const rows: RunRow[] = [];
     for (let run = 1; run <= RUNS; run++) {
-      const cpu0 = cpuOf(server.pid ?? 0);
+      const before = await serverStat();
       const rss: number[] = [];
       const sampler = setInterval(() => rss.push(rssOf(server.pid ?? 0)), 500);
       const samples = await workers("triple", url, resolve(outDir, `go-${profile}-${run}`), {
         COUNTER_BASE: String(20 + (run - 1) * 40),
       });
       clearInterval(sampler);
-      const cpu1 = cpuOf(server.pid ?? 0);
+      const after = await serverStat();
       rows.push(
-        summarize(samples, ((cpu1 - cpu0) / cpus().length) * 10, Math.max(...rss, 0), {
+        summarize(samples, Math.max(0, after.cpuMs - before.cpuMs), Math.max(...rss, after.rssMb, 0), {
           system: "triple-sdk",
           profile,
           run,
@@ -305,9 +315,11 @@ async function triple(profile: "loopback" | "netem"): Promise<RunRow[]> {
       );
     }
     if (profile === "loopback") {
+      const before = await serverStat();
       const samples = await workers("triple", url, resolve(outDir, "go-fast"), { ...FAST, COUNTER_BASE: "140" });
+      const after = await serverStat();
       rows.push(
-        summarize(samples, 0, 0, {
+        summarize(samples, Math.max(0, after.cpuMs - before.cpuMs), after.rssMb, {
           system: "triple-sdk",
           profile: "loopback-fast",
           run: 1,
@@ -555,7 +567,7 @@ function markdown(rows: RunRow[]): string {
     "",
     "### Still not the same",
     "",
-    "triple-sdk commits wait for a SQLite WAL flush (`synchronous=FULL`). Convex and Triplit use their image defaults; this harness does not set their pragmas. Convex's query concurrency cap is raised from 16 to 2048, and mutations from the image default to 128. Convex visibility is the team argument on the query, with no per-user session. Triplit uses a service token, so permission rules are not what filters the rows; the client query's team filter does. triple-sdk's query grant checks team membership. The delayed profile is a proxy: about 15ms ± 5ms on the way out and again on the way back (~30ms extra RTT), not a delay on the server's own NIC. Dataset is 10,000 issues and 200 subscribers. A 100,000-issue herd with thousands of sockets did not fit the runner last time Convex was measured. The faster row is one 8s probe at 50ms between writes (about 80 writes/s), not a measured saturation point. Client processes are four Node workers for every system. triple-sdk CPU is process CPU time over the run, divided by the core count. Container CPU is the peak `docker stats` percentage during the run, and container RSS is the peak of those samples.",
+    "triple-sdk commits wait for a SQLite WAL flush (`synchronous=FULL`). Convex and Triplit use their image defaults; this harness does not set their pragmas. Convex's query concurrency cap is raised from 16 to 2048, and mutations from the image default to 128. Convex visibility is the team argument on the query, with no per-user session. Triplit uses a service token, so permission rules are not what filters the rows; the client query's team filter does. triple-sdk's query grant checks team membership. The delayed profile is a proxy: about 15ms ± 5ms on the way out and again on the way back (~30ms extra RTT), not a delay on the server's own NIC. Dataset is 10,000 issues and 200 subscribers. A 100,000-issue herd with thousands of sockets did not fit the runner last time Convex was measured. The faster row is one 8s probe at 50ms between writes (about 80 writes/s), not a measured saturation point. Client processes are four Node workers for every system. triple-sdk CPU is the process.cpuUsage delta over the run, in milliseconds of user plus system time. Container CPU is the peak `docker stats` percentage during the run, and container RSS is the peak of those samples.",
     "",
     "### Failures",
     "",

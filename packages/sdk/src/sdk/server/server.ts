@@ -35,7 +35,7 @@ import type {
   TransactMessage,
 } from "../shared/protocol.ts";
 import { withDelta } from "../shared/store.ts";
-import { isEmptyDelta, type Delta, type Readable, type Triple } from "../shared/types.ts";
+import { isEmptyDelta, type Delta, type LogEntry, type Readable, type Triple } from "../shared/types.ts";
 import { tripleKey } from "../shared/value.ts";
 import type { MutationRegistry } from "../shared/fnmutate.ts";
 import { MutationHost } from "./fnmutate.ts";
@@ -244,7 +244,7 @@ export class TripleServer {
 
     const fanOut = this.#prepareFanOut(delta, actor);
 
-    const entry = this.storage.apply(delta, actor);
+    const entry = this.#applyNow(delta, actor);
     if (entry) this.#compactIfDue(entry.version);
 
     if (!entry) {
@@ -271,6 +271,127 @@ export class TripleServer {
       version: entry.version,
       delta: fanOut.ackDelta ?? entry.delta,
     };
+  }
+
+  /**
+   * Same authority as `transact`, but commits that arrive before the next turn
+   * share one storage transaction and one query re-run. Each caller still waits
+   * until that flush has landed, and each mutation still has its own version.
+   */
+  transactJoined(message: TransactMessage, actor: Id): Promise<AckMessage | RejectMessage> {
+    const prepared = this.#prepareTransact(message, actor);
+    if (prepared.kind === "reject") return Promise.resolve(prepared);
+    return new Promise((resolve) => {
+      this.#group.push({
+        mutationId: message.mutationId,
+        actor,
+        delta: prepared.delta,
+        fanOut: prepared.fanOut,
+        resolve,
+      });
+      if (this.#groupScheduled) return;
+      this.#groupScheduled = true;
+      setImmediate(() => this.#flushGroup());
+    });
+  }
+
+  #group: {
+    mutationId: string;
+    actor: Id;
+    delta: Delta;
+    fanOut: { subscribers: [Subscriber, Delta][]; ackDelta?: Delta };
+    resolve: (message: AckMessage | RejectMessage) => void;
+  }[] = [];
+  #groupScheduled = false;
+
+  #pendingView(): Readable {
+    return this.#group.reduce((view, item) => withDelta(view, item.delta), this.storage as Readable);
+  }
+
+  #prepareTransact(
+    message: TransactMessage,
+    actor: Id,
+  ): { kind: "ok"; delta: Delta; fanOut: { subscribers: [Subscriber, Delta][]; ackDelta?: Delta } } | RejectMessage {
+    if (!this.acceptedSchemas.has(message.schema)) {
+      return {
+        kind: "reject",
+        mutationId: message.mutationId,
+        reason: new SchemaMismatchError().message,
+      };
+    }
+    const view = this.#pendingView();
+    let delta, deleted;
+    try {
+      ({ delta, deleted } = compileOperations(view, this.schema, message.operations));
+    } catch (cause) {
+      return {
+        kind: "reject",
+        mutationId: message.mutationId,
+        reason: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+    if (this.policy) {
+      const reason = checkWrite(view, this.policy, actor, delta, deleted);
+      if (reason) return { kind: "reject", mutationId: message.mutationId, reason };
+    }
+    const required = this.#checkRequired(delta, view);
+    if (required) return { kind: "reject", mutationId: message.mutationId, reason: required };
+    return { kind: "ok", delta, fanOut: this.#prepareFanOut(delta, actor) };
+  }
+
+  #applyNow(delta: Delta, actor: Id): LogEntry | null {
+    return this.storage.apply(delta, actor);
+  }
+
+  #flushGroup(): void {
+    this.#groupScheduled = false;
+    const batch = this.#group.splice(0);
+    if (batch.length === 0) return;
+    let applied: (LogEntry | null)[];
+    try {
+      applied = this.storage.applyMany
+        ? this.storage.applyMany(batch.map((item) => ({ delta: item.delta, actor: item.actor })))
+        : batch.map((item) => this.storage.apply(item.delta, item.actor));
+    } catch (cause) {
+      const reason = cause instanceof Error ? cause.message : String(cause);
+      for (const item of batch) {
+        item.resolve({ kind: "reject", mutationId: item.mutationId, reason });
+      }
+      return;
+    }
+    const committed = applied.filter((entry): entry is LogEntry => entry !== null);
+    for (let index = 0; index < batch.length; index++) {
+      const entry = applied[index];
+      const item = batch[index]!;
+      if (!entry) continue;
+      this.#compactIfDue(entry.version);
+      this.#send(item.fanOut.subscribers, entry.version, item.actor);
+    }
+    if (committed.length > 0) {
+      const merged = mergeDeltas(committed.map((entry) => entry.delta));
+      const last = committed[committed.length - 1]!;
+      if (!isEmptyDelta(merged)) this.functions.afterWrite(merged, last.version);
+    }
+    for (let index = 0; index < batch.length; index++) {
+      const entry = applied[index];
+      const item = batch[index]!;
+      if (!entry) {
+        item.resolve({
+          kind: "ack",
+          mutationId: item.mutationId,
+          version: this.storage.version,
+          delta: { added: [], removed: [] },
+        });
+        continue;
+      }
+      item.resolve({
+        kind: "ack",
+        mutationId: item.mutationId,
+        version: entry.version,
+        delta: item.fanOut.ackDelta ?? entry.delta,
+      });
+    }
+    if (this.#group.length > 0) this.#flushGroup();
   }
 
   /**
@@ -508,8 +629,8 @@ export class TripleServer {
    * delete the todos first). A fully deleted subject is exempt. `commit()` bypasses
    * this like everything else — migrations need to write transitional states.
    */
-  #checkRequired(delta: Delta): string | null {
-    const after = withDelta(this.storage, delta);
+  #checkRequired(delta: Delta, base: Readable = this.storage): string | null {
+    const after = withDelta(base, delta);
     const seen = new Set<string>();
 
     for (const [subject, predicate] of [...delta.removed, ...delta.added]) {
@@ -701,4 +822,23 @@ export class TripleServer {
       });
     }
   }
+}
+
+/** Net effect of several ordered commits, so one re-run sees the batch. */
+function mergeDeltas(deltas: Delta[]): Delta {
+  const removed = new Map<string, Triple>();
+  const added = new Map<string, Triple>();
+  for (const delta of deltas) {
+    for (const triple of delta.removed) {
+      const key = tripleKey(triple);
+      if (added.has(key)) added.delete(key);
+      else removed.set(key, triple);
+    }
+    for (const triple of delta.added) {
+      const key = tripleKey(triple);
+      if (removed.has(key)) removed.delete(key);
+      else added.set(key, triple);
+    }
+  }
+  return { added: [...added.values()], removed: [...removed.values()] };
 }

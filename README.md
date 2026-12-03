@@ -51,6 +51,8 @@ A write should wake the queries that read that fact, and nobody else. The detail
 
 **One writer per workspace.** The commit is one transaction on a SQLite file or one Durable Object. There is no lock across a cluster inside the cell.
 
+**Commits that arrive together share one flush.** Each mutation still gets its own version, in order, and each caller waits until that flush has landed. Queries touched by the batch re-run once, not once per commit.
+
 On the sustained runner ([run 47082178229](https://github.com/christianalfoni/triple-sdk/actions/runs/47082178229)), loopback write-to-visible median p50 was 54.88 ms for triple-sdk, 65.88 ms for Convex, and 83.99 ms for Triplit. The same run's 50 ms probe completed 503 writes here, 609 on Convex, and 807 on Triplit. The setup and the caveats are in [Performance](docs/performance.md#sustained-load).
 
 The Vite plugin stamps the source hash at bundle time. Point the server at the registry that import produces.

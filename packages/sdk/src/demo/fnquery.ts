@@ -136,6 +136,7 @@ async function main(): Promise<void> {
   await testReads();
   await testRanges();
   await testWiden();
+  await testGroup();
   await testLimits();
   await testAccess();
   await testDemoPolicy();
@@ -282,6 +283,61 @@ async function testWiden(): Promise<void> {
   server.commit(note);
   await settle(server);
   check("widening stays on the attributes that were read", server.functions.stats.runs === 0);
+}
+
+async function testGroup(): Promise<void> {
+  const server = serverFor({});
+  seed(server);
+  await server.functions.watch(req(openCount.hash, { me }, true), "user_a");
+  server.functions.resetStats();
+  const status = (id: string, value: string) => {
+    const tx = server.transaction();
+    tx.edit(Issue, id).status = value;
+    return tx.build().operations;
+  };
+  const first = server.transactJoined(
+    { kind: "transact", schema: server.schemaHash, mutationId: "g1", operations: status("issue_a1", "done") },
+    "user_a",
+  );
+  const second = server.transactJoined(
+    { kind: "transact", schema: server.schemaHash, mutationId: "g2", operations: status("issue_a3", "done") },
+    "user_a",
+  );
+  const [closedA, closedB] = await Promise.all([first, second]);
+  await settle(server);
+  check("grouped commits both ack", closedA.kind === "ack" && closedB.kind === "ack");
+  if (closedA.kind === "ack" && closedB.kind === "ack") {
+    check("grouped commits keep order", closedA.version < closedB.version);
+  }
+  check("a batch re-runs the shared count once", server.functions.stats.runs === 1, String(server.functions.stats.runs));
+  const after = await server.functions.run(req(openCount.hash, { me }), "user_a");
+  check("both closes are visible", after.result === 0, String(after.result));
+
+  const version = server.storage.version;
+  const again = await server.transactJoined(
+    { kind: "transact", schema: server.schemaHash, mutationId: "g1b", operations: status("issue_a1", "done") },
+    "user_a",
+  );
+  check("a repeated close does not move the log", again.kind === "ack" && server.storage.version === version);
+
+  const one = server.transaction();
+  one.edit(Issue, "issue_a1").title = "one";
+  const two = server.transaction();
+  two.edit(Issue, "issue_a1").title = "two";
+  const [renamed, renamedAgain] = await Promise.all([
+    server.transactJoined(
+      { kind: "transact", schema: server.schemaHash, mutationId: "t1", operations: one.build().operations },
+      "user_a",
+    ),
+    server.transactJoined(
+      { kind: "transact", schema: server.schemaHash, mutationId: "t2", operations: two.build().operations },
+      "user_a",
+    ),
+  ]);
+  check("later title in the batch wins", server.storage.match(["issue_a1", "issue/title", "two"]).length === 1);
+  if (renamed.kind === "ack" && renamedAgain.kind === "ack") {
+    check("title commits stay ordered", renamed.version < renamedAgain.version);
+  }
 }
 
 async function testLimits(): Promise<void> {
