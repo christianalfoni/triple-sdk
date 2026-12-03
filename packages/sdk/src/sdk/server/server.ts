@@ -365,19 +365,10 @@ export class TripleServer {
       const merged = mergeDeltas(committed.map((entry) => entry.delta));
       const last = committed[committed.length - 1]!;
       const fan = this.#batchFanOut(batch, applied);
-      // The ack is the WAL flush. Subscribers and query re-runs follow, on
-      // later turns, so a writer is not stalled behind 200 sockets or the
-      // queries those writes wake. One merged delta per batch, not one frame
-      // per commit per socket.
-      if (!isEmptyDelta(merged)) this.functions.hold();
-      setImmediate(() => {
-        if (fan) this.#send(fan.subscribers, last.version, fan.actor);
-        if (isEmptyDelta(merged)) return;
-        setImmediate(() => {
-          this.functions.unhold();
-          this.functions.afterWrite(merged, last.version);
-        });
-      });
+      // One encoded frame for the batch, then the acks. Re-runs start on the
+      // next turn and yield between queries so the next flush can land.
+      if (fan) this.#send(fan.subscribers, last.version, fan.actor);
+      if (!isEmptyDelta(merged)) this.functions.deferAfterWrite(merged, last.version);
     }
     for (let index = 0; index < batch.length; index++) {
       const entry = applied[index];
@@ -811,6 +802,11 @@ export class TripleServer {
    * everything older than the last `retainLog` entries. Deterministic (a pure
    * function of version), so restarts change nothing.
    */
+  /** Commit writes that queued while queries were re-running. */
+  flushPending(): void {
+    if (this.#group.length > 0) this.#flushGroup();
+  }
+
   #compactIfDue(version: number): void {
     const retain = this.#retainLog;
     if (retain === undefined || !this.storage.compact) return;

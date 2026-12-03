@@ -55,6 +55,8 @@ export type FnServer = {
   readonly policy?: Policy;
   readonly app: AppSchema;
   readonly acceptedSchemas: ReadonlySet<string>;
+  /** Commit any writes that arrived while a re-run was in progress. */
+  flushPending?: () => void;
 };
 
 type Send = (message: FnUpdateMessage, encoded?: string) => void;
@@ -244,7 +246,13 @@ export class FunctionQueryHost {
     const execs = [...this.#affected(delta)].filter((exec) => !this.#fresh.delete(exec));
     this.#fresh.clear();
     this.stats.matched += execs.length;
-    await Promise.all(execs.map((exec) => this.#rerun(exec, version, delta)));
+    // One execution per turn. A writer blocked on the previous ack can be
+    // flushed before the next query, instead of waiting out the whole batch.
+    for (const exec of execs) {
+      this.server.flushPending?.();
+      await this.#rerun(exec, version, delta);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
   }
 
   /** A membership write changes who an actor is. Move their watches onto the new class. */

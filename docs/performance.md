@@ -132,32 +132,32 @@ The workflow is `.github/workflows/bench-compare.yml`. `workflow_dispatch` is re
 
 ### Sustained load
 
-[Run 47090806946](https://github.com/christianalfoni/triple-sdk/actions/runs/47090806946) on `ubuntu-latest`, commit `185003a`. 20 teams × 500 issues. 200 subscribers in 4 processes. Each subscriber watches an open count, a filtered open list, or one issue. Four writers, one write every 500 ms, for 12 s after 4 s of warmup. Three runs. The median below is the middle of the three runs' own percentiles. Spread is the lowest and highest of those three. [Run 47087742367](https://github.com/christianalfoni/triple-sdk/actions/runs/47087742367) was the previous table (loopback p50 46.30 ms, probe 531 writes) before the ack stopped waiting on the query re-run. Moving only the re-run changed the probe from 531 writes to 544.
+[Run 47093169164](https://github.com/christianalfoni/triple-sdk/actions/runs/47093169164) on `ubuntu-latest`, commit `3e6703f`. 20 teams × 500 issues. 200 subscribers in 4 processes. Each subscriber watches an open count, a filtered open list, or one issue. Four writers, one write every 500 ms, for 12 s after 4 s of warmup. Three runs. The median below is the middle of the three runs' own percentiles. Spread is the lowest and highest of those three. [Run 47090806946](https://github.com/christianalfoni/triple-sdk/actions/runs/47090806946) was the previous table (loopback p50 42.21 ms, probe 544 writes).
 
 | system | profile | runs | median p50 | p50 spread | median p95 | median p99 | median samples | server CPU | server RSS |
 | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: |
-| triple-sdk | loopback | 3 | 42.21 ms | 41.73–46.90 | 73.26 ms | 78.87 ms | 662 | 2,525 ms | 245.1 MB |
-| triple-sdk | netem | 3 | 71.22 ms | 70.41–71.51 | 106.97 ms | 114.78 ms | 662 | 3,145 ms | 234.3 MB |
-| Convex, pinned digest | loopback | 3 | 60.04 ms | 59.45–62.83 | 79.68 ms | 92.02 ms | 662 | 60.80% peak | 640.4 MB |
-| Convex, pinned digest | netem | 3 | 89.32 ms | 88.49–89.42 | 111.09 ms | 120.53 ms | 668 | 52.24% peak | 742.1 MB |
-| Triplit 1.0.50, pinned digest | loopback | 3 | 81.58 ms | 79.46–87.86 | 96.93 ms | 101.76 ms | 377 | 102.32% peak | 200.5 MB |
-| Triplit 1.0.50, pinned digest | netem | 3 | 108.92 ms | 96.08–115.37 | 131.78 ms | 137.34 ms | 377 | 93.12% peak | 409.9 MB |
+| triple-sdk | loopback | 3 | 39.62 ms | 39.04–43.97 | 92.24 ms | 110.69 ms | 668 | 2,947 ms | 225.3 MB |
+| triple-sdk | netem | 3 | 71.01 ms | 67.36–73.60 | 107.78 ms | 118.44 ms | 668 | 3,385 ms | 190.9 MB |
+| Convex, pinned digest | loopback | 3 | 68.90 ms | 67.85–71.65 | 94.83 ms | 106.42 ms | 656 | 61.23% peak | 630.4 MB |
+| Convex, pinned digest | netem | 3 | 95.01 ms | 92.28–95.36 | 117.19 ms | 129.30 ms | 668 | 53.82% peak | 770.1 MB |
+| Triplit 1.0.50, pinned digest | loopback | 3 | 62.63 ms | 57.00–65.64 | 84.86 ms | 89.45 ms | 377 | 103.81% peak | 193.0 MB |
+| Triplit 1.0.50, pinned digest | netem | 3 | 83.89 ms | 73.10–97.45 | 115.16 ms | 131.50 ms | 377 | 94.94% peak | 401.6 MB |
 
 Convex's digest is `sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4`. Triplit's is `sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992`. Every steady run completed 132–136 writes and 0 write errors, so all three kept the 500 ms schedule. triple-sdk and Convex both contributed count, list, and detail samples (about 290, 290, and 80). Triplit's count contributed 0 samples on these runs. One Triplit netem run had a p99 of 2,915.13 ms; the median of the three p99s is the 137.68 ms above.
 
 triple-sdk's CPU column is `process.cpuUsage` over that run (user + system), not a Docker percent. 2,602 ms across the warmup, the 12 s of writes, and the drain is the whole Node process. Convex and Triplit are the peak `docker stats` CPU percent of the server container. Those are different instruments. RSS is triple-sdk's `process.memoryUsage().rss` at the end of the run, and the container's RSS for the other two.
 
-The proxy added 29.01 ms to triple-sdk's median p50, 29.28 ms to Convex's, and 27.34 ms to Triplit's. The proxy's status file said netem was installed.
+One loopback run had a p99 of 205.53 ms. The median of the three p99s is the 110.69 ms above. The proxy added 31.39 ms to triple-sdk's median p50, 26.11 ms to Convex's, and 21.26 ms to Triplit's. The proxy's status file said netem was installed.
 
 One faster loopback probe, 4 writers aiming at one write every 50 ms for 8 s after 2 s of warmup. Not a curve. No write errors.
 
 | system | writes completed | write errors | p50 | p95 | p99 | samples |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| triple-sdk | 544 | 0 | 80.29 ms | 127.83 ms | 150.70 ms | 2,976 |
-| Convex | 572 | 0 | 219.60 ms | 334.91 ms | 405.07 ms | 2,952 |
-| Triplit | 808 | 0 | 160.94 ms | 215.24 ms | 746.10 ms | 2,364 |
+| triple-sdk | 430 | 0 | 118.10 ms | 207.49 ms | 251.51 ms | 2,374 |
+| Convex | 506 | 0 | 208.59 ms | 297.81 ms | 372.77 ms | 2,718 |
+| Triplit | 806 | 0 | 137.41 ms | 190.00 ms | 829.12 ms | 2,346 |
 
-About 80 writes a second was the schedule, roughly 800 writes across the warmup and the probe. Triplit completed it. Convex completed 572. triple-sdk completed 544. The writes that did finish were visible sooner on triple-sdk than on the other two. Nobody returned a write error, so this is not a saturation point. Letting the re-run follow the ack, which this run did, moved triple-sdk from 531 to 544. The ack was still waiting on a fan-out that writes every commit to all 200 sockets before the reply. triple-sdk's process CPU time on the probe was 7,829 ms and RSS was 349 MB. Container CPU and RSS were not sampled for Convex and Triplit on the probe.
+About 80 writes a second was the schedule, roughly 800 writes across the warmup and the probe. Triplit completed it. Convex completed 506. triple-sdk completed 430, down from 544 on the previous run. Deferring the fan-out until after the ack let the next write arrive while the server was still inside the previous re-run, and that write then waited out the whole re-run. Nobody returned a write error. triple-sdk's process CPU time on the probe was 7,534 ms and RSS was 255 MB. Container CPU and RSS were not sampled for Convex and Triplit on the probe.
 
 Durability on this run: triple-sdk used a SQLite file, WAL, and `synchronous=FULL`. Its function-query cap was the library default, 100 ms. Convex and Triplit used their image defaults. Convex's query cap was 2048 (image default 16) and its mutation cap was 128. Convex visibility is the team argument, with no signed-in user. Triplit used a service token, so its rules are not what filtered the rows. triple-sdk's query grant checks team membership. The dataset is 10,000 issues and 200 subscribers. The delayed profile is a proxy, about 15 ms ± 5 ms each way on its egress.
 
