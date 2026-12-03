@@ -5,16 +5,9 @@ import {
   EyeOff,
   FileCode,
   FileText,
-  GitMerge,
-  HardDrive,
-  ListChecks,
   Loader,
-  Lock,
   Monitor,
-  Radio,
   RefreshCw,
-  ShieldCheck,
-  UserCheck,
   Users,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -22,15 +15,14 @@ import type { LucideIcon } from "lucide-react";
 type Slide = {
   steps: number;
   triples?: boolean;
-  render: () => ReactNode;
+  render: (step: number) => ReactNode;
 };
 
 const slides: Slide[] = [
   { steps: 1, render: Title },
   { steps: 1, render: Problem },
   { steps: 1, render: TriplesVsDocuments },
-  { steps: 1, render: Strengths },
-  { steps: 1, triples: true, render: Store },
+  { steps: 5, triples: true, render: Store },
   { steps: 1, render: SchemaModels },
   { steps: 1, render: Roles },
   { steps: 1, render: Rules },
@@ -39,7 +31,6 @@ const slides: Slide[] = [
   { steps: 1, render: Shared },
   { steps: 1, render: MutationFn },
   { steps: 1, render: Seed },
-  { steps: 1, render: GroupCommit },
   { steps: 1, render: Keep },
   { steps: 1, render: Benchmarks },
   { steps: 1, render: Close },
@@ -95,11 +86,12 @@ export function Deck() {
     <div className="deck">
       <main className="slide" onClick={advance}>
         {slide.triples ? <TriplesBadge /> : null}
-        {slide.render()}
+        {slide.render(step)}
       </main>
       <footer className="footer">
         <div className="keys">
           <kbd>←</kbd> <kbd>→</kbd>
+          {slide.steps > 1 ? <span> · step {step + 1} of {slide.steps}</span> : null}
         </div>
         <div className="dots">
           {slides.map((_, dot) => (
@@ -128,12 +120,12 @@ function Title() {
     <div className="frame title-slide">
       <div>
         <p className="kicker">triple-sdk</p>
-        <h1>The best of both, on a screen that feels instant.</h1>
+        <h1>The row is already here. The server decides.</h1>
       </div>
       <div className="marks three">
-        <Mark icon={FileCode} title="From Convex" text="Functions are the API, and the server is the authority." />
-        <Mark icon={Database} title="From Triplit" text="A typed schema of fields, on the device." />
-        <Mark icon={Monitor} title="The result" text="Open a list and it is already there. Change it, and the right people see it." />
+        <Mark icon={FileCode} title="A function" text="The screen calls a function. It cannot send a query it invented." />
+        <Mark icon={Database} title="A field" text="A write is one field, and that field can already be on the device." />
+        <Mark icon={Monitor} title="The screen" text="Open a list and the rows are the ones already here." />
       </div>
     </div>
   );
@@ -142,13 +134,14 @@ function Title() {
 function Problem() {
   return (
     <div className="frame">
-      <Head kicker="The feeling to leave behind" title="The app makes you wait, then guess." />
+      <Head kicker="What the user hits" title="The app makes you wait, then guess." />
       <div className="marks four center">
-        <Mark tone="rose" icon={Loader} title="Spinners" text="Every screen starts empty while a request is in flight." />
-        <Mark tone="rose" icon={Users} title="Stale lists" text="You closed an issue. A teammate still sees it open." />
-        <Mark tone="rose" icon={RefreshCw} title="Refresh" text="The only way to trust the screen is to reload it." />
+        <Mark tone="rose" icon={Loader} title="Spinners" text="The screen has no rows until a request comes back." />
+        <Mark tone="rose" icon={Users} title="Stale lists" text="You closed an issue. The other screen still shows it open." />
+        <Mark tone="rose" icon={RefreshCw} title="Refresh" text="The only way to trust what you see is to reload." />
         <Mark tone="rose" icon={EyeOff} title="Wrong rows" text="A draft shows up for the whole team, or a private issue leaks." />
       </div>
+      <p className="foot">A spinner is a screen with no rows yet. A stale list is a write the other screen never heard. Both depend on what a write contains.</p>
     </div>
   );
 }
@@ -168,10 +161,10 @@ function TriplesVsDocuments() {
   ];
   return (
     <div className="frame">
-      <Head kicker="The unit of a fact" title="One document per issue, or one fact per field." />
+      <Head kicker="What a write contains" title="One document per issue, or one triple per field." />
       <div className="compare rows-compare">
         <section>
-          <h3><FileText strokeWidth={1.4} className="rose" /> Convex, one row per issue</h3>
+          <h3><FileText strokeWidth={1.4} className="rose" /> One document per issue</h3>
           <div className="doc-rows">
             {docs.map((json) => (
               <div className="doc-row" key={json}>
@@ -180,12 +173,12 @@ function TriplesVsDocuments() {
             ))}
           </div>
           <ul className="facts">
-            <li>Each issue is one JSON document, with an <code>_id</code>, in a table.</li>
-            <li>A patch stores a new version of that whole document.</li>
+            <li>The issue is one JSON value. A status edit rewrites the title along with it.</li>
+            <li>A screen that showed the title has still read the status, because they were the same value.</li>
           </ul>
         </section>
         <section>
-          <h3><Database strokeWidth={1.4} /> Triplit, one row per field</h3>
+          <h3><Database strokeWidth={1.4} /> One triple per field</h3>
           <div className="fact-table">
             <div className="fact-head"><span>entity</span><span>attribute</span><span>value</span></div>
             {facts.map(([entity, attribute, value]) => (
@@ -197,8 +190,8 @@ function TriplesVsDocuments() {
             ))}
           </div>
           <ul className="facts">
-            <li>Each attribute has its own timestamp. Different fields never collide.</li>
-            <li>Two issues are more rows of the same shape, not two blobs.</li>
+            <li>The same two issues, one row per field. A status edit is the status row.</li>
+            <li>The row has no time on it. Which write landed first is the server’s commit version.</li>
           </ul>
         </section>
       </div>
@@ -206,57 +199,55 @@ function TriplesVsDocuments() {
   );
 }
 
-function Strengths() {
-  return (
-    <div className="frame">
-      <Head kicker="Two good ideas" title="What each one gets right." />
-      <div className="strengths">
-        <section>
-          <h3>Convex</h3>
-          <Row icon={FileCode} title="Functions are the API" text="One function owns the logic. The client cannot send its own query." />
-          <Row icon={ShieldCheck} title="Serializable transactions" text="Two edits of one issue never interleave. One runs, then the other." />
-          <Row icon={Radio} title="Reactive queries" text="The screen updates when the data it showed changes. Nobody polls." />
-          <Row icon={UserCheck} title="Identity in the function" text="The function sees who called, from their token." />
-        </section>
-        <section>
-          <h3>Triplit</h3>
-          <Row icon={HardDrive} title="A database on the client" text="The list is on the device, so a screen opens with no round trip." />
-          <Row icon={GitMerge} title="Merge per attribute" text="Two people edit different fields, and both edits stay." />
-          <Row icon={ListChecks} title="Select attributes" text="Ask for the title, and the title is what comes back." />
-          <Row icon={Lock} title="Permissions on the schema" text="Access is declared once, beside the collection." />
-        </section>
-      </div>
-    </div>
-  );
-}
-
-function Store() {
-  const rows: [string, string, string, string][] = [
-    ["issue_17", "title", "Fix login", "untouched"],
-    ["issue_17", "status", "done", "replaced. was open"],
-    ["issue_17", "owner", "user_3", "untouched"],
+function Store(step: number) {
+  const events = [
+    ["1", "The row, before either write", "issue_17 has three triples."],
+    ["2", "A sets status. B sets title.", "Neither write is committed yet."],
+    ["3", "The server commits 41, then 42.", "41 is A’s status. 42 is B’s title."],
+    ["4", "Both commits are in the row.", "42 wrote title, and left status alone."],
+    ["5", "Version 43 writes title again.", "That triple is replaced. Status stays."],
+  ];
+  const title = step >= 4 ? "Login times out" : step >= 3 ? "Slow on Safari" : "Fix login";
+  const status = step >= 3 ? "done" : "open";
+  const rows: [string, string, boolean][] = [
+    ["title", title, step === 3 || step === 4],
+    ["status", status, step === 3],
+    ["owner", "user_3", false],
+  ];
+  const captions = [
+    "Three triples for issue_17, one per field. The triple carries no time. Order has to come from somewhere else.",
+    "Client A writes status to done. Client B writes title to Slow on Safari. The store on the right has not taken either write.",
+    "The server commits A’s write as version 41, then B’s as version 42. The order is that version. It is not stored on the triple.",
+    "Version 42 is in the row, and status is still the value from version 41. Title and status are different triples.",
+    "Version 43 writes title again, so the title triple is replaced. Status stays at the value version 41 committed.",
   ];
   return (
-    <div className="frame">
-      <Head kicker="The store" title="One triple per field. A write replaces that triple." />
-      <div className="fact-table wide">
-        <div className="fact-head">
-          <span>entity</span><span>attribute</span><span>value</span><span>after status → done</span>
+    <div className="frame tight">
+      <Head kicker="The store" title="One field is one triple. The commit version is the order." />
+      <div className="story">
+        <ol className="timeline">
+          {events.map(([n, label, detail], index) => (
+            <li className={index === step ? "on" : ""} key={n}>
+              <i>{n}</i>
+              <div>
+                <strong>{label}</strong>
+                <span>{detail}</span>
+              </div>
+            </li>
+          ))}
+        </ol>
+        <div className="fact-table">
+          <div className="fact-head"><span>entity</span><span>attribute</span><span>value</span></div>
+          {rows.map(([attribute, value, on]) => (
+            <div className={on ? "fact-row on" : "fact-row"} key={attribute}>
+              <span>issue_17</span>
+              <span>{attribute}</span>
+              <span>{value}</span>
+            </div>
+          ))}
         </div>
-        {rows.map(([entity, attribute, value, note]) => (
-          <div className="fact-row" key={attribute}>
-            <span>{entity}</span>
-            <span>{attribute}</span>
-            <span>{value}</span>
-            <span>{note}</span>
-          </div>
-        ))}
       </div>
-      <p className="foot">
-        A later committed write of <code>status</code> replaces that triple again. A write of <code>title</code> does not.
-        Two offline edits of one field do not merge: the second mutation re-runs and sees the first commit.
-        Collaborative text is the exception. It merges. Every other field stays last-write-wins.
-      </p>
+      <p className="foot caption">{captions[step]}</p>
     </div>
   );
 }
@@ -264,7 +255,7 @@ function Store() {
 function SchemaModels() {
   return (
     <div className="frame tight">
-      <Head kicker="Schema" title="A model is its fields. A back relation is an index." />
+      <Head kicker="Schema" title="The member points at the team. The team stores no list." />
       <Code
         lines={[
           { code: "const Team = Schema.from({" },
@@ -280,7 +271,7 @@ function SchemaModels() {
         ]}
       />
       <p className="foot">
-        <code>Schema.define</code> keys the models. The key is the id prefix and the predicate namespace, so <code>team</code> on Member is <code>Member/team</code>.
+        A list of member ids on the team would be another triple, rewritten every time someone joins. <code>Member.team</code> is already stored. <code>members</code> reads the index on that field. <code>Schema.define</code> names the model, so the predicate is <code>Member/team</code>.
       </p>
     </div>
   );
@@ -303,8 +294,7 @@ function Roles() {
         ]}
       />
       <p className="foot">
-        A bad segment is a type error. A row path has to end at the caller, and <code>$me.email</code> fails because email is a string.
-        The sharing key is the resolved input: the caller id, the sorted team ids, or the boolean.
+        The lookup has to answer whether the caller is the user at the end of the path. A bad segment is a type error. <code>$me.email</code> fails because email is a string, and the lookup can test a boolean.
       </p>
     </div>
   );
@@ -351,7 +341,7 @@ function Rules() {
 function QuerySelect() {
   return (
     <div className="frame tight">
-      <Head kicker="Queries" title="A hash on the wire. select names the read set." />
+      <Head kicker="Queries" title="The screen asks with a function. select is what it read." />
       <Code
         dense
         lines={[
@@ -401,7 +391,7 @@ function Invalidation() {
         ]}
       />
       <p className="foot">
-        An equality find records one key for the filter, not one key per row. A range is an interval on that attribute only.
+        Version 42 wrote title. A query that read status does not match that commit, so it stays. An equality find records the filter once, so a team of issues is one key, not one key per row. A range is an interval on that attribute only.
       </p>
     </div>
   );
@@ -428,7 +418,7 @@ function Shared() {
         ))}
       </dl>
       <p className="foot">
-        A write re-runs that execution once. The result is encoded once and sent to every subscriber on the key.
+        A status commit wakes that query. One execution for the shared role inputs means one re-run, and one encoded result sent to every subscriber on the key.
         A closure policy is keyed by the actor. When one is installed, it is the check.
       </p>
     </div>
@@ -484,33 +474,10 @@ function Seed() {
   );
 }
 
-function GroupCommit() {
-  const steps = [
-    ["1", "Prepare each mutation against the store plus the writes already queued."],
-    ["2", "Hold 10ms, then flush after the next poll, so writes already on the socket join."],
-    ["3", "One SQLite transaction. WAL fsync, synchronous=FULL."],
-    ["4", "Ack each mutation with its own version, after the fsync."],
-    ["5", "One query walk for the merged delta."],
-  ];
-  return (
-    <div className="frame">
-      <Head kicker="The commit" title="The burst shares one fsync. Then the ack." />
-      <ol className="mech">
-        {steps.map(([n, text]) => (
-          <li key={n}>
-            <i>{n}</i>
-            <span>{text}</span>
-          </li>
-        ))}
-      </ol>
-    </div>
-  );
-}
-
 function Keep() {
   return (
     <div className="frame tight">
-      <Head kicker="The cache" title="keep holds a watch the screen does not own." />
+      <Head kicker="The cache" title="Leave the list, and that watch closes." />
       <Code
         lines={[
           { code: "const client = new TripleClient({" },
@@ -622,18 +589,6 @@ function Mark({
         <span>{text}</span>
       </figcaption>
     </figure>
-  );
-}
-
-function Row({ icon: Icon, title, text }: { icon: LucideIcon; title: string; text: string }) {
-  return (
-    <div className="row">
-      <Icon strokeWidth={1.4} />
-      <div>
-        <strong>{title}</strong>
-        <span>{text}</span>
-      </div>
-    </div>
   );
 }
 
