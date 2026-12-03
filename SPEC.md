@@ -413,7 +413,8 @@ data so a restart is the SAME history (§7.3) and clients replay instead of resy
 Measured at 60k triples: ~2× memory's write cost, ~3× its query cost.
 
 `node:sqlite` is synchronous, which is why it fits the contract untouched; Postgres
-requires the async-adapter refactor (§11.1). IndexedDB (client) also pending.
+requires the async-adapter refactor (§11.1). Client reload storage is IndexedDB
+(§13), a different interface from this one.
 
 ```ts
 interface StorageAdapter {
@@ -1478,14 +1479,19 @@ last-write-wins (§9.1); character-merging text needs a CRDT value type (§11.1)
 
 **Offline** — three pieces, two of them already existed:
 
-- *Reads*: the cache answers watched queries synchronously; with `persistence`
-  (a sync `load`/`save` string store — `localStorage`, a file) the cache, cursor,
-  epoch and outbox survive reloads. A cold offline boot renders instantly from
-  disk. Saves are dirty-checked and debounced (~345KB per 10k triples; localStorage
-  holds roughly 100k). Across a schema deploy the CACHE is discarded — but the
-  outbox is not: entries whose intent still compiles carry over; the rest surface
-  through `onRejected`, never silently. `transact` reports `"committed"` or
-  `"queued"` so the app can tell the difference.
+- *Reads*: the cache answers watched queries synchronously from memory. With
+  `persistence`, boot is one async `load()` — triples, outbox, cursors, covered
+  keys, version, epoch, schema hash — and `client.ready` resolves when that read
+  is in memory. Await it before the first watch, and `watch(...).data` paints
+  from the saved rows. Flushes are debounced into one transaction of per-triple
+  puts and deletes, plus the outbox, cursors, and meta. The browser adapter is
+  IndexedDB; tests use an in-memory adapter with the same batch. Across a schema
+  deploy the CACHE is discarded — but the outbox is not: entries whose intent
+  still compiles carry over; the rest surface through `onRejected`, never
+  silently. A different epoch deletes the stored triples and refetches; the
+  outbox stays. A corrupt read loses only the cache. `mutate` and `transact`
+  wait for `ready`, so a write cannot land ahead of the restored outbox.
+  `transact` reports `"committed"` or `"queued"`.
 - *Writes*: a network failure moves the batch — as INTENT, not deltas — into a
   durable outbox and resolves; the optimistic layer stays visible. On reconnect the
   outbox drains serially ahead of any new writes. Intent is what makes the queue
@@ -1555,7 +1561,7 @@ Additive later, deliberately absent now:
 | ~~Mutually-referencing entities~~ | **Built** (§4.4): `Schema.ref(() => B)` thunks resolve lazily; type aliases break the type cycle. Acyclic schemas keep full inference |
 | ~~Per-field write overrides~~ | **Built** (§10.4): `overrides: { field: { write } }` replaces the entity create/update rule for that field's changes (delete stays entity-level). Precedence: replace, mirroring read overrides |
 | ~~Query by subject id~~ | **Built** (§6.7): `Query.from(Todo).whereId("todo_1")` pins the root set to one known subject; constraints still filter it, prefix mismatches throw eagerly, and an invisible subject is indistinguishable from an absent one |
-| ~~Async storage adapters~~ | **Settled by design** (§5.4): reads never go async — a cell's working set lives in memory/sqlite; Postgres joins as write-through durability behind the log (sync local commit, backpressured flush, boot-time fold). IndexedDB client persistence remains a straightforward `ClientPersistence` impl |
+| ~~Async storage adapters~~ | **Settled by design** (§5.4): reads never go async — a cell's working set lives in memory/sqlite; Postgres joins as write-through durability behind the log (sync local commit, backpressured flush, boot-time fold). Client persistence is IndexedDB (§13): one async load at boot, then incremental flushes. The read path stays the in-memory store |
 | Batched match for SQL adapters | The executor issues one `match()` per subject per predicate — N+1 against SQL. The 3× query gap at 60k triples is mostly this; a set-based `matchMany` would close it |
 | ~~Range-seed pushdown~~ | **Built** (`matchRange`): the encoded `object` column compares in value order, so a range seed is an index range read on `idx_po` — measured 56.7 → 2.0ms at 100k triples. Memory falls back to the scan (23ms — acceptable) |
 | ~~Batched subquery collection~~ | **Built** for the correlate-only shape (one shared level walk over all parents) — and measured HONESTLY: ~neutral at 200 parents (13.8 vs 14.5ms memory, 51 vs 48ms sqlite), because the policy-context cache was already shared across recursions and per-parent lookups are indexed. It will matter for adapters with real per-statement latency; the per-parent path stays for every other shape |

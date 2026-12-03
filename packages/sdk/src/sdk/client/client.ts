@@ -50,7 +50,15 @@ import { Store, withDelta } from "../shared/store.ts";
 import { encodeValue, tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
-import type { DeltaMessage, Operation, StreamMessage } from "../shared/protocol.ts";
+import type { DeltaMessage, StreamMessage } from "../shared/protocol.ts";
+import {
+  indexedDbPersistence,
+  memoryPersistence,
+  type ClientPersistence,
+  type PersistedOutboxEntry,
+  type PersistedSnapshot,
+  type PersistenceBatch,
+} from "./persistence.ts";
 import { reconnectDelay, SchemaMismatchError, type Transport } from "./transport.ts";
 import { applyCollabUpdateTo, collabPlainText, localCollabEdit } from "../shared/collab.ts";
 import { FunctionLive, type FnLiveHost, type FnSyncPatch } from "./fnlive.ts";
@@ -63,17 +71,7 @@ export function takeLiveReruns(): number {
   return count;
 }
 
-/**
- * SPEC §13 — where the client survives a reload. Synchronous on purpose, so boot
- * stays synchronous: `localStorage` in a browser, a file or memory in tests. The
- * saved state is discarded when the schema hash differs (old cache, new code), and
- * the saved EPOCH rides along so a stale cache meets the same resync machinery a
- * stale connection does.
- */
-export interface ClientPersistence {
-  load(): string | null;
-  save(state: string): void;
-}
+export { indexedDbPersistence, memoryPersistence, type ClientPersistence, type PersistedSnapshot, type PersistenceBatch };
 
 export type TripleClientOptions = {
   /** The app's schema — the same `Schema.build({...})` the server holds (SPEC §10.1). */
@@ -138,13 +136,7 @@ export class TripleClient {
    * is what makes a queue correct after days offline: the server compiles it
    * against present truth on arrival; replaying stale deltas would not be.
    */
-  #outbox: {
-    mutationId: string;
-    operations: Operation[];
-    delta: Delta;
-    /** Set when the queued write is a function mutation. Replay sends hash, args, and seed. */
-    call?: { hash: string; args: Record<string, unknown>; seed: MutationSeed };
-  }[] = [];
+  #outbox: PersistedOutboxEntry[] = [];
   #draining = false;
   #drainTimer?: ReturnType<typeof setTimeout>;
   #persistence?: ClientPersistence;
@@ -166,6 +158,20 @@ export class TripleClient {
   #seenHello = false;
   #byKey = new Map<string, Set<FunctionLive<any>>>();
   #ranged = new Set<FunctionLive<any>>();
+  /** Resolves after the one persistence read. Already resolved when there is no adapter. */
+  readonly ready: Promise<void>;
+  #resolveReady!: () => void;
+  #booted = false;
+  #connectWhenReady = false;
+  /** triple key → triple to put, or null to delete. Taken at flush time. */
+  #tripleDiff = new Map<string, Triple | null>();
+  #replaceTriples = false;
+  #outboxDirty = false;
+  #cursorsDirty = false;
+  #coveredDirty = false;
+  #metaDirty = false;
+  #writing = false;
+  #writeQueued = false;
 
   constructor(options: TripleClientOptions) {
     this.#app = options.schema;
@@ -175,88 +181,170 @@ export class TripleClient {
     this.#persistence = options.persistence;
     this.#fnGraceMs = options.fnGraceMs ?? 200;
     this.#actor = options.actor;
-    this.#hydrate();
-  }
-
-  /** Boot from the last saved state, if it was written by this schema generation. */
-  #hydrate(): void {
-    const raw = this.#persistence?.load();
-    if (!raw) return;
-    try {
-      const saved = JSON.parse(raw) as {
-        schema: string;
-        epoch?: number;
-        version: number;
-        triples: Triple[];
-        outbox: {
-          mutationId: string;
-          operations: Operation[];
-          delta: Delta;
-          call?: { hash: string; args: Record<string, unknown>; seed: MutationSeed };
-        }[];
-        cursors?: [string, number][];
-        covered?: string[];
-      };
-      if (saved.schema !== this.#schemaHash) {
-        // The CACHE is disposable across schema generations — the user's unsent
-        // WRITES are not (§13). Carry over every outbox entry whose intent still
-        // compiles against the new schema; surface the rest, never drop silently.
-        for (const entry of saved.outbox) {
-          const carriable =
-            entry.call !== undefined ||
-            entry.operations.every((op) =>
-              op.op === "delete" ? true : this.schema[op.predicate] !== undefined,
-            );
-          if (carriable) {
-            this.#outbox.push(entry);
-            this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta });
-          } else {
-            this.#undelivered.push({
-              mutationId: entry.mutationId,
-              reason: "Unsent change could not be carried across a schema update.",
-            });
-          }
-        }
-        return;
-      }
-      this.#confirmed.apply({ added: saved.triples, removed: [] });
-      this.#version = saved.version;
-      this.#epoch = saved.epoch;
-      for (const [key, cursor] of saved.cursors ?? []) this.#cursors.set(key, cursor);
-      for (const key of saved.covered ?? []) this.#covered.add(key);
-      for (const entry of saved.outbox) {
-        this.#outbox.push(entry);
-        this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta });
-      }
-    } catch {
-      // Corrupt state loses only a cache — the server has the truth.
+    this.ready = new Promise((resolve) => {
+      this.#resolveReady = resolve;
+    });
+    if (this.#persistence) void this.#hydrate();
+    else {
+      this.#booted = true;
+      this.#resolveReady();
     }
   }
 
-  #lastSavedKey = "";
+  /** One read of the saved state. A failed read loses only the cache. */
+  async #hydrate(): Promise<void> {
+    try {
+      const saved = await this.#persistence!.load();
+      if (saved) this.#install(saved);
+    } catch {
+      // Corrupt state loses only a cache — the server has the truth.
+    }
+    this.#booted = true;
+    this.#persist();
+    if (this.#connectWhenReady) this.connect();
+    this.#resolveReady();
+  }
+
+  #install(saved: PersistedSnapshot): void {
+    if (saved.schema !== this.#schemaHash) {
+      // The CACHE is disposable across schema generations — the user's unsent
+      // WRITES are not (§13). Carry over every outbox entry whose intent still
+      // compiles against the new schema; surface the rest, never drop silently.
+      for (const entry of saved.outbox) {
+        if (this.#carriable(entry)) {
+          this.#outbox.push(entry);
+          this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta });
+        } else {
+          this.#surfaceUndelivered(entry.mutationId, "Unsent change could not be carried across a schema update.");
+        }
+      }
+      this.#replaceTriples = true;
+      this.#tripleDiff.clear();
+      this.#outboxDirty = true;
+      this.#cursorsDirty = true;
+      this.#coveredDirty = true;
+      this.#metaDirty = true;
+      return;
+    }
+    this.#confirmed.apply({ added: saved.triples, removed: [] });
+    this.#version = saved.version;
+    this.#epoch = saved.epoch;
+    for (const [key, cursor] of saved.cursors) this.#cursors.set(key, cursor);
+    for (const key of saved.covered) this.#covered.add(key);
+    for (const entry of saved.outbox) {
+      this.#outbox.push(entry);
+      this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta });
+    }
+  }
+
+  #surfaceUndelivered(mutationId: string, reason: string): void {
+    if (this.#rejectedListeners.size === 0) {
+      this.#undelivered.push({ mutationId, reason });
+      return;
+    }
+    for (const listener of this.#rejectedListeners) listener(mutationId, reason);
+  }
+
+  #carriable(entry: PersistedOutboxEntry): boolean {
+    return (
+      entry.call !== undefined ||
+      entry.operations.every((op) => (op.op === "delete" ? true : this.schema[op.predicate] !== undefined))
+    );
+  }
+
+  /** Confirmed triples are what gets stored. Pending stays in the outbox. */
+  #applyConfirmed(delta: Delta): Delta {
+    const effective = this.#confirmed.apply(delta);
+    for (const triple of effective.removed) this.#tripleDiff.set(tripleKey(triple), null);
+    for (const triple of effective.added) this.#tripleDiff.set(tripleKey(triple), triple);
+    if (effective.added.length > 0 || effective.removed.length > 0) this.#metaDirty = true;
+    return effective;
+  }
+
+  #dirty(): boolean {
+    return (
+      this.#metaDirty ||
+      this.#outboxDirty ||
+      this.#cursorsDirty ||
+      this.#coveredDirty ||
+      this.#replaceTriples ||
+      this.#tripleDiff.size > 0
+    );
+  }
 
   #persist(): void {
-    if (!this.#persistence) return;
-    // Cheap dirty check before the O(store) stringify (§13): nothing durable
-    // changed, nothing to save.
-    const key = `${this.#version}|${this.#outbox.length}|${this.#confirmed.size}|${this.#pending.length}|${this.#cursors.size}|${this.#covered.size}`;
-    if (key === this.#lastSavedKey) return;
-    this.#lastSavedKey = key;
-    clearTimeout(this.#saveTimer);
+    if (!this.#persistence || !this.#booted || !this.#dirty()) return;
+    if (this.#saveTimer) return;
     this.#saveTimer = setTimeout(() => {
-      this.#persistence!.save(
-        JSON.stringify({
-          schema: this.#schemaHash,
-          epoch: this.#epoch,
-          version: this.#version,
-          triples: this.#confirmed.snapshot(),
-          outbox: this.#outbox,
-          cursors: [...this.#cursors],
-          covered: [...this.#covered, ...this.#graceKeys],
-        }),
-      );
+      this.#saveTimer = undefined;
+      void this.#flushPersistence();
     }, 100);
     this.#saveTimer.unref?.();
+  }
+
+  #takeBatch(): PersistenceBatch {
+    const putTriples: Triple[] = [];
+    const deleteTripleKeys: string[] = [];
+    for (const [key, triple] of this.#tripleDiff) {
+      if (triple) putTriples.push(triple);
+      else deleteTripleKeys.push(key);
+    }
+    this.#tripleDiff.clear();
+    const batch: PersistenceBatch = {
+      meta: {
+        schema: this.#schemaHash,
+        ...(this.#epoch !== undefined ? { epoch: this.#epoch } : {}),
+        version: this.#version,
+      },
+      putTriples,
+      deleteTripleKeys,
+      ...(this.#replaceTriples ? { replaceTriples: true } : {}),
+    };
+    this.#replaceTriples = false;
+    if (this.#outboxDirty) batch.outbox = this.#outbox.map((entry) => ({ ...entry }));
+    this.#outboxDirty = false;
+    if (this.#cursorsDirty) batch.cursors = [...this.#cursors];
+    this.#cursorsDirty = false;
+    if (this.#coveredDirty) batch.covered = [...this.#covered, ...this.#graceKeys];
+    this.#coveredDirty = false;
+    this.#metaDirty = false;
+    return batch;
+  }
+
+  async #flushPersistence(): Promise<void> {
+    if (!this.#persistence || this.#writing) {
+      this.#writeQueued = true;
+      return;
+    }
+    if (!this.#dirty()) return;
+    this.#writing = true;
+    const batch = this.#takeBatch();
+    try {
+      await this.#persistence.write(batch);
+    } catch {
+      this.#restoreBatch(batch);
+    } finally {
+      this.#writing = false;
+      if (this.#writeQueued || this.#dirty()) {
+        this.#writeQueued = false;
+        this.#persist();
+      }
+    }
+  }
+
+  #restoreBatch(batch: PersistenceBatch): void {
+    if (batch.replaceTriples) this.#replaceTriples = true;
+    for (const key of batch.deleteTripleKeys) {
+      if (!this.#tripleDiff.has(key)) this.#tripleDiff.set(key, null);
+    }
+    for (const triple of batch.putTriples) {
+      const key = tripleKey(triple);
+      if (!this.#tripleDiff.has(key)) this.#tripleDiff.set(key, triple);
+    }
+    if (batch.outbox) this.#outboxDirty = true;
+    if (batch.cursors) this.#cursorsDirty = true;
+    if (batch.covered) this.#coveredDirty = true;
+    this.#metaDirty = true;
   }
 
   /** Notified when a QUEUED write is finally rejected by the server (§13). */
@@ -355,6 +443,10 @@ export class TripleClient {
    * (`#applyRemote` skips anything at or below the version the ack already applied).
    */
   connect(): void {
+    if (!this.#booted) {
+      this.#connectWhenReady = true;
+      return;
+    }
     if (this.#disconnect) return;
     // Set before deltas() so a hello that arrives inside the handshake cannot
     // re-enter connect. The real disconnect replaces this placeholder.
@@ -370,6 +462,7 @@ export class TripleClient {
   }
 
   disconnect(): void {
+    this.#connectWhenReady = false;
     this.#disconnect?.();
     this.#disconnect = undefined;
     this.#setSync("offline");
@@ -497,7 +590,7 @@ export class TripleClient {
       const removed = message.evict.flatMap((subject) =>
         this.#confirmed.match([subject, undefined, undefined]),
       );
-      const effective = this.#confirmed.apply({ added: message.refresh.added, removed });
+      const effective = this.#applyConfirmed({ added: message.refresh.added, removed });
       this.#notify(effective);
       return;
     }
@@ -526,9 +619,14 @@ export class TripleClient {
       // one this cache was built against: drop everything and re-query.
       if (this.#epoch !== undefined && this.#epoch !== message.epoch) {
         this.#epoch = message.epoch;
+        this.#metaDirty = true;
         this.#resync();
       } else {
-        this.#epoch = message.epoch;
+        if (this.#epoch !== message.epoch) {
+          this.#epoch = message.epoch;
+          this.#metaDirty = true;
+          this.#persist();
+        }
         if (this.#seenHello) {
           // After the handshake returns. Refreshing inline re-enters connect.
           queueMicrotask(() => {
@@ -555,6 +653,11 @@ export class TripleClient {
     this.#cursors.clear();
     this.#confirmed = new Store();
     this.#version = 0;
+    this.#tripleDiff.clear();
+    this.#replaceTriples = true;
+    this.#cursorsDirty = true;
+    this.#coveredDirty = true;
+    this.#metaDirty = true;
     for (const live of this.#fnLives) {
       live.facts = [];
       live.syncedKeys = [];
@@ -562,13 +665,17 @@ export class TripleClient {
     }
     for (const live of this.#live) void live.refresh();
     for (const live of this.#fnLives) void live.refresh();
+    this.#persist();
   }
 
   /** SPEC §8.2 — a remote delta lands in confirmed; pending stays as-is. */
   #applyRemote(message: DeltaMessage): void {
     if (message.version <= this.#version) return;
-    const effective = this.#confirmed.apply(message.delta);
-    this.#version = message.version;
+    const effective = this.#applyConfirmed(message.delta);
+    if (this.#version !== message.version) {
+      this.#version = message.version;
+      this.#metaDirty = true;
+    }
     this.#notify(effective, true);
   }
 
@@ -635,7 +742,7 @@ export class TripleClient {
       .snapshot()
       .filter((triple) => !needed.has(tripleKey(triple)));
     if (removed.length === 0) return;
-    this.#confirmed.apply({ added: [], removed });
+    this.#applyConfirmed({ added: [], removed });
     this.#persist();
   }
 
@@ -675,8 +782,11 @@ export class TripleClient {
       }
 
       if (response.version >= this.#version) {
-        this.#confirmed.apply({ added: response.triples, removed: [] });
-        if (this.#version === 0) this.#version = response.version;
+        this.#applyConfirmed({ added: response.triples, removed: [] });
+        if (this.#version === 0 && response.version !== 0) {
+          this.#version = response.version;
+          this.#metaDirty = true;
+        }
         this.#notify({ added: response.triples, removed: [] });
         return;
       }
@@ -729,6 +839,8 @@ export class TripleClient {
       schema: this.#app,
       schemaHash: this.#schemaHash,
       actor: this.#actor,
+      booted: () => this.#booted,
+      whenReady: () => this.ready,
       view: () => this.#view(),
       empty: () => this.#confirmed.size === 0 && this.#pending.length === 0,
       pendingCount: () => this.#pending.length,
@@ -748,11 +860,13 @@ export class TripleClient {
         coveredKeys(read).every((key) => this.#covered.has(key) || this.#graceKeys.has(key)),
       noteCovered: () => {
         this.#rebuildCovered();
+        this.#coveredDirty = true;
         this.#persist();
       },
       cursorFor: (hash, argsKey) => this.#cursors.get(`${hash}\u0000${argsKey}`),
       rememberCursor: (hash, argsKey, cursor) => {
         this.#cursors.set(`${hash}\u0000${argsKey}`, cursor);
+        this.#cursorsDirty = true;
         this.#persist();
       },
       reindex: (live, read) => this.#reindexFn(live as FunctionLive<any>, read),
@@ -781,10 +895,13 @@ export class TripleClient {
     const extra = keys.filter((key) => !this.#covered.has(key));
     if (extra.length === 0) return;
     for (const key of extra) this.#graceKeys.add(key);
+    this.#coveredDirty = true;
+    this.#persist();
     const timer = setTimeout(() => {
       for (const key of extra) {
         if (!this.#covered.has(key)) this.#graceKeys.delete(key);
       }
+      this.#coveredDirty = true;
       this.#persist();
     }, this.#fnGraceMs);
     timer.unref?.();
@@ -831,7 +948,7 @@ export class TripleClient {
         continue;
       }
       this.#factRefs.set(key, { triple, count: 1 });
-      this.#confirmed.apply({ added: [triple], removed: [] });
+      this.#applyConfirmed({ added: [triple], removed: [] });
     }
   }
 
@@ -855,13 +972,13 @@ export class TripleClient {
       slot.timer = setTimeout(() => {
         if (slot.count > 0) return;
         this.#factRefs.delete(key);
-        this.#confirmed.apply({ added: [], removed: [slot.triple] });
+        this.#applyConfirmed({ added: [], removed: [slot.triple] });
         this.#notify({ added: [], removed: [slot.triple] });
         this.#persist();
       }, this.#fnGraceMs);
       slot.timer.unref?.();
     }
-    if (dropped.length > 0) this.#confirmed.apply({ added: [], removed: dropped });
+    if (dropped.length > 0) this.#applyConfirmed({ added: [], removed: dropped });
   }
 
   // ---------------------------------------------------------------------------
@@ -890,6 +1007,7 @@ export class TripleClient {
    * the wire waits.
    */
   async transact(build: (tx: Transaction) => void): Promise<"committed" | "queued"> {
+    if (!this.#booted) await this.ready;
     this.#assertCurrent();
     const tx = new Transaction(this.schema, this.#view());
     build(tx);
@@ -905,6 +1023,7 @@ export class TripleClient {
     // than overtaking it (§13).
     if (this.#outbox.length > 0) {
       this.#outbox.push({ mutationId, operations, delta });
+      this.#outboxDirty = true;
       this.#persist();
       this.#scheduleDrain();
       return "queued";
@@ -933,6 +1052,7 @@ export class TripleClient {
       // Network trouble (§13): keep the optimistic layer, queue the INTENT, and
       // resolve — the write is durable locally and will land when the wire heals.
       this.#outbox.push({ mutationId, operations, delta });
+      this.#outboxDirty = true;
       this.#persist();
       this.#scheduleDrain();
       return "queued";
@@ -948,7 +1068,7 @@ export class TripleClient {
     // notify for ITS predicates too, not only the pending delta's. The cursor is
     // NOT advanced here (§7.3): our own echo arrives on the stream in order, and
     // jumping past writes we have not yet received would skip their removals.
-    this.#confirmed.apply(response.delta);
+    this.#applyConfirmed(response.delta);
     this.#notify(response.delta);
     this.#drop(mutationId);
     return "committed";
@@ -962,6 +1082,7 @@ export class TripleClient {
    * queues `{ hash, args, seed }` and replays it on reconnect.
    */
   async mutate<Args extends object, Result>(fn: FunctionMutation<Args, Result, any>, args: Args): Promise<Result> {
+    if (!this.#booted) await this.ready;
     this.#assertCurrent();
     const seed: MutationSeed = {
       now: Date.now(),
@@ -994,6 +1115,7 @@ export class TripleClient {
     };
     if (this.#outbox.length > 0) {
       this.#outbox.push({ mutationId, operations: local.operations, delta: local.delta, call });
+      this.#outboxDirty = true;
       this.#persist();
       this.#scheduleDrain();
       return local.result as Result;
@@ -1034,6 +1156,7 @@ export class TripleClient {
         throw cause;
       }
       this.#outbox.push({ mutationId, operations: local.operations, delta: local.delta, call });
+      this.#outboxDirty = true;
       this.#persist();
       this.#scheduleDrain();
       return local.result as Result;
@@ -1059,14 +1182,14 @@ export class TripleClient {
     for (const triple of ack.subjects ?? []) ids.add(triple[0]);
     if (ids.size > 0) {
       const removed = this.#confirmed.snapshot().filter((triple) => ids.has(triple[0]));
-      this.#confirmed.apply({ added: ack.subjects ?? [], removed });
+      this.#applyConfirmed({ added: ack.subjects ?? [], removed });
       this.#notify({
         added: [...(pending?.delta.added ?? []), ...(ack.subjects ?? [])],
         removed: [...(pending?.delta.removed ?? []), ...removed],
       });
       return;
     }
-    this.#confirmed.apply(ack.delta);
+    this.#applyConfirmed(ack.delta);
     this.#notify({
       added: [...(pending?.delta.added ?? []), ...ack.delta.added],
       removed: [...(pending?.delta.removed ?? []), ...ack.delta.removed],
@@ -1114,6 +1237,7 @@ export class TripleClient {
           return;
         }
         this.#outbox.shift();
+        this.#outboxDirty = true;
         if (response.kind === "reject") {
           for (const listener of this.#rejectedListeners) {
             listener(entry.mutationId, response.reason);
@@ -1122,7 +1246,7 @@ export class TripleClient {
         } else if (entry.call) {
           this.#rebase(entry.mutationId, response);
         } else {
-          this.#confirmed.apply(response.delta);
+          this.#applyConfirmed(response.delta);
           this.#notify(response.delta);
           this.#drop(entry.mutationId);
         }

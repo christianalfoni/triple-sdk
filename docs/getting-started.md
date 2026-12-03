@@ -77,12 +77,14 @@ The registry is generated. See [Build step and versioning](build-and-versioning.
 ## Client
 
 ```ts
-import { TripleClient, HttpTransport } from "triple-sdk/client";
+import { TripleClient, HttpTransport, indexedDbPersistence } from "triple-sdk/client";
 
 const client = new TripleClient({
   schema,
   transport: new HttpTransport("/api"),
+  persistence: indexedDbPersistence({ name: "app" }),
 });
+await client.ready;
 
 const open = client.watch(openForMe);
 const live = client.watch(openForMe);

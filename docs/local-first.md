@@ -34,13 +34,35 @@ const open = client.watch(openForMe);
 
 `open` is an ordinary watch. Leave it open and the triples stay. A screen calls `client.watch(openForMe)` and closes that one on unmount. The app-level watch is still holding the rows, so the next visit can be `local` before the round trip returns.
 
-Closing the last watch drops the triples after `fnGraceMs` (default 200ms). The next save then omits them. What is available offline is what a live watch holds.
+Closing the last watch drops the triples after `fnGraceMs` (default 200ms). The next flush deletes them. What is available offline is what a live watch holds.
+
+## Persistence
+
+```ts
+import { indexedDbPersistence } from "triple-sdk/client";
+
+const client = new TripleClient({
+  schema,
+  transport,
+  persistence: indexedDbPersistence({ name: "app" }),
+});
+await client.ready;
+const open = client.watch(openForMe);
+```
+
+The in-memory store is what reads see. `persistence.load()` runs once, and `client.ready` resolves when that read is in memory, so a watch opened after it can paint from the saved rows before the server answers. The saved state is the confirmed triples, the outbox of unsent calls with their seeds, the sync cursors, the covered keys, the version, and the epoch.
+
+Flushes are debounced. Each one is a single IndexedDB transaction: a put or delete per triple that changed, plus the outbox, cursors, and meta when those changed. A reload does not stringify the store.
+
+`mutate` and `transact` wait for `ready`. A write made while the cache is loading is ordered after the restored outbox, and a network failure queues it with the same seed.
+
+A different schema hash discards the triples and keeps every outbox entry whose intent still compiles. The rest are reported through `onRejected`. A different server epoch deletes the stored triples and refetches. The outbox stays. A corrupt read loses only the cache.
 
 ## Cursors and reconnect
 
 Each watch has a cursor: the version of the triple set it holds. On reconnect the client sends that cursor with `resume`, so the server does not count a second subscriber. The reply is a diff when the cursor is one of the last 8 snapshots, and a reset of that execution's triples when it is older.
 
-Cursors and the covered keys are in the persisted cache, next to the triples and the outbox. A process that boots from that cache can paint before the server answers, and the request it then sends carries the cursor.
+Cursors and the covered keys are in IndexedDB, next to the triples and the outbox. After `await client.ready` a watch paints before the server answers, and the request it then sends carries the cursor.
 
 A different server epoch drops the cache and refetches. The outbox is kept. See [Mutations](mutations.md).
 

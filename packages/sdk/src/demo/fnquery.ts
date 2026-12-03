@@ -9,7 +9,7 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { TripleClient, type Transport } from "../sdk/client/index.ts";
+import { TripleClient, indexedDbPersistence, memoryPersistence, type Transport } from "../sdk/client/index.ts";
 import { definePolicy } from "../sdk/server/policy.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
@@ -26,6 +26,7 @@ import { hashQueryAst } from "../sdk/fn/extract.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
+import { tripleKey } from "../sdk/shared/value.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { renderRegistry, transformQueryModule } from "../sdk/fn/extract.ts";
 import { policy as demoPolicy } from "./server/policy.ts";
@@ -955,6 +956,7 @@ async function testCoverage(): Promise<void> {
   await testGrace(server);
   await testWarm(server);
   await testReconnect(server);
+  await testPersistence(server);
 }
 
 async function testGrace(server: TripleServer): Promise<void> {
@@ -1012,13 +1014,7 @@ async function testWarm(server: TripleServer): Promise<void> {
   const warmed = new Promise<void>((resolve) => {
     warmDone = resolve;
   });
-  const bag = { raw: null as string | null };
-  const persistence = {
-    load: () => bag.raw,
-    save: (state: string) => {
-      bag.raw = state;
-    },
-  };
+  const persistence = memoryPersistence();
   const transport: Transport = {
     query: async (message) => server.query(message, "user_a"),
     transact: async (message) => server.transact(message, "user_a"),
@@ -1056,7 +1052,10 @@ async function testWarm(server: TripleServer): Promise<void> {
     `${live.status} ${String(live.data)}`,
   );
   gate?.();
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  for (let i = 0; i < 40 && !(persistence.snapshot()?.triples.length); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  check("the flush wrote the watched triples", (persistence.snapshot()?.triples.length ?? 0) > 0);
   client.disconnect();
 
   let since: number | undefined;
@@ -1091,6 +1090,241 @@ async function testWarm(server: TripleServer): Promise<void> {
   release();
   again.close();
   restored.disconnect();
+}
+
+async function settled(ready: () => boolean): Promise<void> {
+  for (let i = 0; i < 40 && !ready(); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
+async function testPersistence(server: TripleServer): Promise<void> {
+  const predicate = Object.keys(schema.flat)[0]!;
+  const store = memoryPersistence();
+  const client = new TripleClient({
+    schema,
+    actor: "user_a",
+    fnGraceMs: 30,
+    persistence: store,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => server.transact(message, "user_a"),
+      broadcast: async () => {},
+      fn: async (message) => server.functions.watch(message, "user_a"),
+      fnUnwatch: async (message) => {
+        server.functions.unwatch(message, "user_a");
+      },
+      deltas: () => () => {},
+    },
+  });
+  const live = client.watch(openCount);
+  await live.ready;
+  await settled(() => (store.snapshot()?.triples.length ?? 0) > 0);
+  const synced = store.snapshot()!;
+  check("a flush puts each synced triple once", store.lastBatch?.putTriples.length === synced.triples.length && store.lastBatch.replaceTriples !== true);
+  const before = synced.triples.length;
+  live.close();
+  await settled(() => store.snapshot()?.triples.length === 0);
+  check(
+    "closing the last watch deletes those triples",
+    store.lastBatch?.putTriples.length === 0 &&
+      (store.lastBatch?.deleteTripleKeys.length ?? 0) >= before &&
+      store.snapshot()?.triples.length === 0,
+    `puts=${store.lastBatch?.putTriples.length} deletes=${store.lastBatch?.deleteTripleKeys.length}`,
+  );
+  client.disconnect();
+
+  const carried = {
+    mutationId: "m-carry",
+    operations: [] as [],
+    delta: { added: [] as [], removed: [] as [] },
+    call: { hash: "abc@deadbeef", args: { id: "issue_a1" }, seed: { now: 42, nonce: "abc12345" } },
+  };
+  const dropped = {
+    mutationId: "m-drop",
+    operations: [{ op: "set" as const, subject: "issue_a1", predicate: "Missing/field", value: "x" }],
+    delta: { added: [] as [], removed: [] as [] },
+  };
+  const mismatched = memoryPersistence({
+    schema: "00000000",
+    epoch: 4,
+    version: 9,
+    triples: [["issue_a1", predicate, "stale"]],
+    outbox: [carried, dropped],
+    cursors: [["watch", 3]],
+    covered: ["watch"],
+  });
+  const rejected: string[] = [];
+  const moved = new TripleClient({
+    schema,
+    actor: "user_a",
+    persistence: mismatched,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => server.transact(message, "user_a"),
+      broadcast: async () => {},
+      deltas: () => () => {},
+    },
+  });
+  moved.onRejected((id) => rejected.push(id));
+  await moved.ready;
+  check("a schema change carries the outbox entry that still compiles", moved.outboxCount === 1, String(moved.outboxCount));
+  check("a schema change reports the entry that does not", rejected.includes("m-drop"), rejected.join(","));
+  await settled(() => mismatched.snapshot()?.schema === schema.hash && mismatched.snapshot()?.triples.length === 0);
+  const rewritten = mismatched.snapshot()!;
+  check(
+    "the rewritten cache drops the old triples and keeps the carried call",
+    rewritten.triples.length === 0 && rewritten.outbox.length === 1 && rewritten.outbox[0]?.call?.seed.nonce === "abc12345",
+  );
+  moved.disconnect();
+
+  const seeds: { now: number; nonce: string }[] = [];
+  const replayed = memoryPersistence({
+    schema: schema.hash,
+    version: 2,
+    epoch: 1,
+    triples: [],
+    cursors: [],
+    covered: [],
+    outbox: [carried],
+  });
+  const restored = new TripleClient({
+    schema,
+    actor: "user_a",
+    persistence: replayed,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => server.transact(message, "user_a"),
+      broadcast: async () => {},
+      mutate: async (message) => {
+        seeds.push(message.seed);
+        return {
+          kind: "ack",
+          mutationId: message.mutationId,
+          version: 2,
+          delta: { added: [], removed: [] },
+          result: message.seed.now,
+        };
+      },
+      deltas: () => () => {},
+    },
+  });
+  await restored.ready;
+  check("hydrate restores the queued call before anything is sent", restored.outboxCount === 1 && seeds.length === 0);
+  restored.connect();
+  await settled(() => seeds.length === 1);
+  check(
+    "a reload replays the outbox with the same seed",
+    seeds[0]?.now === 42 && seeds[0]?.nonce === "abc12345",
+    JSON.stringify(seeds[0]),
+  );
+  restored.disconnect();
+
+  const gated = memoryPersistence({
+    schema: schema.hash,
+    version: 1,
+    triples: [],
+    outbox: [],
+    cursors: [],
+    covered: [],
+  });
+  const load = gated.load.bind(gated);
+  let releaseLoad: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseLoad = resolve;
+  });
+  gated.load = () => gate.then(() => load());
+  let settledWrite = false;
+  const waiting = new TripleClient({
+    schema,
+    actor: "user_a",
+    persistence: gated,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async () => {
+        throw new Error("offline");
+      },
+      broadcast: async () => {},
+      deltas: () => () => {},
+    },
+  });
+  const queued = waiting.transact((tx) => {
+    tx.edit(Issue, "issue_a1").status = "done";
+  });
+  void queued.then(() => {
+    settledWrite = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  check("a mutation waits until the cache has loaded", settledWrite === false);
+  releaseLoad();
+  const outcome = await queued;
+  check("the mutation is queued once ready", outcome === "queued" && waiting.outboxCount === 1, `${outcome} ${waiting.outboxCount}`);
+  waiting.disconnect();
+
+  let deliver: (message: { kind: "hello"; epoch: number; version: number; schema: string }) => void = () => {};
+  const epochStore = memoryPersistence({
+    schema: schema.hash,
+    version: 5,
+    epoch: 1,
+    triples: [["issue_a1", predicate, "kept"]],
+    outbox: [{ mutationId: "m-keep", operations: [{ op: "delete", subject: "issue_a1" }], delta: { added: [], removed: [] } }],
+    cursors: [["watch", 5]],
+    covered: ["watch"],
+  });
+  const epochClient = new TripleClient({
+    schema,
+    actor: "user_a",
+    persistence: epochStore,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: () => new Promise(() => {}),
+      broadcast: async () => {},
+      deltas: (_since, onMessage) => {
+        deliver = onMessage as typeof deliver;
+        return () => {};
+      },
+    },
+  });
+  await epochClient.ready;
+  epochClient.connect();
+  deliver({ kind: "hello", epoch: 2, version: 6, schema: schema.hash });
+  await settled(() => epochStore.snapshot()?.triples.length === 0 && epochStore.snapshot()?.epoch === 2);
+  const afterEpoch = epochStore.snapshot()!;
+  check(
+    "a new epoch drops the stored triples and keeps the outbox",
+    afterEpoch.triples.length === 0 && afterEpoch.version === 0 && afterEpoch.outbox.length === 1 && afterEpoch.outbox[0]?.mutationId === "m-keep",
+    `triples=${afterEpoch.triples.length} version=${afterEpoch.version} outbox=${afterEpoch.outbox.length}`,
+  );
+  epochClient.disconnect();
+
+  // The package export map hides auto.d.ts, so the import has no types.
+  // @ts-expect-error fake-indexeddb/auto has no exported types
+  await import("fake-indexeddb/auto");
+  const idb = indexedDbPersistence({ name: `triple-test-${Math.random().toString(16).slice(2)}` });
+  await idb.write({
+    meta: { schema: schema.hash, version: 3, epoch: 1 },
+    putTriples: [
+      ["issue_a1", predicate, "one"],
+      ["issue_a2", predicate, "two"],
+    ],
+    deleteTripleKeys: [],
+    outbox: [carried],
+    cursors: [["watch", 3]],
+    covered: ["watch"],
+  });
+  await idb.write({
+    meta: { schema: schema.hash, version: 4, epoch: 1 },
+    putTriples: [["issue_a3", predicate, "three"]],
+    deleteTripleKeys: [tripleKey(["issue_a2", predicate, "two"])],
+  });
+  const loaded = await idb.load();
+  const ids = (loaded?.triples ?? []).map((triple) => triple[0]).sort();
+  check(
+    "IndexedDB applies puts and deletes in one flush",
+    ids.join(",") === "issue_a1,issue_a3" &&
+      loaded?.version === 4 &&
+      loaded.outbox[0]?.call?.seed.nonce === "abc12345" &&
+      loaded.cursors[0]?.[1] === 3,
+    ids.join(","),
+  );
 }
 
 async function testReconnect(server: TripleServer): Promise<void> {

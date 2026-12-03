@@ -1,6 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { HttpTransport, TripleClient } from "../../sdk/client/index.ts";
+import { HttpTransport, TripleClient, indexedDbPersistence } from "../../sdk/client/index.ts";
 import { createHooks } from "../../sdk/client/react.ts";
 import { Query, type ResultOf } from "../../sdk/shared/query.ts";
 import { isRef } from "../../sdk/shared/value.ts";
@@ -9,16 +9,13 @@ import { DEMO_TEAM, DEMO_USER, schema, Todo } from "../shared/schema.ts";
 
 // The client holds two layers, never merged: CONFIRMED (only what the server
 // said) + PENDING (optimistic previews). Reads see both; an ack or reject just
-// drops a layer — no undo code exists anywhere. `persistence` makes cache, cursor
-// and write-queue survive reloads (~345KB per 10k triples): cold boots render
-// from disk before the network answers.
+// drops a layer — no undo code exists anywhere. IndexedDB keeps the confirmed
+// triples, the outbox, and the cursors. Await `client.ready` before the first
+// paint so those rows are already in memory.
 const client = new TripleClient({
   schema,
   transport: new HttpTransport("/api"),
-  persistence: {
-    load: () => localStorage.getItem("rdf-demo"),
-    save: (state) => localStorage.setItem("rdf-demo", state),
-  },
+  persistence: indexedDbPersistence({ name: "rdf-demo" }),
 });
 
 client.connect(); // SSE push + reconnect + epoch/schema handshakes, one stream
@@ -208,8 +205,10 @@ function App() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+void client.ready.then(() => {
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
+});

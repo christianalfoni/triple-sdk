@@ -68,6 +68,6 @@ A network failure keeps the optimistic rows and queues `{ hash, args, seed }` pl
 
 This is not offline-first. The queue exists so a blip does not lose a click. Reads of keys that were never synced stay provisional. Two clients offline for a long time do not merge; the second replay sees the first commit.
 
-The queue lives in the client's persistence, next to the triples and the cursors. A reload before the replay still has the call. If the schema generation changed underneath it, the server rejects the hash or the fingerprint and the optimistic rows come off.
+The queue lives in IndexedDB, next to the triples and the cursors. `await client.ready` on the next boot restores the call, and the replay sends the same seed. If the schema generation changed underneath it, the cache is dropped and an entry that still compiles is kept. One that does not is reported through `onRejected`. A hash the server rejects takes the optimistic rows off.
 
 Ordinary `client.transact((tx) => { ... })` is still there for a draft that is not a function. A function mutation is the one that round-trips as code identity instead of as a list of operations.

@@ -37,6 +37,9 @@ export type FnLiveHost = {
   schema: AppSchema;
   schemaHash: string;
   actor?: string;
+  /** False until the persisted cache has been read. */
+  booted(): boolean;
+  whenReady(): Promise<void>;
   view(): Readable;
   /** Nothing synced and nothing pending: a local run cannot be covered. */
   empty(): boolean;
@@ -179,6 +182,8 @@ export class FunctionLive<Result> {
   }
 
   async #load(): Promise<void> {
+    if (!this.#host.booted()) await this.#host.whenReady();
+    if (this.#closed) return;
     this.#host.connect();
     const local = this.#host.empty() ? undefined : await this.#execute();
     if (!this.#closed && local && this.#host.covers(local.read)) {
