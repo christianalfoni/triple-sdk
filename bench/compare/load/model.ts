@@ -1,5 +1,6 @@
 /** Issue tracker used by the sustained-load WebSocket server and its workers. */
 
+import { defineMutations, mutation } from "../../../packages/sdk/src/sdk/shared/fnmutate.ts";
 import { defineRegistry, query } from "../../../packages/sdk/src/sdk/shared/fnquery.ts";
 import { Schema } from "../../../packages/sdk/src/sdk/shared/schema.ts";
 import type { Ref } from "../../../packages/sdk/src/sdk/shared/types.ts";
@@ -83,6 +84,15 @@ export const claimRegistry = defineRegistry({
   [claimList.hash]: claimList,
   [claimDetail.hash]: claimDetail,
 });
+
+export const setIssue = mutation(
+  async (db, args: { key: string; title: string; counterKey: string; counterStatus: string }) => {
+    await db.set(args.key, { status: "open", title: args.title });
+    await db.set(args.counterKey, { status: args.counterStatus });
+  },
+);
+
+export const mutations = defineMutations({ [setIssue.hash]: setIssue });
 
 export function teamOf(index: number): number {
   return index % TEAMS;

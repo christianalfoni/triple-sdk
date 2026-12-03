@@ -108,6 +108,7 @@ export async function testCollab(): Promise<void> {
   const bodies = ada.watch(bodyOf, { id: { id: "doc_1" } });
   await titles.ready;
   await bodies.ready;
+  await server.functions.idle();
   server.functions.resetStats();
   const versionBefore = server.storage.version;
   const adaRoom = ada.presence<{ cursor: number }>("doc_1");

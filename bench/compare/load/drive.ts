@@ -29,6 +29,10 @@ type Sample = {
   shapes: { count: number; list: number; detail: number };
   ackP50?: number;
   ackP99?: number;
+  confirmed?: number;
+  rejections?: number;
+  confirmP50?: number;
+  confirmP99?: number;
 };
 
 type RunRow = {
@@ -50,11 +54,15 @@ type RunRow = {
   serverRssMb?: number;
   ackP50?: number;
   ackP99?: number;
+  confirmed?: number;
+  rejections?: number;
+  confirmP50?: number;
+  confirmP99?: number;
   error?: string;
   note: string;
 };
 
-const FAST = { WRITE_EVERY_MS: "50", DURATION_MS: "8000", WARMUP_MS: "2000" };
+const FAST = { WRITE_EVERY_MS: "50", DURATION_MS: "8000", WARMUP_MS: "2000", OPEN_LOOP: "1" };
 const children = new Set<ChildProcess>();
 let epoch = 0;
 
@@ -235,6 +243,14 @@ function summarize(samples: Sample[], cpuMs: number, rssMb: number, base: Omit<R
     serverRssMb: round(rssMb),
     ackP50: samples.some((sample) => sample.ackP50 !== undefined) ? round(median(samples.map((sample) => sample.ackP50 ?? 0))) : undefined,
     ackP99: samples.some((sample) => sample.ackP99 !== undefined) ? round(median(samples.map((sample) => sample.ackP99 ?? 0))) : undefined,
+    confirmed: samples.reduce((sum, sample) => sum + (sample.confirmed ?? sample.writes), 0),
+    rejections: samples.reduce((sum, sample) => sum + (sample.rejections ?? 0), 0),
+    confirmP50: samples.some((sample) => sample.confirmP50 !== undefined)
+      ? round(median(samples.map((sample) => sample.confirmP50 ?? 0)))
+      : undefined,
+    confirmP99: samples.some((sample) => sample.confirmP99 !== undefined)
+      ? round(median(samples.map((sample) => sample.confirmP99 ?? 0)))
+      : undefined,
   };
 }
 
@@ -341,7 +357,7 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
           version: process.version,
           subscribers: SUBSCRIBERS,
           issues: TEAMS * PER_TEAM,
-          note: `${note} Faster probe: 4 writers every 50ms for 8s (about 80 writes/s). This is not a saturation curve. If writes succeed, the system was not pushed until it failed.`,
+          note: `${note} Open-loop probe: 4 writers issue a write every 50ms for 8s without waiting for the previous confirm (about 80 writes/s). triple-sdk uses client.mutate. Not a saturation curve.`,
         }),
       );
     }
@@ -564,7 +580,7 @@ async function serviceRuns(
           version,
           subscribers: SUBSCRIBERS,
           issues: TEAMS * PER_TEAM,
-          note: `${note} Faster probe: 4 writers every 50ms for 8s (about 80 writes/s). Not a saturation curve.`,
+          note: `${note} Open-loop probe: 4 writers issue a write every 50ms for 8s without waiting for the previous confirm (about 80 writes/s). Not a saturation curve.`,
         }),
       );
     } catch (error) {

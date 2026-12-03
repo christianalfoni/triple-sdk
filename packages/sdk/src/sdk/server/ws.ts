@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
-import type { FnRequestMessage, FnUnwatchMessage, StreamMessage, TransactMessage } from "../shared/protocol.ts";
+import type { FnRequestMessage, FnUnwatchMessage, MutateMessage, StreamMessage, TransactMessage } from "../shared/protocol.ts";
 import { FnQueryError } from "../shared/fnquery.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
@@ -187,6 +187,11 @@ async function onClient(
     }
     if (message.op === "transact") {
       const result = await server.transactJoined(message.body as TransactMessage, actor);
+      send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
+      return;
+    }
+    if (message.op === "mutate") {
+      const result = await server.mutations.run(message.body as MutateMessage, actor);
       send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
     }
   } catch (cause) {

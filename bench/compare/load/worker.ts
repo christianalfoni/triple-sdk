@@ -21,6 +21,7 @@ import {
   openCount,
   openList,
   schema,
+  setIssue,
   teamOf,
   workerOf,
 } from "./model.ts";
@@ -87,9 +88,13 @@ async function main(): Promise<void> {
   const latencies: number[] = [];
   const shapes = { count: 0, list: 0, detail: 0 };
   let writes = 0;
+  let confirmed = 0;
+  let rejections = 0;
   let writeErrors = 0;
   let seq = 0;
-  const ackLatencies: number[] = [];
+  const confirmLatencies: number[] = [];
+  const openLoop = process.env.OPEN_LOOP === "1";
+  const inflight: Promise<void>[] = [];
   for (const watch of watches) {
     if (watch.kind !== "count") continue;
     const initial = Number(watch.read());
@@ -133,25 +138,33 @@ async function main(): Promise<void> {
     const key = detail ? `issue_${writerTeam}_0` : `issue_${writerTeam}_${1 + (seq % 19)}`;
     const token = tokenOf(seq);
     const at = performance.now() - started;
-    try {
-      const counterBase = Number(process.env.COUNTER_BASE ?? 20);
-      const sent = performance.now();
-      await write(key, token, `issue_${writerTeam}_${counterBase + seq}`, "done");
-      if (at >= warmupMs) ackLatencies.push(performance.now() - sent);
-      pending.push({ at, token, detail });
-      writes++;
-    } catch {
-      writeErrors++;
-    }
+    const counterBase = Number(process.env.COUNTER_BASE ?? 20);
+    const counterKey = `issue_${writerTeam}_${counterBase + seq}`;
+    writes++;
+    pending.push({ at, token, detail });
+    const job = write(key, token, counterKey, "done").then(
+      () => {
+        confirmed++;
+        if (at >= warmupMs) confirmLatencies.push(performance.now() - started - at);
+      },
+      () => {
+        rejections++;
+      },
+    );
+    if (openLoop) inflight.push(job);
+    else await job;
     seq++;
   }
+  if (openLoop) await Promise.allSettled(inflight);
   await sleep(5_000);
   clearInterval(timer);
-  ackLatencies.sort((a, b) => a - b);
-  const ackAt = (q: number) =>
-    ackLatencies.length === 0 ? undefined : Math.round(ackLatencies[Math.min(ackLatencies.length - 1, Math.floor((q / 100) * ackLatencies.length))]! * 100) / 100;
+  confirmLatencies.sort((a, b) => a - b);
+  const confirmAt = (q: number) =>
+    confirmLatencies.length === 0
+      ? undefined
+      : Math.round(confirmLatencies[Math.min(confirmLatencies.length - 1, Math.floor((q / 100) * confirmLatencies.length))]! * 100) / 100;
   process.stdout.write(
-    `${JSON.stringify({ latencies, writes, writeErrors, shapes, worker, ackP50: ackAt(50), ackP99: ackAt(99) })}\n`,
+    `${JSON.stringify({ latencies, writes, confirmed, rejections, writeErrors, shapes, worker, confirmP50: confirmAt(50), confirmP99: confirmAt(99) })}\n`,
   );
   for (const close of closes) close();
   process.exit(0);
@@ -235,17 +248,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
     clients.push(client);
     if (team === writerTeam && index === writerTeam) {
       write = async (key, token, counterKey, counterStatus) => {
-        const result = await transport.transact({
-          kind: "transact",
-          schema: (process.env.GRANT === "claim" ? claimSchema : schema).hash,
-          mutationId: token,
-          operations: [
-            { op: "set", subject: key, predicate: "issue/status", value: "open" },
-            { op: "set", subject: key, predicate: "issue/title", value: token },
-            { op: "set", subject: counterKey, predicate: "issue/status", value: counterStatus },
-          ],
-        });
-        if (result.kind === "reject") throw new Error(result.reason);
+        await client.mutate(setIssue, { key, title: token, counterKey, counterStatus });
       };
     }
   }
@@ -268,16 +271,16 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
 }
 
 async function convex(watches: Watch[], closes: (() => void)[]): Promise<void> {
-  const { ConvexClient, ConvexHttpClient } = await import("convex/browser");
+  const { ConvexClient } = await import("convex/browser");
   const { anyApi } = await import("convex/server");
   const url = base;
-  const http = new ConvexHttpClient(url);
-  http.setAuth(convexToken(`user_${writerTeam}`));
   const clients: InstanceType<typeof ConvexClient>[] = [];
+  let writerClient: InstanceType<typeof ConvexClient> | undefined;
   const authErrors: string[] = [];
   for (const index of mine) {
     const team = `team_${teamOf(index)}`;
     const client = new ConvexClient(url);
+    if (index === writerTeam) writerClient = client;
     client.setAuth(
       async () => convexToken(`user_${index}`),
       (ok) => {
@@ -306,7 +309,8 @@ async function convex(watches: Watch[], closes: (() => void)[]): Promise<void> {
     clients.push(client);
   }
   write = async (key, token, counterKey, counterStatus) => {
-    await http.mutation(anyApi.issues.setStatus, { key, title: token, counterKey, counterStatus });
+    if (!writerClient) throw new Error("no convex writer");
+    await writerClient.mutation(anyApi.issues.setStatus, { key, title: token, counterKey, counterStatus });
   };
   closes.push(() => {
     for (const client of clients) void client.close();

@@ -247,8 +247,8 @@ export class WebSocketTransport implements Transport {
     socket.send(JSON.stringify({ op: "unwatch", body: message }));
   }
 
-  async mutate(): Promise<AckMessage | RejectMessage> {
-    throw new Error("WebSocket transport does not run mutation functions");
+  async mutate(message: MutateMessage): Promise<AckMessage | RejectMessage> {
+    return (await this.#rpc("mutate", message)) as AckMessage | RejectMessage;
   }
 
   deltas(

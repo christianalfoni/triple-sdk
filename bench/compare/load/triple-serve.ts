@@ -17,6 +17,7 @@ import {
   UserModel,
   claimRegistry,
   claimSchema,
+  mutations,
   registry,
   schema,
 } from "./model.ts";
@@ -30,6 +31,7 @@ const storage = new SqliteStorage(file);
 const server = new TripleServer({
   schema: claim ? claimSchema : schema,
   queries: claim ? claimRegistry : registry,
+  mutations,
   storage,
 });
 const tx = server.transaction();

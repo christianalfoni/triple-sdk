@@ -31,8 +31,8 @@ const emptyRegistry: MutationRegistry = { get: () => undefined };
 
 export class MutationHost {
   #registry: MutationRegistry;
-  /** One mutation at a time. The next waits until this one has committed or rejected. */
-  #tail: Promise<void> = Promise.resolve();
+  /** Per actor, so one caller stays ordered and different callers can share a flush. */
+  #tails = new Map<string, Promise<void>>();
   /** Recent successful calls per actor, keyed by the seed. A retry returns the original ack. */
   #done = new Map<string, Map<string, AckMessage>>();
   static readonly RECENT = 128;
@@ -47,16 +47,20 @@ export class MutationHost {
   run(message: MutateMessage, actor: Id): Promise<AckMessage | RejectMessage> {
     const cached = this.#recall(actor, message.seed);
     if (cached) return Promise.resolve(cached);
-    const job = this.#tail.then(async () => {
+    const previous = this.#tails.get(actor) ?? Promise.resolve();
+    const job = previous.then(async () => {
       const again = this.#recall(actor, message.seed);
       if (again) return again;
       const result = await this.#run(message, actor);
       if (result.kind === "ack") this.#remember(actor, message.seed, result);
       return result;
     });
-    this.#tail = job.then(
-      () => undefined,
-      () => undefined,
+    this.#tails.set(
+      actor,
+      job.then(
+        () => undefined,
+        () => undefined,
+      ),
     );
     return job;
   }
@@ -149,7 +153,7 @@ export class MutationHost {
       }
     }
 
-    const committed = this.server.transact(
+    const committed = await this.server.transactJoined(
       {
         kind: "transact",
         schema: message.schema,
