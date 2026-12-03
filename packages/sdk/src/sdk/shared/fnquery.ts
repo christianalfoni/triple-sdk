@@ -101,6 +101,21 @@ export function parseWireHash(hash: string): { ast: string; schema?: string } {
   return { ast: hash.slice(0, at), schema };
 }
 
+/**
+ * 64-bit FNV-1a in two 32-bit lanes. For result payloads, which can be a whole
+ * list: the bigint hash walks every character through a heap allocation.
+ */
+export function hashResult(text: string): string {
+  let hi = 0x811c9dc5;
+  let lo = 0x811c9dc5 ^ 0x01000193;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    hi = Math.imul(hi ^ code, 0x01000193);
+    lo = Math.imul(lo ^ code, 0x01000193);
+  }
+  return (hi >>> 0).toString(16).padStart(8, "0") + (lo >>> 0).toString(16).padStart(8, "0");
+}
+
 /** 128-bit FNV-1a, 32 hex chars. Stable for source text and canonical JSON. */
 export function hashText(text: string): string {
   const normalized = text.replace(/\r\n/g, "\n").trim();

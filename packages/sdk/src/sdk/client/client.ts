@@ -570,7 +570,7 @@ export class TripleClient {
     if (message.version <= this.#version) return;
     const effective = this.#confirmed.apply(message.delta);
     this.#version = message.version;
-    this.#notify(effective);
+    this.#notify(effective, true);
   }
 
   // ---------------------------------------------------------------------------
@@ -1161,7 +1161,7 @@ export class TripleClient {
     return keys;
   }
 
-  #notify(delta: Delta): void {
+  #notify(delta: Delta, remote = false): void {
     this.#persist();
     const touched = new Set(
       [...delta.added, ...delta.removed].map((triple) => triple[1]),
@@ -1187,7 +1187,7 @@ export class TripleClient {
       const read = live.readSet();
       if (read && overlapsReadSet(read, delta)) hit.add(live);
     }
-    for (const live of hit) live.onLocal(delta);
+    for (const live of hit) live.onLocal(delta, remote);
   }
 }
 

@@ -31,7 +31,7 @@ import {
   defaultFnLimits,
   encodedInRange,
   executeFunctionQuery,
-  hashText,
+  hashResult,
   overlapsReadSet,
   parseWireHash,
   keyAV,
@@ -246,15 +246,12 @@ export class FunctionQueryHost {
     const execs = [...this.#affected(delta)].filter((exec) => !this.#fresh.delete(exec));
     this.#fresh.clear();
     this.stats.matched += execs.length;
-    // One execution per turn. A writer blocked on the previous ack can be
-    // flushed before the next query, instead of waiting out the whole batch.
-    for (const exec of execs) {
-      this.server.flushPending?.();
-      // Let the ack's socket write and the client's next commit land before
-      // this query walks its rows.
-      await new Promise((resolve) => setImmediate(resolve));
-      await this.#rerun(exec, version, delta);
-    }
+    // The ack was resolved before this turn. One yield lets that socket write
+    // leave, then every affected query runs. Yielding per query made each
+    // subscriber wait out a full event-loop turn (the list, then the count).
+    this.server.flushPending?.();
+    await new Promise((resolve) => setImmediate(resolve));
+    for (const exec of execs) await this.#rerun(exec, version, delta);
   }
 
   /** A membership write changes who an actor is. Move their watches onto the new class. */
@@ -292,7 +289,7 @@ export class FunctionQueryHost {
         argsKey: exec.argsKey,
         version: exec.version,
         cursor: exec.version,
-        resultHash: hashText(exec.resultJson),
+        resultHash: hashResult(exec.resultJson),
         result: exec.result,
         reset: true,
         triples: exec.triples,
@@ -339,7 +336,7 @@ export class FunctionQueryHost {
       argsKey: exec.argsKey,
       version,
       cursor: version,
-      resultHash: hashText(out.resultJson),
+      resultHash: hashResult(out.resultJson),
       covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
       reset: false,
       ...(resultChanged ? { result: out.result } : {}),
@@ -350,6 +347,9 @@ export class FunctionQueryHost {
 
   #affected(delta: Delta): Set<Exec> {
     const out = new Set<Exec>();
+    // Nothing is watching. A seed still walks every triple through the store,
+    // and that scan holds the event loop until it finishes.
+    if (this.#byKey.size === 0 && this.#ranges.size === 0) return out;
     for (const change of writeChanges(delta)) {
       this.#collect(out, KEY_ALL);
       this.#collect(out, keyE(change.entity));
@@ -639,7 +639,7 @@ export class FunctionQueryHost {
       version: exec.version,
       cursor: exec.version,
       result: exec.result,
-      resultHash: hashText(exec.resultJson),
+      resultHash: hashResult(exec.resultJson),
       covered,
       ...(exec.widened ? { widened: true } : {}),
     };
@@ -673,7 +673,7 @@ export class FunctionQueryHost {
       version,
       cursor: version,
       result: out.result,
-      resultHash: hashText(out.resultJson),
+      resultHash: hashResult(out.resultJson),
       covered: coveredKeys(out.read),
       reset: true,
       triples: out.triples,

@@ -130,8 +130,11 @@ export class FunctionLive<Result> {
     await this.#load();
   }
 
-  onLocal(delta: { added: Triple[]; removed: Triple[] }): void {
+  onLocal(delta: { added: Triple[]; removed: Triple[] }, remote = false): void {
     if (this.#closed || !this.#read) return;
+    // A remote commit is followed by the function result. Re-running here walks
+    // the whole read set on the subscriber's event loop, ahead of that result.
+    if (remote) return;
     if (
       !overlapsReadSet(this.#read, delta, (entity, predicate) =>
         this.#host.view().match([entity, predicate, undefined]).map((triple) => encodeValue(triple[2])),
@@ -146,6 +149,7 @@ export class FunctionLive<Result> {
     if (this.#closed) return;
     if (message.hash !== this.query.hash || message.argsKey !== this.#argsKey) return;
     if (this.cursor !== undefined && message.cursor < this.cursor) return;
+    const coveredBefore = this.syncedKeys;
     this.#takeSync(message);
     if (message.result !== undefined) {
       this.#serverResult = message.result as Result;
@@ -154,6 +158,21 @@ export class FunctionLive<Result> {
       } catch {
         this.#serverJson = undefined;
       }
+    }
+    // Same read set and no optimistic write: the server already computed the
+    // result. Painting it skips another walk of every row in the list.
+    const coveredNow = this.syncedKeys;
+    const sameCover =
+      this.#read !== undefined &&
+      coveredBefore.length === coveredNow.length &&
+      coveredBefore.every((key, index) => key === coveredNow[index]);
+    if (sameCover && this.#host.pendingCount() === 0) {
+      if (message.result !== undefined) {
+        this.status = "confirmed";
+        this.error = undefined;
+        this.#assign(message.result as Result, true);
+      }
+      return;
     }
     void this.#rerun("server");
   }
