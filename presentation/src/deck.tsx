@@ -159,25 +159,24 @@ function TriplesVsDocuments() {
         <p className="kicker">The unit of a fact</p>
         <h2>A document is one blob. A triple is one field.</h2>
       </header>
-      <div className="versus">
+      <div className="versus long">
         <div>
           <FileText strokeWidth={1.15} className="versus-icon rose" />
-          <h3>A document</h3>
+          <h3>Convex, a document</h3>
           <ul>
-            <li><strong>One blob.</strong> Any field change rewrites the row.</li>
-            <li><strong>Whole reads.</strong> Asking for a title still loads the document.</li>
-            <li><strong>One conflict.</strong> Two edits of different fields still collide.</li>
-            <li><strong>One permission.</strong> You can see the row, or you cannot.</li>
+            <li><strong>One blob.</strong> A patch writes a new version of the whole document.</li>
+            <li><strong>Whole reads.</strong> There is no field projection. Subscriptions track documents and index ranges, so a title edit re-runs a query that only used status.</li>
+            <li><strong>Per document.</strong> Convex retries the whole mutation. It does not merge offline edits field by field.</li>
+            <li><strong>In the function.</strong> Access is code in every function. Hiding a field is manual, and per function.</li>
           </ul>
         </div>
         <div>
           <Database strokeWidth={1.15} className="versus-icon" />
-          <h3>A triple</h3>
+          <h3>Triplit, a triple</h3>
           <ul>
-            <li><strong>Entity, attribute, value.</strong> Each field is its own fact.</li>
-            <li><strong>Select.</strong> A read loads that field, and the read set stays that narrow.</li>
-            <li><strong>Per field.</strong> Last write wins on that triple. Rules can hide one field.</li>
-            <li><strong>The log.</strong> Sync sends the changed facts, not a new copy of the row.</li>
+            <li><strong>One attribute.</strong> Triplit breaks every entity into attributes, each with its own timestamp.</li>
+            <li><strong>Last writer wins.</strong> That win is per attribute, not per row.</li>
+            <li><strong>Same model.</strong> triple-sdk does the same, and adds field-level read sets and rules.</li>
           </ul>
         </div>
       </div>

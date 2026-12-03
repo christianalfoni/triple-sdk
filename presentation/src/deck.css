@@ -119,6 +119,30 @@ header { display: flex; flex-direction: column; gap: 0.6rem; }
 
 .versus li strong { color: var(--ink); font-weight: 640; }
 
+.versus.long {
+  align-items: start;
+  gap: 3.2vw;
+}
+
+.versus.long > div > svg {
+  width: 3.2rem;
+  height: 3.2rem;
+}
+
+.versus.long h3 {
+  font-size: clamp(1.5rem, 2vw, 2rem);
+}
+
+.versus.long ul {
+  margin-top: 0.8rem;
+  gap: 0.55rem;
+}
+
+.versus.long li {
+  font-size: clamp(0.98rem, 1.18vw, 1.14rem);
+  line-height: 1.28;
+}
+
 .cost {
   margin: 0;
   color: var(--amber);
