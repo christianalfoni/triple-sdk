@@ -256,15 +256,25 @@ async function testWiden(): Promise<void> {
   const server = serverFor({ limits: { maxKeys: 3 } });
   seed(server);
   const watched = await server.functions.watch(req(openCount.hash, { me }, true), "user_a");
-  check("read set widened past the key budget", watched.widened === true, JSON.stringify(watched.widened));
+  check(
+    "equality find stays on the owner, not a widened attribute",
+    watched.widened !== true,
+    JSON.stringify(watched.covered),
+  );
 
   server.functions.resetStats();
   const tx = server.transaction();
   tx.edit(Issue, "issue_b1").status = "done";
   server.commit(tx);
   await settle(server);
-  check("widened attribute key wakes on another entity", server.functions.stats.runs === 1);
-  check("result did not change, so nothing is sent", server.functions.stats.delivered === 0);
+  check("another owner's status write stays quiet", server.functions.stats.runs === 0);
+
+  server.functions.resetStats();
+  const own = server.transaction();
+  own.edit(Issue, "issue_a1").status = "done";
+  server.commit(own);
+  await settle(server);
+  check("own status write re-runs once", server.functions.stats.runs === 1);
 
   server.functions.resetStats();
   const note = server.transaction();

@@ -21,7 +21,7 @@ import type { StorageAdapter } from "../shared/storage.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
-import { tripleKey } from "../shared/value.ts";
+import { encodeValue, tripleKey } from "../shared/value.ts";
 import {
   FnQueryError,
   KEY_ALL,
@@ -35,6 +35,7 @@ import {
   overlapsReadSet,
   parseWireHash,
   keyAV,
+  keyAVA,
   keyE,
   keyEA,
   keyMA,
@@ -315,6 +316,13 @@ export class FunctionQueryHost {
       this.#collect(out, keyEA(change.entity, change.attribute));
       this.#collect(out, keyMA(change.attribute));
       for (const value of change.values) this.#collect(out, keyAV(change.attribute, value));
+      for (const [, predicate, value] of this.server.storage.match([change.entity, undefined, undefined])) {
+        this.#collect(out, keyAVA(predicate, encodeValue(value), change.attribute));
+      }
+      for (const triple of [...delta.added, ...delta.removed]) {
+        if (triple[0] !== change.entity) continue;
+        this.#collect(out, keyAVA(triple[1], encodeValue(triple[2]), change.attribute));
+      }
       const ranges = this.#ranges.get(change.attribute);
       if (!ranges) continue;
       for (const entry of ranges) {

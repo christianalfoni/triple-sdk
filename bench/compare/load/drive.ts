@@ -628,7 +628,7 @@ const docker = await dockerOk();
 if (!docker) {
   rows.push(missed("convex", "loopback", new Error("docker info failed"), "No containers were started."));
 } else {
-  const tripleNote = "SQLite file, WAL, synchronous=FULL (commit waits for the WAL flush). WebSocket. Clients are four Node processes. Function-query maxMs is 1000 for this harness (the library default is 100).";
+  const tripleNote = "SQLite file, WAL, synchronous=FULL (commit waits for the WAL flush). WebSocket. Clients are four Node processes. Function-query maxMs is the library default, 100.";
   try {
     const measured = await phaseStep("triple-sdk loopback", 6 * 60 * 1000, triple("loopback"));
     rows.push(...measured.map((row) => ({ ...row, note: tripleNote })));

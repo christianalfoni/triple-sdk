@@ -12,6 +12,9 @@
  *   (E, A)   one attribute of one entity — a title write does not wake a reader
  *            that only touched status
  *   (A, V)   an equality scan (AVE point)
+ *   (A, V, A2)  attribute A2 of the rows that match (A, V). A find by equality
+ *            records this once, so a 500-row read does not become 500 keys
+ *            and then widen into "every row of A2".
  *   (Model, A)  every value of one attribute — the full-scan key, and the
  *            safe widening of a read set that grew past its budget
  *   range on A  a sorted interval of one attribute, checked only against writes
@@ -217,6 +220,14 @@ export function keyAV(predicate: string, encoded: string): string {
 export function keyMA(predicate: string): string {
   return `ma\u0000${predicate}`;
 }
+/**
+ * Attribute `read` of whatever currently matches `(filter, value)`.
+ * A find by equality records this once, instead of one `(E, A)` per row.
+ * A write of `read` on an entity wakes it only when that entity has the filter value.
+ */
+export function keyAVA(filter: string, encoded: string, read: string): string {
+  return `ava\u0000${filter}\u0000${encoded}\u0000${read}`;
+}
 
 export type EncodedRange = { gt?: string; gte?: string; lt?: string; lte?: string };
 
@@ -265,6 +276,31 @@ export function writeChanges(delta: Delta): WriteChange[] {
   return changes;
 }
 
+function avaOverlaps(
+  read: SealedReadSet,
+  change: WriteChange,
+  delta: Delta,
+  lookup: (entity: string, predicate: string) => readonly string[],
+): boolean {
+  for (const key of read.keys) {
+    if (!key.startsWith("ava\u0000")) continue;
+    const parts = key.split("\u0000");
+    const filter = parts[1];
+    const encoded = parts[2];
+    const attribute = parts[3];
+    if (!filter || encoded === undefined || attribute !== change.attribute) continue;
+    const values = new Set<string>(lookup(change.entity, filter));
+    for (const triple of delta.added) {
+      if (triple[0] === change.entity && triple[1] === filter) values.add(encodeValue(triple[2]));
+    }
+    for (const triple of delta.removed) {
+      if (triple[0] === change.entity && triple[1] === filter) values.add(encodeValue(triple[2]));
+    }
+    if (values.has(encoded)) return true;
+  }
+  return false;
+}
+
 function sameMultiset(left: string[], right: string[]): boolean {
   if (left.length !== right.length) return false;
   const a = [...left].sort();
@@ -294,7 +330,11 @@ export function coveredKeys(read: SealedReadSet): string[] {
 }
 
 /** Does this delta touch any key in the read set? No-op replaces do not. */
-export function overlapsReadSet(read: SealedReadSet, delta: Delta): boolean {
+export function overlapsReadSet(
+  read: SealedReadSet,
+  delta: Delta,
+  lookup?: (entity: string, predicate: string) => readonly string[],
+): boolean {
   const changes = writeChanges(delta);
   if (changes.length === 0) return false;
   if (read.keys.has(KEY_ALL)) return true;
@@ -305,6 +345,7 @@ export function overlapsReadSet(read: SealedReadSet, delta: Delta): boolean {
     for (const value of change.values) {
       if (read.keys.has(keyAV(change.attribute, value))) return true;
     }
+    if (lookup && avaOverlaps(read, change, delta, lookup)) return true;
     for (const range of read.ranges) {
       if (range.predicate !== change.attribute) continue;
       if (change.values.some((value) => encodedInRange(value, range))) return true;
@@ -318,6 +359,7 @@ type Point =
   | { kind: "ea"; id: string; predicate: string }
   | { kind: "av"; predicate: string; value: string }
   | { kind: "ma"; predicate: string }
+  | { kind: "ava"; filter: string; value: string; predicate: string }
   | { kind: "all" };
 
 /**
@@ -338,6 +380,8 @@ export class ReadCapture {
   readonly #loaded = new Map<string, Triple[]>();
   readonly #candidates = new Map<string, Triple[]>();
   widened = false;
+  /** Rows reached by an equality find. Later field reads record one key per filter, not per row. */
+  readonly scoped = new Map<string, { predicate: string; encoded: string }[]>();
   reads = 0;
   /** Time spent inside db calls. Time waiting for a turn on the event loop does not count. */
   #elapsed = 0;
@@ -426,7 +470,19 @@ export class ReadCapture {
 
   noteField(id: string, predicate: string, triples: Triple[]): void {
     this.touched.add(id);
-    if (!this.fullEntities.has(id) && !this.#covered(predicate)) this.#ea(id, predicate);
+    const scope = this.scoped.get(id);
+    if (scope && scope.length > 0) {
+      for (const equality of scope) {
+        this.points.set(keyAVA(equality.predicate, equality.encoded, predicate), {
+          kind: "ava",
+          filter: equality.predicate,
+          value: equality.encoded,
+          predicate,
+        });
+      }
+    } else if (!this.fullEntities.has(id) && !this.#covered(predicate)) {
+      this.#ea(id, predicate);
+    }
     for (const triple of triples) this.#ship(triple);
   }
 
@@ -504,7 +560,7 @@ export class ReadCapture {
   #ma(predicate: string): void {
     this.points.set(keyMA(predicate), { kind: "ma", predicate });
     for (const [key, point] of this.points) {
-      if ((point.kind === "ea" || point.kind === "av") && point.predicate === predicate) {
+      if ((point.kind === "ea" || point.kind === "av" || point.kind === "ava") && point.predicate === predicate) {
         this.points.delete(key);
       }
     }
@@ -519,7 +575,7 @@ export class ReadCapture {
       if (point.kind === "e") entities.add(point.id);
     }
     for (const [key, point] of this.points) {
-      if ((point.kind === "ea" || point.kind === "av") && covered.has(point.predicate)) {
+      if ((point.kind === "ea" || point.kind === "av" || point.kind === "ava") && covered.has(point.predicate)) {
         this.points.delete(key);
       } else if (point.kind === "ea" && entities.has(point.id)) {
         this.points.delete(key);
@@ -542,7 +598,7 @@ export class ReadCapture {
     while (size() > this.limits.maxKeys) {
       const scores = new Map<string, number>();
       for (const point of this.points.values()) {
-        if (point.kind === "ea" || point.kind === "av") {
+        if (point.kind === "ea" || point.kind === "av" || point.kind === "ava") {
           scores.set(point.predicate, (scores.get(point.predicate) ?? 0) + 1);
         }
       }
@@ -799,6 +855,7 @@ class QueryDb {
 
   #find<E extends EntityDef>(entity: E, where: Where<E> | undefined): EntityRow<E>[] {
     let ids: Set<string> | undefined;
+    const equalities: { predicate: string; encoded: string }[] = [];
     if (where === undefined || Object.keys(where).length === 0) {
       ids = this.#scanAll(entity);
     } else {
@@ -809,20 +866,59 @@ class QueryDb {
             `${entityName(entity)} has no field "${field}".`,
           );
         }
-        const matched = this.#constrain(predicateOf(entity, field), expected);
+        const predicate = predicateOf(entity, field);
+        if (!Array.isArray(expected) && !isBound(expected)) {
+          equalities.push({ predicate, encoded: encodeValue(expected as Value) });
+        }
+        const matched = this.#constrain(predicate, expected);
         ids = ids === undefined ? matched : intersect(ids, matched);
       }
     }
+    const idList = [...(ids ?? [])].sort();
+    const prefetched = this.#prefetch(entity, idList);
     const rows: EntityRow<E>[] = [];
     const returned: string[] = [];
-    for (const id of [...(ids ?? [])].sort()) {
-      const row = this.#get(entity, id, false);
+    for (const id of idList) this.log.scoped.set(id, equalities);
+    for (const id of idList) {
+      const row = prefetched
+        ? this.#fromGrouped(entity, id, prefetched.get(id))
+        : this.#get(entity, id, false);
       if (!row) continue;
       rows.push(row);
       returned.push(id);
     }
     this.log.shipCandidates(returned);
     return rows;
+  }
+
+  /** One query per attribute for the whole id list, instead of one query per row. */
+  #prefetch<E extends EntityDef>(entity: E, ids: string[]): Map<string, Map<string, Triple[]>> | undefined {
+    if (!this.base.matchSubjects || ids.length < 2) return undefined;
+    const grouped = new Map<string, Map<string, Triple[]>>();
+    for (const field of fieldNames(entity)) {
+      const predicate = predicateOf(entity, field);
+      const triples = this.base.matchSubjects(ids, predicate);
+      this.log.charge(triples.length);
+      for (const triple of triples) {
+        if (this.access.allow && !this.access.allow(triple)) continue;
+        let row = grouped.get(triple[0]);
+        if (!row) grouped.set(triple[0], (row = new Map()));
+        const list = row.get(predicate) ?? [];
+        list.push(triple);
+        row.set(predicate, list);
+      }
+    }
+    return grouped;
+  }
+
+  #fromGrouped<E extends EntityDef>(
+    entity: E,
+    subject: string,
+    grouped: Map<string, Triple[]> | undefined,
+  ): EntityRow<E> | null {
+    if (!this.#visibleTo(subject)) return null;
+    if (!grouped || grouped.size === 0) return null;
+    return this.#proxy(entity, subject, grouped);
   }
 
   #scanAll(entity: EntityDef): Set<string> {

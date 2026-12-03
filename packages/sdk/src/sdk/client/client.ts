@@ -35,6 +35,7 @@ import {
   coveredKeys,
   isFunctionQuery,
   keyAV,
+  keyAVA,
   keyE,
   keyEA,
   keyMA,
@@ -48,7 +49,7 @@ import {
 } from "../shared/fnquery.ts";
 import { predicateOf, type AppSchema, type EntityDef, type Schema } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
-import { tripleKey } from "../shared/value.ts";
+import { encodeValue, tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
 import type { DeltaMessage, Operation, StreamMessage } from "../shared/protocol.ts";
@@ -1141,6 +1142,25 @@ export class TripleClient {
    * A query is affected only if the delta touches one of its predicates, so an
    * unrelated write costs one set lookup per live query rather than a re-run.
    */
+  /** Keys for "this attribute, on rows that match an equality". */
+  #avaKeys(entity: string, attribute: string, delta: Delta): string[] {
+    const keys: string[] = [];
+    const seen = new Set<string>();
+    const add = (predicate: string, value: string) => {
+      const key = keyAVA(predicate, value, attribute);
+      if (seen.has(key)) return;
+      seen.add(key);
+      keys.push(key);
+    };
+    for (const [, predicate, value] of this.#view().match([entity, undefined, undefined])) {
+      add(predicate, encodeValue(value));
+    }
+    for (const triple of [...delta.added, ...delta.removed]) {
+      if (triple[0] === entity) add(triple[1], encodeValue(triple[2]));
+    }
+    return keys;
+  }
+
   #notify(delta: Delta): void {
     this.#persist();
     const touched = new Set(
@@ -1157,6 +1177,7 @@ export class TripleClient {
         keyEA(change.entity, change.attribute),
         keyMA(change.attribute),
         ...change.values.map((value) => keyAV(change.attribute, value)),
+        ...this.#avaKeys(change.entity, change.attribute, delta),
       ];
       for (const key of keys) {
         for (const live of this.#byKey.get(key) ?? []) hit.add(live);

@@ -22,6 +22,7 @@ import type { AppSchema } from "../shared/schema.ts";
 import type { Readable, Triple } from "../shared/types.ts";
 import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
 import { SchemaMismatchError } from "./transport.ts";
+import { encodeValue } from "../shared/value.ts";
 
 export type FnSyncPatch = {
   cursor: number;
@@ -131,7 +132,13 @@ export class FunctionLive<Result> {
 
   onLocal(delta: { added: Triple[]; removed: Triple[] }): void {
     if (this.#closed || !this.#read) return;
-    if (!overlapsReadSet(this.#read, delta)) return;
+    if (
+      !overlapsReadSet(this.#read, delta, (entity, predicate) =>
+        this.#host.view().match([entity, predicate, undefined]).map((triple) => encodeValue(triple[2])),
+      )
+    ) {
+      return;
+    }
     void this.#rerun("local");
   }
 
