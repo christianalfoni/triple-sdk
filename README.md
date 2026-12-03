@@ -3,14 +3,50 @@
 A local-first sync engine on triples. You write a query or a mutation as an ordinary async function. The same function runs on the client, against the rows it has already synced, and on the server, where it is the authority. The wire carries a hash and the arguments, never the source. One workspace is one writer — a SQLite file, or one Cloudflare Durable Object — so a commit is just a transaction.
 
 ```ts
+// No .query(): anyone can read a team.
+export const Team = Schema.from({
+  name: Schema.string(),
+});
+
+export const User = Schema.from({
+  name: Schema.string(),
+  role: Schema.oneOf("admin", "member"),
+});
+
+export const Member = Schema.from({
+  team: Schema.ref(Team),
+  user: Schema.ref(User),
+})
+  // You can read the rows where you are the user.
+  .query((rules) => [rules.me("user")])
+  // An empty list denies every client write.
+  .mutate(() => []);
+
 export const Issue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   owner: Schema.ref(User),
+  assignee: Schema.ref(User).optional(),
+  team: Schema.ref(Team),
   closedAt: Schema.number().optional(),
 })
-  .query((rules) => [rules.me("owner")])
+  // Rules in one list are OR. Every .when on a rule has to hold.
+  .query((rules) => [
+    rules.me("owner").when("status", "draft"), // your own drafts
+    rules.me("assignee"), // issues assigned to you
+    rules.via("team", Member, "user").whenNot("status", "draft"), // teammates, once it leaves draft
+  ])
+  // Readers who are only members still cannot write.
   .mutate((rules) => [rules.me("owner")]);
+
+export const Comment = Schema.from({
+  body: Schema.string(),
+  author: Schema.ref(User),
+  issue: Schema.ref(Issue),
+})
+  // The actor is the author.
+  .query((rules) => [rules.me("author")])
+  .mutate((rules) => [rules.me("author")]);
 
 export const openForMe = query(async (db, { me }: { me: Ref<typeof User> }) => {
   const issues = await db.find(Issue, { owner: me });
@@ -28,6 +64,35 @@ export const closeIssue = mutation(async (db, { id }: { id: Ref<typeof Issue> })
 
 const live = client.watch(openForMe, { me });
 await client.mutate(closeIssue, { id: issueId });
+```
+
+| Form | What it allows | Shared execution |
+| --- | --- | --- |
+| `me("author")` | The actor is that field | Yes, callers with the same grants |
+| `via("team", Member, "user")` | A membership row links the actor to that team | Yes, callers with the same teams |
+| `.when` / `.whenNot` | The row's field must match, or must not | Yes. They narrow a rule, they do not split callers |
+| no `.query()` | Anyone can read | Yes, when the caller's other grants match |
+| `.mutate(() => [])` | No client writes | |
+| `Policy.from` | A function. Roles, and a write rule for one field | No. One run per actor |
+
+A closure policy is the escape hatch, for a rule the list above cannot say. It is not shared across users. Installed on the server, it replaces the grants.
+
+```ts
+const Policy = definePolicy({ actor: User });
+
+const issuePolicy = Policy.from(Issue, {
+  fields: { owner: true },
+  read: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
+  create: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
+  update: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
+  delete: (ctx) => ctx.actor.role === "admin", // only an admin deletes the row
+  overrides: {
+    status: {
+      // This field's writes use this rule instead of update.
+      write: (ctx) => ctx.fields.owner?.id === ctx.actor.id || ctx.actor.role === "admin",
+    },
+  },
+});
 ```
 
 `client.watch` paints from local data when every key that run read is already here (`local`, then `confirmed`). A key that was never synced stays `provisional` instead of flashing an empty list. `client.mutate` applies on the client first, so the watch moves before the server answers. The server runs the mutation once, in one transaction, and its result replaces the optimistic one.
