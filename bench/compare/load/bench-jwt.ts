@@ -24,8 +24,17 @@ function hs256(header: string, body: string): string {
   return createHmac("sha256", triplitSecret).update(`${header}.${body}`).digest("base64url");
 }
 
-/** A user JWT. `sub` is `user_<index>`. Convex checks that id against the members table. */
+const convexTokens = new Map<string, string>();
+
+/**
+ * One JWT per user for the life of this process. Convex refetches the token
+ * on the connection; a new string each call would look like a new login.
+ * `sub` is `user_<index>`. The backend verified this token when the
+ * connection authenticated. Queries then read that identity.
+ */
 export function convexToken(subject: string, now = Date.now()): string {
+  const cached = convexTokens.get(subject);
+  if (cached) return cached;
   const header = base64url(JSON.stringify({ alg: "RS256", typ: "JWT", kid: convexKeyId }));
   const payload = base64url(
     JSON.stringify({
@@ -38,7 +47,9 @@ export function convexToken(subject: string, now = Date.now()): string {
   );
   const data = `${header}.${payload}`;
   const signature = createSign("RSA-SHA256").update(data).sign(convexPrivateKey).toString("base64url");
-  return `${data}.${signature}`;
+  const token = `${data}.${signature}`;
+  convexTokens.set(subject, token);
+  return token;
 }
 
 /** Service token. Seeding uses it, so the seed is not what the permission rules filter. */

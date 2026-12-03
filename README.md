@@ -53,7 +53,7 @@ A write should wake the queries that read that fact, and nobody else. The detail
 
 **Commits that arrive together share one flush.** Each mutation still gets its own version, in order, and each caller waits until that flush has landed. Queries touched by the batch re-run once, not once per commit.
 
-On the sustained runner ([run 47097816304](https://github.com/christianalfoni/triple-sdk/actions/runs/47097816304)), with team membership checked in all three, loopback write-to-visible median p50 was 50.92 ms for triple-sdk, 200.90 ms for Convex, and 79.15 ms for Triplit. The same run's 50 ms probe completed 560 writes here and 188 on Convex. Triplit's probe watches never became ready, and neither Convex nor Triplit became ready through the delayed proxy. The setup and the caveats are in [Performance](docs/performance.md#sustained-load).
+The latest head-to-head with team membership turned on, [run 47097816304](https://github.com/christianalfoni/triple-sdk/actions/runs/47097816304), is incomplete. Convex and Triplit did not become ready through the delayed proxy, and Triplit's 50 ms probe did not become ready. Those numbers are not a result. The setup is in [Performance](docs/performance.md#sustained-load).
 
 The Vite plugin stamps the source hash at bundle time. Point the server at the registry that import produces.
 

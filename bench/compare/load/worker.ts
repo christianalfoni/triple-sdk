@@ -23,6 +23,8 @@ import {
 import { convexToken, triplitUserToken } from "./bench-jwt.ts";
 import { triplitSchema } from "./triplit-schema.ts";
 
+const READY_MS = 180_000;
+
 const worker = Number(process.env.WORKER);
 const system = process.env.SYSTEM ?? "triple";
 const base = process.env.BASE ?? "ws://127.0.0.1:8788/api/ws";
@@ -236,7 +238,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
   closes.push(() => {
     for (const client of clients) client.disconnect();
   });
-  const deadline = Date.now() + 150_000;
+  const deadline = Date.now() + READY_MS;
   while (Date.now() < deadline) {
     const failed = watches.find((watch) => (watch.status?.() ?? "").startsWith("error"));
     if (failed) throw new Error(`worker ${worker} ${failed.kind} ${failed.status?.()}`);
@@ -295,13 +297,14 @@ async function convex(watches: Watch[], closes: (() => void)[]): Promise<void> {
   closes.push(() => {
     for (const client of clients) void client.close();
   });
-  const deadline = Date.now() + 120_000;
+  const deadline = Date.now() + READY_MS;
   while (Date.now() < deadline) {
     if (authErrors.length > 0) throw new Error(`worker ${worker} convex auth ${authErrors[0]}`);
     if (watches.every((watch) => populated(watch.kind, watch.read()))) return;
     await sleep(50);
   }
-  throw new Error(`worker ${worker} convex watches not ready`);
+  const stuck = watches.filter((watch) => !populated(watch.kind, watch.read())).length;
+  throw new Error(`worker ${worker} convex watches not ready (${stuck} of ${watches.length})`);
 }
 
 function populated(kind: Watch["kind"], text: string): boolean {
@@ -313,6 +316,7 @@ function populated(kind: Watch["kind"], text: string): boolean {
 async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> {
   const { TriplitClient } = await import("@triplit/client");
   const clients = [];
+  const syncErrors: string[] = [];
   for (const index of mine) {
     const team = `team_${teamOf(index)}`;
     const client = new TriplitClient({
@@ -327,9 +331,13 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
     let text = "";
     if (kind === "detail") {
       const query = client.query("issues").Id(`issue_${teamOf(index)}_0`);
-      client.subscribe(query, (row: unknown) => {
-        text = JSON.stringify(row ?? null);
-      });
+      client.subscribe(
+        query,
+        (row: unknown) => {
+          text = JSON.stringify(row ?? null);
+        },
+        (error: Error) => syncErrors.push(`user_${index} ${error.message}`),
+      );
     } else {
       const query = client.query("issues").Where("team", "=", team);
       client.subscribe(query, (rows: unknown) => {
@@ -339,7 +347,7 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
         } else {
           text = JSON.stringify(list);
         }
-      });
+      }, (error: Error) => syncErrors.push(`user_${index} ${error.message}`));
     }
     watches.push({ kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => text });
     clients.push(client);
@@ -359,14 +367,18 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
     });
   };
   closes.push(() => {
-    void writer.disconnect?.();
+    for (const client of clients) client.disconnect();
+    writer.disconnect();
   });
-  const deadline = Date.now() + 120_000;
+  const deadline = Date.now() + READY_MS;
   while (Date.now() < deadline) {
     if (watches.every((watch) => populated(watch.kind, watch.read()))) return;
     await sleep(50);
   }
-  throw new Error(`worker ${worker} triplit watches not ready`);
+  const stuck = watches.filter((watch) => !populated(watch.kind, watch.read())).length;
+  throw new Error(
+    `worker ${worker} triplit watches not ready (${stuck} of ${watches.length}, ${clients[0]?.connectionStatus ?? "no connection"}${syncErrors[0] ? `, ${syncErrors[0]}` : ""})`,
+  );
 }
 
 void TEAMS;

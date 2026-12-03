@@ -132,6 +132,8 @@ The workflow is `.github/workflows/bench-compare.yml`. `workflow_dispatch` is re
 
 ### Sustained load
 
+**Incomplete.** [Run 47097816304](https://github.com/christianalfoni/triple-sdk/actions/runs/47097816304) is not a result. Convex and Triplit did not become ready through the proxy, and Triplit's probe did not become ready. The loopback rows below are what that run happened to finish. They are not the comparison.
+
 [Run 47097816304](https://github.com/christianalfoni/triple-sdk/actions/runs/47097816304) on `ubuntu-latest`, commit `e1e3857`. 20 teams × 500 issues. 200 subscribers in 4 processes. Each subscriber watches an open count, a filtered open list, or one issue. Four writers, one write every 500 ms, for 12 s after 4 s of warmup. Three runs. The median below is the middle of the three runs' own percentiles. Spread is the lowest and highest of those three. This is the first run where Convex and Triplit check team membership. Each Convex client sends an RS256 JWT, and the queries and the status mutation look up that user in a `members` table. Each Triplit client sends a user token, and the issues permission rule keeps a row only when a `members` record links its team to the token's subject. The Triplit seed still uses a service token, which bypasses those rules. triple-sdk's query grant checks the same membership. [Run 47093169164](https://github.com/christianalfoni/triple-sdk/actions/runs/47093169164) is the previous table, before that check (loopback p50 39.62 ms, 68.90 ms, and 62.63 ms).
 
 | system | profile | runs | median p50 | p50 spread | median p95 | median p99 | median samples | server CPU | server RSS |

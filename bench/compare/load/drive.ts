@@ -245,7 +245,7 @@ async function workers(system: string, baseUrl: string, goFile: string, extra: R
     });
     return { child, bag: linesOf(child) };
   });
-  const deadline = Date.now() + 180_000;
+  const deadline = Date.now() + 240_000;
   while (Date.now() < deadline) {
     const ready = kids.filter(({ bag }) => bag.json().some((row) => (row as { ready?: boolean }).ready));
     const failed = kids.find(({ bag }) => bag.json().some((row) => (row as { error?: string }).error));
@@ -480,6 +480,13 @@ async function serviceRuns(
   version: string,
   note: string,
 ): Promise<RunRow[]> {
+  // triple-sdk starts a new server for the delayed profile. Restart these
+  // containers too, so the proxy run is not the process the probe just filled.
+  if (profile === "netem") {
+    await compose(composeFile, ["restart", system], 90_000);
+    const health = system === "convex" ? "http://127.0.0.1:3210/version" : "http://127.0.0.1:6543/";
+    await waitHttp(health, 90_000);
+  }
   const rows: RunRow[] = [];
   for (let run = 1; run <= RUNS; run++) {
     const rss: number[] = [];
@@ -741,7 +748,7 @@ if (!docker) {
       rows.push(
         ...(await phaseStep(
           "convex netem",
-          8 * 60 * 1000,
+          12 * 60 * 1000,
           serviceRuns("convex", "netem", "http://127.0.0.1:3212", convexVersion, `${convexNote} Through the netem proxy.`),
         )),
       );
@@ -786,7 +793,7 @@ if (!docker) {
       rows.push(
         ...(await phaseStep(
           "triplit netem",
-          8 * 60 * 1000,
+          12 * 60 * 1000,
           serviceRuns("triplit", "netem", "http://127.0.0.1:6544", triplitVersion, `${triplitNote} Through the netem proxy.`),
         )),
       );

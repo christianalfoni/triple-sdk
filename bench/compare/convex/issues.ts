@@ -5,6 +5,8 @@ const TEAMS = 20;
 const PER_TEAM = 500;
 
 async function requireMember(ctx: { auth: { getUserIdentity: () => Promise<{ subject: string } | null> }; db: any }, team: string) {
+  // The connection already verified the JWT against auth.config.ts.
+  // getUserIdentity reads that result. It does not check the signature again.
   const identity = await ctx.auth.getUserIdentity();
   if (!identity) throw new Error("unauthenticated");
   const member = await ctx.db
