@@ -291,7 +291,7 @@ async function workers(system: string, baseUrl: string, goFile: string, extra: R
           const timer = setTimeout(() => {
             child.kill("SIGTERM");
             resolve();
-          }, Number(extra.WARMUP_MS ?? WARMUP_MS) + Number(extra.DURATION_MS ?? DURATION_MS) + 30_000);
+          }, Number(extra.WARMUP_MS ?? WARMUP_MS) + Number(extra.DURATION_MS ?? DURATION_MS) + (extra.OPEN_LOOP === "1" ? 45_000 : 30_000));
           child.on("close", () => {
             clearTimeout(timer);
             resolve();

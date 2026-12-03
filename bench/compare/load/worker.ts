@@ -142,20 +142,24 @@ async function main(): Promise<void> {
     const counterKey = `issue_${writerTeam}_${counterBase + seq}`;
     writes++;
     pending.push({ at, token, detail });
-    const job = write(key, token, counterKey, "done").then(
-      () => {
-        confirmed++;
-        if (at >= warmupMs) confirmLatencies.push(performance.now() - started - at);
-      },
-      () => {
-        rejections++;
-      },
-    );
+    const job = Promise.resolve()
+      .then(() => write(key, token, counterKey, "done"))
+      .then(
+        () => {
+          confirmed++;
+          if (at >= warmupMs) confirmLatencies.push(performance.now() - started - at);
+        },
+        () => {
+          rejections++;
+        },
+      );
     if (openLoop) inflight.push(job);
     else await job;
     seq++;
   }
-  if (openLoop) await Promise.allSettled(inflight);
+  // Confirms that are still queued after the schedule count as not yet sustained.
+  // Waiting forever lets the parent kill the process before it can report that.
+  if (openLoop) await Promise.race([Promise.allSettled(inflight), sleep(12_000)]);
   await sleep(5_000);
   clearInterval(timer);
   confirmLatencies.sort((a, b) => a - b);
