@@ -30,9 +30,11 @@ const slides: Slide[] = [
   { steps: 1, triples: true, render: Invalidation },
   { steps: 1, render: Shared },
   { steps: 1, render: MutationFn },
-  { steps: 1, render: Seed },
+  { steps: 4, render: Seed },
+  { steps: 1, render: Collab },
+  { steps: 1, render: Presence },
   { steps: 1, render: Keep },
-  { steps: 1, render: Benchmarks },
+  { steps: 1, render: Scale },
   { steps: 1, render: Close },
 ];
 
@@ -141,7 +143,6 @@ function Problem() {
         <Mark tone="rose" icon={RefreshCw} title="Refresh" text="The only way to trust what you see is to reload." />
         <Mark tone="rose" icon={EyeOff} title="Wrong rows" text="A draft shows up for the whole team, or a private issue leaks." />
       </div>
-      <p className="foot">A spinner is a screen with no rows yet. A stale list is a write the other screen never heard. Both depend on what a write contains.</p>
     </div>
   );
 }
@@ -172,10 +173,6 @@ function TriplesVsDocuments() {
               </div>
             ))}
           </div>
-          <ul className="facts">
-            <li>The issue is one JSON value. A status edit rewrites the title along with it.</li>
-            <li>A screen that showed the title has still read the status, because they were the same value.</li>
-          </ul>
         </section>
         <section>
           <h3><Database strokeWidth={1.4} /> One triple per field</h3>
@@ -189,10 +186,6 @@ function TriplesVsDocuments() {
               </div>
             ))}
           </div>
-          <ul className="facts">
-            <li>The same two issues, one row per field. A status edit is the status row.</li>
-            <li>The row has no time on it. Which write landed first is the server’s commit version.</li>
-          </ul>
         </section>
       </div>
     </div>
@@ -213,13 +206,6 @@ function Store(step: number) {
     ["title", title, step === 3 || step === 4],
     ["status", status, step === 3],
     ["owner", "user_3", false],
-  ];
-  const captions = [
-    "Three triples for issue_17, one per field. The triple carries no time. Order has to come from somewhere else.",
-    "Client A writes status to done. Client B writes title to Slow on Safari. The store on the right has not taken either write.",
-    "The server commits A’s write as version 41, then B’s as version 42. The order is that version. It is not stored on the triple.",
-    "Version 42 is in the row, and status is still the value from version 41. Title and status are different triples.",
-    "Version 43 writes title again, so the title triple is replaced. Status stays at the value version 41 committed.",
   ];
   return (
     <div className="frame tight">
@@ -247,7 +233,6 @@ function Store(step: number) {
           ))}
         </div>
       </div>
-      <p className="foot caption">{captions[step]}</p>
     </div>
   );
 }
@@ -255,7 +240,7 @@ function Store(step: number) {
 function SchemaModels() {
   return (
     <div className="frame tight">
-      <Head kicker="Schema" title="The member points at the team. The team stores no list." />
+      <Head kicker="Schema" title="Schema.many stores nothing." />
       <Code
         lines={[
           { code: "const Team = Schema.from({" },
@@ -270,9 +255,6 @@ function SchemaModels() {
           { code: "})" },
         ]}
       />
-      <p className="foot">
-        A list of member ids on the team would be another triple, rewritten every time someone joins. <code>Member.team</code> is already stored. <code>members</code> reads the index on that field. <code>Schema.define</code> names the model, so the predicate is <code>Member/team</code>.
-      </p>
     </div>
   );
 }
@@ -283,19 +265,20 @@ function Roles() {
       <Head kicker="Roles" title="A role is a path. The path compiles to lookups." />
       <Code
         lines={[
-          { code: ".roles({" },
-          { code: "  // point read of Issue/owner. The caller is that user." },
-          { code: "  owner: \"owner\"," },
-          { code: "  // Issue/team, then Member where team = that id, then Member/user." },
-          { code: "  teammate: \"team.members.user\"," },
-          { code: "  // User/isAdmin on the caller. One boolean, shared by every admin." },
-          { code: "  admin: \"$me.isAdmin\"," },
+          { code: "const Issue = Schema.from({" },
+          { code: "  owner: Schema.ref(User)," },
+          { code: "  team: Schema.ref(Team)," },
           { code: "})" },
+          { code: "  .roles({" },
+          { code: "    // Issue/owner, compared with the caller" },
+          { code: "    owner: \"owner\"," },
+          { code: "    // Issue/team, then Member where team = that id, then Member/user" },
+          { code: "    teammate: \"team.members.user\"," },
+          { code: "    // User/isAdmin on the caller. $me.email is a string, so it is not a path." },
+          { code: "    admin: \"$me.isAdmin\"," },
+          { code: "  });" },
         ]}
       />
-      <p className="foot">
-        The lookup has to answer whether the caller is the user at the end of the path. A bad segment is a type error. <code>$me.email</code> fails because email is a string, and the lookup can test a boolean.
-      </p>
     </div>
   );
 }
@@ -307,14 +290,7 @@ function Rules() {
       <Code
         dense
         lines={[
-          { code: "const Issue = Schema.from({" },
-          { code: "  title: Schema.string()," },
-          { code: "  status: Schema.oneOf(\"draft\", \"open\", \"done\")," },
-          { code: "  notes: Schema.string()," },
-          { code: "  owner: Schema.ref(User)," },
-          { code: "  team: Schema.ref(Team)," },
-          { code: "  comments: Schema.many(() => Comment, \"issue\")," },
-          { code: "})" },
+          { code: "const Issue = Schema.from({ title, status, notes, owner, team, comments })" },
           { code: "  .roles({ owner: \"owner\", teammate: \"team.members.user\", admin: \"$me.isAdmin\" })" },
           { code: "  .rules({" },
           { code: "    // no .rules() is public. An omitted write uses read. [] denies." },
@@ -386,13 +362,12 @@ function Invalidation() {
           { code: "(issue_17, status)  \"open\" → \"done\"" },
           { code: "" },
           { code: "// hash lookup. The status execution re-runs." },
-          { code: "// the title execution does not." },
+          { code: "// the title execution does not. Version 42 wrote title." },
+          { code: "// an equality find is one key for the filter, not one per row." },
+          { code: "// a range is an interval on that attribute." },
           { code: "// old value === new value is not a write." },
         ]}
       />
-      <p className="foot">
-        Version 42 wrote title. A query that read status does not match that commit, so it stays. An equality find records the filter once, so a team of issues is one key, not one key per row. A range is an interval on that attribute only.
-      </p>
     </div>
   );
 }
@@ -405,6 +380,7 @@ function Shared() {
     ["$me.isAdmin", "the boolean. Every admin shares it."],
     ["the function reads me", "the caller is in the key too"],
     ["no .rules()", "*"],
+    ["closure policy", "per actor, and it is the check"],
   ];
   return (
     <div className="frame">
@@ -417,10 +393,6 @@ function Shared() {
           </div>
         ))}
       </dl>
-      <p className="foot">
-        A status commit wakes that query. One execution for the shared role inputs means one re-run, and one encoded result sent to every subscriber on the key.
-        A closure policy is keyed by the actor. When one is installed, it is the check.
-      </p>
     </div>
   );
 }
@@ -443,33 +415,139 @@ function MutationFn() {
           { code: "// denial: MutationRejected, code \"access\". The optimistic delta comes off." },
         ]}
       />
-      <p className="foot">
-        The client does not enforce write rules. Its cache is partial, so a missing membership triple would look like a denial.
-      </p>
     </div>
   );
 }
 
-function Seed() {
+function Seed(step: number) {
+  const events = [
+    ["1", "The client picks the seed once", "now and a nonce, sent with the call."],
+    ["2", "create() builds the id", "entity, the nonce, then a counter."],
+    ["3", "The server uses that seed", "both runs mint the same id and the same now."],
+    ["4", "A dropped ack is retried", "same nonce:now returns the first ack."],
+  ];
+  const mark = (n: number) => (step === n ? true : undefined);
   return (
     <div className="frame tight">
-      <Head kicker="The seed" title="One now, one nonce. Both runs mint the same id." />
+      <Head kicker="The seed" title="The id is the nonce plus a counter." />
+      <div className="story">
+        <ol className="timeline">
+          {events.map(([n, label, detail], index) => (
+            <li className={index === step ? "on" : ""} key={n}>
+              <i>{n}</i>
+              <div>
+                <strong>{label}</strong>
+                <span>{detail}</span>
+              </div>
+            </li>
+          ))}
+        </ol>
+        <Code
+          lines={[
+            { code: "// once per mutate(), on the client", focus: mark(0) },
+            { code: "const seed = { now: 1733250000000, nonce: \"9f2c41ab\" };", focus: mark(0) },
+            { code: "" },
+            { code: "db.now(); // seed.now, on both runs", focus: mark(2) },
+            { code: "await db.comments.create({ issue, body, author: me });", focus: mark(1) },
+            { code: "// Comment_ + nonce + \"_\" + counter", focus: mark(1) },
+            { code: "// Comment_9f2c41ab_0, then Comment_9f2c41ab_1", focus: mark(1) },
+            { code: "" },
+            { code: "// the server calls this function with the same seed", focus: mark(2) },
+            { code: "// and mints Comment_9f2c41ab_0", focus: mark(2) },
+            { code: "" },
+            { code: "// retry of nonce:now returns the stored ack", focus: mark(3) },
+            { code: "// the function does not run, so no second row", focus: mark(3) },
+          ]}
+        />
+      </div>
+    </div>
+  );
+}
+
+function Collab() {
+  return (
+    <div className="frame tight">
+      <Head kicker="Collaborative text" title="One field merges. The rest of the row does not." />
       <Code
         lines={[
-          { code: "// picked once, on the client, per call. Sent with the hash and the args." },
-          { code: "const seed = { now: 1733250000000, nonce: \"9f2c41ab\" };" },
+          { code: "const Doc = Schema.from({" },
+          { code: "  title: Schema.string()," },
+          { code: "  body: Field.collabText(), // one triple. The value is a Yjs document." },
+          { code: "});" },
           { code: "" },
-          { code: "db.now(); // 1733250000000 on the client and on the server" },
-          { code: "await db.comments.create({ issue, body, author: me });" },
-          { code: "// id is Comment_9f2c41ab_0 on the screen" },
-          { code: "// id is Comment_9f2c41ab_0 after the ack. Same row, no remap." },
-          { code: "" },
-          { code: "// retry of nonce:now returns the original ack. The function does not run again." },
+          { code: "const body = client.collabText(Doc, docId, \"body\");" },
+          { code: "body.insert(0, \"Hello\"); // local, then the update is sent" },
+          { code: "body.subscribe((text) => render(text));" },
+          { code: "// the server merges the update into that triple and broadcasts it" },
+          { code: "// a title write does not wake a read of body" },
+          { code: "// applying the same update twice changes nothing" },
         ]}
       />
-      <p className="foot">
-        The server keeps the last 128 successful calls per actor, keyed by <code>nonce:now</code>. A different seed is a different call.
-      </p>
+    </div>
+  );
+}
+
+function Presence() {
+  return (
+    <div className="frame tight">
+      <Head kicker="Presence" title="A room is who is here. It is not a row." />
+      <Code
+        lines={[
+          { code: "const room = client.presence<{ cursor: number; name: string }>(" },
+          { code: "  \"doc:\" + docId," },
+          { code: ");" },
+          { code: "room.set({ cursor: 12, name: \"Ada\" });" },
+          { code: "room.watch((peers) => {" },
+          { code: "  // { actor, state } for whoever is in the room, including you" },
+          { code: "});" },
+          { code: "room.leave(); // or the stream closes. The server forgets you." },
+          { code: "// nothing is written to the log. The storage version does not move." },
+        ]}
+      />
+    </div>
+  );
+}
+
+function Scale() {
+  const herd: [string, string, string][] = [
+    ["100", "1", "3.57 ms"],
+    ["1,000", "1", "29.65 ms"],
+    ["5,000", "1", "178.65 ms"],
+    ["10,000", "1", "378.73 ms"],
+  ];
+  return (
+    <div className="frame tight">
+      <Head kicker="In-process herd" title="Re-runs stay at one while subscribers grow." />
+      <div className="scale">
+        <div className="num">
+          <div className="num-head"><span>subscribers</span><span>re-runs</span><span>write p50</span></div>
+          {herd.map(([n, runs, ms]) => (
+            <div className="num-row" key={n}>
+              <span>{n}</span>
+              <span>{runs}</span>
+              <span>{ms}</span>
+            </div>
+          ))}
+        </div>
+        <div className="scale-cards">
+          <article>
+            <strong>Read-set keys</strong>
+            <p>1,000 subscribers. A title write against a status-only read: 0 re-runs, 0.03 ms. A status write: 1 re-run, 0.47 ms.</p>
+          </article>
+          <article>
+            <strong>Role input</strong>
+            <p>1,000 subscribers, 20 teams. Membership: 1 re-run, 2.57 ms. The same rule as a closure: 50 re-runs, 24.15 ms.</p>
+          </article>
+          <article>
+            <strong>Group commit</strong>
+            <p>Membership probe: 201 flushes, batch p50 of 4, max 8. One fsync for the batch.</p>
+          </article>
+          <article>
+            <strong>One log per cell</strong>
+            <p>A Durable Object is one cell. A central server hosts many cells, one writer each.</p>
+          </article>
+        </div>
+      </div>
     </div>
   );
 }
@@ -497,46 +575,6 @@ function Keep() {
           { code: "client.watch(openForMe);" },
         ]}
       />
-      <p className="foot">
-        The cache is the triples a watch has read. A key never synced stays <code>provisional</code>. An empty result is not flashed.
-      </p>
-    </div>
-  );
-}
-
-function Benchmarks() {
-  const rows = [
-    { name: "triple-sdk", p50: 48.4, p99: 85.31, tone: "mint" },
-    { name: "Triplit", p50: 84.98, p99: 98.03, tone: "blue" },
-    { name: "Convex", p50: 153.22, p99: 223.46, tone: "amber" },
-  ];
-  const max = 223.46;
-  return (
-    <div className="frame">
-      <Head kicker="Same CI job, loopback" title="How long until someone else sees a write." />
-      <div className="bench">
-        <div className="bench-head">
-          <span />
-          <span>median, and slowest 1%</span>
-          <span>p50</span>
-          <span>p99</span>
-        </div>
-        {rows.map((row) => (
-          <div className="bench-row" key={row.name}>
-            <span className="bench-name">{row.name}</span>
-            <div className="track">
-              <div className={`fillbar p99 ${row.tone}`} style={{ width: `${(row.p99 / max) * 100}%` }} />
-              <div className={`fillbar ${row.tone}`} style={{ width: `${(row.p50 / max) * 100}%` }} />
-            </div>
-            <span className="bench-num">{row.p50.toFixed(0)} ms</span>
-            <span className="bench-num dim">{row.p99.toFixed(0)} ms</span>
-          </div>
-        ))}
-      </div>
-      <p className="foot">
-        Run 47171093685. 10,000 issues, 200 subscribers, 3 runs, one job. triple-sdk waits for a WAL fsync on every commit
-        (synchronous=FULL). Triplit’s server adapter uses synchronous=NORMAL.
-      </p>
     </div>
   );
 }
@@ -592,11 +630,11 @@ function Mark({
   );
 }
 
-function Code({ lines, dense = false }: { lines: { code: string }[]; dense?: boolean }) {
+function Code({ lines, dense = false }: { lines: { code: string; focus?: boolean }[]; dense?: boolean }) {
   return (
     <pre className={dense ? "code dense" : "code"}>
       {lines.map((line, index) => (
-        <span className="ln" key={index}>
+        <span className={line.focus ? "ln focus" : "ln"} key={index}>
           {line.code === "" ? "\u00a0" : highlight(line.code)}
         </span>
       ))}
