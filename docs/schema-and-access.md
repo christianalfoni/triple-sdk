@@ -23,30 +23,30 @@ export const Issue = Schema.from({
   owner: Schema.ref(User),
   team: Schema.ref(Team).optional(),
 })
-  .query((rules) => [
-    rules.me("owner").when("status", "draft"),
-    rules.via("team", Member, "user").whenNot("status", "draft"),
+  .query((db, me) => [
+    db.self.where({ owner: me, status: "draft" }),
+    db.self.where({
+      team: db(Member).where({ user: me }).pick("team"),
+      status: db.not("draft"),
+    }),
   ]);
 ```
 
-Several rules are OR. Every `.when` / `.whenNot` on a rule must hold.
+A policy is a row set. `where` is equalities. `pick` is a semi-join: the row's `team` is in the teams of `Member` rows whose `user` is the caller, checked by an index lookup, not by loading every issue. An array of row sets is a union. The policy runs on the unfiltered store, so it does not call another model's policy.
 
-- `me("owner")` grants the row when `owner` is the actor. The field is a ref or a string.
-- `via("team", Member, "user")` grants the row when its `team` points at a `Member` row whose `user` is the actor. `team` must be a ref field of both the row and the link entity.
+`db.not("draft")` is still an equality check on that field. There is no callback over rows. `Policy.from` remains the escape hatch for a rule this cannot say.
 
-Only the fields a rule names are read. A title write does not wake a rule that looks at `team` and `status`.
+No `.query()` means the entity is public to every caller. That is the right default for a fixture and the wrong default for a user table. `.query(() => [])` is the opposite: nobody can read.
 
-No `.query()` means the entity is public to every caller. That is the right default for a fixture and the wrong default for a user table.
-
-The access class is that query grant, evaluated for the caller: the actor id for each `me`, and the sorted link keys for each `via` (the team ids). Two callers with the same grants share one function execution. A membership write moves that caller's watches onto the new class. See [Live queries and sharing](live-queries.md).
+The sharing key is what the policy reads that varies by caller. `owner: me` keys by the actor id. A `pick` keys by the ids it yields, the team ids the caller belongs to. Two callers with the same inputs share one function execution. A membership write changes those ids and moves that caller's watches onto the new class. See [Live queries and sharing](live-queries.md).
 
 ## Mutate grant
 
 ```ts
-.mutate((rules) => [rules.me("owner")])
+.mutate((db, me) => db.self.where({ owner: me }))
 ```
 
-`.mutate()` uses the same rule builder. It is checked against the row the write leaves behind, so a create that sets `owner` to the actor passes `me("owner")`. A delete is checked against the row that is about to disappear.
+`.mutate()` uses the same row set. It is checked against the row the write leaves behind, so a create that sets `owner` to the actor passes `where({ owner: me })`. A delete is checked against the row that is about to disappear.
 
 - Omit `.mutate()` and writes use the query grant.
 - `.mutate(() => [])` denies every write. An empty list is not "public".

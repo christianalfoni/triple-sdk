@@ -25,13 +25,13 @@ export const Issue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
-}).query((rules) => [rules.via("team", Member, "user")]);
+}).query((db, me) => db.self.where({ team: db(Member).where({ user: me }).pick("team") }));
 /** Session claim: the connection's actor is the team, with no membership read. */
 export const IssueClaim = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
-}).query((rules) => [rules.me("team")]);
+}).query((db, me) => db.self.where({ team: me }));
 export const TeamModel = Team;
 export const UserModel = User;
 export const schema = Schema.build({ user: User, team: Team, member: Member, issue: Issue });

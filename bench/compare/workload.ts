@@ -17,7 +17,7 @@ export const Issue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
-}).query((rules) => [rules.via("team", Member, "user")]);
+}).query((db, me) => db.self.where({ team: db(Member).where({ user: me }).pick("team") }));
 export const TeamModel = Team;
 export const UserModel = User;
 

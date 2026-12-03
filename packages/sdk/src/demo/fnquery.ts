@@ -656,7 +656,7 @@ async function testAccessClass(): Promise<void> {
     title: Schema.string(),
     status: Schema.string(),
     team: Schema.ref(ATeam),
-  }).query((rules) => [rules.via("team", AMember, "user")]);
+  }).query((db, me) => db.self.where({ team: db(AMember).where({ user: me }).pick("team") }));
   const accessSchema = Schema.build({ user: AUser, team: ATeam, member: AMember, issue: AIssue });
   const titles = query(async (db, args: { team: Ref }) => {
     const issues = await db.find(AIssue, { team: args.team });

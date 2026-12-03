@@ -31,7 +31,7 @@ const Issue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
-}).query((rules) => [rules.via("team", Member, "user")]);
+}).query((db, me) => db.self.where({ team: db(Member).where({ user: me }).pick("team") }));
 const schema = Schema.build({ user: User, team: Team, member: Member, issue: Issue });
 
 const openCount = query(async (db, args: { team: Ref<typeof Team> }) => {

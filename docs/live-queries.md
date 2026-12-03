@@ -2,7 +2,7 @@
 
 `client.watch(fn, args)` subscribes. The server keeps one execution per `(hash, args, access class)`, not per connection.
 
-The access class is the caller's grants. `me` contributes the actor id. `via` contributes the sorted ids of the teams (or whatever the link key is) they belong to. Two members of the same teams, watching the same function with the same args, are one execution. A write re-runs it once and the result is delivered to all of them.
+The access class is what the caller's policy reads. `where({ owner: me })` contributes the actor id. A `pick` contributes the sorted ids it yields, the teams they belong to. Two members of the same teams, watching the same function with the same args, are one execution. A write re-runs it once and the result is delivered to all of them.
 
 A membership change recomputes the class and moves that caller's watches. Joining a team delivers the rows. Leaving drops them. The people who were already on the destination class do not re-run just because someone joined, unless the write also overlaps the query's own read set.
 

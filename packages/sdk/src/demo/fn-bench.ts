@@ -205,7 +205,7 @@ const BenchIssue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
-}).query((rules) => [rules.via("team", BenchMember, "user")]);
+}).query((db, me) => db.self.where({ team: db(BenchMember).where({ user: me }).pick("team") }));
 const accessSchema = Schema.build({
   user: BenchUser,
   team: BenchTeam,

@@ -805,7 +805,7 @@ touch — a false positive, never a missed update.
 
 **Re-runs are shared.** One execution serves every subscriber with the same
 hash, the same args, and the same access class. The class is the query
-grant from `.query()`: `me` binds the actor id, `via` binds the sorted link
+grant from `.query()`: `where({ field: me })` binds the actor id, a `pick` binds the sorted link
 keys (the teams they belong to). A membership change recomputes the class and
 moves that caller's watches onto it. A closure `Policy` is the escape hatch —
 it can express rules `.query()` cannot, and it is not shared across actors. If

@@ -17,8 +17,8 @@ export const Member = Schema.from({
   team: Schema.ref(Team),
   user: Schema.ref(User),
 })
-  // You can read the rows where you are the user.
-  .query((rules) => [rules.me("user")])
+  // Rows where you are the user.
+  .query((db, me) => db.self.where({ user: me }))
   // An empty list denies every client write.
   .mutate(() => []);
 
@@ -30,23 +30,26 @@ export const Issue = Schema.from({
   team: Schema.ref(Team),
   closedAt: Schema.number().optional(),
 })
-  // Rules in one list are OR. Every .when on a rule has to hold.
-  .query((rules) => [
-    rules.me("owner").when("status", "draft"), // your own drafts
-    rules.me("assignee"), // issues assigned to you
-    rules.via("team", Member, "user").whenNot("status", "draft"), // teammates, once it leaves draft
+  // A list is a union. where() is equalities. pick() is a semi-join.
+  .query((db, me) => [
+    db.self.where({ owner: me, status: "draft" }), // your drafts
+    db.self.where({ assignee: me }), // issues assigned to you
+    db.self.where({
+      team: db(Member).where({ user: me }).pick("team"),
+      status: db.not("draft"), // teammates, once it leaves draft
+    }),
   ])
-  // Readers who are only members still cannot write.
-  .mutate((rules) => [rules.me("owner")]);
+  // Narrower than read: a teammate who can see it still cannot change it.
+  .mutate((db, me) => db.self.where({ owner: me }));
 
 export const Comment = Schema.from({
   body: Schema.string(),
   author: Schema.ref(User),
   issue: Schema.ref(Issue),
 })
-  // The actor is the author.
-  .query((rules) => [rules.me("author")])
-  .mutate((rules) => [rules.me("author")]);
+  // The actor is the author, for read and write.
+  .query((db, me) => db.self.where({ author: me }))
+  .mutate((db, me) => db.self.where({ author: me }));
 
 export const openForMe = query(async (db, { me }: { me: Ref<typeof User> }) => {
   const issues = await db.find(Issue, { owner: me });
@@ -68,10 +71,10 @@ await client.mutate(closeIssue, { id: issueId });
 
 | Form | What it allows | Shared execution |
 | --- | --- | --- |
-| `me("author")` | The actor is that field | Yes, callers with the same grants |
-| `via("team", Member, "user")` | A membership row links the actor to that team | Yes, callers with the same teams |
-| `.when` / `.whenNot` | The row's field must match, or must not | Yes. They narrow a rule, they do not split callers |
-| no `.query()` | Anyone can read | Yes, when the caller's other grants match |
+| `where({ author: me })` | The actor is that field | Yes. Callers with the same id |
+| `where({ team: db(Member).where({ user: me }).pick("team") })` | A membership row links the actor to that team | Yes. Callers who pick the same team ids |
+| `where({ status: "draft" })` and `db.not("draft")` | The row's field must match, or must not | Yes. Literals do not split callers |
+| no `.query()` | Anyone can read | Yes, when the caller's other inputs match |
 | `.mutate(() => [])` | No client writes | |
 | `Policy.from` | A function. Roles, and a write rule for one field | No. One run per actor |
 

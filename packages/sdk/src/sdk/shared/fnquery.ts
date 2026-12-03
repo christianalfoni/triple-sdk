@@ -31,7 +31,8 @@
 
 import { collabPlainText } from "./collab.ts";
 import { FieldBuilder, type AppSchema, type AnyFieldBuilder, type EntityDef } from "./schema.ts";
-import { entityName, modelAccess, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
+import { uniformAccess } from "./access.ts";
+import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
 import type { EntityResult, ValueOfField } from "./query.ts";
 import type { Delta, Id, Pattern, Readable, Ref, Triple, Value } from "./types.ts";
 import { isRef, encodeValue, tripleKey } from "./value.ts";
@@ -748,7 +749,26 @@ export interface Db {
 export type FnAccess = {
   canSee?(subject: Id): boolean;
   allow?(triple: Triple): boolean;
+  /** Set on the server, where the store still holds every row. */
+  actor?: Id;
 };
+
+const fullScans = new Set<string>();
+
+/** A find with no equality reads every row of the model. Say so, once. */
+function warnFullScan(entity: EntityDef): void {
+  let name = "model";
+  try {
+    name = entityName(entity);
+  } catch {
+    // The entity is not registered yet. The warning still fires once.
+  }
+  if (fullScans.has(name)) return;
+  fullScans.add(name);
+  console.warn(
+    `find(${name}) reads every ${name}. Pass a where equality so the read stays on an index. A policy cannot do this: where() and pick() are the only forms.`,
+  );
+}
 
 class QueryDb {
   readonly #visible = new Map<string, boolean>();
@@ -766,6 +786,7 @@ class QueryDb {
   }
 
   async find<E extends EntityDef>(entity: E, where?: Where<E>): Promise<EntityRow<E>[]> {
+    if (where === undefined || Object.keys(where).length === 0) warnFullScan(entity);
     return this.#timed(() => this.#find(entity, where));
   }
 
@@ -972,21 +993,18 @@ class QueryDb {
 
   /**
    * True when every row of this equality find is visible, false when none are,
-   * and undefined when each row still has to be asked. `via team` with
-   * `find({ team })` is one answer, not one per row.
+   * and undefined when each row still has to be asked. A team membership
+   * policy with `find({ team })` is one answer, not one per row.
    */
   #uniformGrant<E extends EntityDef>(
     entity: E,
     equalities: { predicate: string; encoded: string }[],
     ids: string[],
   ): boolean | undefined {
-    const rules = modelAccess(entity);
-    if (!rules || rules.length === 0) return true;
-    if (ids.length === 0 || equalities.length === 0) return undefined;
-    if (rules.some((rule) => rule.when.length > 0)) return undefined;
-    const fields = new Set(equalities.map((equality) => equality.predicate));
-    if (!rules.every((rule) => fields.has(predicateOf(entity, rule.field)))) return undefined;
-    return this.#visibleTo(ids[0]!);
+    if (!this.access.canSee) return ids.length > 0 && equalities.length > 0 ? true : undefined;
+    const actor = this.access.actor;
+    if (!actor || ids.length === 0 || equalities.length === 0) return undefined;
+    return uniformAccess(this.base, entity, actor, equalities);
   }
 
   /** One query per attribute for the whole id list, instead of one query per row. */

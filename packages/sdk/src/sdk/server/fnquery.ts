@@ -5,9 +5,9 @@
  * an unknown hash is an error. There is no path that evaluates a string.
  *
  * Watches with the same hash, the same args, and the same access class share
- * one execution. The class is the query grant from `.query()` (`me` binds the
- * actor, `via` binds the link keys — the teams they belong to). A closure `Policy`
- * is the escape hatch: unshared, and it wins when it is installed.
+ * one execution. The class is the query grant from `.query()`: `where({ field: me })`
+ * binds the actor, a `pick` binds the link keys — the teams they belong to. A
+ * closure `Policy` is the escape hatch: unshared, and it wins when it is installed.
  *
  * A commit probes the topic index by hash: (E), (E, A), (A, V), (Model, A),
  * and — only for that attribute — the sorted ranges. One write re-runs each
@@ -555,6 +555,7 @@ export class FunctionQueryHost {
       };
     }
     return {
+      actor,
       canSee: (subject: Id) => {
         const entity = this.server.app.entities[subjectEntityName(subject)];
         if (!entity) return false;

@@ -177,14 +177,14 @@ function Model() {
           {"\n"}  title: Schema.string(), status: Schema.string(),
           {"\n"}  owner: Schema.ref(User), team: Schema.ref(Team),
           {"\n"}{"}"})
-          {"\n"}  .<span className="c-fn">query</span>((rules) =&gt; [
-          {"\n"}    rules.<span className="c-fn">me</span>(<span className="c-str">&quot;owner&quot;</span>).<span className="c-fn">when</span>(<span className="c-str">&quot;status&quot;</span>, <span className="c-str">&quot;draft&quot;</span>), <span className="c-com">// your drafts</span>
-          {"\n"}    rules.<span className="c-fn">via</span>(<span className="c-str">&quot;team&quot;</span>, Member, <span className="c-str">&quot;user&quot;</span>).<span className="c-fn">whenNot</span>(<span className="c-str">&quot;status&quot;</span>, <span className="c-str">&quot;draft&quot;</span>),
+          {"\n"}  .<span className="c-fn">query</span>((db, me) =&gt; [
+          {"\n"}    db.self.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-str">&quot;draft&quot;</span> {"}"}),
+          {"\n"}    db.self.<span className="c-fn">where</span>({ "{"} team: db(Member).<span className="c-fn">where</span>({ "{"} user: me {"}"}).<span className="c-fn">pick</span>(<span className="c-str">&quot;team&quot;</span>) {"}"}),
           {"\n"}  ])
-          {"\n"}  .<span className="c-fn">mutate</span>((rules) =&gt; [rules.<span className="c-fn">me</span>(<span className="c-str">&quot;owner&quot;</span>)]); <span className="c-com">// only the owner writes</span>
+          {"\n"}  .<span className="c-fn">mutate</span>((db, me) =&gt; db.self.<span className="c-fn">where</span>({ "{"} owner: me {"}"}));
         </>,
       )}</pre>
-      <p className="note">Rules in one list are combined with or. A teammate can read an issue once it leaves draft, and still cannot change it.</p>
+      <p className="note">A list of row sets is a union. Your drafts, or any issue on a team you belong to. Only the owner can change one.</p>
     </>
   );
 }

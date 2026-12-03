@@ -19,13 +19,13 @@ export const Issue = Schema.from({
   owner: Schema.ref(User),
   closedAt: Schema.number().optional(),
 })
-  .query((rules) => [rules.me("owner")])
-  .mutate((rules) => [rules.me("owner")]);
+  .query((db, me) => db.self.where({ owner: me }))
+  .mutate((db, me) => db.self.where({ owner: me }));
 
 export const schema = Schema.build({ user: User, issue: Issue });
 ```
 
-`.query()` is the query grant: who may read. `.mutate()` is the mutate grant: who may write. Omit `.mutate()` and writes use the query grant. Several rules are OR. `me("owner")` grants the row whose `owner` is the signed-in actor. `.access()` and `.write()` are the old names and still work. See [Schema and access](schema-and-access.md).
+`.query()` is the query grant: the rows a caller may read. `.mutate()` is the mutate grant: the rows they may write. Omit `.mutate()` and writes use the query grant. An array of row sets is a union. `where({ owner: me })` is the rows whose `owner` is the signed-in actor. `.access()` and `.write()` are the old names and still work. See [Schema and access](schema-and-access.md).
 
 ## A query
 

@@ -184,39 +184,70 @@ export function eachField(entity: EntityDef): [string, AnyFieldBuilder][] {
 export type Entities = Record<string, EntityDef>;
 
 /**
- * Declarative access on a model (§6.11). Pure data — the callbacks only exist
- * so the rules are typed. Several rules are OR. Each rule is `me` or `via`,
- * plus conditions that must all hold.
+ * A query policy is a row set (§6.11). The callback only builds that set:
+ * equality `where`, a subquery `pick` (a semi-join), and a union of those.
+ * It runs once, over the unfiltered store. There is no JS predicate.
  *
- *   Schema.from({ ... }).query((r) => [
- *     r.me("owner").when("status", "draft"),
- *     r.via("team", Member, "user").whenNot("status", "draft"),
+ *   Schema.from({ ... }).query((db, me) => [
+ *     db(Issue).where({ owner: me, status: "draft" }),
+ *     db(Issue).where({ team: db(Member).where({ user: me }).pick("team"), status: db.not("draft") }),
  *   ])
  */
 const MODEL_ACCESS = Symbol("modelAccess");
 const MODEL_WRITE = Symbol("modelWrite");
 
-export type AccessWhen =
-  | { field: string; equals: Value | readonly Value[] }
-  | { field: string; not: Value | readonly Value[] };
+/** The caller, inside a policy. Compared to a string or ref field by index. */
+export const ACTOR: unique symbol = Symbol("actor");
+export type Actor = { readonly [ACTOR]: true };
+const actor: Actor = { [ACTOR]: true };
 
-export type AccessRule = {
-  kind: "me" | "via";
-  field: string;
-  link?: EntityDef;
-  keyField?: string;
-  userField?: string;
-  userIsRef?: boolean;
-  when: readonly AccessWhen[];
+export function isActor(value: unknown): value is Actor {
+  return typeof value === "object" && value !== null && ACTOR in value;
+}
+
+/** A value the row must not hold. Still an index check on that field. */
+export type NotCmp = { readonly not: Value | readonly Value[] };
+
+export function isNotCmp(value: unknown): value is NotCmp {
+  return typeof value === "object" && value !== null && "not" in value && !("kind" in value) && !(ACTOR in value);
+}
+
+/** `db(Member).where({ user: me }).pick("team")` — a semi-join, not a loaded list. */
+export type PickCmp = {
+  readonly kind: "pick";
+  readonly entity: EntityDef;
+  readonly where: Readonly<Record<string, unknown>>;
+  readonly field: string;
 };
 
-export function modelAccess(entity: EntityDef): readonly AccessRule[] | undefined {
-  return (entity as { [MODEL_ACCESS]?: readonly AccessRule[] })[MODEL_ACCESS];
+export function isPickCmp(value: unknown): value is PickCmp {
+  return typeof value === "object" && value !== null && (value as { kind?: string }).kind === "pick";
+}
+
+/** One `where` on a model. Every field is an equality, a `not`, or a `pick`. */
+export type RowSet = {
+  readonly kind: "rows";
+  readonly entity: EntityDef;
+  readonly where: Readonly<Record<string, unknown>>;
+};
+
+type PolicySlot = {
+  compile: () => readonly RowSet[];
+};
+
+export function modelAccess(entity: EntityDef): readonly RowSet[] | undefined {
+  return readPolicy(entity, MODEL_ACCESS);
 }
 
 /** Mutate grant. `undefined` means "not set" — writes then follow the query grant. */
-export function modelWrite(entity: EntityDef): readonly AccessRule[] | undefined {
-  return (entity as { [MODEL_WRITE]?: readonly AccessRule[] })[MODEL_WRITE];
+export function modelWrite(entity: EntityDef): readonly RowSet[] | undefined {
+  return readPolicy(entity, MODEL_WRITE);
+}
+
+function readPolicy(entity: EntityDef, symbol: symbol): readonly RowSet[] | undefined {
+  const slot = (entity as { [key: symbol]: PolicySlot | undefined })[symbol];
+  if (!slot) return undefined;
+  return slot.compile();
 }
 
 type FieldKey<E> = {
@@ -224,97 +255,40 @@ type FieldKey<E> = {
 }[keyof E] &
   string;
 
-type ActorKey<E> = {
-  [K in keyof E]-?: E[K] extends FieldBuilder<"string" | "ref", infer M, boolean, unknown>
-    ? M extends true
-      ? never
-      : K
-    : never;
-}[keyof E] &
-  string;
+type PolicyCmp<B> =
+  | Actor
+  | ValueOfField<B>
+  | readonly ValueOfField<B>[]
+  | { not: ValueOfField<B> | readonly ValueOfField<B>[] }
+  | (B extends FieldBuilder<"ref", boolean, boolean, unknown> ? PickCmp : never);
 
-type RefKey<E> = {
-  [K in keyof E]-?: E[K] extends FieldBuilder<"ref", infer M, boolean, unknown>
-    ? M extends true
-      ? never
-      : K
-    : never;
-}[keyof E] &
-  string;
+/** Equality map. A value is a literal, the caller (`me`), `db.not(...)`, or a `pick`. */
+export type PolicyWhere<E extends EntityDef> = {
+  [K in FieldKey<E>]?: PolicyCmp<E[K]>;
+};
 
-type RefTargetOf<B> = B extends FieldBuilder<"ref", boolean, boolean, infer R> ? R : never;
-type SameRef<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
-type ViaField<E, L, K> = K extends keyof E
-  ? K extends keyof L
-    ? SameRef<RefTargetOf<E[K]>, RefTargetOf<L[K]>> extends true
-      ? K
-      : never
-    : never
-  : never;
+/** A `where` you can also `pick` a field from, as a semi-join. */
+export type RowQuery = RowSet & {
+  pick(field: string): PickCmp;
+};
 
-export class AccessRuleBuilder<E extends EntityDef> {
-  constructor(private readonly rule: AccessRule) {}
+export type PolicyModel<E extends EntityDef> = {
+  where(where: PolicyWhere<E>): RowQuery;
+};
 
-  when<K extends FieldKey<E>>(
-    field: K,
-    value: ValueOfField<E[K]> | readonly ValueOfField<E[K]>[],
-  ): AccessRuleBuilder<E> {
-    return new AccessRuleBuilder({
-      ...this.rule,
-      when: [...this.rule.when, { field, equals: value as Value }],
-    });
-  }
-
-  whenNot<K extends FieldKey<E>>(
-    field: K,
-    value: ValueOfField<E[K]> | readonly ValueOfField<E[K]>[],
-  ): AccessRuleBuilder<E> {
-    return new AccessRuleBuilder({
-      ...this.rule,
-      when: [...this.rule.when, { field, not: value as Value }],
-    });
-  }
-
-  /** @internal */
-  data(): AccessRule {
-    return this.rule;
-  }
-}
-
-export class RuleBuilder<E extends EntityDef> {
-  me<K extends ActorKey<E>>(field: K): AccessRuleBuilder<E> {
-    return new AccessRuleBuilder({ kind: "me", field, when: [] });
-  }
-
-  via<K extends RefKey<E>, L extends EntityDef, U extends RefKey<L>>(
-    field: K & ViaField<E, L, K>,
-    link: L,
-    userField: U,
-  ): AccessRuleBuilder<E> {
-    const entity = link;
-    const on = field as string;
-    const user = entity[userField as string];
-    if (!(user instanceof FieldBuilder)) {
-      throw new Error(`Rule.via user field "${String(userField)}" is not a field of the link entity.`);
-    }
-    if (!(entity[on] instanceof FieldBuilder)) {
-      throw new Error(`Rule.via key field "${on}" is not a field of the link entity.`);
-    }
-    const types = Array.isArray(user.field.type) ? user.field.type : [user.field.type];
-    return new AccessRuleBuilder({
-      kind: "via",
-      field: on,
-      link: entity,
-      keyField: on,
-      userField: userField as string,
-      userIsRef: types.includes("ref"),
-      when: [],
-    });
-  }
-}
+/**
+ * The only way to describe a policy. `db(Issue).where(...)` is an indexed
+ * equality. `pick` is a semi-join. There is no callback over rows.
+ */
+export type PolicyDb<F extends EntityDef = EntityDef> = {
+  <E extends EntityDef>(entity: E): PolicyModel<E>;
+  /** Rows of the model this policy is attached to. */
+  readonly self: PolicyModel<F>;
+  not<T extends string | number | boolean>(value: T | readonly T[]): NotCmp;
+};
 
 type GrantDef<F extends EntityDef> = (
-  define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[],
+  define: (db: PolicyDb<F>, me: Actor) => RowSet | readonly RowSet[],
 ) => Ruled<F>;
 
 export type Ruled<F extends EntityDef> = F & {
@@ -421,21 +395,19 @@ export const Schema = {
         );
       }
     }
-    const checkField = (field: string, what: string) => {
-      if (!(fields[field] instanceof FieldBuilder)) {
-        throw new Error(`${what} names "${field}", which is not a field of this entity.`);
-      }
-    };
     const install = (symbol: symbol, label: string) => {
-      return (define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]) => {
-        const rules = define(new RuleBuilder<F>());
-        for (const rule of rules) {
-          const data = rule.data();
-          checkField(data.field, label);
-          for (const cond of data.when) checkField(cond.field, label);
-        }
+      return (define: (db: PolicyDb, me: Actor) => RowSet | readonly RowSet[]) => {
+        let cached: readonly RowSet[] | undefined;
+        const slot: PolicySlot = {
+          compile() {
+            if (cached) return cached;
+            const built = define(policyDbFor(fields), actor);
+            cached = normalizePolicy(built, fields, label);
+            return cached;
+          },
+        };
         Object.defineProperty(fields, symbol, {
-          value: rules.map((rule) => rule.data()),
+          value: slot,
           enumerable: false,
           configurable: true,
         });
@@ -689,16 +661,98 @@ export function fieldOf(schema: Schema, predicate: Id): Field {
  * and server each compute it from the code they are running; a mismatch means the
  * two sides are different generations and must not talk past each other.
  */
-function ruleDigest(rules: readonly AccessRule[] | undefined): unknown {
+function policyDbFor<F extends EntityDef>(self: F): PolicyDb<F> {
+  return Object.assign(
+    <E extends EntityDef>(entity: E): PolicyModel<E> => policyModel(entity),
+    {
+      self: policyModel(self),
+      not<T extends string | number | boolean>(value: T | readonly T[]): NotCmp {
+        return { not: value as Value };
+      },
+    },
+  );
+}
+
+function policyModel<E extends EntityDef>(entity: E): PolicyModel<E> {
+  return {
+    where(where: PolicyWhere<E>): RowQuery {
+      const spec = { ...(where as Record<string, unknown>) };
+      for (const [field, value] of Object.entries(spec)) {
+        if (!(entity[field] instanceof FieldBuilder)) {
+          throw new Error(`where names "${field}", which is not a field.`);
+        }
+        assertCmp(value, field);
+      }
+      const set: RowSet = { kind: "rows", entity, where: spec };
+      return Object.assign(set, {
+        pick(field: string): PickCmp {
+          if (!(entity[field] instanceof FieldBuilder)) {
+            throw new Error(`pick names "${field}", which is not a field.`);
+          }
+          if (!hasIndexedBound(spec)) {
+            throw new Error(`pick("${field}") needs a where equality, so it stays a semi-join.`);
+          }
+          return { kind: "pick", entity, where: spec, field };
+        },
+      });
+    },
+  };
+}
+
+function hasIndexedBound(where: Readonly<Record<string, unknown>>): boolean {
+  return Object.values(where).some((value) => isActor(value) || isScalarCmp(value) || (Array.isArray(value) && value.every(isScalarCmp)));
+}
+
+function assertCmp(value: unknown, field: string): void {
+  if (isActor(value) || isNotCmp(value) || isPickCmp(value) || isScalarCmp(value)) return;
+  if (Array.isArray(value) && value.every(isScalarCmp)) return;
+  throw new Error(
+    `where.${field} must be a value, me, db.not(...), or .pick(). A policy cannot filter rows with a function.`,
+  );
+}
+
+function isScalarCmp(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  const kind = typeof value;
+  if (kind === "string" || kind === "number" || kind === "boolean") return true;
+  if (typeof value === "object" && value !== null && "id" in value && Object.keys(value).length === 1) return true;
+  return false;
+}
+
+function normalizePolicy(built: RowSet | readonly RowSet[], self: EntityDef, label: string): readonly RowSet[] {
+  const list = Array.isArray(built) ? built : [built];
+  for (const set of list) {
+    if (!set || set.kind !== "rows") {
+      throw new Error(`${label} must return where() rows, or an array of them.`);
+    }
+    if (set.entity !== self) {
+      throw new Error(`${label} must return rows of this model, not another one.`);
+    }
+  }
+  return list;
+}
+
+function ruleDigest(rules: readonly RowSet[] | undefined): unknown {
   if (!rules) return null;
-  return rules.map((rule) => ({
-    kind: rule.kind,
-    field: rule.field,
-    link: rule.link ? entityName(rule.link) : null,
-    keyField: rule.keyField ?? null,
-    userField: rule.userField ?? null,
-    when: rule.when,
+  return rules.map((set) => ({
+    entity: entityName(set.entity),
+    where: digestWhere(set.where),
   }));
+}
+
+function digestWhere(where: Readonly<Record<string, unknown>>): unknown[] {
+  return Object.keys(where)
+    .sort()
+    .map((field) => ({ field, value: digestCmp(where[field]) }));
+}
+
+function digestCmp(value: unknown): unknown {
+  if (isActor(value)) return { actor: true };
+  if (isNotCmp(value)) return { not: value.not };
+  if (isPickCmp(value)) {
+    return { pick: entityName(value.entity), field: value.field, where: digestWhere(value.where) };
+  }
+  return value ?? null;
 }
 
 export function schemaHash(entities: Entities): string {

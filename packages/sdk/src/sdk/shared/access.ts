@@ -1,28 +1,34 @@
 /**
- * SPEC §6.11 — declarative model access.
+ * SPEC §6.11 — query policies.
  *
- * `.query()` rules are the query grant. A caller's access class is the set of
- * grants those rules resolve to: their own id for `me`, and the sorted link
- * keys for `via` (the teams they belong to). Two callers with the same grants
- * share a function execution. A closure `Policy` is the escape hatch and is
- * not shared. `.access()` is a deprecated alias of `.query()`.
+ * A `.query()` / `.mutate()` policy is a row set: equality `where`, a `pick`
+ * semi-join, or a union of those. A per-row check is an index lookup against
+ * that set. It never loads the set. The sharing key is what the policy reads
+ * that varies by caller: their id where a row field is `me`, and the picked
+ * ids (the teams they belong to) for a subquery. Callers with the same inputs
+ * share one execution. A closure `Policy` is the escape hatch and is not shared.
  */
 
 import {
+  FieldBuilder,
+  isActor,
+  isNotCmp,
+  isPickCmp,
   modelAccess,
   modelWrite,
   predicateOf,
-  type AccessRule,
   type AppSchema,
   type EntityDef,
+  type PickCmp,
+  type RowSet,
 } from "./schema.ts";
 import type { Id, Readable, Value } from "./types.ts";
-import { encodeValue, isRef } from "./value.ts";
+import { decodeValue, encodeValue, isRef } from "./value.ts";
 import { keyAV, keyEA, type SealedReadSet } from "./fnquery.ts";
 
 const emptyDeps = (): SealedReadSet => ({ keys: new Set(), ranges: [], widened: false });
 
-/** Grants that decide whether two actors see the same rows. */
+/** Inputs that decide whether two actors see the same rows. */
 export function accessGrants(
   store: Readable,
   schema: AppSchema,
@@ -31,16 +37,9 @@ export function accessGrants(
   const parts: string[] = [];
   const keys = new Set<string>();
   for (const [name, entity] of Object.entries(schema.entities)) {
-    const rules = modelAccess(entity);
-    if (!rules) continue;
-    for (const rule of rules) {
-      if (rule.kind === "me") {
-        parts.push(`me:${name}:${rule.field}:${actor}`);
-        continue;
-      }
-      const linked = linkKeys(store, actor, rule, keys);
-      parts.push(`via:${name}:${rule.field}:${linked.join(",")}`);
-    }
+    const sets = modelAccess(entity);
+    if (!sets) continue;
+    for (const set of sets) parts.push(...sharingParts(store, name, set, actor, keys));
   }
   parts.sort();
   if (parts.length === 0) return { key: "*", deps: emptyDeps() };
@@ -48,93 +47,180 @@ export function accessGrants(
 }
 
 /**
- * May this actor see this subject under its model rules? No rules means the
- * entity is public. Several rules are OR. Only the fields a rule names are
- * read, so a title write does not invalidate a rule that looks at `team`.
+ * May this actor see this subject? No policy means the entity is public.
+ * An explicit empty policy means nobody. Several row sets are a union.
+ * Only the fields the set names are read.
  */
 export function accessAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id): boolean {
-  const rules = modelAccess(entity);
-  if (!rules || rules.length === 0) return true;
-  return grantsAllow(store, entity, actor, subject, rules);
+  const sets = modelAccess(entity);
+  if (!sets) return true;
+  if (sets.length === 0) return false;
+  return sets.some((set) => rowInSet(store, set, actor, subject));
 }
 
 /**
- * May this actor write this subject? The mutate grant (`.mutate()`) wins when
- * it is set, including an empty list (nobody). Otherwise the query grant
- * applies. No rules means open. `.write()` is a deprecated alias of `.mutate()`.
+ * May this actor write this subject? `.mutate()` wins when it is set, including
+ * an empty list (nobody). Otherwise the query policy applies. No policy means open.
  */
 export function writeAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id): boolean {
   const write = modelWrite(entity);
-  if (write) return write.length > 0 && grantsAllow(store, entity, actor, subject, write);
-  const read = modelAccess(entity);
-  if (!read || read.length === 0) return true;
-  return grantsAllow(store, entity, actor, subject, read);
+  if (write) return write.length > 0 && write.some((set) => rowInSet(store, set, actor, subject));
+  return accessAllows(store, entity, actor, subject);
 }
 
-function grantsAllow(
+/**
+ * One answer for a whole equality find, when every row the find returns is in
+ * the policy for the same reason. `undefined` means each row still has to be asked.
+ */
+export function uniformAccess(
   store: Readable,
   entity: EntityDef,
   actor: Id,
-  subject: Id,
-  rules: readonly AccessRule[],
-): boolean {
-  return rules.some((rule) => ruleAllows(store, entity, actor, subject, rule));
+  equalities: readonly { predicate: string; encoded: string }[],
+): boolean | undefined {
+  const sets = modelAccess(entity);
+  if (!sets) return true;
+  if (sets.length === 0) return false;
+  let anyTrue = false;
+  for (const set of sets) {
+    const branch = branchUniform(store, entity, set, actor, equalities);
+    if (branch === undefined) return undefined;
+    if (branch) anyTrue = true;
+  }
+  return anyTrue;
 }
 
-function ruleAllows(
+function branchUniform(
   store: Readable,
   entity: EntityDef,
+  set: RowSet,
   actor: Id,
-  subject: Id,
-  rule: AccessRule,
-): boolean {
-  if (!whenHolds(store, entity, subject, rule)) return false;
-  if (rule.kind === "me") {
-    return store
-      .match([subject, predicateOf(entity, rule.field), undefined])
-      .some((triple) => actorHolds(triple[2], actor));
-  }
-  if (!rule.link || !rule.keyField || !rule.userField) return false;
-  const keyPredicate = predicateOf(rule.link, rule.keyField);
-  const userPredicate = predicateOf(rule.link, rule.userField);
-  const userValue: Value = rule.userIsRef === false ? actor : { id: actor };
-  for (const triple of store.match([subject, predicateOf(entity, rule.field), undefined])) {
-    for (const [link] of store.match([undefined, keyPredicate, triple[2]])) {
-      if (store.match([link, userPredicate, userValue]).length > 0) return true;
+  equalities: readonly { predicate: string; encoded: string }[],
+): boolean | undefined {
+  const bound = new Map(equalities.map((equality) => [equality.predicate, equality.encoded]));
+  let semi: (() => boolean) | undefined;
+  for (const [field, expected] of Object.entries(set.where)) {
+    const predicate = predicateOf(entity, field);
+    const encoded = bound.get(predicate);
+    if (isPickCmp(expected)) {
+      if (encoded === undefined) return undefined;
+      const actual = decodeValue(encoded);
+      const check = () => pickHolds(store, expected, actual, actor);
+      if (semi) {
+        const previous = semi;
+        semi = () => previous() && check();
+      } else semi = check;
+      continue;
     }
+    if (isNotCmp(expected)) return undefined;
+    if (encoded === undefined) return undefined;
+    if (!valueHolds([decodeValue(encoded)], expected, actor)) return false;
   }
-  return false;
+  if (semi) return semi();
+  return true;
 }
 
-function whenHolds(store: Readable, entity: EntityDef, subject: Id, rule: AccessRule): boolean {
-  for (const cond of rule.when) {
-    const actual = store.match([subject, predicateOf(entity, cond.field), undefined]).map((triple) => triple[2]);
-    if ("not" in cond) {
-      const banned = Array.isArray(cond.not) ? cond.not : [cond.not];
-      if (banned.some((value) => actual.some((held) => same(held, value)))) return false;
-    } else {
-      const allowed = Array.isArray(cond.equals) ? cond.equals : [cond.equals];
-      if (!allowed.some((value) => actual.some((held) => same(held, value)))) return false;
+function sharingParts(store: Readable, name: string, set: RowSet, actor: Id, deps: Set<string>): string[] {
+  const parts: string[] = [];
+  for (const [field, expected] of Object.entries(set.where)) {
+    if (isActor(expected)) {
+      parts.push(`me:${name}:${field}:${actor}`);
+      continue;
     }
+    if (!isPickCmp(expected)) continue;
+    const ids = collectPick(store, expected, actor, deps);
+    parts.push(`pick:${name}:${field}:${ids.join(",")}`);
+  }
+  return parts;
+}
+
+/** The ids a pick yields for this actor. Small: it is the caller's own links. */
+function collectPick(store: Readable, pick: PickCmp, actor: Id, deps: Set<string>): string[] {
+  const ids = new Set<string>();
+  for (const link of linksFor(store, pick, actor, deps)) {
+    for (const triple of store.match([link, predicateOf(pick.entity, pick.field), undefined])) {
+      if (isRef(triple[2])) ids.add(triple[2].id);
+      else if (typeof triple[2] === "string" || typeof triple[2] === "number") ids.add(String(triple[2]));
+    }
+  }
+  return [...ids].sort();
+}
+
+function rowInSet(store: Readable, set: RowSet, actor: Id, subject: Id): boolean {
+  for (const [field, expected] of Object.entries(set.where)) {
+    const actual = store.match([subject, predicateOf(set.entity, field), undefined]).map((triple) => triple[2]);
+    if (!valueHolds(actual, expected, actor, store)) return false;
   }
   return true;
 }
 
-function linkKeys(store: Readable, actor: Id, rule: AccessRule, deps: Set<string>): string[] {
-  if (!rule.link || !rule.userField || !rule.keyField) return [];
-  const userPredicate = predicateOf(rule.link, rule.userField);
-  const keyPredicate = predicateOf(rule.link, rule.keyField);
-  const userValue: Value = rule.userIsRef === false ? actor : { id: actor };
-  deps.add(keyAV(userPredicate, encodeValue(userValue)));
-  const keys = new Set<string>();
-  for (const [link] of store.match([undefined, userPredicate, userValue])) {
-    deps.add(keyEA(link, keyPredicate));
-    for (const triple of store.match([link, keyPredicate, undefined])) {
-      if (isRef(triple[2])) keys.add(triple[2].id);
-      else if (typeof triple[2] === "string" || typeof triple[2] === "number") keys.add(String(triple[2]));
-    }
+function valueHolds(actual: readonly Value[], expected: unknown, actor: Id, store?: Readable): boolean {
+  if (isNotCmp(expected)) {
+    const banned = Array.isArray(expected.not) ? expected.not : [expected.not];
+    return actual.length > 0 && !actual.some((held) => banned.some((value) => same(held, value)));
   }
-  return [...keys].sort();
+  if (isPickCmp(expected)) {
+    if (!store) return false;
+    return actual.some((held) => pickHolds(store, expected, held, actor));
+  }
+  if (isActor(expected)) return actual.some((held) => actorHolds(held, actor));
+  const allowed = Array.isArray(expected) ? expected : [expected as Value];
+  return actual.some((held) => allowed.some((value) => same(held, value as Value)));
+}
+
+/**
+ * Does `actual` occur as `pick.field` on a row matching the pick's where?
+ * Probe the caller's own equality first (user = me), which is a handful of
+ * links, then compare the picked field. That is a semi-join, not a loaded set.
+ */
+function pickHolds(store: Readable, pick: PickCmp, actual: Value, actor: Id): boolean {
+  const predicate = predicateOf(pick.entity, pick.field);
+  for (const link of linksFor(store, pick, actor)) {
+    const picked = store.match([link, predicate, undefined]).map((triple) => triple[2]);
+    if (!picked.some((value) => same(value, actual))) continue;
+    if (restHolds(store, pick, link, actor)) return true;
+  }
+  return false;
+}
+
+function linksFor(store: Readable, pick: PickCmp, actor: Id, deps?: Set<string>): Id[] {
+  const bound = Object.entries(pick.where).find(([, value]) => isActor(value) || isScalarCmp(value));
+  if (!bound) return [];
+  const [field, expected] = bound;
+  const predicate = predicateOf(pick.entity, field);
+  const probe = isActor(expected) ? actorValue(pick.entity, field, actor) : (expected as Value);
+  if (deps) deps.add(keyAV(predicate, encodeValue(probe)));
+  const links: Id[] = [];
+  for (const [link] of store.match([undefined, predicate, probe])) {
+    if (deps) deps.add(keyEA(link, predicateOf(pick.entity, pick.field)));
+    links.push(link);
+  }
+  return links;
+}
+
+function restHolds(store: Readable, pick: PickCmp, link: Id, actor: Id): boolean {
+  for (const [field, expected] of Object.entries(pick.where)) {
+    if (isActor(expected) || isScalarCmp(expected)) continue;
+    const actual = store.match([link, predicateOf(pick.entity, field), undefined]).map((triple) => triple[2]);
+    if (!valueHolds(actual, expected, actor, store)) return false;
+  }
+  return true;
+}
+
+function actorValue(entity: EntityDef, field: string, actor: Id): Value {
+  const builder = entity[field];
+  if (builder instanceof FieldBuilder) {
+    const types = Array.isArray(builder.field.type) ? builder.field.type : [builder.field.type];
+    if (types.includes("ref")) return { id: actor };
+  }
+  return actor;
+}
+
+function isScalarCmp(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  const kind = typeof value;
+  if (kind === "string" || kind === "number" || kind === "boolean") return true;
+  return isRef(value as Value);
 }
 
 function actorHolds(actual: Value, actor: Id): boolean {

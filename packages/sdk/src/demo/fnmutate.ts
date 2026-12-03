@@ -18,8 +18,8 @@ const IssueM = Schema.from({
   assignee: Schema.ref(UserM).optional(),
   closedAt: Schema.number().optional(),
 })
-  .query((rules) => [rules.me("owner"), rules.me("assignee")])
-  .mutate((rules) => [rules.me("owner")]);
+  .query((db, me) => [db.self.where({ owner: me }), db.self.where({ assignee: me })])
+  .mutate((db, me) => db.self.where({ owner: me }));
 const schema = Schema.build({ user: UserM, issue: IssueM });
 
 const closeIssue = mutation(async (db, args: { id: Ref<typeof IssueM> }) => {
