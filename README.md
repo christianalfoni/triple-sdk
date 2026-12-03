@@ -8,7 +8,8 @@ export const Issue = Schema.from({
   status: Schema.string(),
   owner: Schema.ref(User),
   closedAt: Schema.number().optional(),
-}).query((rules) => [rules.me("owner")])
+})
+  .query((rules) => [rules.me("owner")])
   .mutate((rules) => [rules.me("owner")]);
 
 export const openForMe = query(async (db, { me }: { me: Ref<typeof User> }) => {
@@ -31,29 +32,31 @@ await client.mutate(closeIssue, { id: issueId });
 
 `client.watch` paints from local data when every key that run read is already here (`local`, then `confirmed`). A key that was never synced stays `provisional` instead of flashing an empty list. `client.mutate` applies on the client first, so the watch moves before the server answers. The server runs the mutation once, in one transaction, and its result replaces the optimistic one.
 
+## Benchmark
+
+Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. [Run 47118224352](https://github.com/christianalfoni/triple-sdk/actions/runs/47118224352). Steady load is three runs, median p50 and p99, write to visible. The probe is open-loop: four writers issue a write every 50 ms and do not wait.
+
+| | loopback p50 | loopback p99 | netem p50 | netem p99 | probe confirmed | probe visible p50 | probe visible p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| triple-sdk, membership | 42.73 ms | 80.13 ms | 77.82 ms | 218.69 ms | 808/808 | 55.94 ms | 92.55 ms |
+| Convex | 134.15 ms | 465.72 ms | 151.61 ms | 325.37 ms | 629/807 | 12,267 ms | 19,150 ms |
+| Triplit | 67.82 ms | 85.51 ms | 83.83 ms | 119.69 ms | 807/807 | 130.35 ms | 192.97 ms |
+
+Triplit's SQLite adapter uses `synchronous=NORMAL`, which fsyncs at checkpoint. Triplit's confirm is a local return. Details are in [Performance](docs/performance.md#sustained-load).
+
 ## Why it's fast
 
-A write should wake the queries that read that fact, and nobody else. The details and the measurements are in [Performance](docs/performance.md#how-it-works).
+- The read set is the triple keys the function touched, so a title write does not wake a status read.
+- Replacing a triple with the same value is not a write.
+- One execution per query, arguments, and access class. Same grants share one run.
+- A new watcher joins the execution already running.
+- The JSON frame is encoded once and written to every subscriber of that execution.
+- The client sends a build-time hash and the arguments. The server runs the registered function.
+- The client runs the same function and paints before the server answers.
+- One writer per workspace: one SQLite transaction, or one Durable Object.
+- Writes that arrive together share one flush. Each mutation keeps its own version, and the batch re-runs each query once.
 
-**The read set is the triple keys the function touched.** A `get` or `find` records `(entity)`, `(entity, attribute)`, `(attribute, value)`, or a range on one attribute. A write looks those keys up. It does not scan the subscriber list. A function that read `status` does not re-run when `title` changes.
-
-**A no-op is not a write.** Replacing a triple with the same value never enters the fan-out.
-
-**One execution per query, arguments, and access class.** The query grant (`.query()`) is data, so two people with the same grants share one run. The result is computed once and handed to every subscriber of that execution. A closure policy cannot share, because the server will not guess that two functions agree.
-
-**Joining is not a broadcast.** A new watcher attaches to the execution that is already running, or to the one in flight, and receives the cached result. Other connections are not told that someone connected. Room presence notifies only the members of that room.
-
-**The update is encoded once.** When a shared execution changes, the JSON frame is built once and that same string is written to every subscriber.
-
-**The query is hashed at build time.** The client sends the hash and the arguments. The server looks the function up in a registry it imported. Nothing parses a query language on the request.
-
-**The client runs the same function.** If every key that run needs is already synced, the watch paints before the server answers, then confirms. A mutation paints the same way, and the server's transaction replaces that optimistic result.
-
-**One writer per workspace.** The commit is one transaction on a SQLite file or one Durable Object. There is no lock across a cluster inside the cell.
-
-**Commits that arrive together share one flush.** Each mutation still gets its own version, in order, and each caller waits until that flush has landed. Queries touched by the batch re-run once, not once per commit.
-
-On the sustained runner ([run 47118224352](https://github.com/christianalfoni/triple-sdk/actions/runs/47118224352)), with team membership checked in all three, loopback write-to-visible median p50 was 42.73 ms for triple-sdk, 134.15 ms for Convex, and 67.82 ms for Triplit. Loopback p99 was 80.13 ms, 465.72 ms, and 85.51 ms. The open-loop probe issues a write every 50 ms without waiting. Membership confirmed 808 of 808, visible p50 55.94 ms and p99 92.55 ms. Triplit confirmed 807 of 807, visible p50 130.35 ms and p99 192.97 ms. Triplit's confirm is a local return (0.18 ms). Ours is the server ack (p50 31.31 ms), and that ack stayed flat. Convex confirmed 629 of 807 and its visible p50 was 12.3 s. triple-sdk fsyncs every commit (`synchronous=FULL`). Triplit's adapter uses `synchronous=NORMAL`, which fsyncs at checkpoint. Through the proxy, membership p99 is 218.69 ms and Triplit's is 119.69 ms. The setup and the caveats are in [Performance](docs/performance.md#sustained-load).
+How the read set is recorded is in [Performance](docs/performance.md#how-it-works).
 
 The Vite plugin stamps the source hash at bundle time. Point the server at the registry that import produces.
 
