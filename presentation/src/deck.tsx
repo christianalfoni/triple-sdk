@@ -8,6 +8,7 @@ import {
   Loader,
   Monitor,
   RefreshCw,
+  Shield,
   Users,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -22,11 +23,11 @@ const slides: Slide[] = [
   { steps: 1, render: Title },
   { steps: 1, render: Problem },
   { steps: 1, render: TriplesVsDocuments },
-  { steps: 5, triples: true, render: Store },
+  { steps: 6, triples: true, render: Store },
   { steps: 1, render: SchemaModels },
   { steps: 1, render: Roles },
   { steps: 1, render: Rules },
-  { steps: 1, render: QuerySelect },
+  { steps: 2, render: QuerySelect },
   { steps: 1, triples: true, render: Invalidation },
   { steps: 1, render: Shared },
   { steps: 1, render: MutationFn },
@@ -121,13 +122,13 @@ function Title() {
   return (
     <div className="frame title-slide">
       <div>
-        <p className="kicker">triple-sdk</p>
-        <h1>The row is already here. The server decides.</h1>
+        <h1>triple-sdk</h1>
+        <p className="lede">A triple store sync engine with query and mutation functions.</p>
       </div>
       <div className="marks three">
-        <Mark icon={FileCode} title="A function" text="The screen calls a function. It cannot send a query it invented." />
-        <Mark icon={Database} title="A field" text="A write is one field, and that field can already be on the device." />
-        <Mark icon={Monitor} title="The screen" text="Open a list and the rows are the ones already here." />
+        <Mark icon={Monitor} title="Optimistic" text="The function runs on the client first, against the triples already here." />
+        <Mark icon={RefreshCw} title="Realtime" text="A commit reaches the watches whose read set it touches." />
+        <Mark icon={Shield} title="Permissions" text="Roles and rules decide who can read and write a field." />
       </div>
     </div>
   );
@@ -199,6 +200,7 @@ function Store(step: number) {
     ["3", "The server commits 41, then 42.", "41 is A’s status. 42 is B’s title."],
     ["4", "Both commits are in the row.", "42 wrote title, and left status alone."],
     ["5", "Version 43 writes title again.", "That triple is replaced. Status stays."],
+    ["6", "What a field write avoids", "The unit is the attribute, not the row."],
   ];
   const title = step >= 4 ? "Login times out" : step >= 3 ? "Slow on Safari" : "Fix login";
   const status = step >= 3 ? "done" : "open";
@@ -211,7 +213,7 @@ function Store(step: number) {
     <div className="frame tight">
       <Head kicker="The store" title="One field is one triple. The commit version is the order." />
       <div className="story">
-        <ol className="timeline">
+        <ol className="timeline dense">
           {events.map(([n, label, detail], index) => (
             <li className={index === step ? "on" : ""} key={n}>
               <i>{n}</i>
@@ -222,16 +224,37 @@ function Store(step: number) {
             </li>
           ))}
         </ol>
-        <div className="fact-table">
-          <div className="fact-head"><span>entity</span><span>attribute</span><span>value</span></div>
-          {rows.map(([attribute, value, on]) => (
-            <div className={on ? "fact-row on" : "fact-row"} key={attribute}>
-              <span>issue_17</span>
-              <span>{attribute}</span>
-              <span>{value}</span>
-            </div>
-          ))}
-        </div>
+        {step < 5 ? (
+          <div className="fact-table">
+            <div className="fact-head"><span>entity</span><span>attribute</span><span>value</span></div>
+            {rows.map(([attribute, value, on]) => (
+              <div className={on ? "fact-row on" : "fact-row"} key={attribute}>
+                <span>issue_17</span>
+                <span>{attribute}</span>
+                <span>{value}</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="avoid">
+            <article>
+              <strong>One field</strong>
+              <span>A status write replaces that triple. The other fields of the row are not rewritten.</span>
+            </article>
+            <article>
+              <strong>Different fields</strong>
+              <span>A and B both commit. The same field is the later version, which replaces the earlier triple.</span>
+            </article>
+            <article>
+              <strong>A new attribute</strong>
+              <span>Adding a field does not alter the triples table. The field is a new predicate.</span>
+            </article>
+            <article>
+              <strong>Per field</strong>
+              <span>A title write does not wake a status read. A field can have its own read and write list.</span>
+            </article>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -240,13 +263,12 @@ function Store(step: number) {
 function SchemaModels() {
   return (
     <div className="frame tight">
-      <Head kicker="Schema" title="Schema.many stores nothing." />
+      <Head kicker="Schema" title="Models, fields, and refs." />
       <Code
         lines={[
           { code: "const Team = Schema.from({" },
-          { code: "  name: Schema.string()," },
-          { code: "  // nothing is stored. Member where team = this, through Member.team's index." },
-          { code: "  members: Schema.many(() => Member, \"team\")," },
+          { code: "  name: Schema.string(), // one attribute" },
+          { code: "  members: Schema.many(() => Member, \"team\"), // nothing is stored" },
           { code: "})" },
           { code: "" },
           { code: "const Member = Schema.from({" },
@@ -314,14 +336,18 @@ function Rules() {
   );
 }
 
-function QuerySelect() {
+function QuerySelect(step: number) {
+  const mark = (n: number) => (step === n ? true : undefined);
   return (
     <div className="frame tight">
-      <Head kicker="Queries" title="The screen asks with a function. select is what it read." />
+      <Head kicker="Queries" title="The same function runs here, then on the server." />
       <Code
         dense
         lines={[
-          { code: "// client sends { hash, args }. The server runs the registered function." },
+          { code: "// the client runs this on the triples already here", focus: mark(0) },
+          { code: "// every key covered: the answer is local, before the server returns", focus: mark(0) },
+          { code: "// the server runs the same function. That result is the authority.", focus: mark(1) },
+          { code: "// the wire is { hash, args }. The server syncs the triples this run read.", focus: mark(1) },
           { code: "export const openForMe = app.query(async (db, { me }) =>" },
           { code: "  // me: from the signed-in connection, not a client arg" },
           { code: "  db.issues" },
@@ -605,9 +631,13 @@ function Offline(step: number) {
 
 function Close() {
   return (
-    <div className="frame close-slide">
-      <p className="kicker">triple-sdk</p>
-      <h1>The function runs here first. The server’s run is stored.</h1>
+    <div className="frame">
+      <Head kicker="triple-sdk" title="Triples, functions, and rules." />
+      <div className="marks three center">
+        <Mark icon={Database} title="Triples" text="One field is one fact. The commit version is the order." />
+        <Mark icon={FileCode} title="Functions" text="A query and a mutation run on the client, then on the server." />
+        <Mark icon={Shield} title="Rules" text="Roles and field lists decide who can read and write." />
+      </div>
     </div>
   );
 }
