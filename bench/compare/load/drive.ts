@@ -10,7 +10,10 @@ import { connect } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compose, dockerOk, logs, waitHttp } from "../docker.ts";
+import { createServer } from "node:http";
 import { DURATION_MS, RUNS, SUBSCRIBERS, TEAMS, WARMUP_MS, WORKERS, WRITE_EVERY_MS, PER_TEAM } from "./model.ts";
+import { convexPublicJwk, triplitServiceToken } from "./bench-jwt.ts";
+import { triplitSchema } from "./triplit-schema.ts";
 import { percentile, round } from "../stats.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -351,6 +354,19 @@ async function triple(profile: "loopback" | "netem"): Promise<RunRow[]> {
   }
 }
 
+function startJwks(): Promise<void> {
+  const server = createServer((req, res) => {
+    if (req.url === "/.well-known/jwks.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ keys: [convexPublicJwk] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  return new Promise((resolve) => server.listen(3220, "0.0.0.0", () => resolve()));
+}
+
 async function deployConvex(): Promise<void> {
   const stdout = await runKill("docker", ["compose", "-f", composeFile, "exec", "-T", "convex", "./generate_admin_key.sh"], 30_000);
   const adminKey = stdout.split("\n").map((line) => line.trim()).filter(Boolean).at(-1);
@@ -365,6 +381,13 @@ async function deployConvex(): Promise<void> {
     for (let start = 0; start < PER_TEAM; start += 100) {
       await deadline(`convex seed team ${team} at ${start}`, 20_000, http.mutation(anyApi.issues.seedBatch, { team, start }));
     }
+  }
+  for (let start = 0; start < SUBSCRIBERS; start += 50) {
+    await deadline(
+      `convex seed members at ${start}`,
+      20_000,
+      http.mutation(anyApi.issues.seedMembers, { start, end: Math.min(start + 50, SUBSCRIBERS) }),
+    );
   }
 }
 
@@ -401,29 +424,21 @@ function runKill(command: string, args: string[], ms: number, env?: NodeJS.Proce
 }
 
 async function seedTriplit(): Promise<void> {
-  const { Schema, TriplitClient } = await import("@triplit/client");
-  const { createHmac } = await import("node:crypto");
-  const secret = "bench-compare-triplit-hs256-secret-32b";
-  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
-  const body = Buffer.from(JSON.stringify({ "x-triplit-token-type": "secret" })).toString("base64url");
-  const signature = createHmac("sha256", secret).update(`${header}.${body}`).digest("base64url");
+  const { TriplitClient } = await import("@triplit/client");
   const client = new TriplitClient({
     serverUrl: "http://127.0.0.1:6543",
-    token: `${header}.${body}.${signature}`,
-    schema: {
-      issues: {
-        schema: Schema.Schema({
-          id: Schema.String(),
-          team: Schema.String(),
-          title: Schema.String(),
-          status: Schema.String(),
-        }),
-      },
-    },
+    token: triplitServiceToken(),
+    schema: triplitSchema,
+    syncSchema: true,
     storage: "memory",
     clientId: "seed",
     logLevel: "error",
   });
+  await client.ready;
+  const opened = Date.now() + 10_000;
+  while (client.connectionStatus !== "OPEN" && Date.now() < opened) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
   for (let team = 0; team < TEAMS; team++) {
     for (let start = 0; start < PER_TEAM; start += 100) {
       const end = Math.min(start + 100, PER_TEAM);
@@ -443,6 +458,19 @@ async function seedTriplit(): Promise<void> {
       );
     }
   }
+  await deadline(
+    "triplit seed members",
+    20_000,
+    client.transact(async (tx) => {
+      for (let index = 0; index < SUBSCRIBERS; index++) {
+        await tx.insert("members", {
+          id: `member_${index}`,
+          team: `team_${index % TEAMS}`,
+          user: `user_${index}`,
+        });
+      }
+    }),
+  );
 }
 
 async function serviceRuns(
@@ -567,7 +595,7 @@ function markdown(rows: RunRow[]): string {
     "",
     "### Still not the same",
     "",
-    "triple-sdk commits wait for a SQLite WAL flush (`synchronous=FULL`). Convex and Triplit use their image defaults; this harness does not set their pragmas. Convex's query concurrency cap is raised from 16 to 2048, and mutations from the image default to 128. Convex visibility is the team argument on the query, with no per-user session. Triplit uses a service token, so permission rules are not what filters the rows; the client query's team filter does. triple-sdk's query grant checks team membership. The delayed profile is a proxy: about 15ms ± 5ms on the way out and again on the way back (~30ms extra RTT), not a delay on the server's own NIC. Dataset is 10,000 issues and 200 subscribers. A 100,000-issue herd with thousands of sockets did not fit the runner last time Convex was measured. The faster row is one 8s probe at 50ms between writes (about 80 writes/s), not a measured saturation point. Client processes are four Node workers for every system. triple-sdk CPU is the process.cpuUsage delta over the run, in milliseconds of user plus system time. Container CPU is the peak `docker stats` percentage during the run, and container RSS is the peak of those samples.",
+    "triple-sdk commits wait for a SQLite WAL flush (`synchronous=FULL`). Convex and Triplit use their image defaults; this harness does not set their pragmas. Convex's query concurrency cap is raised from 16 to 2048, and mutations from the image default to 128. Each Convex client presents an RS256 JWT. The queries and the status mutation look up that user in the members table and refuse a team they are not in. Each Triplit client presents a user token whose `sub` is that user. The issues permission rule is an exists-check against members for that `sub` and the issue's team. The seed still uses a service token, which bypasses those rules. triple-sdk's query grant checks team membership the same way. The delayed profile is a proxy: about 15ms ± 5ms on the way out and again on the way back (~30ms extra RTT), not a delay on the server's own NIC. Dataset is 10,000 issues and 200 subscribers. A 100,000-issue herd with thousands of sockets did not fit the runner last time Convex was measured. The faster row is one 8s probe at 50ms between writes (about 80 writes/s), not a measured saturation point. Client processes are four Node workers for every system. triple-sdk CPU is the process.cpuUsage delta over the run, in milliseconds of user plus system time. Container CPU is the peak `docker stats` percentage during the run, and container RSS is the peak of those samples.",
     "",
     "### Failures",
     "",
@@ -680,13 +708,14 @@ if (!docker) {
 
   const convexVersion = "ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4";
   const convexNote =
-    "Image pinned to that digest (the latest tag on 2026-12-03). SQLite inside the container, Convex's own default pragmas (this harness does not set them). APPLICATION_MAX_CONCURRENT_QUERIES=2048, image default 16. APPLICATION_MAX_CONCURRENT_MUTATIONS=128. Visibility is the team argument, not an authenticated session.";
+    "Image pinned to that digest (the latest tag on 2026-12-03). SQLite inside the container, Convex's own default pragmas (this harness does not set them). APPLICATION_MAX_CONCURRENT_QUERIES=2048, image default 16. APPLICATION_MAX_CONCURRENT_MUTATIONS=128. Each client is a signed-in user (RS256 JWT). Queries and setStatus require a members row for that user and team.";
   let convexUp = false;
   try {
     await phaseStep(
       "convex up and seed",
       12 * 60 * 1000,
       (async () => {
+        await startJwks();
         await compose(composeFile, ["--profile", "convex", "up", "-d", "convex"], 8 * 60 * 1000);
         await waitHttp("http://127.0.0.1:3210/version", 90_000);
         await deployConvex();
@@ -725,7 +754,7 @@ if (!docker) {
 
   const triplitVersion = "aspencloud/triplit-server@sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992";
   const triplitNote =
-    "aspencloud/triplit-server:1.0.50, LOCAL_DATABASE_URL=/tmp/triplit.db. No extra durability flags. Service token bypasses permission rules. Visibility is the team filter in the client query. Seed is batches of 100 inserts.";
+    "aspencloud/triplit-server:1.0.50, LOCAL_DATABASE_URL=/tmp/triplit.db. No extra durability flags. Clients use user tokens. The issues permission rule keeps a row only when a members record links its team to the token sub. The seed uses a service token. Seed is batches of 100 inserts.";
   let triplitUp = false;
   try {
     await phaseStep(

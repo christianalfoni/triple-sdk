@@ -10,4 +10,8 @@ export default defineSchema({
   })
     .index("by_team", ["team"])
     .index("by_key", ["key"]),
+  members: defineTable({
+    user: v.string(),
+    team: v.string(),
+  }).index("by_user_team", ["user", "team"]),
 });

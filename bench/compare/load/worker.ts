@@ -3,7 +3,6 @@
  * Prints one JSON line: { ready } then { latencies, writes, writeErrors, shapes }.
  */
 import { readFileSync } from "node:fs";
-import { createHmac } from "node:crypto";
 import { TripleClient } from "../../../packages/sdk/src/sdk/client/index.ts";
 import { WebSocketTransport } from "../../../packages/sdk/src/sdk/client/transport.ts";
 import {
@@ -21,6 +20,8 @@ import {
   teamOf,
   workerOf,
 } from "./model.ts";
+import { convexToken, triplitUserToken } from "./bench-jwt.ts";
+import { triplitSchema } from "./triplit-schema.ts";
 
 const worker = Number(process.env.WORKER);
 const system = process.env.SYSTEM ?? "triple";
@@ -255,24 +256,35 @@ async function convex(watches: Watch[], closes: (() => void)[]): Promise<void> {
   const { anyApi } = await import("convex/server");
   const url = base;
   const http = new ConvexHttpClient(url);
+  http.setAuth(convexToken(`user_${writerTeam}`));
   const clients: InstanceType<typeof ConvexClient>[] = [];
+  const authErrors: string[] = [];
   for (const index of mine) {
     const team = `team_${teamOf(index)}`;
     const client = new ConvexClient(url);
+    client.setAuth(
+      async () => convexToken(`user_${index}`),
+      (ok) => {
+        if (!ok) authErrors.push(`user_${index} rejected`);
+      },
+    );
     const kind = shapeOf(index);
     let text = "";
+    const onError = (error: Error) => {
+      authErrors.push(`user_${index} ${error.message}`);
+    };
     if (kind === "count") {
       client.onUpdate(anyApi.issues.openCount, { team }, (count: number) => {
         text = String(count);
-      });
+      }, onError);
     } else if (kind === "list") {
       client.onUpdate(anyApi.issues.openList, { team }, (rows: unknown) => {
         text = JSON.stringify(rows);
-      });
+      }, onError);
     } else {
       client.onUpdate(anyApi.issues.detail, { key: `issue_${teamOf(index)}_0`, team }, (row: unknown) => {
         text = JSON.stringify(row);
-      });
+      }, onError);
     }
     watches.push({ kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => text });
     clients.push(client);
@@ -285,38 +297,27 @@ async function convex(watches: Watch[], closes: (() => void)[]): Promise<void> {
   });
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
-    if (watches.every((watch) => watch.read().length > 0)) return;
+    if (authErrors.length > 0) throw new Error(`worker ${worker} convex auth ${authErrors[0]}`);
+    if (watches.every((watch) => populated(watch.kind, watch.read()))) return;
     await sleep(50);
   }
   throw new Error(`worker ${worker} convex watches not ready`);
 }
 
-function triplitToken(): string {
-  const secret = "bench-compare-triplit-hs256-secret-32b";
-  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
-  const body = Buffer.from(JSON.stringify({ "x-triplit-token-type": "secret" })).toString("base64url");
-  const signature = createHmac("sha256", secret).update(`${header}.${body}`).digest("base64url");
-  return `${header}.${body}.${signature}`;
+function populated(kind: Watch["kind"], text: string): boolean {
+  if (text === "" || text === "undefined" || text === "null" || text === "[]") return false;
+  if (kind === "count") return Number(text) >= 400;
+  return text.length > 2;
 }
 
 async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> {
-  const { Schema, TriplitClient } = await import("@triplit/client");
-  const triplitSchema = {
-    issues: {
-      schema: Schema.Schema({
-        id: Schema.String(),
-        team: Schema.String(),
-        title: Schema.String(),
-        status: Schema.String(),
-      }),
-    },
-  };
+  const { TriplitClient } = await import("@triplit/client");
   const clients = [];
   for (const index of mine) {
     const team = `team_${teamOf(index)}`;
     const client = new TriplitClient({
       serverUrl: base,
-      token: triplitToken(),
+      token: triplitUserToken(`user_${index}`),
       schema: triplitSchema,
       storage: "memory",
       clientId: `user_${index}`,
@@ -345,7 +346,7 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
   }
   const writer = new TriplitClient({
     serverUrl: base,
-    token: triplitToken(),
+    token: triplitUserToken(`user_${writerTeam}`),
     schema: triplitSchema,
     storage: "memory",
     clientId: `writer_${worker}`,
@@ -362,7 +363,7 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
   });
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
-    if (watches.every((watch) => watch.read().length > 0)) return;
+    if (watches.every((watch) => populated(watch.kind, watch.read()))) return;
     await sleep(50);
   }
   throw new Error(`worker ${worker} triplit watches not ready`);

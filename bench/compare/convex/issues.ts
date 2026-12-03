@@ -4,9 +4,20 @@ import { v } from "convex/values";
 const TEAMS = 20;
 const PER_TEAM = 500;
 
+async function requireMember(ctx: { auth: { getUserIdentity: () => Promise<{ subject: string } | null> }; db: any }, team: string) {
+  const identity = await ctx.auth.getUserIdentity();
+  if (!identity) throw new Error("unauthenticated");
+  const member = await ctx.db
+    .query("members")
+    .withIndex("by_user_team", (q: { eq: (field: string, value: string) => any }) => q.eq("user", identity.subject).eq("team", team))
+    .unique();
+  if (!member) throw new Error(`not a member of ${team}`);
+}
+
 export const openCount = query({
   args: { team: v.string() },
   handler: async (ctx, args) => {
+    await requireMember(ctx, args.team);
     const issues = await ctx.db
       .query("issues")
       .withIndex("by_team", (q) => q.eq("team", args.team))
@@ -20,6 +31,7 @@ export const openCount = query({
 export const openList = query({
   args: { team: v.string() },
   handler: async (ctx, args) => {
+    await requireMember(ctx, args.team);
     const issues = await ctx.db
       .query("issues")
       .withIndex("by_team", (q) => q.eq("team", args.team))
@@ -33,6 +45,7 @@ export const openList = query({
 export const detail = query({
   args: { key: v.string(), team: v.string() },
   handler: async (ctx, args) => {
+    await requireMember(ctx, args.team);
     const row = await ctx.db
       .query("issues")
       .withIndex("by_key", (q) => q.eq("key", args.key))
@@ -64,6 +77,22 @@ export const seedBatch = mutation({
   },
 });
 
+export const seedMembers = mutation({
+  args: { start: v.number(), end: v.number() },
+  handler: async (ctx, args) => {
+    for (let index = args.start; index < args.end; index++) {
+      const user = `user_${index}`;
+      const team = `team_${index % TEAMS}`;
+      const existing = await ctx.db
+        .query("members")
+        .withIndex("by_user_team", (q) => q.eq("user", user).eq("team", team))
+        .unique();
+      if (existing) continue;
+      await ctx.db.insert("members", { user, team });
+    }
+  },
+});
+
 export const setStatus = mutation({
   args: {
     key: v.string(),
@@ -81,6 +110,8 @@ export const setStatus = mutation({
       .withIndex("by_key", (q) => q.eq("key", args.counterKey))
       .unique();
     if (!row || !counter) throw new Error(`missing ${args.key}`);
+    await requireMember(ctx, row.team);
+    await requireMember(ctx, counter.team);
     await ctx.db.patch(row._id, { status: "open", title: args.title });
     await ctx.db.patch(counter._id, { status: args.counterStatus });
   },
