@@ -25,7 +25,6 @@ export {
   hashResult,
   hashText,
   isFunctionQuery,
-  keep,
   keyAV,
   keyAVA,
   keyE,

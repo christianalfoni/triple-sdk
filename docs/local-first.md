@@ -15,7 +15,7 @@ A watch syncs the triples in that execution's read set, access-filtered, and the
 | `error` | The run failed. `live.error` is the cause. |
 | `outdated` | The schema fingerprint is not one the server accepts. The client stops. |
 
-The first watch on an empty store is provisional until the server answers, because the scan keys are not covered yet. A second watch of the same function, or a watch that `keep` already warmed, paints locally and then confirms.
+The first watch on an empty store is provisional until the server answers, because the scan keys are not covered yet. A second watch of the same function paints locally and then confirms, as long as the first watch is still open.
 
 `live.ready` resolves on `local` or `confirmed`. It does not resolve on `provisional`. Subscribe if you want the later confirmation:
 
@@ -25,19 +25,16 @@ live.subscribe((data) => {
 });
 ```
 
-## keep
+## A watch that outlives the screen
 
 ```ts
-const client = new TripleClient({
-  schema,
-  transport,
-  sync: [keep(openForMe)],
-});
+const client = new TripleClient({ schema, transport });
+const open = client.watch(openForMe);
 ```
 
-`keep` takes a query and its args. The client starts that watch during construction. By the time the screen calls `client.watch` with the same pair, the triples are local and the status can be `local` before the round trip returns.
+`open` is an ordinary watch. Leave it open and the triples stay. A screen calls `client.watch(openForMe)` and closes that one on unmount. The app-level watch is still holding the rows, so the next visit can be `local` before the round trip returns.
 
-`keep` is not a query planner. It is a list of watches you already know you need.
+Closing the last watch drops the triples after `fnGraceMs` (default 200ms). The next save then omits them. What is available offline is what a live watch holds.
 
 ## Cursors and reconnect
 

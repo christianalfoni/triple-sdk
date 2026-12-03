@@ -829,8 +829,9 @@ Every key the local run read was synced: the result is `local`, then
 provisional — the previous result stays up, and an empty one is not flashed.
 A local write re-runs the functions whose read set it overlaps; the ack or
 the rejection rebases. Cursors and the covered keys are part of the persisted
-cache, so a restart sends the cursor and still answers locally. `keep(fn, args)`
-in `sync` starts that watch at startup, the same idea as `Sync.build`.
+cache, so a restart sends the cursor and still answers locally. A watch
+left open at app level holds those triples across screens. Closing the last
+watch drops them after the grace.
 
 **Caps.** Each run stops at `maxReads` triples fetched (default 20,000) or
 `maxMs` (default 100), checked at every `db` call and when the function

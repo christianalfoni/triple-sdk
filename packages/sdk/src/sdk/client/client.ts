@@ -44,7 +44,6 @@ import {
   writeChanges,
   type FunctionQuery,
   type SealedReadSet,
-  type WarmWatch,
 } from "../shared/fnquery.ts";
 import { predicateOf, type AppSchema, type EntityDef, type Schema } from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
@@ -81,8 +80,6 @@ export type TripleClientOptions = {
   schema: AppSchema;
   transport: Transport;
   persistence?: ClientPersistence;
-  /** Functions whose triples should be local from startup (§6.11). */
-  sync?: readonly WarmWatch[];
   /** How long an unwatched triple stays before it is dropped. Default 200ms. */
   fnGraceMs?: number;
   /**
@@ -158,7 +155,6 @@ export class TripleClient {
   #flushTimer?: ReturnType<typeof setTimeout>;
   #live = new Set<AnyLiveQuery>();
   #fnLives = new Set<FunctionLive<any>>();
-  #warm = new Set<FunctionLive<any>>();
   #fnGraceMs: number;
   #actor?: Id;
   /** triple key → holders. Count 0 is inside the grace window. */
@@ -180,9 +176,6 @@ export class TripleClient {
     this.#fnGraceMs = options.fnGraceMs ?? 200;
     this.#actor = options.actor;
     this.#hydrate();
-    for (const item of options.sync ?? []) {
-      this.#warm.add(this.watch(item.query, item.args) as FunctionLive<any>);
-    }
   }
 
   /** Boot from the last saved state, if it was written by this schema generation. */
@@ -770,7 +763,6 @@ export class TripleClient {
         fn.facts = [];
         fn.syncedKeys = [];
         this.#fnLives.delete(fn);
-        this.#warm.delete(fn);
         this.#rebuildCovered();
         this.#graceCovered(keys);
       },

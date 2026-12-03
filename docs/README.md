@@ -6,7 +6,7 @@ The pitch is the [README](../README.md). These pages are the rest.
 2. [Schema and access](schema-and-access.md) — fields, roles, per-field rules, `select`, and what a closure policy still does.
 3. [Query functions](query-functions.md) — `db.get` / `db.find` / `db.follow`, read-set keys, limits.
 4. [Live queries and sharing](live-queries.md) — one execution per `(hash, args, access class)`.
-5. [Local-first and offline](local-first.md) — coverage, `local` / `confirmed` / `provisional`, `keep`, cursors.
+5. [Local-first and offline](local-first.md) — coverage, `local` / `confirmed` / `provisional`, a watch that outlives the screen, cursors.
 6. [Mutations](mutations.md) — optimistic run, the server transaction, seeds, idempotent retries, the queue.
 7. [Collaborative text](collab.md) — the one CRDT field.
 8. [Presence](presence.md) — cursors and who's viewing, never logged.

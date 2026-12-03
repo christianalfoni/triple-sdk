@@ -16,7 +16,6 @@ import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import {
   FnQueryError,
   defineRegistry,
-  keep,
   overlapsReadSet,
   Query,
   wireHash,
@@ -1045,15 +1044,15 @@ async function testWarm(server: TripleServer): Promise<void> {
     actor: "user_a",
     transport,
     persistence,
-    sync: [keep(openCount)],
   });
+  const appWatch = client.watch(openCount);
   await warmed;
   await flush();
   const live = client.watch(openCount);
   await live.ready;
   check(
-    "a kept function is local on the next watch",
-    live.status === "local" && live.data === 2,
+    "an app-level watch is local on the next watch",
+    appWatch.data === 2 && live.status === "local" && live.data === 2,
     `${live.status} ${String(live.data)}`,
   );
   gate?.();

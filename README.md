@@ -178,17 +178,18 @@ export default { plugins: [functionQueries()] };
 new TripleServer({ schema, queries: queryRegistry, mutations: mutationRegistry });
 ```
 
-`keep(fn, args)` holds a watch for the life of the client. Put it on screens the user leaves and comes back to. When the screen unmounts, its own watch closes, and the kept one still holds the execution and the synced rows, so the next visit paints immediately. A query with no arguments, like `openForMe`, is just `keep(openForMe)`.
+A watch you leave open holds its triples. A screen that unmounts closes its own watch. Open the same query once when the app starts, and that watch outlives the screen, so the next visit paints from the rows already here.
 
 ```ts
 const client = new TripleClient({
   schema,
   transport,
   actor: me, // local runs only. The server uses the connection.
-  sync: [keep(openForMe)],
 });
 
-// The list screen. Closing it does not drop the kept watch.
+const open = client.watch(openForMe);
+
+// The list screen. Closing it does not close `open`.
 const list = client.watch(openForMe);
 list.close();
 

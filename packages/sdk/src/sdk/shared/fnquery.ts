@@ -92,19 +92,6 @@ export function resolveFnLimits(partial?: Partial<FnLimits>): FnLimits {
  * built against. A schema the server does not accept is `schema_mismatch`,
  * not a run against the wrong shape.
  */
-/** One function to keep warm from startup, so a later watch can answer locally. */
-export type WarmWatch = {
-  query: AnyFunctionQuery;
-  args: Record<string, unknown>;
-};
-
-export function keep<A extends object>(
-  query: FunctionQuery<A, unknown>,
-  ...rest: Record<string, never> extends A ? [args?: A] : [args: A]
-): WarmWatch {
-  return { query: query as AnyFunctionQuery, args: (rest[0] ?? {}) as Record<string, unknown> };
-}
-
 export function wireHash(astHash: string, schemaHash: string): string {
   return `${astHash}@${schemaHash}`;
 }

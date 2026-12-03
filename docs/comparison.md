@@ -42,7 +42,7 @@ Convex and Triplit are the two neighbors this harness actually runs. The design 
 
 **Not a CRDT, and not multi-writer.** Triplit, Replicache, and Jazz's local-first client are built for clients that diverge. This one queues calls and rebases onto the server's re-run. Two people offline, editing the same issue, do not merge fields. The second replay sees the first commit. If that is the product, say so. If you needed a merge, this is the wrong tool.
 
-**Partial sync only.** Zero, Electric, and LiveStore will put a defined subset on the device and answer from it. We put the triples a watch has read, and a read of anything else stays `provisional` rather than answer. There is no "the table is here." `keep` is a list of watches, not a replica spec.
+**Partial sync only.** Zero, Electric, and LiveStore will put a defined subset on the device and answer from it. We put the triples a watch has read, and a read of anything else stays `provisional` rather than answer. There is no "the table is here." An app-level watch holds the rows you want offline. It is not a replica spec.
 
 **Permissions are paths, not a policy language.** A role is a path the engine can compile to index lookups: a user ref, a chain through refs and `Schema.many`, or `$me` / `$me.isAdmin`. `when` adds literals and `Query.not`. A closure `Policy` still exists for a rule a path cannot say, and it is not shared. Instant's rule language and Firestore's security rules express more, and have more people depending on them. No `.rules()` is public. An empty list denies.
 
