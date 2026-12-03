@@ -24,41 +24,43 @@ import {
 } from "../sdk/shared/fnquery.ts";
 import { SchemaMismatchError, type FnResultMessage } from "../sdk/shared/protocol.ts";
 import { hashQueryAst } from "../sdk/fn/extract.ts";
-import { Schema } from "../sdk/shared/schema.ts";
+import { Schema, not } from "../sdk/shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { renderRegistry, transformQueryModule } from "../sdk/fn/extract.ts";
 import { policy as demoPolicy } from "./server/policy.ts";
 import { seed as demoSeed } from "./server/seed.ts";
-import { Todo, schema as demoSchema } from "./shared/schema.ts";
+import { schema as demoSchema } from "./shared/schema.ts";
 import { Issue, User, schema } from "./fn/schema.ts";
 import { openForMe } from "./fn/queries.ts";
 import { testMutations } from "./fnmutate.ts";
 import { testCollab } from "./collab.ts";
 
-const me: Ref = { id: "user_a" };
-
-const openCount = query(async (db, args: { me: Ref }) => {
-  const issues = await db.find(Issue, { owner: args.me });
-  return issues.filter((issue) => issue.status !== "done").length;
+const openCount = query(schema, async ({ issues }, { me }) => {
+  const open = await issues.where({ owner: me, status: not("done") });
+  return open.length;
 });
 
-const inWindow = query(async (db) => {
-  const issues = await db.find(Issue, { updatedAt: { gte: 10, lt: 20 } });
-  return issues.map((issue) => issue.id).sort();
+const openByStatus = query(schema, async ({ issues }) => {
+  const open = await issues.where({ status: "open" });
+  return open.length;
 });
 
-const statusOf = query(async (db, args: { id: string }) => {
-  const issue = await db.get(Issue, args.id);
+const inWindow = query(schema, async ({ issues }) => {
+  const issuesInWindow = await issues.where({ updatedAt: { gte: 10, lt: 20 } });
+  return issuesInWindow.map((issue) => issue.id).sort();
+});
+
+const statusOf = query(schema, async ({ issues }, _ctx, args: { id: string }) => {
+  const issue = await issues.get(args.id);
   return issue ? issue.status : null;
 });
 
-const ownerNames = query(async (db, args: { me: Ref }) => {
-  const issues = await db.find(Issue, { owner: args.me });
+const ownerNames = query(schema, async ({ issues }, { me }) => {
+  const open = await issues.where({ owner: me, status: not("done") });
   const names: string[] = [];
-  for (const issue of issues) {
-    if (issue.status === "done") continue;
-    const owner = await db.follow(Issue, issue, "owner");
+  for (const issue of open) {
+    const owner = await issues.follow(issue, "owner");
     if (owner) names.push(owner.name);
   }
   return names;
@@ -94,6 +96,7 @@ function serverFor(options: {
     queries: options.registry ?? defineRegistry({
       [openForMe.hash]: openForMe,
       [openCount.hash]: openCount,
+      [openByStatus.hash]: openByStatus,
       [inWindow.hash]: inWindow,
       [statusOf.hash]: statusOf,
       [ownerNames.hash]: ownerNames,
@@ -155,10 +158,10 @@ async function main(): Promise<void> {
 async function testReads(): Promise<void> {
   const server = serverFor({});
   seed(server);
-  const count = await server.functions.run(req(openCount.hash, { me }), "user_a");
+  const count = await server.functions.run(req(openCount.hash, {}), "user_a");
   check("open count", count.result === 2, JSON.stringify(count.result));
 
-  const projected = await server.functions.run(req(openForMe.hash, { me }), "user_a");
+  const projected = await server.functions.run(req(openForMe.hash, {}), "user_a");
   check(
     "projection drops done issues",
     JSON.stringify(projected.result) === JSON.stringify([
@@ -168,7 +171,7 @@ async function testReads(): Promise<void> {
     JSON.stringify(projected.result),
   );
 
-  const watched = await server.functions.watch(req(openCount.hash, { me }, true), "user_a");
+  const watched = await server.functions.watch(req(openCount.hash, {}, true), "user_a");
   check("watch returns the same count", watched.result === 2);
 
   server.functions.resetStats();
@@ -204,7 +207,7 @@ async function testReads(): Promise<void> {
   });
   check("equal replace overlaps nothing", noop === false);
 
-  const names = await server.functions.run(req(ownerNames.hash, { me }), "user_a");
+  const names = await server.functions.run(req(ownerNames.hash, {}), "user_a");
   // issue_a1 was just closed, so only issue_a3 is still open.
   check(
     "follow loads the owner",
@@ -256,7 +259,7 @@ async function testRanges(): Promise<void> {
 async function testWiden(): Promise<void> {
   const server = serverFor({ limits: { maxKeys: 3 } });
   seed(server);
-  const watched = await server.functions.watch(req(openCount.hash, { me }, true), "user_a");
+  const watched = await server.functions.watch(req(openCount.hash, {}, true), "user_a");
   check(
     "equality find stays on the owner, not a widened attribute",
     watched.widened !== true,
@@ -288,7 +291,7 @@ async function testWiden(): Promise<void> {
 async function testGroup(): Promise<void> {
   const server = serverFor({});
   seed(server);
-  await server.functions.watch(req(openCount.hash, { me }, true), "user_a");
+  await server.functions.watch(req(openCount.hash, {}, true), "user_a");
   server.functions.resetStats();
   const status = (id: string, value: string) => {
     const tx = server.transaction();
@@ -310,7 +313,7 @@ async function testGroup(): Promise<void> {
     check("grouped commits keep order", closedA.version < closedB.version);
   }
   check("a batch re-runs the shared count once", server.functions.stats.runs === 1, String(server.functions.stats.runs));
-  const after = await server.functions.run(req(openCount.hash, { me }), "user_a");
+  const after = await server.functions.run(req(openCount.hash, {}), "user_a");
   check("both closes are visible", after.result === 0, String(after.result));
 
   const version = server.storage.version;
@@ -343,18 +346,18 @@ async function testGroup(): Promise<void> {
 async function testLimits(): Promise<void> {
   const tight = serverFor({ limits: { maxReads: 1 } });
   seed(tight);
-  const reads = await catches(tight.functions.run(req(openCount.hash, { me }), "user_a"));
+  const reads = await catches(tight.functions.run(req(openCount.hash, {}), "user_a"));
   check("read cap names the limit", reads instanceof FnQueryError && reads.code === "read_limit", detail(reads));
 
   const clock = serverFor({ limits: { maxMs: 0 } });
   seed(clock);
-  const time = await catches(clock.functions.run(req(openCount.hash, { me }), "user_a"));
+  const time = await catches(clock.functions.run(req(openCount.hash, {}), "user_a"));
   check("time cap names the limit", time instanceof FnQueryError && time.code === "time_limit", detail(time));
 
   const server = serverFor({});
   seed(server);
   const unknown = await catches(
-    server.functions.run(req("not-a-registered-hash", { me }), "user_a"),
+    server.functions.run(req("not-a-registered-hash", {}), "user_a"),
   );
   check(
     "unknown hash is refused",
@@ -363,7 +366,7 @@ async function testLimits(): Promise<void> {
   );
 
   const injected = await server.functions.run(
-    { ...req(openCount.hash, { me }), source: "process.exit(1)" } as never,
+    { ...req(openCount.hash, {}), source: "process.exit(1)" } as never,
     "user_a",
   );
   check("a client-sent source string is ignored", injected.result === 2);
@@ -372,16 +375,16 @@ async function testLimits(): Promise<void> {
 async function testAccess(): Promise<void> {
   const server = serverFor({ withPolicy: true });
   seed(server);
-  const own = await server.functions.run(req(openCount.hash, { me }), "user_a");
+  const own = await server.functions.run(req(openCount.hash, {}), "user_a");
   check("owner sees open issues", own.result === 2);
-  const other = await server.functions.run(req(openCount.hash, { me }), "user_b");
-  check("someone else sees none of them", other.result === 0, JSON.stringify(other.result));
+  const other = await server.functions.run(req(openCount.hash, {}), "user_b");
+  check("the other caller sees only their own", other.result === 1, JSON.stringify(other.result));
 
   const hidden = await server.functions.run(req(statusOf.hash, { id: "issue_a1" }), "user_b");
   check("get past the read rule is null", hidden.result === null);
 
   server.functions.resetStats();
-  const watched = await server.functions.watch(req(openCount.hash, { me }, true), "user_a");
+  const watched = await server.functions.watch(req(openCount.hash, {}, true), "user_a");
   check("policy does not record unread attributes", watched.result === 2);
   server.functions.resetStats();
   rename("issue_a1", "Still shipping", server);
@@ -390,9 +393,9 @@ async function testAccess(): Promise<void> {
 }
 
 async function testDemoPolicy(): Promise<void> {
-  const texts = query(async (db) => {
-    const todos = await db.find(Todo);
-    return todos.map((todo) => todo.text).sort();
+  const texts = query(demoSchema, async ({ todos }) => {
+    const rows = await todos.where({});
+    return rows.map((todo) => todo.text).sort();
   });
   const server = new TripleServer({
     schema: demoSchema,
@@ -410,7 +413,7 @@ async function testDemoPolicy(): Promise<void> {
 
   const [subject] = server.storage.match([undefined, "todo/text", "Ada's private todo"])[0] ?? [];
   check("private id is in the store", typeof subject === "string");
-  const one = query(async (db, args: { id: string }) => db.get(Todo, args.id));
+  const one = query(demoSchema, async ({ todos }, _ctx, args: { id: string }) => todos.get(args.id));
   const server2 = new TripleServer({
     schema: demoSchema,
     policy: demoPolicy,
@@ -429,8 +432,8 @@ async function testDemoPolicy(): Promise<void> {
 async function testShare(): Promise<void> {
   const open = serverFor({});
   seed(open);
-  await open.functions.watch(req(openCount.hash, { me }, true), "user_a");
-  await open.functions.watch(req(openCount.hash, { me }, true), "user_b");
+  await open.functions.watch(req(openByStatus.hash, {}, true), "user_a");
+  await open.functions.watch(req(openByStatus.hash, {}, true), "user_b");
   open.functions.resetStats();
   const flip = open.transaction();
   flip.edit(Issue, "issue_a1").status = "done";
@@ -440,8 +443,8 @@ async function testShare(): Promise<void> {
 
   const closed = serverFor({ withPolicy: true });
   seed(closed);
-  await closed.functions.watch(req(openCount.hash, { me }, true), "user_a");
-  await closed.functions.watch(req(openCount.hash, { me }, true), "user_a");
+  await closed.functions.watch(req(openCount.hash, {}, true), "user_a");
+  await closed.functions.watch(req(openCount.hash, {}, true), "user_a");
   closed.functions.resetStats();
   const again = closed.transaction();
   again.edit(Issue, "issue_a3").status = "done";
@@ -451,8 +454,8 @@ async function testShare(): Promise<void> {
 
   const split = serverFor({ withPolicy: true });
   seed(split);
-  await split.functions.watch(req(openCount.hash, { me }, true), "user_a");
-  await split.functions.watch(req(openCount.hash, { me }, true), "user_b");
+  await split.functions.watch(req(openCount.hash, {}, true), "user_a");
+  await split.functions.watch(req(openCount.hash, {}, true), "user_b");
   split.functions.resetStats();
   const third = split.transaction();
   // Owner is the attribute both reads scanned. A status write would not overlap
@@ -490,12 +493,12 @@ async function testClient(): Promise<void> {
       return server.subscribe("user_a", onMessage, since > 0 ? since : undefined);
     },
   };
-  const client = new TripleClient({ schema, transport });
-  const live = client.watch(openCount, { me });
+  const client = new TripleClient({ schema, transport, actor: "user_a" });
+  const live = client.watch(openCount);
   await live.ready;
   check("client watch is live", live.data === 2, String(live.data));
 
-  const once = await client.run(openForMe, { me });
+  const once = await client.run(openForMe);
   check("client run is the projection", once.length === 2 && once[0]?.title === "Ship it");
 
   server.functions.resetStats();
@@ -572,7 +575,7 @@ async function testExtract(): Promise<void> {
 
     const server = new TripleServer({ schema, queries: loaded.queryRegistry });
     seed(server);
-    const result = await server.functions.run(req(hash, { me }), "user_a");
+    const result = await server.functions.run(req(hash, {}), "user_a");
     const rows = result.result as { title: string }[];
     check("registered function runs", rows.length === 2 && rows[0]?.title === "Ship it", JSON.stringify(rows));
   } finally {
@@ -619,17 +622,17 @@ async function flush(): Promise<void> {
 }
 
 async function testHashAndSchema(): Promise<void> {
-  const spaced = `async (db, { me }: { me: Ref }) => {\n  const issues = await db.find(Issue, { owner: me });\n  return issues;\n}`;
-  const tight = `async(db,{me}:{me:Ref})=>{const issues=await db.find(Issue,{owner:me});return issues}`;
-  const commented = `async (db, { me }: { me: Ref }) => {\n  // owner filter\n  const issues = await db.find(Issue, { owner: me });\n  return issues;\n}`;
+  const spaced = `async ({ issues }, { me }) => {\n  const open = await issues.where({ owner: me });\n  return open;\n}`;
+  const tight = `async({issues},{me})=>{const open=await issues.where({owner:me});return open}`;
+  const commented = `async ({ issues }, { me }) => {\n  // owner filter\n  const open = await issues.where({ owner: me });\n  return open;\n}`;
   check("formatting does not change the hash", hashQueryAst(spaced) === hashQueryAst(tight));
   check("a comment does not change the hash", hashQueryAst(spaced) === hashQueryAst(commented));
-  check("a different body does change the hash", hashQueryAst(spaced) !== hashQueryAst(spaced.replace("return issues", "return []")));
+  check("a different body does change the hash", hashQueryAst(spaced) !== hashQueryAst(spaced.replace("return open", "return []")));
 
   const server = serverFor({});
   seed(server);
   const wrong = await catches(
-    server.functions.run(req(wireHash(openCount.hash, "deadbeef"), { me }), "user_a"),
+    server.functions.run(req(wireHash(openCount.hash, "deadbeef"), {}), "user_a"),
   );
   check("schema fingerprint mismatch is schema_mismatch", wrong instanceof SchemaMismatchError, String(wrong));
 
@@ -641,7 +644,7 @@ async function testHashAndSchema(): Promise<void> {
     ),
   });
   seed(grace);
-  const old = await grace.functions.run(req("previoushash", { me }), "user_a");
+  const old = await grace.functions.run(req("previoushash", {}), "user_a");
   check("a previous hash still runs during grace", old.result === 2);
 }
 
@@ -652,15 +655,18 @@ async function testAccessClass(): Promise<void> {
     team: Schema.ref(ATeam),
     user: Schema.ref(AUser),
   });
-  const AIssue = Schema.from({
+  const aIssue = Schema.from({
     title: Schema.string(),
     status: Schema.string(),
     team: Schema.ref(ATeam),
-  }).query((db, me) => db.self.where({ team: db(AMember).where({ user: me }).pick("team") }));
+  });
+  const AIssue = Schema.grants({ user: AUser, team: ATeam, member: AMember, issue: aIssue }).issue.query(
+    ({ issues, members }, me) => issues.where({ team: members.where({ user: me }).pick("team") }),
+  );
   const accessSchema = Schema.build({ user: AUser, team: ATeam, member: AMember, issue: AIssue });
-  const titles = query(async (db, args: { team: Ref }) => {
-    const issues = await db.find(AIssue, { team: args.team });
-    return issues.map((issue) => issue.title).sort();
+  const titles = query(accessSchema, async ({ issues }, _ctx, args: { team: Ref }) => {
+    const rows = await issues.where({ team: args.team });
+    return rows.map((issue) => issue.title).sort();
   });
   const server = new TripleServer({
     schema: accessSchema,
@@ -743,6 +749,7 @@ async function testCoverage(): Promise<void> {
 
   const client = new TripleClient({
     schema,
+    actor: "user_a",
     fnGraceMs: 40,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -765,7 +772,7 @@ async function testCoverage(): Promise<void> {
   });
 
   blocked = true;
-  const first = client.watch(openCount, { me });
+  const first = client.watch(openCount);
   for (let i = 0; i < 40 && first.status === "loading"; i++) await Promise.resolve();
   check("an uncovered run stays provisional", first.status === "provisional", first.status);
   check("provisional does not flash an empty result", first.data === undefined, String(first.data));
@@ -779,7 +786,7 @@ async function testCoverage(): Promise<void> {
   );
 
   blocked = true;
-  const second = client.watch(openCount, { me });
+  const second = client.watch(openCount);
   await second.ready;
   check(
     "a covered watch answers locally before the server",
@@ -817,6 +824,7 @@ async function testGrace(server: TripleServer): Promise<void> {
   const waiters: (() => void)[] = [];
   const client = new TripleClient({
     schema,
+    actor: "user_a",
     fnGraceMs: 40,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -832,8 +840,8 @@ async function testGrace(server: TripleServer): Promise<void> {
       deltas: () => () => {},
     },
   });
-  const a = client.watch(openCount, { me });
-  const b = client.watch(openCount, { me });
+  const a = client.watch(openCount);
+  const b = client.watch(openCount);
   await a.ready;
   await b.ready;
   a.close();
@@ -841,7 +849,7 @@ async function testGrace(server: TripleServer): Promise<void> {
   check("one watch still holds the triples", b.data === 2);
   b.close();
   blocked = true;
-  const during = client.watch(openCount, { me });
+  const during = client.watch(openCount);
   await during.ready;
   check(
     "a re-watch inside the grace period is still local",
@@ -849,7 +857,7 @@ async function testGrace(server: TripleServer): Promise<void> {
     `${during.status} ${String(during.data)}`,
   );
   await new Promise((resolve) => setTimeout(resolve, 80));
-  const after = client.watch(openCount, { me });
+  const after = client.watch(openCount);
   for (let i = 0; i < 40 && after.status === "loading"; i++) await Promise.resolve();
   check("after the grace period the data is gone", after.status === "provisional" && after.data === undefined, after.status);
   blocked = false;
@@ -895,13 +903,14 @@ async function testWarm(server: TripleServer): Promise<void> {
   };
   const client = new TripleClient({
     schema,
+    actor: "user_a",
     transport,
     persistence,
-    sync: [keep(openCount, { me })],
+    sync: [keep(openCount)],
   });
   await warmed;
   await flush();
-  const live = client.watch(openCount, { me });
+  const live = client.watch(openCount);
   await live.ready;
   check(
     "a kept function is local on the next watch",
@@ -919,6 +928,7 @@ async function testWarm(server: TripleServer): Promise<void> {
   });
   const restored = new TripleClient({
     schema,
+    actor: "user_a",
     persistence,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -933,7 +943,7 @@ async function testWarm(server: TripleServer): Promise<void> {
       deltas: () => () => {},
     },
   });
-  const again = restored.watch(openCount, { me });
+  const again = restored.watch(openCount);
   await again.ready;
   check(
     "a restarted client answers locally and sends its cursor",
@@ -950,6 +960,7 @@ async function testReconnect(server: TripleServer): Promise<void> {
   const requests: { since?: number; resume?: boolean }[] = [];
   const client = new TripleClient({
     schema,
+    actor: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),
@@ -977,7 +988,7 @@ async function testReconnect(server: TripleServer): Promise<void> {
       },
     },
   });
-  const live = client.watch(openCount, { me });
+  const live = client.watch(openCount);
   await live.ready;
   check("the first sync sends the whole read set", seen[0]?.reset === true && (seen[0]?.triples?.length ?? 0) > 0);
 

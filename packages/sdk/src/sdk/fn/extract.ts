@@ -64,8 +64,7 @@ export function transformQueryModule(
     if (
       ts.isCallExpression(node) &&
       isRegisteredCallee(node.expression) &&
-      node.arguments[0] !== undefined &&
-      isFunction(node.arguments[0])
+      node.arguments.some((argument) => isFunction(argument))
     ) {
       const name = exportedName(node);
       if (!name) {
@@ -83,8 +82,9 @@ export function transformQueryModule(
   const edits: { pos: number; text: string }[] = [];
   const entries: ExtractedQuery[] = [];
   for (const { call, name } of found) {
-    const fn = call.arguments[0]!;
-    const stamped = call.arguments[1];
+    const fnIndex = call.arguments.findIndex((argument) => isFunction(argument));
+    const fn = call.arguments[fnIndex]!;
+    const stamped = call.arguments[fnIndex + 1];
     const hash =
       stamped !== undefined && ts.isStringLiteral(stamped) ? stamped.text : hashQueryAst(fn.getText(sourceFile));
     const { line } = sourceFile.getLineAndCharacterOfPosition(call.getStart(sourceFile));

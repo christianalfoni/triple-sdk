@@ -12,7 +12,7 @@ No query grant and no closure policy means one class for everyone: `*`. Same arg
 
 A closure `Policy` is per actor. The class is `closure:<actor>`. The server cannot see that two closures would have returned the same rows, so it does not try. If a policy is installed, the query grant is not consulted.
 
-Different args are different executions. `openForMe({ me: ada })` and `openForMe({ me: bea })` do not share, even when the grants match, because the arguments differ.
+Different args are different executions. A function that reads `me` is keyed by the caller as well, so Ada and Bea do not share it even when their grants match.
 
 ## Invalidation
 

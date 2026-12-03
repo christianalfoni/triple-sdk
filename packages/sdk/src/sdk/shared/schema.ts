@@ -184,13 +184,18 @@ export function eachField(entity: EntityDef): [string, AnyFieldBuilder][] {
 export type Entities = Record<string, EntityDef>;
 
 /**
- * A query policy is a row set (§6.11). The callback only builds that set:
- * equality `where`, a subquery `pick` (a semi-join), and a union of those.
- * It runs once, over the unfiltered store. There is no JS predicate.
+ * A query policy is a description of rows (§6.11), not a query that runs.
+ * `where` is an equality, `pick` is a semi-join, an array is a union.
+ * The engine compiles that description over the unfiltered store.
+ * There is no JS predicate. Names are the plurals of the `Schema.build` keys
+ * (`issue` → `issues`), from `Schema.grants`.
  *
- *   Schema.from({ ... }).query((db, me) => [
- *     db(Issue).where({ owner: me, status: "draft" }),
- *     db(Issue).where({ team: db(Member).where({ user: me }).pick("team"), status: db.not("draft") }),
+ *   Issue.query(({ issues, members }, me) => [
+ *     issues.where({ owner: me, status: "draft" }),
+ *     issues.where({
+ *       team: members.where({ user: me }).pick("team"),
+ *       status: not("draft"),
+ *     }),
  *   ])
  */
 const MODEL_ACCESS = Symbol("modelAccess");
@@ -212,7 +217,7 @@ export function isNotCmp(value: unknown): value is NotCmp {
   return typeof value === "object" && value !== null && "not" in value && !("kind" in value) && !(ACTOR in value);
 }
 
-/** `db(Member).where({ user: me }).pick("team")` — a semi-join, not a loaded list. */
+/** `members.where({ user: me }).pick("team")` — a semi-join description, not a loaded list. */
 export type PickCmp = {
   readonly kind: "pick";
   readonly entity: EntityDef;
@@ -262,60 +267,85 @@ type PolicyCmp<B> =
   | { not: ValueOfField<B> | readonly ValueOfField<B>[] }
   | (B extends FieldBuilder<"ref", boolean, boolean, unknown> ? PickCmp : never);
 
-/** Equality map. A value is a literal, the caller (`me`), `db.not(...)`, or a `pick`. */
+/** Equality map. A value is a literal, the caller (`me`), `not(...)`, or a `pick`. */
 export type PolicyWhere<E extends EntityDef> = {
   [K in FieldKey<E>]?: PolicyCmp<E[K]>;
 };
 
-/** A `where` you can also `pick` a field from, as a semi-join. */
-export type RowQuery = RowSet & {
-  pick(field: string): PickCmp;
+/**
+ * A description of rows. Compiling a policy does not run it and does not
+ * load the rows. A function query's `where` has the same shape and does run,
+ * as an indexed read.
+ */
+export type RowSelection<E extends EntityDef = EntityDef> = RowSet & {
+  pick<K extends FieldKey<E>>(field: K): PickCmp;
 };
 
 export type PolicyModel<E extends EntityDef> = {
-  where(where: PolicyWhere<E>): RowQuery;
+  where(where: PolicyWhere<E>): RowSelection<E>;
 };
 
-/**
- * The only way to describe a policy. `db(Issue).where(...)` is an indexed
- * equality. `pick` is a semi-join. There is no callback over rows.
- */
-export type PolicyDb<F extends EntityDef = EntityDef> = {
-  <E extends EntityDef>(entity: E): PolicyModel<E>;
-  /** Rows of the model this policy is attached to. */
-  readonly self: PolicyModel<F>;
-  not<T extends string | number | boolean>(value: T | readonly T[]): NotCmp;
+/** `issue` → `issues`. The last word only, so `issueClaim` → `issueClaims`. */
+export type Plural<S extends string> = S extends `${string}${"a" | "e" | "i" | "o" | "u"}y`
+  ? `${S}s`
+  : S extends `${infer Head}y`
+    ? `${Head}ies`
+    : S extends `${string}${"ch" | "sh" | "s" | "x" | "z"}`
+      ? `${S}es`
+      : `${S}s`;
+
+type ModelsOf<Es> = {
+  [K in keyof Es as string extends K ? never : number extends K ? never : K & string]: Es[K] extends EntityDef
+    ? Es[K]
+    : never;
 };
 
-type GrantDef<F extends EntityDef> = (
-  define: (db: PolicyDb<F>, me: Actor) => RowSet | readonly RowSet[],
-) => Ruled<F>;
-
-export type Ruled<F extends EntityDef> = F & {
-  /** Query grant: who may read. Several rules are OR. */
-  query: GrantDef<F>;
-  /**
-   * Mutate grant: who may write. Omit it and writes use the query grant.
-   * An explicit empty list denies every write.
-   */
-  mutate: GrantDef<F>;
-  /**
-   * Query grant.
-   * @deprecated Use `.query()`.
-   */
-  access: GrantDef<F>;
-  /**
-   * Mutate grant.
-   * @deprecated Use `.mutate()`.
-   */
-  write: GrantDef<F>;
+export type PolicySets<Es extends Entities> = {
+  [K in keyof ModelsOf<Es> as Plural<K & string>]: PolicyModel<ModelsOf<Es>[K]>;
 };
+
+type GrantFn<Es extends Entities> = (
+  sets: PolicySets<Es>,
+  me: Actor,
+) => RowSet | readonly RowSet[];
+
+/** Models whose `.query()` / `.mutate()` callbacks are typed against every name in `Es`. */
+export type Granted<Es extends Entities> = {
+  [K in keyof Es]: WithGrants<Es[K], Es>;
+};
+
+export type WithGrants<E extends EntityDef, Es extends Entities> = E & {
+  query(define: GrantFn<Es>): WithGrants<E, Es>;
+  mutate(define: GrantFn<Es>): WithGrants<E, Es>;
+  /** @deprecated Use `.query()`. */
+  access(define: GrantFn<Es>): WithGrants<E, Es>;
+  /** @deprecated Use `.mutate()`. */
+  write(define: GrantFn<Es>): WithGrants<E, Es>;
+};
+
+type LooseGrant = (sets: { [name: string]: PolicyModel<EntityDef> }, me: Actor) => RowSet | readonly RowSet[];
+
+/** The fields object. `.query()` / `.mutate()` are typed by `Schema.grants`, not here. */
+export type Ruled<F extends EntityDef> = F;
+
+/** `not("done")` — the field must not hold that value. Still an index check. */
+export function not<T extends string | number | boolean>(value: T | readonly T[]): { readonly not: T | readonly T[] } {
+  return { not: value };
+}
+
+/** Plural of a `Schema.build` key. `issue` → `issues`, `issueClaim` → `issueClaims`. */
+export function pluralize(name: string): string {
+  if (/(?:ch|sh|s|x|z)$/.test(name)) return `${name}es`;
+  if (/[^aeiou]y$/.test(name)) return `${name.slice(0, -1)}ies`;
+  return `${name}s`;
+}
 
 /**
  * Where a stamped entity keeps its name. A symbol, and non-enumerable, so
  * iterating an entity still yields exactly its fields and nothing else.
  */
 const ENTITY_NAME = Symbol("entityName");
+const MODELS = Symbol("schemaModels");
 
 /**
  * The name an entity was registered under. Everything downstream of the schema —
@@ -369,6 +399,11 @@ export class AppSchema<Es extends Entities = Entities> {
       if (stamped === undefined) {
         Object.defineProperty(entity, ENTITY_NAME, { value: name });
       }
+      Object.defineProperty(entity, MODELS, {
+        value: entities,
+        enumerable: false,
+        configurable: true,
+      });
     }
     this.flat = flattenEntities(entities);
     this.hash = schemaHash(entities);
@@ -396,12 +431,20 @@ export const Schema = {
       }
     }
     const install = (symbol: symbol, label: string) => {
-      return (define: (db: PolicyDb, me: Actor) => RowSet | readonly RowSet[]) => {
+      return (define: LooseGrant) => {
         let cached: readonly RowSet[] | undefined;
         const slot: PolicySlot = {
           compile() {
             if (cached) return cached;
-            const built = define(policyDbFor(fields), actor);
+            const models = (fields as { [MODELS]?: Entities })[MODELS];
+            if (!models) {
+              throw new Error("Schema.build these models before a policy runs.");
+            }
+            const sets: { [name: string]: PolicyModel<EntityDef> } = {};
+            for (const [name, entity] of Object.entries(models)) {
+              sets[pluralize(name)] = policyModel(entity);
+            }
+            const built = define(sets, actor);
             cached = normalizePolicy(built, fields, label);
             return cached;
           },
@@ -434,6 +477,15 @@ export const Schema = {
   /** Assemble the app's schema: `Schema.build({ user: User, team: Team, todo: Todo })`. */
   build<Es extends Entities>(entities: Es): AppSchema<Es> {
     return new AppSchema(entities);
+  },
+
+  /**
+   * Type the policy callbacks against every model. Keys are singular; the
+   * callback receives their plurals (`issue` → `issues`). Call this before
+   * `Schema.build`, and attach `.query()` / `.mutate()` on the result.
+   */
+  grants<Es extends { [K in keyof Es]: EntityDef }>(entities: Es): Granted<Es> {
+    return entities as Granted<Es>;
   },
 
   string: () =>
@@ -661,21 +713,9 @@ export function fieldOf(schema: Schema, predicate: Id): Field {
  * and server each compute it from the code they are running; a mismatch means the
  * two sides are different generations and must not talk past each other.
  */
-function policyDbFor<F extends EntityDef>(self: F): PolicyDb<F> {
-  return Object.assign(
-    <E extends EntityDef>(entity: E): PolicyModel<E> => policyModel(entity),
-    {
-      self: policyModel(self),
-      not<T extends string | number | boolean>(value: T | readonly T[]): NotCmp {
-        return { not: value as Value };
-      },
-    },
-  );
-}
-
 function policyModel<E extends EntityDef>(entity: E): PolicyModel<E> {
   return {
-    where(where: PolicyWhere<E>): RowQuery {
+    where(where: PolicyWhere<E>): RowSelection<E> {
       const spec = { ...(where as Record<string, unknown>) };
       for (const [field, value] of Object.entries(spec)) {
         if (!(entity[field] instanceof FieldBuilder)) {
@@ -707,7 +747,7 @@ function assertCmp(value: unknown, field: string): void {
   if (isActor(value) || isNotCmp(value) || isPickCmp(value) || isScalarCmp(value)) return;
   if (Array.isArray(value) && value.every(isScalarCmp)) return;
   throw new Error(
-    `where.${field} must be a value, me, db.not(...), or .pick(). A policy cannot filter rows with a function.`,
+    `where.${field} must be a value, me, not(...), or .pick(). A policy cannot filter rows with a function.`,
   );
 }
 

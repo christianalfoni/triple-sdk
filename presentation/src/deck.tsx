@@ -184,18 +184,14 @@ function Model() {
       <div className="split">
         <pre>{code(
           <>
-            <span className="c-key">export const</span> Issue = Schema.from({"{"}
-            {"\n"}  title: Schema.string(), status: Schema.string(),
-            {"\n"}  owner: Schema.ref(User), team: Schema.ref(Team),
-            {"\n"}{"}"})
-            {"\n"}  .<span className="c-fn">query</span>((db, me) =&gt; [
-            {"\n"}    db.self.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-str">&quot;draft&quot;</span> {"}"}),
-            {"\n"}    db.self.<span className="c-fn">where</span>({ "{"}
-            {"\n"}      team: db(Member).<span className="c-fn">where</span>({ "{"} user: me {"}"}).<span className="c-fn">pick</span>(<span className="c-str">&quot;team&quot;</span>),
-            {"\n"}      status: db.<span className="c-fn">not</span>(<span className="c-str">&quot;draft&quot;</span>),
-            {"\n"}    {"}"}),
-            {"\n"}  ])
-            {"\n"}  .<span className="c-fn">mutate</span>((db, me) =&gt; db.self.<span className="c-fn">where</span>({ "{"} owner: me {"}"}));
+            Issue.<span className="c-fn">query</span>(({ "{"} issues, members {"}"}, me) =&gt; [
+            {"\n"}  issues.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-str">&quot;draft&quot;</span> {"}"}),
+            {"\n"}  issues.<span className="c-fn">where</span>({ "{"}
+            {"\n"}    team: members.<span className="c-fn">where</span>({ "{"} user: me {"}"}).<span className="c-fn">pick</span>(<span className="c-str">&quot;team&quot;</span>),
+            {"\n"}    status: <span className="c-fn">not</span>(<span className="c-str">&quot;draft&quot;</span>),
+            {"\n"}  {"}"}),
+            {"\n"}]).<span className="c-fn">mutate</span>(({ "{"} issues {"}"}, me) =&gt;
+            {"\n"}  issues.<span className="c-fn">where</span>({ "{"} owner: me {"}"}))
           </>,
         )}</pre>
         <div className="legend">
@@ -218,9 +214,8 @@ function Functions() {
       <div className="split">
         <pre>{code(
           <>
-            <span className="c-key">export const</span> openForMe = <span className="c-fn">query</span>(<span className="c-key">async</span> (db, {"{"} me {"}"}) =&gt; {"{"}
-            {"\n"}  <span className="c-key">const</span> issues = <span className="c-key">await</span> db.find(Issue, {"{"} owner: me {"}"});
-            {"\n"}  <span className="c-key">return</span> issues.filter((issue) =&gt; issue.status !== <span className="c-str">&quot;done&quot;</span>);
+            <span className="c-key">export const</span> openForMe = <span className="c-fn">query</span>(schema, <span className="c-key">async</span> ({ "{"} issues {"}"}, {"{"} me {"}"}) =&gt; {"{"}
+            {"\n"}  <span className="c-key">return</span> <span className="c-key">await</span> issues.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-fn">not</span>(<span className="c-str">&quot;done&quot;</span>) {"}"});
             {"\n"}{"}"});
           </>,
         )}</pre>

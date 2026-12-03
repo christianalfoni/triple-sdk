@@ -3,7 +3,7 @@
  */
 
 import { query, type EntityRow, type FunctionQueryResult } from "./fnquery.ts";
-import { Schema, type FieldBuilder } from "./schema.ts";
+import { Schema, not, type FieldBuilder } from "./schema.ts";
 import type { Ref } from "./types.ts";
 
 type Equal<X, Y> =
@@ -19,11 +19,11 @@ const Issue = Schema.from({
   updatedAt: Schema.number(),
 });
 
-const openForMe = query(async (db, args: { me: Ref }) => {
-  const issues = await db.find(Issue, { owner: args.me });
-  return issues
-    .filter((issue) => issue.status !== "done")
-    .map((issue) => ({ id: issue.id, title: issue.title }));
+const schema = Schema.build({ user: User, issue: Issue });
+
+const openForMe = query(schema, async ({ issues }, { me }) => {
+  const open = await issues.where({ owner: me, status: not("done") });
+  return open.map((issue) => ({ id: issue.id, title: issue.title }));
 });
 
 type Row = EntityRow<typeof Issue>;
@@ -35,8 +35,8 @@ type _result = Expect<Equal<FunctionQueryResult<typeof openForMe>, { id: string;
 
 export type _anchors = [_title, _note, _owner, _updated, _result, FieldBuilder<"string", false, false>];
 
-// @ts-expect-error owner is a ref, not a string
-query(async (db) => db.find(Issue, { owner: "user_a" }));
+// A caller id is a string. The read coerces it to `{ id }` on a ref field.
+query(schema, async ({ issues }, { me }) => issues.where({ owner: me }));
 
 // @ts-expect-error no such field
-query(async (db) => db.find(Issue, { missing: true }));
+query(schema, async ({ issues }) => issues.where({ missing: true }));

@@ -1,11 +1,9 @@
 import { query } from "../../sdk/shared/fnquery.ts";
-import type { Ref } from "../../sdk/shared/types.ts";
-import { Issue } from "./schema.ts";
+import { not } from "../../sdk/shared/schema.ts";
+import { schema } from "./schema.ts";
 
-/** The shape from the design note: filter in JavaScript, return a projection. */
-export const openForMe = query(async (db, { me }: { me: Ref }) => {
-  const issues = await db.find(Issue, { owner: me });
-  return issues
-    .filter((issue) => issue.status !== "done")
-    .map((issue) => ({ id: issue.id, title: issue.title }));
+/** Open issues for the signed-in caller. `me` comes from the connection, not the arguments. */
+export const openForMe = query(schema, async ({ issues }, { me }) => {
+  const open = await issues.where({ owner: me, status: not("done") });
+  return open.map((issue) => ({ id: issue.id, title: issue.title }));
 });

@@ -36,6 +36,7 @@ export type FnSyncPatch = {
 export type FnLiveHost = {
   schema: AppSchema;
   schemaHash: string;
+  actor?: string;
   view(): Readable;
   /** Nothing synced and nothing pending: a local run cannot be covered. */
   empty(): boolean;
@@ -270,6 +271,7 @@ export class FunctionLive<Result> {
         args: this.args,
         store: this.#host.view(),
         schema: this.#host.schema,
+        actor: this.#host.actor,
         limits: resolveFnLimits({ maxKeys: Number.MAX_SAFE_INTEGER }),
         widen: false,
       });

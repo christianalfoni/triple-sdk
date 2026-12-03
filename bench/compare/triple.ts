@@ -11,7 +11,7 @@
 import { TripleClient, type Transport } from "../../packages/sdk/src/sdk/client/index.ts";
 import { TripleServer } from "../../packages/sdk/src/sdk/server/server.ts";
 import { defineRegistry, query } from "../../packages/sdk/src/sdk/shared/fnquery.ts";
-import { Schema } from "../../packages/sdk/src/sdk/shared/schema.ts";
+import { Schema, not } from "../../packages/sdk/src/sdk/shared/schema.ts";
 import type { Ref } from "../../packages/sdk/src/sdk/shared/types.ts";
 
 const TEAMS = 20;
@@ -27,16 +27,19 @@ const Member = Schema.from({
   team: Schema.ref(Team),
   user: Schema.ref(User),
 });
-const Issue = Schema.from({
+const issue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
-}).query((db, me) => db.self.where({ team: db(Member).where({ user: me }).pick("team") }));
+});
+const Issue = Schema.grants({ user: User, team: Team, member: Member, issue }).issue.query(({ issues, members }, me) =>
+  issues.where({ team: members.where({ user: me }).pick("team") }),
+);
 const schema = Schema.build({ user: User, team: Team, member: Member, issue: Issue });
 
-const openCount = query(async (db, args: { team: Ref<typeof Team> }) => {
-  const issues = await db.find(Issue, { team: args.team });
-  return issues.filter((issue) => issue.status !== "done").length;
+const openCount = query(schema, async ({ issues }, _ctx, args: { team: Ref<typeof Team> }) => {
+  const open = await issues.where({ team: args.team, status: not("done") });
+  return open.length;
 });
 const registry = defineRegistry({ [openCount.hash]: openCount });
 

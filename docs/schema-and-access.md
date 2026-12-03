@@ -17,24 +17,20 @@ A value that does not match the field is rejected at the write, on the client dr
 ## Query grant
 
 ```ts
-export const Issue = Schema.from({
-  title: Schema.string(),
-  status: Schema.string(),
-  owner: Schema.ref(User),
-  team: Schema.ref(Team).optional(),
-})
-  .query((db, me) => [
-    db.self.where({ owner: me, status: "draft" }),
-    db.self.where({
-      team: db(Member).where({ user: me }).pick("team"),
-      status: db.not("draft"),
-    }),
-  ]);
+const { issue: Issue } = Schema.grants({ user, team, member, issue });
+
+Issue.query(({ issues, members }, me) => [
+  issues.where({ owner: me, status: "draft" }),
+  issues.where({
+    team: members.where({ user: me }).pick("team"),
+    status: not("draft"),
+  }),
+]);
 ```
 
-A policy is a row set. `where` is equalities. `pick` is a semi-join: the row's `team` is in the teams of `Member` rows whose `user` is the caller, checked by an index lookup, not by loading every issue. An array of row sets is a union. The policy runs on the unfiltered store, so it does not call another model's policy.
+A policy describes rows. It does not run a query. `where` is equalities. `pick` is a semi-join: the row's `team` is in the teams of `member` rows whose `user` is the caller, checked by an index lookup, not by loading every issue. An array of descriptions is a union. Names are the plurals of the `Schema.build` keys (`issue` → `issues`). The description is compiled against the unfiltered store, so it does not call another model's policy.
 
-`db.not("draft")` is still an equality check on that field. There is no callback over rows. `Policy.from` remains the escape hatch for a rule this cannot say.
+`not("draft")` is still an index check on that field. There is no callback over rows. `Policy.from` remains the escape hatch for a rule this cannot say.
 
 No `.query()` means the entity is public to every caller. That is the right default for a fixture and the wrong default for a user table. `.query(() => [])` is the opposite: nobody can read.
 
@@ -43,7 +39,7 @@ The sharing key is what the policy reads that varies by caller. `owner: me` keys
 ## Mutate grant
 
 ```ts
-.mutate((db, me) => db.self.where({ owner: me }))
+.mutate(({ issues }, me) => issues.where({ owner: me }))
 ```
 
 `.mutate()` uses the same row set. It is checked against the row the write leaves behind, so a create that sets `owner` to the actor passes `where({ owner: me })`. A delete is checked against the row that is about to disappear.

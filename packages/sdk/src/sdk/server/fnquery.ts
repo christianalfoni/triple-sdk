@@ -5,9 +5,10 @@
  * an unknown hash is an error. There is no path that evaluates a string.
  *
  * Watches with the same hash, the same args, and the same access class share
- * one execution. The class is the query grant from `.query()`: `where({ field: me })`
- * binds the actor, a `pick` binds the link keys — the teams they belong to. A
- * closure `Policy` is the escape hatch: unshared, and it wins when it is installed.
+ * one execution. The class is what the policy reads: `where({ field: me })`
+ * binds the actor, a `pick` binds the link keys — the teams they belong to.
+ * A function that reads `me` from its context is also keyed by the caller.
+ * A closure `Policy` is the escape hatch: unshared, and it wins when it is installed.
  *
  * A commit probes the topic index by hash: (E), (E, A), (A, V), (Model, A),
  * and — only for that attribute — the sorted ranges. One write re-runs each
@@ -32,6 +33,7 @@ import {
   defaultFnLimits,
   encodedInRange,
   executeFunctionQuery,
+  executionKey,
   hashResult,
   overlapsReadSet,
   parseWireHash,
@@ -170,7 +172,7 @@ export class FunctionQueryHost {
     const sub = subs.get(subKey);
     const resuming = message.resume === true && sub !== undefined;
     if (resuming) {
-      const existing = this.#execs.get(`${query.hash}\u0000${argsKeyValue}\u0000${accessKey}`);
+      const existing = this.#execs.get(executionKey(query, argsKeyValue, accessKey, actor));
       if (existing) return this.#account(this.#syncReply(existing, message.since));
     }
     if (!resuming) {
@@ -419,7 +421,7 @@ export class FunctionQueryHost {
     actor: Id,
     add: number,
   ): Promise<Exec> {
-    const id = `${query.hash}\u0000${argsKey(args)}\u0000${accessKey}`;
+    const id = executionKey(query, argsKey(args), accessKey, actor);
     const existing = this.#execs.get(id);
     if (existing) {
       existing.actors.set(actor, (existing.actors.get(actor) ?? 0) + add);
@@ -466,7 +468,7 @@ export class FunctionQueryHost {
     accessKey: string,
     count: number,
   ): void {
-    const id = `${sub.query.hash}\u0000${sub.argsKey}\u0000${accessKey}`;
+    const id = executionKey(sub.query, sub.argsKey, accessKey, actor);
     const exec = this.#execs.get(id);
     if (!exec) return;
     const next = (exec.actors.get(actor) ?? 0) - count;
@@ -533,6 +535,7 @@ export class FunctionQueryHost {
         limits: this.#limits,
         widen: true,
         access: (log) => this.#access(log, actor),
+        actor,
         cache,
         written,
       });
@@ -569,7 +572,7 @@ export class FunctionQueryHost {
     const args = assertJsonArgs(message.args);
     const query = this.#require(message.hash);
     const accessKey = this.#accessKey(actor);
-    return { query, args, accessKey, id: `${message.hash}\u0000${argsKey(args)}\u0000${accessKey}` };
+    return { query, args, accessKey, id: executionKey(query, argsKey(args), accessKey, actor) };
   }
 
   #accessKey(actor: Id): string {

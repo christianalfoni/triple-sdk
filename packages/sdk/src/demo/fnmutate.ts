@@ -8,18 +8,19 @@ import { TripleServer } from "../sdk/server/server.ts";
 import { hashQueryAst } from "../sdk/fn/extract.ts";
 import { MutationRejected, defineMutations, mutation } from "../sdk/shared/fnmutate.ts";
 import { defineRegistry, query, wireHash } from "../sdk/shared/fnquery.ts";
-import { Schema } from "../sdk/shared/schema.ts";
+import { Schema, not } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 const UserM = Schema.from({ name: Schema.string() });
-const IssueM = Schema.from({
+const issueM = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   owner: Schema.ref(UserM),
   assignee: Schema.ref(UserM).optional(),
   closedAt: Schema.number().optional(),
-})
-  .query((db, me) => [db.self.where({ owner: me }), db.self.where({ assignee: me })])
-  .mutate((db, me) => db.self.where({ owner: me }));
+});
+const IssueM = Schema.grants({ user: UserM, issue: issueM }).issue
+  .query(({ issues }, me) => [issues.where({ owner: me }), issues.where({ assignee: me })])
+  .mutate(({ issues }, me) => issues.where({ owner: me }));
 const schema = Schema.build({ user: UserM, issue: IssueM });
 
 const closeIssue = mutation(async (db, args: { id: Ref<typeof IssueM> }) => {
@@ -36,9 +37,9 @@ const mintIssue = mutation(async (db, args: { owner: Ref<typeof UserM> }) => {
   return id.id;
 });
 
-const openCount = query(async (db, args: { me: Ref<typeof UserM> }) => {
-  const issues = await db.find(IssueM, { owner: args.me });
-  return issues.filter((issue) => issue.status !== "done").length;
+const openCount = query(schema, async ({ issues }, { me }) => {
+  const open = await issues.where({ owner: me, status: not("done") });
+  return open.length;
 });
 
 const registry = defineRegistry({ [openCount.hash]: openCount });
@@ -174,8 +175,8 @@ async function testClientRoundTrip(): Promise<void> {
     return host.mutations.run(message, "user_a");
   };
 
-  const client = new TripleClient({ schema, transport });
-  const live = client.watch(openCount, { me: { id: "user_a" } });
+  const client = new TripleClient({ schema, transport, actor: "user_a" });
+  const live = client.watch(openCount);
   await live.ready;
   check("the watch starts at one open issue", live.data === 1, String(live.data));
 
@@ -199,6 +200,7 @@ async function testClientRoundTrip(): Promise<void> {
   await host.functions.idle();
   const reader = new TripleClient({
     schema,
+    actor: "user_a",
     transport: {
       query: async (message) => host.query(message, "user_a"),
       transact: async (message) => host.transact(message, "user_a"),
@@ -210,7 +212,7 @@ async function testClientRoundTrip(): Promise<void> {
       deltas: () => () => {},
     },
   });
-  const status = reader.watch(openCount, { me: { id: "user_a" } });
+  const status = reader.watch(openCount);
   await status.ready;
   check("reopened issue is visible to the owner", status.data === 1, String(status.data));
   let thrown: unknown;
@@ -225,8 +227,8 @@ async function testClientRoundTrip(): Promise<void> {
 
   fail = true;
   block = false;
-  const offlineClient = new TripleClient({ schema, transport });
-  const offlineWatch = offlineClient.watch(openCount, { me: { id: "user_a" } });
+  const offlineClient = new TripleClient({ schema, transport, actor: "user_a" });
+  const offlineWatch = offlineClient.watch(openCount);
   await offlineWatch.ready;
   // The owner's issue is done from the first close. Mint offline so there is a queued call.
   const mintedId = await offlineClient.mutate(mintIssue, { owner: { id: "user_a" } });

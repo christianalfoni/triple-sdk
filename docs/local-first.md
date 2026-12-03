@@ -31,7 +31,7 @@ live.subscribe((data) => {
 const client = new TripleClient({
   schema,
   transport,
-  sync: [keep(openForMe, { me })],
+  sync: [keep(openForMe)],
 });
 ```
 

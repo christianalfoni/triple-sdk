@@ -31,7 +31,6 @@ import {
   type MutationSeed,
 } from "../shared/fnmutate.ts";
 import {
-  FnQueryError,
   coveredKeys,
   isFunctionQuery,
   keyAV,
@@ -86,11 +85,16 @@ export type TripleClientOptions = {
   sync?: readonly WarmWatch[];
   /** How long an unwatched triple stays before it is dropped. Default 200ms. */
   fnGraceMs?: number;
+  /**
+   * Who this client is, for local runs of a function that reads `me`.
+   * The server does not trust this. It uses the connection.
+   */
+  actor?: Id;
 };
 
 /**
- * Note what this does NOT take: an identity. The client does not tell the server who
- * it is — the server derives that from the authenticated connection (SPEC §7.4).
+ * The client does not tell the server who it is. The server derives that from
+ * the authenticated connection (SPEC §7.4). `actor` is only for local runs.
  */
 export class TripleClient {
   /** The flat predicate map. The triple layer speaks predicates, not entities. */
@@ -156,6 +160,7 @@ export class TripleClient {
   #fnLives = new Set<FunctionLive<any>>();
   #warm = new Set<FunctionLive<any>>();
   #fnGraceMs: number;
+  #actor?: Id;
   /** triple key → holders. Count 0 is inside the grace window. */
   #factRefs = new Map<string, { triple: Triple; count: number; timer?: ReturnType<typeof setTimeout> }>();
   #covered = new Set<string>();
@@ -173,6 +178,7 @@ export class TripleClient {
     this.#transport = options.transport;
     this.#persistence = options.persistence;
     this.#fnGraceMs = options.fnGraceMs ?? 200;
+    this.#actor = options.actor;
     this.#hydrate();
     for (const item of options.sync ?? []) {
       this.#warm.add(this.watch(item.query, item.args) as FunctionLive<any>);
@@ -581,15 +587,15 @@ export class TripleClient {
    * Start watching a query: fetch what it needs, then keep its results current as
    * local writes land. Returns immediately with `status: "loading"`.
    *
-   * A function query (§6.11) is the same call with its args:
-   * `client.watch(openForMe, { me })`.
+   * A function query (§6.11) takes its arguments, never the caller:
+   * `client.watch(openForMe)`. The caller is the connection.
    */
   watch<E extends EntityDef, Sel, K extends (keyof E & string) | undefined>(
     query: QueryBuilder<E, Sel, K>,
   ): LiveQuery<E, Sel, K>;
   watch<Args extends object, Result>(
     query: FunctionQuery<Args, Result>,
-    args: Args,
+    ...rest: Record<string, never> extends Args ? [args?: Args] : [args: Args]
   ): FunctionLive<Result>;
   watch(
     query: QueryBuilder<EntityDef, unknown, undefined> | FunctionQuery<object, unknown>,
@@ -597,10 +603,7 @@ export class TripleClient {
   ): LiveQuery<EntityDef, unknown, undefined> | FunctionLive<unknown> {
     this.#assertCurrent();
     if (isFunctionQuery(query)) {
-      if (args === undefined) {
-        throw new FnQueryError("invalid_args", "A function query needs its args.");
-      }
-      const live = new FunctionLive(this.#fnHost(), query, args);
+      const live = new FunctionLive(this.#fnHost(), query, args ?? {});
       this.#fnLives.add(live as FunctionLive<any>);
       return live;
     }
@@ -695,23 +698,23 @@ export class TripleClient {
 
   /**
    * Re-run a declarative query against the local cache, or ask the server to run
-   * a function query once (§6.11): `await client.run(openForMe, { me })`.
+   * a function query once (§6.11): `await client.run(openForMe)`.
    */
   run<E extends EntityDef, Sel>(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     query: QueryBuilder<E, Sel, any>,
   ): EntityResult<E, Sel>[];
-  run<Args extends object, Result>(query: FunctionQuery<Args, Result>, args: Args): Promise<Result>;
+  run<Args extends object, Result>(
+    query: FunctionQuery<Args, Result>,
+    ...rest: Record<string, never> extends Args ? [args?: Args] : [args: Args]
+  ): Promise<Result>;
   run(
     query: QueryBuilder<EntityDef, unknown, undefined> | FunctionQuery<object, unknown>,
     args?: object,
   ): EntityResult<EntityDef, unknown>[] | Promise<unknown> {
     this.#assertCurrent();
     if (isFunctionQuery(query)) {
-      if (args === undefined) {
-        throw new FnQueryError("invalid_args", "A function query needs its args.");
-      }
-      return this.#runFunction(query, args);
+      return this.#runFunction(query, args ?? {});
     }
     return runQuery(this.#view(), this.schema, query);
   }
@@ -732,6 +735,7 @@ export class TripleClient {
     return {
       schema: this.#app,
       schemaHash: this.#schemaHash,
+      actor: this.#actor,
       view: () => this.#view(),
       empty: () => this.#confirmed.size === 0 && this.#pending.length === 0,
       pendingCount: () => this.#pending.length,

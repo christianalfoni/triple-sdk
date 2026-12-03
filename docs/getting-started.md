@@ -9,23 +9,26 @@ Names come from the keys in `Schema.build`. A ref's id prefix is that name: `iss
 ```ts
 import { Schema } from "triple-sdk/schema";
 
-export const User = Schema.from({
+const user = Schema.from({
   name: Schema.string(),
 });
 
-export const Issue = Schema.from({
+const issue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
-  owner: Schema.ref(User),
+  owner: Schema.ref(user),
   closedAt: Schema.number().optional(),
-})
-  .query((db, me) => db.self.where({ owner: me }))
-  .mutate((db, me) => db.self.where({ owner: me }));
+});
 
-export const schema = Schema.build({ user: User, issue: Issue });
+const { issue: Issue } = Schema.grants({ user, issue });
+Issue
+  .query(({ issues }, me) => issues.where({ owner: me }))
+  .mutate(({ issues }, me) => issues.where({ owner: me }));
+
+export const schema = Schema.build({ user, issue: Issue });
 ```
 
-`.query()` is the query grant: the rows a caller may read. `.mutate()` is the mutate grant: the rows they may write. Omit `.mutate()` and writes use the query grant. An array of row sets is a union. `where({ owner: me })` is the rows whose `owner` is the signed-in actor. `.access()` and `.write()` are the old names and still work. See [Schema and access](schema-and-access.md).
+`.query()` describes the rows a caller may read. It does not run a query. `.mutate()` describes the rows they may write. Omit `.mutate()` and writes use the query grant. An array of descriptions is a union. `where({ owner: me })` is the rows whose `owner` is the signed-in caller. The name `issues` is the plural of the `issue` key. `.access()` and `.write()` are the old names and still work. See [Schema and access](schema-and-access.md).
 
 ## A query
 
@@ -33,15 +36,13 @@ export const schema = Schema.build({ user: User, issue: Issue });
 import { query } from "triple-sdk/fn";
 import type { Ref } from "triple-sdk/types";
 
-export const openForMe = query(async (db, { me }: { me: Ref<typeof User> }) => {
-  const issues = await db.find(Issue, { owner: me });
-  return issues
-    .filter((issue) => issue.status !== "done")
-    .map((issue) => ({ id: issue.id, title: issue.title }));
+export const openForMe = query(schema, async ({ issues }, { me }) => {
+  const open = await issues.where({ owner: me, status: not("done") });
+  return open.map((row) => ({ id: row.id, title: row.title }));
 });
 ```
 
-`db.find` is an equality scan. The row is typed from `Schema.from`. On the server, a row the actor may not see is absent, not an error.
+`issues.where` is an indexed read. `me` is the signed-in caller, taken from the connection, not from the arguments. `not("done")` stays on that index. Mapping the rows in JS is fine. On the server, a row the caller may not see is absent, not an error.
 
 ## A mutation
 
@@ -86,10 +87,10 @@ import { keep } from "triple-sdk/fn";
 const client = new TripleClient({
   schema,
   transport: new HttpTransport("/api"),
-  sync: [keep(openForMe, { me })],
+  sync: [keep(openForMe)],
 });
 
-const live = client.watch(openForMe, { me });
+const live = client.watch(openForMe);
 await live.ready;
 live.subscribe((rows) => {
   // rows is undefined while the read is provisional

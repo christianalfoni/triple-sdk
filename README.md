@@ -4,81 +4,88 @@ A local-first sync engine on triples. You write a query or a mutation as an ordi
 
 ```ts
 // No .query(): anyone can read a team.
-export const Team = Schema.from({
-  name: Schema.string(),
-});
+const team = Schema.from({ name: Schema.string() });
 
-export const User = Schema.from({
+const user = Schema.from({
   name: Schema.string(),
   role: Schema.oneOf("admin", "member"),
 });
 
-export const Member = Schema.from({
-  team: Schema.ref(Team),
-  user: Schema.ref(User),
-})
-  // Rows where you are the user.
-  .query((db, me) => db.self.where({ user: me }))
-  // An empty list denies every client write.
-  .mutate(() => []);
+const member = Schema.from({
+  team: Schema.ref(team),
+  user: Schema.ref(user),
+});
 
-export const Issue = Schema.from({
+const issue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
-  owner: Schema.ref(User),
-  assignee: Schema.ref(User).optional(),
-  team: Schema.ref(Team),
+  owner: Schema.ref(user),
+  assignee: Schema.ref(user).optional(),
+  team: Schema.ref(team),
   closedAt: Schema.number().optional(),
-})
+});
+
+const comment = Schema.from({
+  body: Schema.string(),
+  author: Schema.ref(user),
+  issue: Schema.ref(issue),
+});
+
+// Keys are singular. A policy receives the plurals: issue → issues.
+const { member: Member, issue: Issue, comment: Comment } = Schema.grants({
+  user, team, member, issue, comment,
+});
+
+Member
+  // Rows where you are the user. This describes rows. It does not run a query.
+  .query(({ members }, me) => members.where({ user: me }))
+  .mutate(() => []); // an empty list denies every client write
+
+Issue
   // A list is a union. where() is equalities. pick() is a semi-join.
-  .query((db, me) => [
-    db.self.where({ owner: me, status: "draft" }), // your drafts
-    db.self.where({ assignee: me }), // issues assigned to you
-    db.self.where({
-      team: db(Member).where({ user: me }).pick("team"),
-      status: db.not("draft"), // teammates, once it leaves draft
+  .query(({ issues, members }, me) => [
+    issues.where({ owner: me, status: "draft" }), // your drafts
+    issues.where({ assignee: me }), // issues assigned to you
+    issues.where({
+      team: members.where({ user: me }).pick("team"),
+      status: not("draft"), // teammates, once it leaves draft
     }),
   ])
   // Narrower than read: a teammate who can see it still cannot change it.
-  .mutate((db, me) => db.self.where({ owner: me }));
+  .mutate(({ issues }, me) => issues.where({ owner: me }));
 
-export const Comment = Schema.from({
-  body: Schema.string(),
-  author: Schema.ref(User),
-  issue: Schema.ref(Issue),
-})
-  // The actor is the author, for read and write.
-  .query((db, me) => db.self.where({ author: me }))
-  .mutate((db, me) => db.self.where({ author: me }));
+Comment
+  .query(({ comments }, me) => comments.where({ author: me }))
+  .mutate(({ comments }, me) => comments.where({ author: me }));
 
-export const openForMe = query(async (db, { me }: { me: Ref<typeof User> }) => {
-  const issues = await db.find(Issue, { owner: me });
-  return issues.filter((issue) => issue.status !== "done").map((issue) => ({
-    id: issue.id,
-    title: issue.title,
-  }));
+export const schema = Schema.build({ user, team, member, issue: Issue, comment: Comment });
+
+// me is the signed-in caller, from the connection. It is not an argument.
+export const openForMe = query(schema, async ({ issues }, { me }) => {
+  const open = await issues.where({ owner: me, status: not("done") });
+  return open.map((row) => ({ id: row.id, title: row.title }));
 });
 
 export const closeIssue = mutation(async (db, { id }: { id: Ref<typeof Issue> }) => {
-  const issue = await db.get(id);
-  if (!issue || issue.status === "done") return;
+  const row = await db.get(id);
+  if (!row || row.status === "done") return;
   await db.set(id, { status: "done", closedAt: db.now() });
 });
 
-const live = client.watch(openForMe, { me });
+const live = client.watch(openForMe);
 await client.mutate(closeIssue, { id: issueId });
 ```
 
 | Form | What it allows | Shared execution |
 | --- | --- | --- |
 | `where({ author: me })` | The actor is that field | Yes. Callers with the same id |
-| `where({ team: db(Member).where({ user: me }).pick("team") })` | A membership row links the actor to that team | Yes. Callers who pick the same team ids |
-| `where({ status: "draft" })` and `db.not("draft")` | The row's field must match, or must not | Yes. Literals do not split callers |
+| `where({ team: members.where({ user: me }).pick("team") })` | A membership row links the actor to that team | Yes. Callers who pick the same team ids |
+| `where({ status: "draft" })` and `not("draft")` | The row's field must match, or must not | Yes. Literals do not split callers |
 | no `.query()` | Anyone can read | Yes, when the caller's other inputs match |
 | `.mutate(() => [])` | No client writes | |
 | `Policy.from` | A function. Roles, and a write rule for one field | No. One run per actor |
 
-A closure policy is the escape hatch, for a rule the list above cannot say. It is not shared across users. Installed on the server, it replaces the grants.
+A function query that reads `me` is keyed by that caller too, so two people do not share the run. A closure policy is the escape hatch, for a rule the list above cannot say. It is not shared across users. Installed on the server, it replaces the grants.
 
 ```ts
 const Policy = definePolicy({ actor: User });
@@ -179,17 +186,18 @@ export default { plugins: [functionQueries()] };
 new TripleServer({ schema, queries: queryRegistry, mutations: mutationRegistry });
 ```
 
-`keep(fn, args)` holds a watch for the life of the client. Put it on screens the user leaves and comes back to. When the screen unmounts, its own watch closes, and the kept one still holds the execution and the synced rows, so the next visit paints immediately.
+`keep(fn, args)` holds a watch for the life of the client. Put it on screens the user leaves and comes back to. When the screen unmounts, its own watch closes, and the kept one still holds the execution and the synced rows, so the next visit paints immediately. A query with no arguments, like `openForMe`, is just `keep(openForMe)`.
 
 ```ts
 const client = new TripleClient({
   schema,
   transport,
-  sync: [keep(openForMe, { me })],
+  actor: me, // local runs only. The server uses the connection.
+  sync: [keep(openForMe)],
 });
 
 // The list screen. Closing it does not drop the kept watch.
-const list = client.watch(openForMe, { me });
+const list = client.watch(openForMe);
 list.close();
 
 // The detail screen, while the list rows stay on the client.
@@ -197,7 +205,7 @@ const detail = client.watch(issueDetail, { id });
 detail.close();
 
 // Back on the list. The rows are already here.
-const again = client.watch(openForMe, { me });
+const again = client.watch(openForMe);
 ```
 
 A dropped connection retries with backoff and sends the same mutation seed again, so the server returns the original result instead of applying it twice. `Field.collabText()` is the one Yjs field. `client.presence(room)` is cursors and who's viewing, and it is never written to the log.

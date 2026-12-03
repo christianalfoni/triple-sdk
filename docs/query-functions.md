@@ -3,26 +3,30 @@
 A query is an async function. The build hashes it. The client sends the hash and the arguments. The server runs the copy it registered under that hash.
 
 ```ts
-export const openForMe = query(async (db, { me }: { me: Ref<typeof User> }) => {
-  const issues = await db.find(Issue, { owner: me });
-  return issues.filter((issue) => issue.status !== "done");
+export const openForMe = query(schema, async ({ issues }, { me }) => {
+  return await issues.where({ owner: me, status: not("done") });
 });
 ```
 
+The second argument is the context. `me` is the signed-in caller, from the connection on the server and from the client's `actor` on a local run. It is not a query argument, and a function that reads it is not shared across callers. The third argument is the client's arguments.
+
+`issues.where` is the same shape as a policy (`where`, `not`, `pick`) and it runs: an equality, a semi-join, or a range, by index. A `where` with no equality reads the whole model and warns. Mapping or shaping the rows in JS is fine. Filtering them in JS is the thing `where` replaces.
+
 The return value has to be JSON. `Date`, `undefined` inside an object, and class instances are errors.
 
-`client.watch(openForMe, { me })` stays subscribed. `client.run(openForMe, { me })` is one shot and returns the server's result. It does not fill the local store.
+`client.watch(openForMe)` stays subscribed. `client.run(openForMe)` is one shot and returns the server's result. It does not fill the local store.
 
-## db
+## Reads
 
-Three reads. Each entity is loaded with one EAV scan. A proxy records the fields the function actually touches, so the read set is not "the whole row" unless the function enumerates it.
+Each entity is loaded with one EAV scan. A proxy records the fields the function actually touches, so the read set is not "the whole row" unless the function enumerates it.
 
 | Call | What it does |
 | --- | --- |
-| `db.get(Issue, id)` | One entity, or null. A point get that then reads no field records the whole entity. |
-| `db.find(Issue, { owner: me })` | Equality. A value may be an array (`IN`) or a bound (`{ gte, lt }`). |
-| `db.find(Issue)` | Every entity of that type. This widens to attribute keys immediately. |
-| `db.follow(Issue, issue, "owner")` | The target of a ref. A list of refs follows to a list. |
+| `issues.get(id)` | One entity, or null. A point get that then reads no field records the whole entity. |
+| `issues.where({ owner: me, status: not("done") })` | Equality, plus an exclusion on the same index. A value may be an array (`IN`) or a bound (`{ gte, lt }`). |
+| `issues.where({ team: members.where({ user: me }).pick("team") })` | Semi-join. The picked ids are the `IN` list. |
+| `issues.where({})` | Every entity of that type. This warns, and widens to attribute keys. |
+| `issues.follow(issue, "owner")` | The target of a ref. A list of refs follows to a list. |
 
 An entity the actor may not see is null or missing from the list. A field the actor may not read is absent on the row. The client does not re-check this: its store only contains triples it was allowed to hold.
 

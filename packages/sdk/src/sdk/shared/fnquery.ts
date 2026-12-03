@@ -30,7 +30,18 @@
  */
 
 import { collabPlainText } from "./collab.ts";
-import { FieldBuilder, type AppSchema, type AnyFieldBuilder, type EntityDef } from "./schema.ts";
+import {
+  FieldBuilder,
+  isNotCmp,
+  isPickCmp,
+  pluralize,
+  type AppSchema,
+  type AnyFieldBuilder,
+  type EntityDef,
+  type PickCmp,
+  type Plural,
+  type RowSelection,
+} from "./schema.ts";
 import { uniformAccess } from "./access.ts";
 import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
 import type { EntityResult, ValueOfField } from "./query.ts";
@@ -86,8 +97,11 @@ export type WarmWatch = {
   args: Record<string, unknown>;
 };
 
-export function keep<A extends object>(query: FunctionQuery<A, unknown>, args: A): WarmWatch {
-  return { query: query as AnyFunctionQuery, args: args as Record<string, unknown> };
+export function keep<A extends object>(
+  query: FunctionQuery<A, unknown>,
+  ...rest: Record<string, never> extends A ? [args?: A] : [args: A]
+): WarmWatch {
+  return { query: query as AnyFunctionQuery, args: (rest[0] ?? {}) as Record<string, unknown> };
 }
 
 export function wireHash(astHash: string, schemaHash: string): string {
@@ -728,6 +742,46 @@ export type FollowOne<E extends EntityDef, K extends RefKeys<E>> = E[K] extends 
   : never;
 
 /**
+ * The caller, supplied by the server from the connection (and by the client
+ * for a local run). It is not a query argument. Reading `me` puts the caller
+ * in the sharing key, so two people do not share that execution.
+ */
+export type QueryCtx = {
+  readonly me: Id;
+};
+
+type QueryCmp<B> = B extends AnyFieldBuilder
+  ? ValueOfField<B> | readonly ValueOfField<B>[] | Bound<ValueOfField<B>> | { not: ValueOfField<B> | readonly ValueOfField<B>[] } | (B extends FieldBuilder<"ref", boolean, boolean, unknown> ? Id | PickCmp : never)
+  : never;
+
+/** Same shape as a policy `where`: equalities, `not`, `pick`, and an indexed range. */
+export type QueryWhere<E extends EntityDef> = {
+  [K in keyof E]?: QueryCmp<E[K]>;
+};
+
+/**
+ * One model's rows inside a function query. `where` runs an indexed read.
+ * `pick` is the same semi-join description a policy uses, and it is resolved
+ * by index, not by loading every row and filtering in JS.
+ */
+export type QueryModel<E extends EntityDef> = {
+  where(where: QueryWhere<E>): Promise<EntityRow<E>[]> & RowSelection<E>;
+  get(id: Id | Ref): Promise<EntityRow<E> | null>;
+  follow<K extends RefKeys<E>>(row: EntityRow<E>, field: K): Promise<FollowOne<E, K>>;
+  follow<K extends RefKeys<E>>(rows: readonly EntityRow<E>[], field: K): Promise<EntityRow<RefTargetOf<E[K]>>[]>;
+};
+
+type ModelsOf<Es> = {
+  [K in keyof Es as string extends K ? never : number extends K ? never : K & string]: Es[K] extends EntityDef
+    ? Es[K]
+    : never;
+};
+
+export type QuerySets<Es extends Record<string, EntityDef>> = {
+  [K in keyof ModelsOf<Es> as Plural<K & string>]: QueryModel<ModelsOf<Es>[K]>;
+};
+
+/**
  * The handle a function query receives. `get` / `find` load a whole entity in
  * one EAV read; the read set records the attributes the function then touches.
  */
@@ -766,7 +820,7 @@ function warnFullScan(entity: EntityDef): void {
   if (fullScans.has(name)) return;
   fullScans.add(name);
   console.warn(
-    `find(${name}) reads every ${name}. Pass a where equality so the read stays on an index. A policy cannot do this: where() and pick() are the only forms.`,
+    `${name}.where() with no equality reads every ${name}. Pass an equality so the read stays on an index. A policy cannot scan: where() and pick() are its only forms.`,
   );
 }
 
@@ -785,8 +839,7 @@ class QueryDb {
     return this.#timed(() => this.#get(entity, typeof id === "string" ? id : id.id, true));
   }
 
-  async find<E extends EntityDef>(entity: E, where?: Where<E>): Promise<EntityRow<E>[]> {
-    if (where === undefined || Object.keys(where).length === 0) warnFullScan(entity);
+  async find<E extends EntityDef>(entity: E, where?: Where<E> | Record<string, unknown>): Promise<EntityRow<E>[]> {
     return this.#timed(() => this.#find(entity, where));
   }
 
@@ -891,37 +944,44 @@ class QueryDb {
     return grouped;
   }
 
-  #find<E extends EntityDef>(entity: E, where: Where<E> | undefined): EntityRow<E>[] {
+  #find<E extends EntityDef>(entity: E, where: Where<E> | Record<string, unknown> | undefined): EntityRow<E>[] {
+    const entries = Object.entries(where ?? {});
+    const positive: [string, unknown][] = [];
+    const negative: [string, unknown][] = [];
+    const picks: [string, PickCmp][] = [];
+    for (const [field, expected] of entries) {
+      if (!(field in entity)) {
+        throw new FnQueryError("invalid_args", `${entityName(entity)} has no field "${field}".`);
+      }
+      if (isNotCmp(expected)) negative.push([field, expected.not]);
+      else if (isPickCmp(expected)) picks.push([field, expected]);
+      else positive.push([field, expected]);
+    }
+    if (positive.length === 0 && picks.length === 0) warnFullScan(entity);
+
     const equalities: { predicate: string; encoded: string }[] = [];
-    if (where !== undefined) {
-      for (const [field, expected] of Object.entries(where)) {
-        if (!(field in entity)) {
-          throw new FnQueryError(
-            "invalid_args",
-            `${entityName(entity)} has no field "${field}".`,
-          );
-        }
-        if (!Array.isArray(expected) && !isBound(expected)) {
-          equalities.push({ predicate: predicateOf(entity, field), encoded: encodeValue(expected as Value) });
-        }
+    for (const [field, expected] of positive) {
+      if (!Array.isArray(expected) && !isBound(expected)) {
+        equalities.push({ predicate: predicateOf(entity, field), encoded: encodeValue(expected as Value) });
       }
     }
-    const cacheKey = `${entityName(entity)}\u0000${canonicalJson(where ?? {})}`;
-    const reused = this.#reuse(cacheKey, equalities);
-    if (reused) return this.#materialize(entity, reused, equalities, true);
+    const cacheKey = `${entityName(entity)}\u0000${canonicalJson(plainWhere(where ?? {}))}`;
+    const reused = this.#reuse(cacheKey, equalities, negative.map(([field]) => predicateOf(entity, field)));
+    if (reused) return this.#filterNot(this.#materialize(entity, reused, equalities, true), negative);
 
     let ids: Set<string> | undefined;
-    if (where === undefined || Object.keys(where).length === 0) {
+    if (positive.length === 0 && picks.length === 0) {
       ids = this.#scanAll(entity);
     } else {
-      for (const [field, expected] of Object.entries(where)) {
-        if (!(field in entity)) {
-          throw new FnQueryError(
-            "invalid_args",
-            `${entityName(entity)} has no field "${field}".`,
-          );
-        }
+      for (const [field, expected] of positive) {
         const matched = this.#constrain(predicateOf(entity, field), expected);
+        ids = ids === undefined ? matched : intersect(ids, matched);
+      }
+      for (const [field, pick] of picks) {
+        const matched = new Set<string>();
+        for (const value of this.#picked(pick)) {
+          for (const id of this.#equality(predicateOf(entity, field), value)) matched.add(id);
+        }
         ids = ids === undefined ? matched : intersect(ids, matched);
       }
     }
@@ -933,15 +993,40 @@ class QueryDb {
         for (const [id, grouped] of prefetched) this.cache.rows.set(id, grouped);
       }
     }
-    return this.#materialize(entity, idList, equalities, false, prefetched);
+    return this.#filterNot(this.#materialize(entity, idList, equalities, false, prefetched), negative);
+  }
+
+  /**
+   * A `not` is applied to the rows the equalities already selected. Reading the
+   * field through the row records one key for that equality, not one per row.
+   */
+  #filterNot<E extends EntityDef>(rows: EntityRow<E>[], negative: [string, unknown][]): EntityRow<E>[] {
+    if (negative.length === 0) return rows;
+    return rows.filter((row) =>
+      negative.every(([field, excluded]) => !holds((row as Record<string, unknown>)[field] as Value, excluded)),
+    );
+  }
+
+  #picked(pick: PickCmp): Value[] {
+    const rows = this.#find(pick.entity, pick.where);
+    const values: Value[] = [];
+    for (const row of rows) {
+      const value = (row as Record<string, unknown>)[pick.field];
+      if (value !== undefined) values.push(value as Value);
+    }
+    return values;
   }
 
   /** True when the write cannot change which rows match the equalities. */
-  #reuse(cacheKey: string, equalities: { predicate: string; encoded: string }[]): string[] | undefined {
+  #reuse(
+    cacheKey: string,
+    equalities: { predicate: string; encoded: string }[],
+    also: string[] = [],
+  ): string[] | undefined {
     if (!this.cache || !this.written || equalities.length === 0) return undefined;
     const idList = this.cache.lists.get(cacheKey);
     if (!idList) return undefined;
-    const filters = new Set(equalities.map((equality) => equality.predicate));
+    const filters = new Set([...equalities.map((equality) => equality.predicate), ...also]);
     for (const predicates of this.written.values()) {
       for (const predicate of predicates) {
         if (filters.has(predicate)) return undefined;
@@ -1176,6 +1261,81 @@ function cloneOut(value: Value): unknown {
   return value;
 }
 
+function holds(actual: Value | undefined, expected: unknown): boolean {
+  if (Array.isArray(expected)) return expected.some((item) => holds(actual, item));
+  if (actual === undefined || expected === undefined) return false;
+  if (isRef(actual) && isRef(expected as Value)) return actual.id === (expected as Ref).id;
+  return actual === expected;
+}
+
+function plainWhere(where: object): unknown {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(where)) out[key] = plainValue(value);
+  return out;
+}
+
+function plainValue(value: unknown): unknown {
+  if (isPickCmp(value)) {
+    return { pick: entityName(value.entity), field: value.field, where: plainWhere(value.where) };
+  }
+  if (isNotCmp(value)) return { not: plainValue(value.not) };
+  if (Array.isArray(value)) return value.map((item) => plainValue(item));
+  return value;
+}
+
+function querySets(db: QueryDb, schema: AppSchema, me: Id): QuerySets<Record<string, EntityDef>> {
+  const sets: Record<string, QueryModel<EntityDef>> = {};
+  for (const [name, entity] of Object.entries(schema.entities)) {
+    sets[pluralize(name)] = queryModel(db, entity, me);
+  }
+  return sets;
+}
+
+function queryModel<E extends EntityDef>(db: QueryDb, entity: E, me: Id): QueryModel<E> {
+  return {
+    where(where: QueryWhere<E>) {
+      const spec = coerceWhere(entity, where as Record<string, unknown>, me);
+      const selection: RowSelection<E> = Object.assign(
+        { kind: "rows" as const, entity, where: spec },
+        {
+          pick<K extends string>(field: K): PickCmp {
+            if (!(entity[field] instanceof FieldBuilder)) {
+              throw new FnQueryError("invalid_args", `pick names "${field}", which is not a field.`);
+            }
+            return { kind: "pick", entity, where: spec, field };
+          },
+        },
+      );
+      const promise = Promise.resolve().then(() => db.find(entity, spec));
+      return Object.assign(promise, selection);
+    },
+    get(id: Id | Ref) {
+      return Promise.resolve(db.get(entity, id));
+    },
+    follow(row: EntityRow<E> | readonly EntityRow<E>[], field: string) {
+      return Promise.resolve(db.follow(entity, row as EntityRow<E>, field as never));
+    },
+  } as QueryModel<E>;
+}
+
+function coerceWhere(entity: EntityDef, where: Record<string, unknown>, me: Id): Record<string, unknown> {
+  const spec: Record<string, unknown> = {};
+  for (const [field, value] of Object.entries(where)) {
+    spec[field] = coerceCmp(entity, field, value, me);
+  }
+  return spec;
+}
+
+function coerceCmp(entity: EntityDef, field: string, value: unknown, me: Id): unknown {
+  if (isNotCmp(value)) return { not: coerceCmp(entity, field, value.not, me) };
+  if (isPickCmp(value) || isBound(value) || Array.isArray(value)) return value;
+  const builder = entity[field];
+  if (builder instanceof FieldBuilder && builder.field.type === "ref" && value === me) {
+    return { id: me };
+  }
+  return value;
+}
+
 function isBound(value: unknown): value is Bound<unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const keys = Object.keys(value);
@@ -1209,11 +1369,17 @@ export type FunctionQueryResult<Q> = Q extends FunctionQuery<any, infer R> ? R :
 
 export class FunctionQuery<Args extends object, Result> {
   readonly kind = "function-query" as const;
-  readonly fn: (db: Db, args: Args) => Result | Promise<Result>;
+  readonly fn: (sets: QuerySets<Record<string, EntityDef>>, ctx: QueryCtx, args: Args) => Result | Promise<Result>;
+  /** True when the function reads `me`. Those executions are not shared across callers. */
+  readonly readsMe: boolean;
   hash: string;
 
-  constructor(fn: (db: Db, args: Args) => Result | Promise<Result>, hash?: string) {
+  constructor(
+    fn: (sets: QuerySets<Record<string, EntityDef>>, ctx: QueryCtx, args: Args) => Result | Promise<Result>,
+    hash?: string,
+  ) {
     this.fn = fn;
+    this.readsMe = readsCaller(fn);
     this.hash = hash ?? hashText(fn.toString());
   }
 
@@ -1223,11 +1389,32 @@ export class FunctionQuery<Args extends object, Result> {
   }
 }
 
-export function query<Args extends object, Result>(
-  fn: (db: Db, args: Args) => Result | Promise<Result>,
+export function query<Es extends Record<string, EntityDef>, Args extends object = Record<string, never>, Result = unknown>(
+  schema: AppSchema<Es>,
+  fn: (sets: QuerySets<Es>, ctx: QueryCtx, args: Args) => Result | Promise<Result>,
   hash?: string,
 ): FunctionQuery<Args, Result> {
-  return new FunctionQuery(fn, hash);
+  void schema;
+  return new FunctionQuery(fn as FunctionQuery<Args, Result>["fn"], hash);
+}
+
+/** Sharing key. A function that reads `me` is keyed by the caller as well as the policy. */
+export function executionKey(
+  query: { hash: string; readsMe: boolean },
+  args: string,
+  accessKey: string,
+  actor: string,
+): string {
+  const base = `${query.hash}\u0000${args}\u0000${accessKey}`;
+  return query.readsMe ? `${base}\u0000${actor}` : base;
+}
+
+function readsCaller(fn: Function): boolean {
+  const source = fn.toString();
+  const arrow = source.indexOf("=>");
+  const head = arrow === -1 ? source.slice(0, source.indexOf("{")) : source.slice(0, arrow);
+  if (/\{[^{}]*\bme\b[^{}]*\}/.test(head)) return true;
+  return /\.\s*me\b/.test(source);
 }
 
 export function isFunctionQuery(value: unknown): value is FunctionQuery<object, unknown> {
@@ -1303,6 +1490,8 @@ export async function executeFunctionQuery(options: {
   /** When false, keep every fine key. The client does; the server widens. */
   widen?: boolean;
   access?: (log: ReadCapture) => FnAccess;
+  /** The connection's caller. Local runs pass the client's actor. Not a query argument. */
+  actor?: Id;
   /** Reused across re-runs of the same execution. */
   cache?: FindCache;
   /** Predicates this re-run's write changed, per entity. Absent on the first run. */
@@ -1312,9 +1501,10 @@ export async function executeFunctionQuery(options: {
   const log = new ReadCapture(options.query.hash, limits, performance.now());
   const access = options.access?.(log) ?? {};
   const db = new QueryDb(options.store, log, access, options.cache, options.written);
+  const sets = querySets(db, options.schema, options.actor ?? "");
   let returned: unknown;
   try {
-    returned = await options.query.fn(db as unknown as Db, options.args as never);
+    returned = await options.query.fn(sets, { me: options.actor ?? "" }, options.args as never);
   } catch (cause) {
     if (cause instanceof FnQueryError) throw cause;
     const detail = cause instanceof Error ? cause.message : String(cause);

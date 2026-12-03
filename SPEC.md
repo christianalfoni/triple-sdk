@@ -755,13 +755,13 @@ A query may be an ordinary async function instead of a `Query` builder. The
 same function runs on the server and on the client.
 
 ```ts
-export const openForMe = query(async (db, { me }: { me: Ref<User> }) => {
-  const issues = await db.find(Issue, { owner: me });
-  return issues.filter(i => i.status !== "done").map(i => ({ id: i.id, title: i.title }));
+export const openForMe = query(schema, async ({ issues }, { me }) => {
+  const open = await issues.where({ owner: me, status: not("done") });
+  return open.map(i => ({ id: i.id, title: i.title }));
 });
 
-client.watch(openForMe, { me });       // live
-await client.run(openForMe, { me });   // one-off
+client.watch(openForMe);       // live
+await client.run(openForMe);   // one-off
 ```
 
 **The build, not the wire, carries the code.** A Vite plugin (or
