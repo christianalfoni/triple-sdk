@@ -742,6 +742,8 @@ class QueryDb {
     private readonly base: Readable,
     private readonly log: ReadCapture,
     private readonly access: FnAccess,
+    private readonly cache?: FindCache,
+    private readonly written?: ReadonlyMap<string, ReadonlySet<string>>,
   ) {}
 
   async get<E extends EntityDef>(entity: E, id: Id | Ref): Promise<EntityRow<E> | null> {
@@ -854,8 +856,25 @@ class QueryDb {
   }
 
   #find<E extends EntityDef>(entity: E, where: Where<E> | undefined): EntityRow<E>[] {
-    let ids: Set<string> | undefined;
     const equalities: { predicate: string; encoded: string }[] = [];
+    if (where !== undefined) {
+      for (const [field, expected] of Object.entries(where)) {
+        if (!(field in entity)) {
+          throw new FnQueryError(
+            "invalid_args",
+            `${entityName(entity)} has no field "${field}".`,
+          );
+        }
+        if (!Array.isArray(expected) && !isBound(expected)) {
+          equalities.push({ predicate: predicateOf(entity, field), encoded: encodeValue(expected as Value) });
+        }
+      }
+    }
+    const cacheKey = `${entityName(entity)}\u0000${canonicalJson(where ?? {})}`;
+    const reused = this.#reuse(cacheKey, equalities);
+    if (reused) return this.#materialize(entity, reused, equalities, true);
+
+    let ids: Set<string> | undefined;
     if (where === undefined || Object.keys(where).length === 0) {
       ids = this.#scanAll(entity);
     } else {
@@ -866,25 +885,68 @@ class QueryDb {
             `${entityName(entity)} has no field "${field}".`,
           );
         }
-        const predicate = predicateOf(entity, field);
-        if (!Array.isArray(expected) && !isBound(expected)) {
-          equalities.push({ predicate, encoded: encodeValue(expected as Value) });
-        }
-        const matched = this.#constrain(predicate, expected);
+        const matched = this.#constrain(predicateOf(entity, field), expected);
         ids = ids === undefined ? matched : intersect(ids, matched);
       }
     }
     const idList = [...(ids ?? [])].sort();
     const prefetched = this.#prefetch(entity, idList);
+    if (this.cache && equalities.length > 0) {
+      this.cache.lists.set(cacheKey, idList);
+      if (prefetched) {
+        for (const [id, grouped] of prefetched) this.cache.rows.set(id, grouped);
+      }
+    }
+    return this.#materialize(entity, idList, equalities, false, prefetched);
+  }
+
+  /** True when the write cannot change which rows match the equalities. */
+  #reuse(cacheKey: string, equalities: { predicate: string; encoded: string }[]): string[] | undefined {
+    if (!this.cache || !this.written || equalities.length === 0) return undefined;
+    const idList = this.cache.lists.get(cacheKey);
+    if (!idList) return undefined;
+    const filters = new Set(equalities.map((equality) => equality.predicate));
+    for (const predicates of this.written.values()) {
+      for (const predicate of predicates) {
+        if (filters.has(predicate)) return undefined;
+      }
+    }
+    const inList = new Set(idList);
+    for (const id of this.written.keys()) {
+      if (!inList.has(id)) continue;
+      this.cache.rows.set(id, this.#load(id));
+    }
+    return idList;
+  }
+
+  #materialize<E extends EntityDef>(
+    entity: E,
+    idList: string[],
+    equalities: { predicate: string; encoded: string }[],
+    fromCache: boolean,
+    prefetched?: Map<string, Map<string, Triple[]>>,
+  ): EntityRow<E>[] {
+    for (const equality of equalities) this.log.noteEquality(equality.predicate, equality.encoded);
     const rows: EntityRow<E>[] = [];
     const returned: string[] = [];
     for (const id of idList) this.log.scoped.set(id, equalities);
     for (const id of idList) {
-      const row = prefetched
-        ? this.#fromGrouped(entity, id, prefetched.get(id))
+      const grouped = fromCache ? this.cache?.rows.get(id) : prefetched?.get(id);
+      // Cached rows already passed the query grant. Membership and the equality
+      // fields are unchanged on this path, so the grant is not re-checked per row.
+      const row = grouped
+        ? fromCache
+          ? this.#proxy(entity, id, grouped)
+          : this.#fromGrouped(entity, id, grouped)
         : this.#get(entity, id, false);
       if (!row) continue;
       rows.push(row);
+      if (fromCache && this.cache) {
+        const stored = this.cache.rows.get(id);
+        for (const equality of equalities) {
+          for (const triple of stored?.get(equality.predicate) ?? []) this.log.rememberCandidate(triple);
+        }
+      }
       returned.push(id);
     }
     this.log.shipCandidates(returned);
@@ -1164,6 +1226,15 @@ export type ExecutedQuery = {
 };
 
 /**
+ * Ids and rows from the last equality `find` in this execution.
+ * A later write that does not change who matches reloads only the entities it touched.
+ */
+export type FindCache = {
+  lists: Map<string, string[]>;
+  rows: Map<string, Map<string, Triple[]>>;
+};
+
+/**
  * Run one function against `store`. `access` is how the server installs the
  * caller's policy: the hooks see a recording view of the store, so permission
  * reads join the read set. The client passes no access — its store is already
@@ -1178,11 +1249,15 @@ export async function executeFunctionQuery(options: {
   /** When false, keep every fine key. The client does; the server widens. */
   widen?: boolean;
   access?: (log: ReadCapture) => FnAccess;
+  /** Reused across re-runs of the same execution. */
+  cache?: FindCache;
+  /** Predicates this re-run's write changed, per entity. Absent on the first run. */
+  written?: ReadonlyMap<string, ReadonlySet<string>>;
 }): Promise<ExecutedQuery> {
   const limits = resolveFnLimits(options.limits);
   const log = new ReadCapture(options.query.hash, limits, performance.now());
   const access = options.access?.(log) ?? {};
-  const db = new QueryDb(options.store, log, access);
+  const db = new QueryDb(options.store, log, access, options.cache, options.written);
   let returned: unknown;
   try {
     returned = await options.query.fn(db as unknown as Db, options.args as never);

@@ -39,6 +39,7 @@ import {
   keyE,
   keyEA,
   keyMA,
+  type FindCache,
   recordingReadable,
   writeChanges,
   type EncodedRange,
@@ -75,6 +76,7 @@ type Exec = {
   /** Recent triple sets, oldest first, so a cursor still in the window diffs. */
   history: { version: number; triples: Triple[] }[];
   widened: boolean;
+  cache: FindCache;
   actors: Map<Id, number>;
   /** Full reset for a fresh watch. Reused until the execution changes. */
   snapshot?: { message: FnResultMessage; bytes: number };
@@ -220,7 +222,7 @@ export class FunctionQueryHost {
     const execs = [...this.#affected(delta)].filter((exec) => !this.#fresh.delete(exec));
     this.#fresh.clear();
     this.stats.matched += execs.length;
-    await Promise.all(execs.map((exec) => this.#rerun(exec, version)));
+    await Promise.all(execs.map((exec) => this.#rerun(exec, version, delta)));
   }
 
   /** A membership write changes who an actor is. Move their watches onto the new class. */
@@ -267,10 +269,16 @@ export class FunctionQueryHost {
     }
   }
 
-  async #rerun(exec: Exec, version: number): Promise<void> {
+  async #rerun(exec: Exec, version: number, delta: Delta): Promise<void> {
     this.stats.runs++;
     const actor = actorFrom(exec);
-    const out = await this.#execute(exec.query, exec.args, actor);
+    const written = new Map<string, Set<string>>();
+    for (const change of writeChanges(delta)) {
+      let predicates = written.get(change.entity);
+      if (!predicates) written.set(change.entity, (predicates = new Set()));
+      predicates.add(change.attribute);
+    }
+    const out = await this.#execute(exec.query, exec.args, actor, exec.cache, written);
     this.#unindex(exec);
     exec.pointKeys = [...out.read.keys];
     exec.ranges = out.read.ranges;
@@ -386,7 +394,7 @@ export class FunctionQueryHost {
       exec.actors.set(actor, (exec.actors.get(actor) ?? 0) + add);
       return exec;
     }
-    const started = this.#start(id, query, args, accessKey, actor, add);
+    const started = this.#start(id, query, args, accessKey, actor, add, { lists: new Map(), rows: new Map() });
     this.#starting.set(id, started);
     return started;
   }
@@ -398,15 +406,16 @@ export class FunctionQueryHost {
     accessKey: string,
     actor: Id,
     add: number,
+    cache: FindCache,
   ): Promise<Exec> {
     try {
-      const out = await this.#execute(query, args, actor);
+      const out = await this.#execute(query, args, actor, cache);
       const raced = this.#execs.get(id);
       if (raced) {
         raced.actors.set(actor, (raced.actors.get(actor) ?? 0) + add);
         return raced;
       }
-      const exec = this.#adopt(id, query, args, accessKey, actor, out, add);
+      const exec = this.#adopt(id, query, args, accessKey, actor, out, add, cache);
       this.#index(exec);
       return exec;
     } finally {
@@ -444,6 +453,7 @@ export class FunctionQueryHost {
     actor: Id,
     out: ExecutedQuery,
     count = 1,
+    cache: FindCache = { lists: new Map(), rows: new Map() },
   ): Exec {
     const exec: Exec = {
       id,
@@ -461,6 +471,7 @@ export class FunctionQueryHost {
       version: this.server.storage.version,
       history: [{ version: this.server.storage.version, triples: out.triples }],
       widened: out.read.widened,
+      cache,
       actors: new Map([[actor, count]]),
     };
     this.#execs.set(id, exec);
@@ -471,6 +482,8 @@ export class FunctionQueryHost {
     query: AnyFunctionQuery,
     args: Record<string, unknown>,
     actor: Id,
+    cache?: FindCache,
+    written?: ReadonlyMap<string, ReadonlySet<string>>,
   ): Promise<ExecutedQuery> {
     let out: ExecutedQuery | undefined;
     for (let attempt = 0; attempt < 8; attempt++) {
@@ -483,6 +496,8 @@ export class FunctionQueryHost {
         limits: this.#limits,
         widen: true,
         access: (log) => this.#access(log, actor),
+        cache,
+        written,
       });
       if (this.server.storage.version === version) return out;
     }
