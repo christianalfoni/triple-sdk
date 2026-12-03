@@ -149,7 +149,7 @@ async function seed(file: string): Promise<void> {
 
 export async function measureElectric(file: string, base: string, sizes: number[]): Promise<Row[]> {
   const version = await imageDigest("electricsql/electric:1.8.1");
-  const note = "HTTP shape + Postgres. Count is local over the team shape. Live mode is SSE. Not the same process as triple-sdk.";
+  const note = "HTTP shape + Postgres. ELECTRIC_MAX_CONCURRENT_REQUESTS is {\"initial\":8000,\"existing\":20000}; the image default initial cap is 300. Count is local over the team shape. Live mode is SSE. Not the same process as triple-sdk.";
   try {
     await compose(file, ["up", "-d", "postgres", "electric"]);
     await waitHttp(`${base}/v1/health`, 60_000);

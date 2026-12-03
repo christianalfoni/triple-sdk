@@ -26,11 +26,11 @@ const wantDocker = process.argv.includes("--docker") || !process.argv.includes("
 const tripleSizes = (flag("--triple-sizes") ?? "100,1000,5000").split(",").map(Number);
 const dockerSizes = (flag("--sizes") ?? "100,1000").split(",").map(Number);
 
-function runTriple(subscribers: number): Promise<Row> {
+function runTriple(subscribers: number, frames?: "each" | "once"): Promise<Row> {
   return new Promise((resolveRow) => {
     const child = spawn("pnpm", ["--filter", "triple-sdk", "exec", "tsx", "../../bench/compare/triple.ts"], {
       cwd: repo,
-      env: { ...process.env, SIZES: String(subscribers) },
+      env: { ...process.env, SIZES: String(subscribers), ...(frames ? { FRAMES: frames } : {}) },
     });
     let out = "";
     let err = "";
@@ -66,7 +66,7 @@ function markdown(rows: Row[]): string {
     "",
     "Same workload: 20 teams, 25 issues, subscriber `i` on team `i % 20`, watching that team's open issues. One warmup write, then five measured writes. Time to first result is the whole herd. Write latency is the subscribers of the team that was written.",
     "",
-    "triple-sdk is an in-process function call. Every other row is a separate process, and Zero and Electric also commit to Postgres. Those hops are part of the number. Nothing here is estimated.",
+    "triple-sdk rows say in-process or websocket. The websocket row is a second process and a real socket. Every other system is a container. Zero and Electric also commit to Postgres. Nothing here is estimated.",
     "",
     "| system | subscribers | TTFR p50 | TTFR p99 | write p50 | write p99 | samples | heap | service | ready |",
     "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
@@ -92,6 +92,85 @@ function markdown(rows: Row[]): string {
 
 const rows: Row[] = [];
 for (const size of tripleSizes) rows.push(await runTriple(size));
+for (const frames of ["each", "once"] as const) {
+  for (const size of [1000, 5000, 10000]) rows.push(await runTriple(size, frames));
+}
+rows.push(...(await runWebSocket(dockerSizes.includes(5000) ? dockerSizes : [...dockerSizes, 5000])));
+
+function runScript(script: string, env: Record<string, string>, note: string, subscribers?: number): Promise<Row> {
+  return new Promise((resolveRow) => {
+    const child = spawn("pnpm", ["--filter", "triple-sdk", "exec", "tsx", `../../bench/compare/${script}`], {
+      cwd: repo,
+      env: { ...process.env, ...env },
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      out += chunk.toString();
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      err += chunk.toString();
+    });
+    child.on("close", (code) => {
+      const line = out
+        .split("\n")
+        .map((item) => item.trim())
+        .filter((item) => item.startsWith("{"))
+        .at(-1);
+      if (code === 0 && line) {
+        resolveRow(JSON.parse(line) as Row);
+        return;
+      }
+      resolveRow({
+        system: "triple-sdk websocket",
+        subscribers,
+        error: (err || out || `exit ${code}`).slice(0, 2500),
+        note,
+      });
+    });
+  });
+}
+
+async function runWebSocket(sizes: number[]): Promise<Row[]> {
+  const server = spawn("pnpm", ["--filter", "triple-sdk", "exec", "tsx", "../../bench/compare/triple-net.ts", "--serve"], {
+    cwd: repo,
+    env: { ...process.env, PORT: "8788", SUBSCRIBERS: String(Math.max(...sizes)) },
+  });
+  let ready = "";
+  server.stdout.on("data", (chunk: Buffer) => {
+    ready += chunk.toString();
+  });
+  server.stderr.on("data", (chunk: Buffer) => {
+    ready += chunk.toString();
+  });
+  const started = Date.now();
+  while (!ready.includes("ready ") && Date.now() - started < 60_000) {
+    if (server.exitCode !== null) {
+      return sizes.map((subscribers) => ({
+        system: "triple-sdk websocket",
+        subscribers,
+        error: `server exited ${server.exitCode} before ready: ${ready}`,
+        note: "Separate process WebSocket.",
+      }));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  if (!ready.includes("ready ")) {
+    server.kill("SIGTERM");
+    return sizes.map((subscribers) => ({
+      system: "triple-sdk websocket",
+      subscribers,
+      error: "WebSocket server did not become ready",
+      note: "Separate process WebSocket.",
+    }));
+  }
+  const measured: Row[] = [];
+  for (const size of sizes) {
+    measured.push(await runScript("triple-net.ts", { SIZES: String(size), PORT: "8788" }, "Separate process WebSocket.", size));
+  }
+  server.kill("SIGTERM");
+  return measured;
+}
 
 const docker = await dockerOk();
 if (!docker) {
@@ -150,12 +229,16 @@ if (!docker) {
       note: "The Triplit adapter threw before it could time a herd.",
     });
   }
-  rows.push({
-    system: "InstantDB",
-    error:
-      "No measurement. Docker Hub returned HTTP 404 for instantlabs/instant on 2026-12-02. A search for instantdb returned no official image (one personal repository, hari1367709/instantdb-server, was not used). The self-hosting docs describe a multi-service deploy. No container was started.",
-    note: "https://www.instantdb.com/docs/self-hosting",
-  });
+  try {
+    const { measureInstant } = await import("./instant.ts");
+    rows.push(...(await measureInstant(composeFile, dockerSizes)));
+  } catch (error) {
+    rows.push({
+      system: "InstantDB",
+      error: error instanceof Error ? error.message : String(error),
+      note: "Official self-host images were requested and the adapter threw.",
+    });
+  }
   await compose(composeFile, ["down", "-v"]).catch(() => undefined);
 }
 

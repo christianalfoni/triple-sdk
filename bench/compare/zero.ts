@@ -8,12 +8,13 @@ import { createServer, type Server } from "node:http";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { compose, imageDigest, logs, psql, serviceMemory, until, waitHttp } from "./docker.ts";
+import { compose, imageDigest, logs, psql, serviceMemory, sleep, until, waitHttp } from "./docker.ts";
 import { mb, percentile, round, type Row } from "./stats.ts";
 
 const exec = promisify(execFile);
 const TEAMS = 20;
 const PER_TEAM = 25;
+const queryLog: string[] = [];
 
 async function queryServer(): Promise<Server> {
   const { handleQueryRequest } = await import("@rocicorp/zero/server");
@@ -21,6 +22,11 @@ async function queryServer(): Promise<Server> {
   const { schema, queries } = await import("./zero-schema.mjs");
   const server = createServer(async (request, response) => {
     try {
+      if (request.method === "GET" && request.url === "/health") {
+        response.writeHead(200, { "content-type": "text/plain" });
+        response.end("ok");
+        return;
+      }
       if (request.method === "POST" && request.url === "/query") {
         const chunks: Buffer[] = [];
         for await (const chunk of request) chunks.push(chunk as Buffer);
@@ -43,8 +49,10 @@ async function queryServer(): Promise<Server> {
       response.writeHead(200, { "content-type": "application/json" });
       response.end("{}");
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      queryLog.push(message.slice(0, 500));
       response.writeHead(500, { "content-type": "text/plain" });
-      response.end(error instanceof Error ? error.message : String(error));
+      response.end(message);
     }
   });
   await new Promise<void>((resolve) => server.listen(3999, "0.0.0.0", resolve));
@@ -74,6 +82,41 @@ async function seed(file: string): Promise<void> {
   );
 }
 
+async function zeroSeesQueryHost(file: string): Promise<void> {
+  const { stdout } = await exec(
+    "docker",
+    ["compose", "-f", file, "exec", "-T", "zero", "node", "-e", "fetch('http://host.docker.internal:3999/health').then(async (r) => { console.log(r.status); if (!r.ok) process.exit(1); }).catch((e) => { console.error(e); process.exit(1); })"],
+    { timeout: 20_000 },
+  );
+  if (!stdout.includes("200")) throw new Error(`zero-cache could not reach the query host: ${stdout}`);
+}
+
+async function deployPermissions(file: string): Promise<void> {
+  const schemaPath = fileURLToPath(new URL("./zero-schema.mjs", import.meta.url));
+  let last = "permissions were not deployed";
+  for (let attempt = 0; attempt < 15; attempt++) {
+    try {
+      await exec(
+        process.execPath,
+        [
+          fileURLToPath(new URL("./node_modules/@rocicorp/zero/out/zero/src/deploy-permissions.js", import.meta.url)),
+          "--schema-path",
+          schemaPath,
+          "--upstream-db",
+          "postgresql://postgres:password@127.0.0.1:54321/zero",
+        ],
+        { timeout: 30_000, cwd: fileURLToPath(new URL(".", import.meta.url)) },
+      );
+      return;
+    } catch (error) {
+      const stderr = (error as { stderr?: string }).stderr ?? "";
+      last = `${error instanceof Error ? error.message : String(error)}\n${stderr}`.slice(-800);
+    }
+    await sleep(2_000);
+  }
+  throw new Error(last.slice(0, 1500));
+}
+
 export async function measureZero(file: string, sizes: number[]): Promise<Row[]> {
   const version = `rocicorp/zero:1.12.0 (${await imageDigest("rocicorp/zero:1.12.0")}) + @rocicorp/zero@1.12.0`;
   const note =
@@ -91,23 +134,13 @@ export async function measureZero(file: string, sizes: number[]): Promise<Row[]>
          status TEXT NOT NULL
        );`,
     );
+    await seed(file);
     server = await queryServer();
     await compose(file, ["--profile", "zero", "up", "-d", "zero"]);
-    await waitHttp("http://127.0.0.1:4848/keepalive", 120_000);
-    const schemaPath = fileURLToPath(new URL("./zero-schema.mjs", import.meta.url));
-    const deployed = await exec(
-      process.execPath,
-      [
-        fileURLToPath(new URL("./node_modules/@rocicorp/zero/out/zero/src/deploy-permissions.js", import.meta.url)),
-        "--schema-path",
-        schemaPath,
-        "--upstream-db",
-        "postgresql://postgres:password@127.0.0.1:54321/zero",
-      ],
-      { timeout: 60_000, cwd: fileURLToPath(new URL(".", import.meta.url)) },
-    );
-    if (deployed.stderr) process.stderr.write(deployed.stderr);
-    await seed(file);
+    await waitHttp("http://127.0.0.1:4848/keepalive", 180_000);
+    await zeroSeesQueryHost(file);
+    await deployPermissions(file);
+    await sleep(5_000);
   } catch (error) {
     const tail = await logs(file, "zero");
     server?.close();
@@ -129,7 +162,7 @@ export async function measureZero(file: string, sizes: number[]): Promise<Row[]>
         system: "Zero",
         version,
         subscribers,
-        error: `A single subscriber never saw 25 open issues. ${probe.error ?? "timed out"}\n${tail}`.slice(0, 2500),
+        error: `A single subscriber never saw 25 open issues. ${probe.error ?? "timed out"}\nquery: ${queryLog.join(" | ") || "no query error"}\n${tail}`.slice(0, 2500),
         note,
       }));
     }
@@ -170,6 +203,8 @@ async function oneSize(subscribers: number, version: string, note: string, probe
   const rssBefore = process.memoryUsage().rss;
   const counts = Array.from({ length: subscribers }, () => -1);
   const first = Array.from({ length: subscribers }, () => undefined as number | undefined);
+  let lastState = "";
+  let lastType = "";
   try {
     for (let index = 0; index < subscribers; index++) {
       const team = `team_${index % TEAMS}`;
@@ -180,11 +215,16 @@ async function oneSize(subscribers: number, version: string, note: string, probe
         kvStore: "mem",
         logLevel: "error",
       });
+      const connection = zero as unknown as { connection?: { state?: { subscribe?: (fn: (state: { name?: string }) => void) => void } } };
+      connection.connection?.state?.subscribe?.((state) => {
+        lastState = state.name ?? "";
+      });
       const started = performance.now();
       const view = zero.materialize(queries.issues.open({ team }));
       view.addListener((data: unknown, resultType: string) => {
         const count = Array.isArray(data) ? data.length : -1;
         counts[index] = count;
+        lastType = resultType;
         if (resultType === "complete" && count === PER_TEAM && first[index] === undefined) {
           first[index] = performance.now() - started;
         }
@@ -199,7 +239,7 @@ async function oneSize(subscribers: number, version: string, note: string, probe
         version,
         subscribers,
         ready,
-        error: ready ? undefined : "probe did not reach a complete result of 25",
+        error: ready ? undefined : `probe did not reach a complete result of 25 (count ${counts[0]}, ${lastType || "no result"}, connection ${lastState || "unknown"})`,
         note,
       };
     }

@@ -55,7 +55,7 @@ export type FnServer = {
   readonly acceptedSchemas: ReadonlySet<string>;
 };
 
-type Send = (message: FnUpdateMessage) => void;
+type Send = (message: FnUpdateMessage, encoded?: string) => void;
 
 type Exec = {
   id: string;
@@ -550,7 +550,10 @@ export class FunctionQueryHost {
     this.#deliverAll(exec, message, actor);
   }
 
-  /** One encoded frame for every subscriber of this execution. */
+  /**
+   * One JSON string for every subscriber of this execution. The transport
+   * writes that string; it does not encode the message again per socket.
+   */
   #deliverAll(exec: Exec, message: FnUpdateMessage, only?: Id): void {
     const targets: Id[] = only ? [only] : [...exec.actors.keys()];
     let encoded: string | undefined;
@@ -561,9 +564,9 @@ export class FunctionQueryHost {
         this.#latest.set(`${actor}\u0000${exec.id}`, message);
         continue;
       }
-      const bytes = frame().length;
-      this.stats.bytes += bytes * sends.size;
-      for (const send of sends) send(message);
+      const bytes = frame();
+      this.stats.bytes += bytes.length * sends.size;
+      for (const send of sends) send(message, bytes);
     }
   }
 

@@ -1,6 +1,6 @@
 # Pinned images for `pnpm bench:compare`.
-# triple-sdk is not a container. The harness drives it in-process so a machine
-# without Docker still times it. The others start only with `--docker`.
+# triple-sdk's WebSocket server is a second Node process, not a container.
+# The others start only with `--docker`.
 
 name: triple-compare
 
@@ -27,6 +27,10 @@ services:
     environment:
       DATABASE_URL: postgresql://postgres:password@postgres:5432/electric?sslmode=disable
       ELECTRIC_INSECURE: "true"
+      # Default initial cap is 300. A herd of 1,000 or 5,000 shape requests
+      # is rejected with HTTP 503 unless this is raised. Documented at
+      # https://electric.ax/docs/sync/api/config
+      ELECTRIC_MAX_CONCURRENT_REQUESTS: '{"initial":8000,"existing":20000}'
     ports:
       - "3000:3000"
     depends_on:
@@ -68,7 +72,8 @@ services:
       - "3211:3211"
     environment:
       INSTANCE_NAME: bench
-      INSTANCE_SECRET: bench-compare-instance-secret
+      # Must be even-length hex. The backend hex-decodes this and exits on an odd length.
+      INSTANCE_SECRET: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
       CONVEX_CLOUD_ORIGIN: http://127.0.0.1:3210
       CONVEX_SITE_ORIGIN: http://127.0.0.1:3211
       DISABLE_BEACON: "1"
@@ -84,6 +89,68 @@ services:
 
   # Client package on npm stops at 1.0.50, so the server image is that tag
   # rather than a newer server the published client may not speak.
+  # Official Instant images (github.com/instantdb/instant/self-hosting).
+  # No host port on its Postgres. The server is published on 8888.
+  instant-postgres:
+    image: ghcr.io/instantdb/postgresql:postgresql-17-pg-hint-plan
+    profiles: ["instant"]
+    environment:
+      POSTGRES_PASSWORD: pass
+      POSTGRES_USER: instant
+      POSTGRES_DB: instant
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U instant"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10", "-c", "shared_preload_libraries=pg_hint_plan", "-c", "random_page_cost=1.1"]
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  instant-minio:
+    image: minio/minio:latest
+    profiles: ["instant"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    command: ["server", "/data", "--console-address", ":9001", "--address", ":9000"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+
+  instant-buckets:
+    image: minio/mc
+    profiles: ["instant"]
+    depends_on:
+      instant-minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c", "/usr/bin/mc alias set local http://instant-minio:9000 minioadmin minioadmin && /usr/bin/mc mb --ignore-existing local/instant-bucket"]
+
+  instant:
+    image: ghcr.io/instantdb/server:latest
+    profiles: ["instant"]
+    depends_on:
+      instant-postgres:
+        condition: service_healthy
+      instant-buckets:
+        condition: service_completed_successfully
+    environment:
+      WAL_HISTORY_STORAGE: pg
+      DATABASE_URL: postgresql://instant:pass@instant-postgres:5432/instant?sslmode=disable
+      CONNECTION_POOL_SIZE: "20"
+      INSTANT_BACKEND_URL: http://127.0.0.1:8888
+      INSTANT_DASHBOARD_URL: http://127.0.0.1:3000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_REGION: us-east-1
+      S3_ENDPOINT: http://instant-minio:9000
+      S3_PUBLIC_ENDPOINT: http://127.0.0.1:9000
+      S3_BUCKET: instant-bucket
+    ports:
+      - "8888:8888"
+
   triplit:
     image: aspencloud/triplit-server:1.0.50
     profiles: ["triplit"]

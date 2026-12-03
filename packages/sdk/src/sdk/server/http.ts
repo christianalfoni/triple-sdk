@@ -24,6 +24,7 @@ import type {
   MutateMessage,
   QueryMessage,
   RoomMessage,
+  StreamMessage,
   TransactMessage,
 } from "../shared/protocol.ts";
 import { FnQueryError } from "../shared/fnquery.ts";
@@ -61,7 +62,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
 
       const unsubscribe = server.subscribe(
         actor,
-        (message) => {
+        (message: StreamMessage, encoded?: string) => {
           // Backpressure (§11.4): a reader that cannot keep up gets DROPPED, not
           // buffered without bound — reconnecting replays the log, so dropping is
           // safe by construction. The log makes the cheap option the correct one.
@@ -69,7 +70,8 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
             res.destroy();
             return;
           }
-          res.write(`data: ${JSON.stringify(message)}\n\n`);
+          // Shared function updates arrive already encoded, once per execution.
+          res.write(`data: ${encoded ?? JSON.stringify(message)}\n\n`);
         },
         since,
       );

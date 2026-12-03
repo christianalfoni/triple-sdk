@@ -90,7 +90,12 @@ export type TripleServerOptions = {
 
 type Subscriber = {
   actor: Id;
-  send: (message: StreamMessage) => void;
+  /**
+   * `encoded` is set when this message was JSON-encoded once for every
+   * subscriber of a shared function execution. Write those bytes. Do not
+   * stringify `message` again.
+   */
+  send: (message: StreamMessage, encoded?: string) => void;
 };
 
 export class TripleServer {
@@ -276,7 +281,7 @@ export class TripleServer {
    */
   subscribe(
     actor: Id,
-    send: (message: StreamMessage) => void,
+    send: (message: StreamMessage, encoded?: string) => void,
     since?: number,
   ): () => void {
     const subscriber: Subscriber = { actor, send };

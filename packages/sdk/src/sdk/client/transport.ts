@@ -212,3 +212,113 @@ export class HttpTransport implements Transport {
     };
   }
 }
+
+/**
+ * One WebSocket per client. Requests are `{op,id,body}`. Pushes are the same
+ * stream messages the SSE binding carries, including a function update that
+ * was encoded once on the server.
+ */
+export class WebSocketTransport implements Transport {
+  #socket?: WebSocket;
+  #opening?: Promise<WebSocket>;
+  #next = 1;
+  #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  #onMessage?: (message: StreamMessage) => void;
+  #stopped = false;
+
+  constructor(private readonly url: string) {}
+
+  async query(): Promise<QueryResultMessage> {
+    throw new Error("WebSocket transport answers function watches, not declarative queries");
+  }
+
+  async transact(message: TransactMessage): Promise<AckMessage | RejectMessage> {
+    return (await this.#rpc("transact", message)) as AckMessage | RejectMessage;
+  }
+
+  async broadcast(): Promise<void> {}
+
+  async fn(message: FnRequestMessage): Promise<FnResultMessage> {
+    return (await this.#rpc("fn", message)) as FnResultMessage;
+  }
+
+  async fnUnwatch(message: FnUnwatchMessage): Promise<void> {
+    const socket = await this.#open();
+    socket.send(JSON.stringify({ op: "unwatch", body: message }));
+  }
+
+  async mutate(): Promise<AckMessage | RejectMessage> {
+    throw new Error("WebSocket transport does not run mutation functions");
+  }
+
+  deltas(
+    getSince: () => number,
+    onMessage: (message: StreamMessage) => void,
+    onStatus?: (status: "live" | "reconnecting") => void,
+  ): () => void {
+    this.#onMessage = onMessage;
+    this.#stopped = false;
+    void this.#open().then((socket) => {
+      onStatus?.("live");
+      const since = getSince();
+      socket.send(JSON.stringify({ op: "subscribe", ...(since > 0 ? { since } : {}) }));
+    });
+    return () => {
+      this.#stopped = true;
+      this.#socket?.close();
+    };
+  }
+
+  async #rpc(op: string, body: unknown): Promise<unknown> {
+    const socket = await this.#open();
+    const id = this.#next++;
+    const result = new Promise((resolve, reject) => {
+      this.#pending.set(id, { resolve, reject });
+    });
+    socket.send(JSON.stringify({ op, id, body }));
+    return result;
+  }
+
+  #open(): Promise<WebSocket> {
+    if (this.#socket && this.#socket.readyState === WebSocket.OPEN) return Promise.resolve(this.#socket);
+    if (this.#opening) return this.#opening;
+    this.#opening = new Promise((resolve, reject) => {
+      const socket = new WebSocket(this.url);
+      socket.addEventListener("open", () => {
+        this.#socket = socket;
+        resolve(socket);
+      });
+      socket.addEventListener("error", () => reject(new Error(`WebSocket failed: ${this.url}`)));
+      socket.addEventListener("message", (event) => {
+        const data = typeof event.data === "string" ? event.data : "";
+        let message: { op?: string; id?: number; message?: string; code?: string; body?: unknown; kind?: string };
+        try {
+          message = JSON.parse(data) as typeof message;
+        } catch {
+          return;
+        }
+        if (message.op === "reply" && message.id !== undefined) {
+          this.#pending.get(message.id)?.resolve(message.body);
+          this.#pending.delete(message.id);
+          return;
+        }
+        if (message.op === "error" && message.id !== undefined) {
+          const error = new Error(message.message ?? "WebSocket request failed");
+          (error as Error & { code?: string }).code = message.code;
+          if (message.code === "schema-mismatch") {
+            this.#pending.get(message.id)?.reject(new SchemaMismatchError());
+          } else {
+            this.#pending.get(message.id)?.reject(error);
+          }
+          this.#pending.delete(message.id);
+          return;
+        }
+        if (message.kind) this.#onMessage?.(message as StreamMessage);
+      });
+      socket.addEventListener("close", () => {
+        if (!this.#stopped) this.#onMessage = this.#onMessage;
+      });
+    });
+    return this.#opening;
+  }
+}

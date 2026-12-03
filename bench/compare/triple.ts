@@ -17,6 +17,8 @@ import type { Ref } from "../../packages/sdk/src/sdk/shared/types.ts";
 const TEAMS = 20;
 const PER_TEAM = 25;
 const SIZES = (process.env.SIZES ?? "100,1000,5000").split(",").map((n) => Number(n));
+/** "each" re-encodes every subscriber. "once" uses the shared JSON string. Unset keeps the object. */
+const FRAMES = process.env.FRAMES;
 const RUNS = 5;
 
 const User = Schema.from({ name: Schema.string() });
@@ -79,7 +81,15 @@ function transport(server: TripleServer, actor: string): Transport {
     },
     deltas: (getSince, onMessage) => {
       const since = getSince();
-      return server.subscribe(actor, onMessage, since > 0 ? since : undefined);
+      return server.subscribe(
+        actor,
+        (message, encoded) => {
+          if (FRAMES === "each") onMessage(JSON.parse(JSON.stringify(message)) as typeof message);
+          else if (FRAMES === "once") onMessage(JSON.parse(encoded ?? JSON.stringify(message)) as typeof message);
+          else onMessage(message);
+        },
+        since > 0 ? since : undefined,
+      );
     },
   };
 }
@@ -157,7 +167,7 @@ async function measure(subscribers: number): Promise<void> {
   for (const client of clients) client.disconnect();
 
   const row = {
-    system: "triple-sdk",
+    system: FRAMES ? `triple-sdk frames ${FRAMES}` : "triple-sdk",
     subscribers,
     ready,
     ttfrP50ms: Number(percentile(first, 50).toFixed(2)),
@@ -171,7 +181,9 @@ async function measure(subscribers: number): Promise<void> {
     heapMb: Number(((heapAfter - heapBefore) / 1024 / 1024).toFixed(1)),
     rssMb: Number(((rssAfter - rssBefore) / 1024 / 1024).toFixed(1)),
     version: process.version,
-    note: "in-process, no socket and no Postgres. The 100ms cap counts time inside db calls. Access class is via team.",
+    note: FRAMES
+      ? `in-process fan-out. ${FRAMES === "once" ? "The update JSON is encoded once and parsed per subscriber." : "Each subscriber JSON.stringifies the update itself."}`
+      : "in-process, no socket and no Postgres. The 100ms cap counts time inside db calls. Access class is via team.",
   };
   console.log(JSON.stringify(row));
 }
