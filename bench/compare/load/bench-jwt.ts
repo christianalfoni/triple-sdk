@@ -59,9 +59,9 @@ export function triplitServiceToken(): string {
   return `${header}.${body}.${hs256(header, body)}`;
 }
 
-/** User token. `sub` matches Triplit's authenticated role, and the permission filter reads it. */
-export function triplitUserToken(subject: string): string {
+/** User token. `sub` selects the authenticated role. `team` is the membership the rule filters on. */
+export function triplitUserToken(subject: string, team: string): string {
   const header = base64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-  const body = base64url(JSON.stringify({ sub: subject, "x-triplit-user-id": subject }));
+  const body = base64url(JSON.stringify({ sub: subject, "x-triplit-user-id": subject, team }));
   return `${header}.${body}.${hs256(header, body)}`;
 }

@@ -354,7 +354,11 @@ async function triple(profile: "loopback" | "netem"): Promise<RunRow[]> {
   }
 }
 
+let jwksStarted = false;
+
 function startJwks(): Promise<void> {
+  if (jwksStarted) return Promise.resolve();
+  jwksStarted = true;
   const server = createServer((req, res) => {
     if (req.url === "/.well-known/jwks.json") {
       res.writeHead(200, { "content-type": "application/json" });
@@ -483,9 +487,14 @@ async function serviceRuns(
   // triple-sdk starts a new server for the delayed profile. Restart these
   // containers too, so the proxy run is not the process the probe just filled.
   if (profile === "netem") {
-    await compose(composeFile, ["restart", system], 90_000);
+    // A new database, like triple-sdk's new file for this profile. A restart
+    // would keep the steady-run log, and the list watches on the written
+    // teams then never finish.
+    await compose(composeFile, ["--profile", system, "up", "-d", "--force-recreate", system], 180_000);
     const health = system === "convex" ? "http://127.0.0.1:3210/version" : "http://127.0.0.1:6543/";
     await waitHttp(health, 90_000);
+    if (system === "convex") await deployConvex();
+    else await seedTriplit();
   }
   const rows: RunRow[] = [];
   for (let run = 1; run <= RUNS; run++) {
@@ -662,14 +671,14 @@ const watchdog = setTimeout(() => {
     missed(
       "harness",
       "loopback",
-      new Error("harness budget of 34 min elapsed; later steps were not started"),
+      new Error("harness budget of 38 min elapsed; later steps were not started"),
       "The process wrote this file and exited so the job could upload a partial result.",
     ),
   );
   killChildren();
   flush(rows);
   process.exit(0);
-}, 34 * 60 * 1000);
+}, 38 * 60 * 1000);
 
 const docker = await dockerOk();
 if (!docker) {
@@ -748,7 +757,7 @@ if (!docker) {
       rows.push(
         ...(await phaseStep(
           "convex netem",
-          12 * 60 * 1000,
+          16 * 60 * 1000,
           serviceRuns("convex", "netem", "http://127.0.0.1:3212", convexVersion, `${convexNote} Through the netem proxy.`),
         )),
       );
@@ -761,7 +770,7 @@ if (!docker) {
 
   const triplitVersion = "aspencloud/triplit-server@sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992";
   const triplitNote =
-    "aspencloud/triplit-server:1.0.50, LOCAL_DATABASE_URL=/tmp/triplit.db. No extra durability flags. Clients use user tokens. The issues permission rule keeps a row only when a members record links its team to the token sub. The seed uses a service token. Seed is batches of 100 inserts.";
+    "aspencloud/triplit-server:1.0.50, LOCAL_DATABASE_URL=/tmp/triplit.db. No extra durability flags. Clients use user tokens whose team claim is their membership. The issues rule is team = $session.team. The seed uses a service token. The delayed profile is a new container and a new seed. Seed is batches of 100 inserts.";
   let triplitUp = false;
   try {
     await phaseStep(
@@ -793,7 +802,7 @@ if (!docker) {
       rows.push(
         ...(await phaseStep(
           "triplit netem",
-          12 * 60 * 1000,
+          16 * 60 * 1000,
           serviceRuns("triplit", "netem", "http://127.0.0.1:6544", triplitVersion, `${triplitNote} Through the netem proxy.`),
         )),
       );

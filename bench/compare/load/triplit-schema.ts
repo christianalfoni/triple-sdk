@@ -1,16 +1,13 @@
 import { Schema } from "@triplit/client";
 
 /**
- * Issues are visible when a `members` row ties the issue's team to the
- * token's `sub`. The server applies this filter. The client query's team
- * clause is on top of it.
+ * The signed-in user's team is a claim on the token, taken from their
+ * membership. The rule is an equality on `issues.team`. An exists-join
+ * against `members` for every row never finished the list subscription on a
+ * team that had already been written: three watches stayed empty for the
+ * whole ready budget, with the connection open and no error.
  */
-const memberOfTeam = {
-  exists: {
-    _extends: "members",
-    where: [["user", "=", "$session.sub"]],
-  },
-};
+const sameTeam = ["team", "=", "$session.team"] as const;
 
 export const triplitSchema = {
   issues: {
@@ -20,15 +17,10 @@ export const triplitSchema = {
       title: Schema.String(),
       status: Schema.String(),
     }),
-    relationships: {
-      members: Schema.RelationMany("members", {
-        where: [["team", "=", "$1.team"]],
-      }),
-    },
     permissions: {
       authenticated: {
-        read: { filter: [memberOfTeam] },
-        update: { filter: [memberOfTeam] },
+        read: { filter: [sameTeam] },
+        update: { filter: [sameTeam] },
       },
     },
   },

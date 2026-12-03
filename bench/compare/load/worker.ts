@@ -303,13 +303,17 @@ async function convex(watches: Watch[], closes: (() => void)[]): Promise<void> {
     if (watches.every((watch) => populated(watch.kind, watch.read()))) return;
     await sleep(50);
   }
-  const stuck = watches.filter((watch) => !populated(watch.kind, watch.read())).length;
-  throw new Error(`worker ${worker} convex watches not ready (${stuck} of ${watches.length})`);
+  const stuck = watches
+    .filter((watch) => !populated(watch.kind, watch.read()))
+    .map((watch) => `${watch.kind}:${watch.read().slice(0, 24)}`);
+  throw new Error(`worker ${worker} convex watches not ready (${stuck.length} of ${watches.length}: ${stuck.join(", ")})`);
 }
 
 function populated(kind: Watch["kind"], text: string): boolean {
   if (text === "" || text === "undefined" || text === "null" || text === "[]") return false;
-  if (kind === "count") return Number(text) >= 400;
+  // Open issues fall as the steady runs mark rows done. A positive count is a
+  // loaded watch. Zero means the permission filter hid the team.
+  if (kind === "count") return Number(text) >= 1;
   return text.length > 2;
 }
 
@@ -321,7 +325,7 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
     const team = `team_${teamOf(index)}`;
     const client = new TriplitClient({
       serverUrl: base,
-      token: triplitUserToken(`user_${index}`),
+      token: triplitUserToken(`user_${index}`, team),
       schema: triplitSchema,
       storage: "memory",
       clientId: `user_${index}`,
@@ -345,7 +349,12 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
         if (kind === "count") {
           text = String(list.filter((row) => (row as { status?: string }).status !== "done").length);
         } else {
-          text = JSON.stringify(list);
+          text = list
+          .map((row) => {
+            const issue = row as { id?: string; title?: string; status?: string };
+            return `${issue.id ?? ""}|${issue.title ?? ""}|${issue.status ?? ""}`;
+          })
+          .join("\n");
         }
       }, (error: Error) => syncErrors.push(`user_${index} ${error.message}`));
     }
@@ -354,7 +363,7 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
   }
   const writer = new TriplitClient({
     serverUrl: base,
-    token: triplitUserToken(`user_${writerTeam}`),
+    token: triplitUserToken(`user_${writerTeam}`, `team_${writerTeam}`),
     schema: triplitSchema,
     storage: "memory",
     clientId: `writer_${worker}`,
@@ -375,9 +384,11 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
     if (watches.every((watch) => populated(watch.kind, watch.read()))) return;
     await sleep(50);
   }
-  const stuck = watches.filter((watch) => !populated(watch.kind, watch.read())).length;
+  const stuck = watches
+    .filter((watch) => !populated(watch.kind, watch.read()))
+    .map((watch) => `${watch.kind}:${watch.read().slice(0, 24)}`);
   throw new Error(
-    `worker ${worker} triplit watches not ready (${stuck} of ${watches.length}, ${clients[0]?.connectionStatus ?? "no connection"}${syncErrors[0] ? `, ${syncErrors[0]}` : ""})`,
+    `worker ${worker} triplit watches not ready (${stuck.length} of ${watches.length}: ${stuck.join(", ")}, ${clients[0]?.connectionStatus ?? "no connection"}${syncErrors[0] ? `, ${syncErrors[0]}` : ""})`,
   );
 }
 
