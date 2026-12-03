@@ -132,36 +132,32 @@ The workflow is `.github/workflows/bench-compare.yml`. `workflow_dispatch` is re
 
 ### Sustained load
 
-[Run 47093169164](https://github.com/christianalfoni/triple-sdk/actions/runs/47093169164) on `ubuntu-latest`, commit `3e6703f`. 20 teams × 500 issues. 200 subscribers in 4 processes. Each subscriber watches an open count, a filtered open list, or one issue. Four writers, one write every 500 ms, for 12 s after 4 s of warmup. Three runs. The median below is the middle of the three runs' own percentiles. Spread is the lowest and highest of those three. [Run 47090806946](https://github.com/christianalfoni/triple-sdk/actions/runs/47090806946) was the previous table (loopback p50 42.21 ms, probe 544 writes).
+[Run 47097816304](https://github.com/christianalfoni/triple-sdk/actions/runs/47097816304) on `ubuntu-latest`, commit `e1e3857`. 20 teams × 500 issues. 200 subscribers in 4 processes. Each subscriber watches an open count, a filtered open list, or one issue. Four writers, one write every 500 ms, for 12 s after 4 s of warmup. Three runs. The median below is the middle of the three runs' own percentiles. Spread is the lowest and highest of those three. This is the first run where Convex and Triplit check team membership. Each Convex client sends an RS256 JWT, and the queries and the status mutation look up that user in a `members` table. Each Triplit client sends a user token, and the issues permission rule keeps a row only when a `members` record links its team to the token's subject. The Triplit seed still uses a service token, which bypasses those rules. triple-sdk's query grant checks the same membership. [Run 47093169164](https://github.com/christianalfoni/triple-sdk/actions/runs/47093169164) is the previous table, before that check (loopback p50 39.62 ms, 68.90 ms, and 62.63 ms).
 
 | system | profile | runs | median p50 | p50 spread | median p95 | median p99 | median samples | server CPU | server RSS |
 | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: |
-| triple-sdk | loopback | 3 | 39.62 ms | 39.04–43.97 | 92.24 ms | 110.69 ms | 668 | 2,947 ms | 225.3 MB |
-| triple-sdk | netem | 3 | 71.01 ms | 67.36–73.60 | 107.78 ms | 118.44 ms | 668 | 3,385 ms | 190.9 MB |
-| Convex, pinned digest | loopback | 3 | 68.90 ms | 67.85–71.65 | 94.83 ms | 106.42 ms | 656 | 61.23% peak | 630.4 MB |
-| Convex, pinned digest | netem | 3 | 95.01 ms | 92.28–95.36 | 117.19 ms | 129.30 ms | 668 | 53.82% peak | 770.1 MB |
-| Triplit 1.0.50, pinned digest | loopback | 3 | 62.63 ms | 57.00–65.64 | 84.86 ms | 89.45 ms | 377 | 103.81% peak | 193.0 MB |
-| Triplit 1.0.50, pinned digest | netem | 3 | 83.89 ms | 73.10–97.45 | 115.16 ms | 131.50 ms | 377 | 94.94% peak | 401.6 MB |
+| triple-sdk | loopback | 3 | 50.92 ms | 44.97–52.85 | 106.63 ms | 129.51 ms | 668 | 2,924 ms | 268.7 MB |
+| triple-sdk | netem | 3 | 82.69 ms | 80.15–91.63 | 208.26 ms | 262.71 ms | 662 | 3,284 ms | 266.6 MB |
+| Convex, pinned digest | loopback | 3 | 200.90 ms | 164.47–232.85 | 315.99 ms | 471.05 ms | 668 | 181.52% peak | 1,641.5 MB |
+| Triplit 1.0.50, pinned digest | loopback | 3 | 79.15 ms | 76.88–81.24 | 96.17 ms | 111.57 ms | 668 | 106.05% peak | 182.2 MB |
 
-Convex's digest is `sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4`. Triplit's is `sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992`. Every steady run completed 132–136 writes and 0 write errors, so all three kept the 500 ms schedule. triple-sdk and Convex both contributed count, list, and detail samples (about 290, 290, and 80). Triplit's count contributed 0 samples on these runs. One Triplit netem run had a p99 of 2,915.13 ms; the median of the three p99s is the 137.68 ms above.
+Convex's digest is `sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4`. Triplit's is `sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992`. Every completed steady run finished 132–135 writes and 0 write errors, so all three kept the 500 ms schedule on loopback. Count, list, and detail all contributed samples on those runs, including Triplit's count (about 294, 294, and 80). Convex's netem profile did not become ready (`worker 0 convex watches not ready`, then a WebSocket reset). Triplit's netem profile did not either (`worker 1 triplit watches not ready`). There is no p50 for those two rows. The proxy added 31.77 ms to triple-sdk's median p50. Its status file said netem was installed.
 
-triple-sdk's CPU column is `process.cpuUsage` over that run (user + system), not a Docker percent. 2,602 ms across the warmup, the 12 s of writes, and the drain is the whole Node process. Convex and Triplit are the peak `docker stats` CPU percent of the server container. Those are different instruments. RSS is triple-sdk's `process.memoryUsage().rss` at the end of the run, and the container's RSS for the other two.
+triple-sdk's CPU column is `process.cpuUsage` over that run (user + system), not a Docker percent. Convex and Triplit are the peak `docker stats` CPU percent of the server container. Those are different instruments. RSS is triple-sdk's `process.memoryUsage().rss` at the end of the run, and the container's RSS for the other two. Convex's loopback RSS moved from about 630 MB, before the membership check, to 1,641 MB.
 
-One loopback run had a p99 of 205.53 ms. The median of the three p99s is the 110.69 ms above. The proxy added 31.39 ms to triple-sdk's median p50, 26.11 ms to Convex's, and 21.26 ms to Triplit's. The proxy's status file said netem was installed.
-
-One faster loopback probe, 4 writers aiming at one write every 50 ms for 8 s after 2 s of warmup. Not a curve. No write errors.
+One faster loopback probe, 4 writers aiming at one write every 50 ms for 8 s after 2 s of warmup. Not a curve.
 
 | system | writes completed | write errors | p50 | p95 | p99 | samples |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| triple-sdk | 430 | 0 | 118.10 ms | 207.49 ms | 251.51 ms | 2,374 |
-| Convex | 506 | 0 | 208.59 ms | 297.81 ms | 372.77 ms | 2,718 |
-| Triplit | 806 | 0 | 137.41 ms | 190.00 ms | 829.12 ms | 2,346 |
+| triple-sdk | 560 | 0 | 80.67 ms | 182.82 ms | 227.27 ms | 3,036 |
+| Convex | 188 | 0 | 492.19 ms | 650.03 ms | 709.54 ms | 1,002 |
+| Triplit | — | — | — | — | — | watches not ready |
 
-About 80 writes a second was the schedule, roughly 800 writes across the warmup and the probe. Triplit completed it. Convex completed 506. triple-sdk completed 430, down from 544 on the previous run. Deferring the fan-out until after the ack let the next write arrive while the server was still inside the previous re-run, and that write then waited out the whole re-run. Nobody returned a write error. triple-sdk's process CPU time on the probe was 7,534 ms and RSS was 255 MB. Container CPU and RSS were not sampled for Convex and Triplit on the probe.
+About 80 writes a second was the schedule, roughly 800 writes across the warmup and the probe. triple-sdk completed 560. Convex completed 188. Triplit's watches never became ready, so it has no probe latency. Nobody who did write returned a write error. triple-sdk's process CPU time on the probe was 8,202 ms and RSS was 326 MB. Container CPU and RSS were not sampled for Convex and Triplit on the probe.
 
-The next commit, `a652e6d`, yields between those re-runs. On [run 47095167985](https://github.com/christianalfoni/triple-sdk/actions/runs/47095167985) triple-sdk completed 483 probe writes and Convex completed 438, a ratio of 1.10. The commit that only deferred the re-run (`185003a`, [run 47090806946](https://github.com/christianalfoni/triple-sdk/actions/runs/47090806946)) was 544 against Convex's 572, a ratio of 0.95. This run (`3e6703f`) was 430 against 506, a ratio of 0.85. The ratio, not the absolute count, is what those three are compared on, because Convex's own probe moved from 609 to 506 across runs with no change on its side. `a652e6d` is the one that stayed.
+Before this auth change, three probe variants were compared as a ratio to Convex on the same run, because Convex's own probe moved from 609 to 506 writes with no change on its side. `a652e6d` was 483 against Convex's 438 (1.10) on [run 47095167985](https://github.com/christianalfoni/triple-sdk/actions/runs/47095167985). `185003a` was 544 against 572 (0.95). `3e6703f` was 430 against 506 (0.85). `a652e6d` is the variant in this run.
 
-Durability on this run: triple-sdk used a SQLite file, WAL, and `synchronous=FULL`. Its function-query cap was the library default, 100 ms. Convex and Triplit used their image defaults. Convex's query cap was 2048 (image default 16) and its mutation cap was 128. Convex visibility is the team argument, with no signed-in user. Triplit used a service token, so its rules are not what filtered the rows. triple-sdk's query grant checks team membership. The dataset is 10,000 issues and 200 subscribers. The delayed profile is a proxy, about 15 ms ± 5 ms each way on its egress.
+Durability on this run: triple-sdk used a SQLite file, WAL, and `synchronous=FULL`. Its function-query cap was the library default, 100 ms. Convex and Triplit used their image defaults. Convex's query cap was 2048 (image default 16) and its mutation cap was 128. The dataset is 10,000 issues and 200 subscribers. The delayed profile is a proxy, about 15 ms ± 5 ms each way on its egress. What is still not the same: the CPU instruments, Convex's raised concurrency caps, Triplit's service token on the seed, and the two profiles the other systems did not finish.
 
 ## What this does not show
 
