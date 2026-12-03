@@ -5,8 +5,8 @@
  * an unknown hash is an error. There is no path that evaluates a string.
  *
  * Watches with the same hash, the same args, and the same access class share
- * one execution. The class is the grants of `.access()` (`me` binds the actor,
- * `via` binds the link keys — the teams they belong to). A closure `Policy`
+ * one execution. The class is the query grant from `.query()` (`me` binds the
+ * actor, `via` binds the link keys — the teams they belong to). A closure `Policy`
  * is the escape hatch: unshared, and it wins when it is installed.
  *
  * A commit probes the topic index by hash: (E), (E, A), (A, V), (Model, A),

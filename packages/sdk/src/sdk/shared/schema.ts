@@ -165,13 +165,13 @@ export type ObjectShape = Record<
 >;
 
 /**
- * One entity: its fields, plus the optional `.access()` chain `Schema.from`
- * attaches. The chain is non-enumerable and is never a field. The NAME is the
- * key in `Schema.build` (§4.6).
+ * One entity: its fields, plus the optional `.query()` / `.mutate()` chain
+ * `Schema.from` attaches. The chain is non-enumerable and is never a field.
+ * The NAME is the key in `Schema.build` (§4.6).
  */
 export type EntityDef = Record<string, AnyFieldBuilder | ((...args: any[]) => any)>;
 
-/** Field builders only. Skips the non-enumerable `.access()` chain. */
+/** Field builders only. Skips the non-enumerable query-grant chain. */
 export function eachField(entity: EntityDef): [string, AnyFieldBuilder][] {
   const out: [string, AnyFieldBuilder][] = [];
   for (const [field, builder] of Object.entries(entity)) {
@@ -188,7 +188,7 @@ export type Entities = Record<string, EntityDef>;
  * so the rules are typed. Several rules are OR. Each rule is `me` or `via`,
  * plus conditions that must all hold.
  *
- *   Schema.from({ ... }).access((r) => [
+ *   Schema.from({ ... }).query((r) => [
  *     r.me("owner").when("status", "draft"),
  *     r.via("team", Member, "user").whenNot("status", "draft"),
  *   ])
@@ -214,7 +214,7 @@ export function modelAccess(entity: EntityDef): readonly AccessRule[] | undefine
   return (entity as { [MODEL_ACCESS]?: readonly AccessRule[] })[MODEL_ACCESS];
 }
 
-/** Write grants. `undefined` means "not set" — writes then follow `.access()`. */
+/** Mutate grant. `undefined` means "not set" — writes then follow the query grant. */
 export function modelWrite(entity: EntityDef): readonly AccessRule[] | undefined {
   return (entity as { [MODEL_WRITE]?: readonly AccessRule[] })[MODEL_WRITE];
 }
@@ -313,14 +313,28 @@ export class RuleBuilder<E extends EntityDef> {
   }
 }
 
+type GrantDef<F extends EntityDef> = (
+  define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[],
+) => Ruled<F>;
+
 export type Ruled<F extends EntityDef> = F & {
-  /** Who may read. Several rules are OR. */
-  access(define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]): Ruled<F>;
+  /** Query grant: who may read. Several rules are OR. */
+  query: GrantDef<F>;
   /**
-   * Who may write. Omit it and writes use the read rules. An explicit empty
-   * list denies every write.
+   * Mutate grant: who may write. Omit it and writes use the query grant.
+   * An explicit empty list denies every write.
    */
-  write(define: (rules: RuleBuilder<F>) => readonly AccessRuleBuilder<F>[]): Ruled<F>;
+  mutate: GrantDef<F>;
+  /**
+   * Query grant.
+   * @deprecated Use `.query()`.
+   */
+  access: GrantDef<F>;
+  /**
+   * Mutate grant.
+   * @deprecated Use `.mutate()`.
+   */
+  write: GrantDef<F>;
 };
 
 /**
@@ -428,16 +442,20 @@ export const Schema = {
         return fields;
       };
     };
-    Object.defineProperty(fields, "access", {
-      enumerable: false,
-      configurable: true,
-      value: install(MODEL_ACCESS, "Access rule"),
-    });
-    Object.defineProperty(fields, "write", {
-      enumerable: false,
-      configurable: true,
-      value: install(MODEL_WRITE, "Write rule"),
-    });
+    const queryGrant = install(MODEL_ACCESS, "Query grant");
+    const mutateGrant = install(MODEL_WRITE, "Mutate grant");
+    for (const [name, value] of [
+      ["query", queryGrant],
+      ["access", queryGrant],
+      ["mutate", mutateGrant],
+      ["write", mutateGrant],
+    ] as const) {
+      Object.defineProperty(fields, name, {
+        enumerable: false,
+        configurable: true,
+        value,
+      });
+    }
     return fields as Ruled<F>;
   },
 

@@ -36,7 +36,7 @@ There is no multi-writer optimistic concurrency control. The server does not com
 
 ## Authorization
 
-With no closure policy, each subject the delta touches is checked against `.write()`, or against `.access()` when `.write()` was omitted. The check sees the row after the write, except for a delete, which sees the row before it. A failure is `MutationRejected` with `code: "access"`. The optimistic delta is removed and watches re-run on the previous rows.
+With no closure policy, each subject the delta touches is checked against the mutate grant, or against the query grant when `.mutate()` was omitted. The check sees the row after the write, except for a delete, which sees the row before it. A failure is `MutationRejected` with `code: "access"`. The optimistic delta is removed and watches re-run on the previous rows.
 
 With a closure policy installed, that policy's `checkWrite` is the check, and the model rules are not consulted. The same rule as queries.
 

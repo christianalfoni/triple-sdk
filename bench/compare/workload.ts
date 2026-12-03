@@ -17,7 +17,7 @@ export const Issue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
-}).access((rules) => [rules.via("team", Member, "user")]);
+}).query((rules) => [rules.via("team", Member, "user")]);
 export const TeamModel = Team;
 export const UserModel = User;
 

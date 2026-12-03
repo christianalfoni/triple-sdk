@@ -804,12 +804,13 @@ one `(Model, A)` key. That wakes on writes the function did not actually
 touch — a false positive, never a missed update.
 
 **Re-runs are shared.** One execution serves every subscriber with the same
-hash, the same args, and the same access class. The class is the grants of
-`.access()`: `me` binds the actor id, `via` binds the sorted link keys (the
-teams they belong to). A membership change recomputes the class and moves
-that caller's watches onto it. A closure `Policy` is the escape hatch — it
-can express rules `.access()` cannot, and it is not shared across actors. If
-one is installed it wins, and `.access()` is not consulted. The new result is
+hash, the same args, and the same access class. The class is the query
+grant from `.query()`: `me` binds the actor id, `via` binds the sorted link
+keys (the teams they belong to). A membership change recomputes the class and
+moves that caller's watches onto it. A closure `Policy` is the escape hatch —
+it can express rules `.query()` cannot, and it is not shared across actors. If
+one is installed it wins, and the query grant is not consulted. `.access()` is
+a deprecated alias of `.query()`. The new result is
 sent only when its canonical JSON changed. The facts the function read are
 sent when those changed, so the client can re-run locally.
 
@@ -850,7 +851,7 @@ wins and the client rebases.
 `db.now()` and `db.id(entity)` read a seed the client chose and sent. The same
 path mints the same values. A different path is the server's result.
 
-`.write()` is the write grant. Omit it and writes use `.access()`. An explicit
+`.mutate()` is the mutate grant. Omit it and writes use the query grant. `.write()` is a deprecated alias. An explicit
 empty list denies every write. A closure `Policy` still wins when one is
 installed. A rejection removes the optimistic delta and throws
 `MutationRejected`. A dropped connection queues `{ hash, args, seed }` and

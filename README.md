@@ -8,8 +8,8 @@ export const Issue = Schema.from({
   status: Schema.string(),
   owner: Schema.ref(User),
   closedAt: Schema.number().optional(),
-}).access((rules) => [rules.me("owner")])
-  .write((rules) => [rules.me("owner")]);
+}).query((rules) => [rules.me("owner")])
+  .mutate((rules) => [rules.me("owner")]);
 
 export const openForMe = query(async (db, { me }: { me: Ref<typeof User> }) => {
   const issues = await db.find(Issue, { owner: me });
@@ -39,7 +39,7 @@ A write should wake the queries that read that fact, and nobody else. The detail
 
 **A no-op is not a write.** Replacing a triple with the same value never enters the fan-out.
 
-**One execution per query, arguments, and access class.** `.access()` is data, so two people with the same grants share one run. The result is computed once and handed to every subscriber of that execution. A closure policy cannot share, because the server will not guess that two functions agree.
+**One execution per query, arguments, and access class.** The query grant (`.query()`) is data, so two people with the same grants share one run. The result is computed once and handed to every subscriber of that execution. A closure policy cannot share, because the server will not guess that two functions agree.
 
 **Joining is not a broadcast.** A new watcher attaches to the execution that is already running, or to the one in flight, and receives the cached result. Other connections are not told that someone connected. Room presence notifies only the members of that room.
 

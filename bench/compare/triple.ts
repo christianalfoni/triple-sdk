@@ -31,7 +31,7 @@ const Issue = Schema.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
-}).access((rules) => [rules.via("team", Member, "user")]);
+}).query((rules) => [rules.via("team", Member, "user")]);
 const schema = Schema.build({ user: User, team: Team, member: Member, issue: Issue });
 
 const openCount = query(async (db, args: { team: Ref<typeof Team> }) => {
@@ -188,7 +188,7 @@ async function measure(subscribers: number): Promise<void> {
   console.log(JSON.stringify(row));
 }
 
-console.log(`triple-sdk ${process.version} yjs collab not on this path; function queries + .access(via)`);
+console.log(`triple-sdk ${process.version} yjs collab not on this path; function queries + query grant via team`);
 for (const size of SIZES) {
   await measure(size);
 }

@@ -19,13 +19,13 @@ export const Issue = Schema.from({
   owner: Schema.ref(User),
   closedAt: Schema.number().optional(),
 })
-  .access((rules) => [rules.me("owner")])
-  .write((rules) => [rules.me("owner")]);
+  .query((rules) => [rules.me("owner")])
+  .mutate((rules) => [rules.me("owner")]);
 
 export const schema = Schema.build({ user: User, issue: Issue });
 ```
 
-`.access()` is who may read. `.write()` is who may write. Omit `.write()` and writes use the read rules. Several rules are OR. `me("owner")` grants the row whose `owner` is the signed-in actor. See [Schema and access](schema-and-access.md).
+`.query()` is the query grant: who may read. `.mutate()` is the mutate grant: who may write. Omit `.mutate()` and writes use the query grant. Several rules are OR. `me("owner")` grants the row whose `owner` is the signed-in actor. `.access()` and `.write()` are the old names and still work. See [Schema and access](schema-and-access.md).
 
 ## A query
 

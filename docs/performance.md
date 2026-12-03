@@ -8,7 +8,7 @@ These are the techniques in the code. A number below is from a bench in this fil
 
 **No-op writes.** If the new value of a triple is the value already stored, the commit is not a write. The read-set lookup does not run, and no execution is scheduled. The tests cover this as "old value equals new value does not re-run." There is no separate latency number for it.
 
-**Shared executions.** A watched function is keyed by the query hash, the arguments, and the access class. The class is the grants: the actor id for each `me` rule, and the sorted link keys for each `via` rule. Everyone with the same key shares one execution. A write that overlaps that execution re-runs it once, and the new result is delivered to every subscriber. The access-class table is 1,000 subscribers, 20 teams: `.access(via team)` re-runs once in 2.57 ms, and the same rule written as a closure re-runs 50 times in 24.15 ms. The 50 are the members of the team that was written. The closure cannot share, because the server will not prove two arbitrary functions equivalent.
+**Shared executions.** A watched function is keyed by the query hash, the arguments, and the access class. The class is the grants: the actor id for each `me` rule, and the sorted link keys for each `via` rule. Everyone with the same key shares one execution. A write that overlaps that execution re-runs it once, and the new result is delivered to every subscriber. The access-class table is 1,000 subscribers, 20 teams: a query grant of `via team` re-runs once in 2.57 ms, and the same rule written as a closure re-runs 50 times in 24.15 ms. The 50 are the members of the team that was written. The closure cannot share, because the server will not prove two arbitrary functions equivalent.
 
 **Joining does not broadcast.** A new watch looks up that key. If an execution is already there, or one is in flight, the watcher is attached and sent the cached result. No other connection is notified. Presence is separate: `client.presence(room)` tells the members of that room, and it is not written to the log. On the GitHub runner below, commit `2e024c2`, the in-process herd of 1,000 was ready in 246 ms p50, and 5,000 finished. The earlier join path told every existing subscriber about every new connection, and 5,000 did not finish.
 
@@ -45,7 +45,7 @@ The function number is shared server executions, not client renders. Main's numb
 
 | system | re-runs | ms / write |
 | --- | ---: | ---: |
-| `.access(via team)` | 1 | 2.57 |
+| query grant, `via team` | 1 | 2.57 |
 | closure policy, per actor | 50 | 24.15 |
 
 The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. The access class turns those 50 into one execution. The closure cannot, because the server will not guess that two functions agree.
@@ -76,7 +76,7 @@ The optimistic number is the local function plus the watch re-run, with the serv
 
 ## Head-to-head workload
 
-`bench/compare/triple.ts` is the shared issue tracker: 20 teams, 25 issues, N subscribers spread one team each, each watching that team's open-issue count through `.access(via team)`. One warmup write, then five measured writes. Time to first result is the herd: every subscriber's watch is ready before any write. Write latency is when that subscriber's watch shows the new count. The transport is an in-process function call. There is no socket and no Postgres. Each size below is its own process, so the heap is not leftover from the previous size.
+`bench/compare/triple.ts` is the shared issue tracker: 20 teams, 25 issues, N subscribers spread one team each, each watching that team's open-issue count through a query grant of `via team`. One warmup write, then five measured writes. Time to first result is the herd: every subscriber's watch is ready before any write. Write latency is when that subscriber's watch shows the new count. The transport is an in-process function call. There is no socket and no Postgres. Each size below is its own process, so the heap is not leftover from the previous size.
 
 Joining a stream does not message the other streams. Presence notifies only the members of its room. A second subscriber of a query attaches to the execution that is already running, or to the one already in flight, and is handed the cached result. One status update is encoded once and reused. The 100ms cap counts time inside `db` calls. Time spent waiting behind another query is not counted, so the cold herd is not failed by the cap. The default cap was not raised for these numbers.
 

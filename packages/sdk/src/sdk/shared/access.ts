@@ -1,10 +1,11 @@
 /**
  * SPEC §6.11 — declarative model access.
  *
- * `.access()` rules are data. A caller’s access class is the set of grants
- * those rules resolve to: their own id for `me`, and the sorted link keys for
- * `via` (the teams they belong to). Two callers with the same grants share a
- * function execution. A closure `Policy` is the escape hatch and is not shared.
+ * `.query()` rules are the query grant. A caller's access class is the set of
+ * grants those rules resolve to: their own id for `me`, and the sorted link
+ * keys for `via` (the teams they belong to). Two callers with the same grants
+ * share a function execution. A closure `Policy` is the escape hatch and is
+ * not shared. `.access()` is a deprecated alias of `.query()`.
  */
 
 import {
@@ -58,8 +59,9 @@ export function accessAllows(store: Readable, entity: EntityDef, actor: Id, subj
 }
 
 /**
- * May this actor write this subject? `.write()` wins when it is set, including
- * an empty list (nobody). Otherwise the read rules apply. No rules means open.
+ * May this actor write this subject? The mutate grant (`.mutate()`) wins when
+ * it is set, including an empty list (nobody). Otherwise the query grant
+ * applies. No rules means open. `.write()` is a deprecated alias of `.mutate()`.
  */
 export function writeAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id): boolean {
   const write = modelWrite(entity);

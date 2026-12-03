@@ -14,7 +14,7 @@ done: Schema.boolean()
 
 A value that does not match the field is rejected at the write, on the client draft and again when the server compiles the operation.
 
-## Read rules
+## Query grant
 
 ```ts
 export const Issue = Schema.from({
@@ -23,7 +23,7 @@ export const Issue = Schema.from({
   owner: Schema.ref(User),
   team: Schema.ref(Team).optional(),
 })
-  .access((rules) => [
+  .query((rules) => [
     rules.me("owner").when("status", "draft"),
     rules.via("team", Member, "user").whenNot("status", "draft"),
   ]);
@@ -36,26 +36,28 @@ Several rules are OR. Every `.when` / `.whenNot` on a rule must hold.
 
 Only the fields a rule names are read. A title write does not wake a rule that looks at `team` and `status`.
 
-No `.access()` means the entity is public to every caller. That is the right default for a fixture and the wrong default for a user table.
+No `.query()` means the entity is public to every caller. That is the right default for a fixture and the wrong default for a user table.
 
-The access class is those grants, evaluated for the caller: the actor id for each `me`, and the sorted link keys for each `via` (the team ids). Two callers with the same grants share one function execution. A membership write moves that caller's watches onto the new class. See [Live queries and sharing](live-queries.md).
+The access class is that query grant, evaluated for the caller: the actor id for each `me`, and the sorted link keys for each `via` (the team ids). Two callers with the same grants share one function execution. A membership write moves that caller's watches onto the new class. See [Live queries and sharing](live-queries.md).
 
-## Write rules
+## Mutate grant
 
 ```ts
-.write((rules) => [rules.me("owner")])
+.mutate((rules) => [rules.me("owner")])
 ```
 
-`.write()` uses the same rule builder. It is checked against the row the write leaves behind, so a create that sets `owner` to the actor passes `me("owner")`. A delete is checked against the row that is about to disappear.
+`.mutate()` uses the same rule builder. It is checked against the row the write leaves behind, so a create that sets `owner` to the actor passes `me("owner")`. A delete is checked against the row that is about to disappear.
 
-- Omit `.write()` and writes use the read rules.
-- `.write(() => [])` denies every write. An empty list is not "public".
+- Omit `.mutate()` and writes use the query grant.
+- `.mutate(() => [])` denies every write. An empty list is not "public".
 - A read the actor fails is absent (`db.get` returns null). A write the actor fails rejects the mutation. The client's optimistic delta is removed.
 
 Rules are part of the schema fingerprint. Changing who may read or write is a new generation. See [Build step and versioning](build-and-versioning.md).
 
 ## Closure policies
 
-`Policy.build` is the escape hatch for a rule `.access()` cannot express. It is a function, so two actors cannot be proved equivalent, and executions are not shared across them. When a policy is installed it wins: `.access()` and `.write()` are not consulted.
+`Policy.build` is the escape hatch for a rule `.query()` cannot express. It is a function, so two actors cannot be proved equivalent, and executions are not shared across them. When a policy is installed it wins: the query grant and the mutate grant are not consulted.
 
-Use `.access()` / `.write()` when the rule is "owner" or "member of the linked team". Use a policy when the rule is anything else. The cost of the policy is in [Performance](performance.md): at 1,000 subscribers a shared access class re-ran once, and the same write behind a closure re-ran 50 times, once per member of the team that was written.
+Use `.query()` / `.mutate()` when the rule is "owner" or "member of the linked team". Use a policy when the rule is anything else. The cost of the policy is in [Performance](performance.md): at 1,000 subscribers a shared access class re-ran once, and the same write behind a closure re-ran 50 times, once per member of the team that was written.
+
+`.access()` is a deprecated alias of `.query()`. `.write()` is a deprecated alias of `.mutate()`.
