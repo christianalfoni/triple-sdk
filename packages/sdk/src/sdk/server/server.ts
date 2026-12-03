@@ -370,7 +370,9 @@ export class TripleServer {
     if (committed.length > 0) {
       const merged = mergeDeltas(committed.map((entry) => entry.delta));
       const last = committed[committed.length - 1]!;
-      if (!isEmptyDelta(merged)) this.functions.afterWrite(merged, last.version);
+      // After the acks resolve. The caller waited for the WAL flush, not for
+      // every query on the written teams to re-run.
+      if (!isEmptyDelta(merged)) this.functions.deferAfterWrite(merged, last.version);
     }
     for (let index = 0; index < batch.length; index++) {
       const entry = applied[index];

@@ -204,7 +204,19 @@ export class FunctionQueryHost {
   /**
    * After a commit. No-op replaces (old value == new value) match nothing.
    * Each overlapping execution re-runs once, shared across its subscribers.
+   *
+   * `deferAfterWrite` runs that after the commit ack has been written. `idle()`
+   * still waits for it. The hold is taken now so a caller that awaits `idle()`
+   * on the ack does not observe an empty in-flight set before the turn runs.
    */
+  deferAfterWrite(delta: Delta, version: number): void {
+    this.#inflight++;
+    setImmediate(() => {
+      this.#inflight--;
+      this.afterWrite(delta, version);
+    });
+  }
+
   afterWrite(delta: Delta, version: number): void {
     this.#inflight++;
     void this.#afterWrite(delta, version).finally(() => {
