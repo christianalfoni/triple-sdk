@@ -1,5 +1,31 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
+import {
+  CornerUpLeft,
+  Database,
+  EyeOff,
+  FileCode,
+  FileText,
+  HardDrive,
+  Hash,
+  List,
+  Loader,
+  Lock,
+  Monitor,
+  PenLine,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Server,
+  Share2,
+  Type,
+  User,
+  Users,
+  WifiOff,
+  Zap,
+} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 
 type Slide = {
   steps: number;
@@ -102,108 +128,111 @@ export function Deck() {
 
 function Title() {
   return (
-    <>
+    <div className="fill">
       <p className="kicker">triple-sdk</p>
       <h1>Apps that feel instant, and stay live.</h1>
-      <p className="lede">
-        Open a screen and the list is already there. Change it, and the people who care see it. Come back, and you do not wait.
-      </p>
-    </>
+      <div className="icon-row three bottom">
+        <Mark icon={Monitor} title="Already there" text="Open a screen and the list is on it." />
+        <Mark icon={Users} title="Seen together" text="Change it, and the people who care see it." />
+        <Mark icon={CornerUpLeft} title="No wait on return" text="Come back, and you do not wait." />
+      </div>
+    </div>
   );
 }
 
 function Problem() {
   return (
-    <>
-      <p className="kicker">The feeling to leave behind</p>
-      <h2>The app makes you wait, then guess.</h2>
-      <div className="grid four">
-        <article className="card bad">
-          <h3>Spinners</h3>
-          <p>Every screen starts empty while a request is in flight.</p>
-        </article>
-        <article className="card bad">
-          <h3>Stale lists</h3>
-          <p>You closed an issue. A teammate still sees it open.</p>
-        </article>
-        <article className="card bad">
-          <h3>Refresh</h3>
-          <p>The only way to trust the screen is to reload it.</p>
-        </article>
-        <article className="card bad">
-          <h3>Wrong rows</h3>
-          <p>A draft shows up for the whole team, or a private issue leaks.</p>
-        </article>
+    <div className="fill">
+      <header>
+        <p className="kicker">The feeling to leave behind</p>
+        <h2>The app makes you wait, then guess.</h2>
+      </header>
+      <div className="icon-row four">
+        <Mark tone="rose" icon={Loader} title="Spinners" text="Every screen starts empty while a request is in flight." />
+        <Mark tone="rose" icon={Users} title="Stale lists" text="You closed an issue. A teammate still sees it open." />
+        <Mark tone="rose" icon={RefreshCw} title="Refresh" text="The only way to trust the screen is to reload it." />
+        <Mark tone="rose" icon={EyeOff} title="Wrong rows" text="A draft shows up for the whole team, or a private issue leaks." />
       </div>
-    </>
+    </div>
   );
 }
 
 function Feel() {
   return (
-    <>
-      <p className="kicker">What people should feel</p>
-      <h2>Instant. Live. Correct. Still there.</h2>
-      <div className="grid four">
-        <article className="card good">
-          <h3>Instant</h3>
-          <p>The list paints from rows this screen already has.</p>
-        </article>
-        <article className="card good">
-          <h3>Live</h3>
-          <p>A change shows up on the other screens that read it.</p>
-        </article>
-        <article className="card good">
-          <h3>Correct</h3>
-          <p>You only see rows the rules allow. The server is the authority.</p>
-        </article>
-        <article className="card good">
-          <h3>Resilient</h3>
-          <p>A dropped connection does not lose the write you just made.</p>
-        </article>
+    <div className="fill">
+      <header>
+        <p className="kicker">What people should feel</p>
+        <h2>Instant. Live. Correct. Still there.</h2>
+      </header>
+      <div className="icon-row four">
+        <Mark icon={Zap} title="Instant" text="The list paints from rows this screen already has." />
+        <Mark icon={Radio} title="Live" text="A change shows up on the other screens that read it." />
+        <Mark icon={Lock} title="Correct" text="You only see rows the rules allow. The server is the authority." />
+        <Mark icon={WifiOff} title="Resilient" text="A dropped connection does not lose the write you just made." />
       </div>
-    </>
+    </div>
   );
 }
 
 function Model() {
   return (
-    <>
-      <p className="kicker">Safe access, written on the model</p>
-      <h2>Who can see a row lives next to the row.</h2>
-      <pre>{code(
-        <>
-          <span className="c-key">export const</span> Issue = Schema.from({"{"}
-          {"\n"}  title: Schema.string(), status: Schema.string(),
-          {"\n"}  owner: Schema.ref(User), team: Schema.ref(Team),
-          {"\n"}{"}"})
-          {"\n"}  .<span className="c-fn">query</span>((db, me) =&gt; [
-          {"\n"}    db.self.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-str">&quot;draft&quot;</span> {"}"}),
-          {"\n"}    db.self.<span className="c-fn">where</span>({ "{"} team: db(Member).<span className="c-fn">where</span>({ "{"} user: me {"}"}).<span className="c-fn">pick</span>(<span className="c-str">&quot;team&quot;</span>) {"}"}),
-          {"\n"}  ])
-          {"\n"}  .<span className="c-fn">mutate</span>((db, me) =&gt; db.self.<span className="c-fn">where</span>({ "{"} owner: me {"}"}));
-        </>,
-      )}</pre>
-      <p className="note">A list of row sets is a union. Your drafts, or any issue on a team you belong to. Only the owner can change one.</p>
-    </>
+    <div className="fill">
+      <header>
+        <p className="kicker">Safe access, written on the model</p>
+        <h2>Who can see a row lives next to the row.</h2>
+      </header>
+      <div className="split">
+        <pre>{code(
+          <>
+            <span className="c-key">export const</span> Issue = Schema.from({"{"}
+            {"\n"}  title: Schema.string(), status: Schema.string(),
+            {"\n"}  owner: Schema.ref(User), team: Schema.ref(Team),
+            {"\n"}{"}"})
+            {"\n"}  .<span className="c-fn">query</span>((db, me) =&gt; [
+            {"\n"}    db.self.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-str">&quot;draft&quot;</span> {"}"}),
+            {"\n"}    db.self.<span className="c-fn">where</span>({ "{"}
+            {"\n"}      team: db(Member).<span className="c-fn">where</span>({ "{"} user: me {"}"}).<span className="c-fn">pick</span>(<span className="c-str">&quot;team&quot;</span>),
+            {"\n"}      status: db.<span className="c-fn">not</span>(<span className="c-str">&quot;draft&quot;</span>),
+            {"\n"}    {"}"}),
+            {"\n"}  ])
+            {"\n"}  .<span className="c-fn">mutate</span>((db, me) =&gt; db.self.<span className="c-fn">where</span>({ "{"} owner: me {"}"}));
+          </>,
+        )}</pre>
+        <div className="legend">
+          <Mark icon={Lock} title="Your drafts" text="A draft is visible only to its owner." />
+          <Mark icon={Users} title="Your team" text="Once it leaves draft, teammates see it. pick is the membership check." />
+          <Mark icon={PenLine} title="Owner writes" text="Someone who can see an issue still cannot change it." />
+        </div>
+      </div>
+    </div>
   );
 }
 
 function Functions() {
   return (
-    <>
-      <p className="kicker">The list is a function</p>
-      <h2>You write it once. Both sides run it.</h2>
-      <pre>{code(
-        <>
-          <span className="c-key">export const</span> openForMe = <span className="c-fn">query</span>(<span className="c-key">async</span> (db, {"{"} me {"}"}) =&gt; {"{"}
-          {"\n"}  <span className="c-key">const</span> issues = <span className="c-key">await</span> db.find(Issue, {"{"} owner: me {"}"});
-          {"\n"}  <span className="c-key">return</span> issues.filter((issue) =&gt; issue.status !== <span className="c-str">&quot;done&quot;</span>);
-          {"\n"}{"}"});
-        </>,
-      )}</pre>
-      <p className="lede">The build stamps a hash of that function. The app sends the hash and the arguments. The server runs the function it already has. The source never travels.</p>
-    </>
+    <div className="fill">
+      <header>
+        <p className="kicker">The list is a function</p>
+        <h2>You write it once. Both sides run it.</h2>
+      </header>
+      <div className="split">
+        <pre>{code(
+          <>
+            <span className="c-key">export const</span> openForMe = <span className="c-fn">query</span>(<span className="c-key">async</span> (db, {"{"} me {"}"}) =&gt; {"{"}
+            {"\n"}  <span className="c-key">const</span> issues = <span className="c-key">await</span> db.find(Issue, {"{"} owner: me {"}"});
+            {"\n"}  <span className="c-key">return</span> issues.filter((issue) =&gt; issue.status !== <span className="c-str">&quot;done&quot;</span>);
+            {"\n"}{"}"});
+          </>,
+        )}</pre>
+        <div className="flow tall">
+          <Node icon={FileCode} on label="The function" text="Written in the app." />
+          <Arrow on down />
+          <Node icon={Hash} on label="A hash" text="The build stamps it. The source stays home." />
+          <Arrow on down />
+          <Node icon={Server} on label="The server" text="Runs the function it already has." />
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -217,37 +246,51 @@ const querySteps = [
 
 function QueryFlow(step: number) {
   return (
-    <>
+    <div className="fill">
       <p className="kicker">Opening a list</p>
       <div className="flow">
-        <Node on={step >= 0} title="You" text="Open the issue list." />
-        <Node on={step >= 1} title="This screen" text="Run the function on rows already here." />
-        <Node on={step >= 2} title="Server" text={step >= 3 ? "Run it, filter by the rules, record the read set." : "Run it on rows the rules allow."} />
-        <Node on={step >= 4} title="Teammates" text="Same access, one run, one encoded answer." />
+        <Node icon={User} on={step >= 0} label="You" text="Open the issue list." />
+        <Arrow on={step >= 1} />
+        <Node icon={Monitor} on={step >= 1} label="This screen" text="Run it on rows already here." />
+        <Arrow on={step >= 2} />
+        <Node icon={Server} on={step >= 2} label="Server" text={step >= 3 ? "Filter by the rules. Record the read set." : "Run it on rows the rules allow."} />
+        <Arrow on={step >= 4} />
+        <Node icon={Users} on={step >= 4} label="Teammates" text="Same access. One run. One answer." />
       </div>
       <p className="step-line">{querySteps[step] ?? ""}</p>
-    </>
+    </div>
   );
 }
 
 function LiveUpdates(step: number) {
   const status = step === 0;
   return (
-    <>
-      <p className="kicker">A change reaches the right screens</p>
-      <h2>{status ? "You change a status." : "You change a title."}</h2>
-      <div className="grid two">
-        <article className={status ? "card good" : "card"}>
-          <h3>Open count</h3>
-          <p>{status ? "This query read status, so it runs again." : "It did not read title, so it stays put."}</p>
-        </article>
-        <article className="card">
-          <h3>Issue title</h3>
-          <p>{status ? "This screen is watching the title, and the status write does not wake it." : "Only a query that read title runs again."}</p>
-        </article>
+    <div className="fill">
+      <header>
+        <p className="kicker">A change reaches the right screens</p>
+        <h2>{status ? "You change a status." : "You change a title."}</h2>
+      </header>
+      <div className="pair">
+        <Mark
+          icon={List}
+          tone={status ? "mint" : "dim"}
+          title="Open count"
+          text={status ? "This query read status, so it runs again." : "It did not read title, so it stays put."}
+        />
+        <div className="hairline" />
+        <Mark
+          icon={Type}
+          tone={status ? "dim" : "mint"}
+          title="Issue title"
+          text={status ? "A status write does not wake a screen that is watching the title." : "Only a query that read title runs again."}
+        />
       </div>
-      <p className="step-line">A write is a few facts. Only queries that read those facts run again. Everyone else keeps the screen they had.</p>
-    </>
+      <p className="step-line">
+        {status
+          ? "A status write wakes the count, and leaves a title watch alone."
+          : "A title write wakes the title, and leaves the count alone."}
+      </p>
+    </div>
   );
 }
 
@@ -262,153 +305,205 @@ const mutationSteps = [
 
 function MutationFlow(step: number) {
   return (
-    <>
+    <div className="fill">
       <p className="kicker">Closing an issue</p>
-      <div className="flow three">
-        <Node on={step >= 0} title="Your screen" text={step >= 1 ? "The list already shows it closed." : "You press close."} />
-        <Node on={step >= 2} title="Server" text={step >= 4 ? "Ack sent. Affected queries run again." : "Run the mutation. One flush, then fsync."} />
-        <Node on={step >= 4} title="Other screens" text={step >= 5 ? "They show the same close. Yours confirms, or rolls back." : "They receive the one encoded update."} />
+      <div className="flow">
+        <Node icon={Monitor} on={step >= 0} label="Your screen" text={step >= 1 ? "The list already shows it closed." : "You press close."} />
+        <Arrow on={step >= 2} />
+        <Node icon={HardDrive} on={step >= 2} label="Server" text={step >= 4 ? "Ack sent. Affected queries run again." : "One flush, then the disk."} />
+        <Arrow on={step >= 4} />
+        <Node icon={Users} on={step >= 4} label="Other screens" text={step >= 5 ? "They show the same close. Yours confirms, or rolls back." : "One encoded update."} />
       </div>
       <p className="step-line">{mutationSteps[step] ?? ""}</p>
-    </>
+    </div>
   );
 }
 
 function Keep() {
   return (
-    <>
-      <p className="kicker">Coming back</p>
-      <h2>The list is still here.</h2>
-      <div className="grid three">
-        <article className="card">
-          <h3>1. The list</h3>
-          <p>You leave it. That screen’s watch closes.</p>
-        </article>
-        <article className="card">
-          <h3>2. The detail</h3>
-          <p>You open one issue. The list rows stay on the client.</p>
-        </article>
-        <article className="card good">
-          <h3>3. Back</h3>
-          <p>The list paints at once. <code>keep</code> never let go of it.</p>
-        </article>
+    <div className="fill">
+      <header>
+        <p className="kicker">Coming back</p>
+        <h2>The list is still here.</h2>
+      </header>
+      <div className="flow">
+        <Node icon={List} on label="The list" text="You leave it. That watch closes." />
+        <Arrow on />
+        <Node icon={FileText} on label="The detail" text="You open one issue." />
+        <Arrow on />
+        <Node icon={CornerUpLeft} on label="Back" text="The list paints at once." />
       </div>
-      <pre>{code(
-        <>
-          <span className="c-key">const</span> client = <span className="c-key">new</span> TripleClient({"{"}
-          {"\n"}  schema, transport,
-          {"\n"}  sync: [<span className="c-fn">keep</span>(openForMe, {"{"} me {"}"})],
-          {"\n"}{"}"});
-        </>,
-      )}</pre>
-    </>
+      <div className="held">
+        <Database strokeWidth={1.25} />
+        <p><code>keep</code> holds the list rows the whole time you are away.</p>
+      </div>
+    </div>
   );
 }
 
 function Shaky() {
   return (
-    <>
-      <p className="kicker">The connection drops</p>
-      <h2>The write you made is still on screen.</h2>
-      <div className="grid three">
-        <article className="card warn">
-          <h3>It retries</h3>
-          <p>The client waits, with jitter, from a fraction of a second up to 30 seconds, and connects again.</p>
-        </article>
-        <article className="card info">
-          <h3>It resumes</h3>
-          <p>It sends the cursor it already has, so the server continues that watch instead of counting a second one.</p>
-        </article>
-        <article className="card good">
-          <h3>It replays</h3>
-          <p>A mutation still waiting is sent again with the same seed. The server returns the original result.</p>
-        </article>
+    <div className="fill">
+      <header>
+        <p className="kicker">The connection drops</p>
+        <h2>The write you made is still on screen.</h2>
+      </header>
+      <div className="drop">
+        <WifiOff className="drop-core" strokeWidth={1.15} />
+        <div className="spine" />
+        <div className="drop-list">
+          <div className="drop-row">
+            <Arrow on />
+            <Mark icon={RefreshCw} title="It retries" text="It waits, with jitter, from a fraction of a second up to 30 seconds, and connects again." />
+          </div>
+          <div className="drop-row">
+            <Arrow on />
+            <Mark icon={RotateCcw} title="It resumes" text="It sends the cursor it already has, so the server continues that watch." />
+          </div>
+          <div className="drop-row">
+            <Arrow on />
+            <Mark icon={Send} title="It replays" text="A mutation still waiting is sent again with the same seed. The server returns the original result." />
+          </div>
+        </div>
       </div>
-    </>
+    </div>
   );
 }
 
 function WhyFast() {
   return (
-    <>
+    <div className="fill">
       <p className="kicker">Why that feels fast</p>
-      <ul className="bullets">
-        <li>Rows already on the device paint before the server answers, so a familiar screen has no spinner.</li>
-        <li>A write wakes only queries that read it, so a title edit does not redraw a status count.</li>
-        <li>People with the same access share one run, so a team does not pay once per person.</li>
-        <li>That result is encoded once, so everyone receives the same update together.</li>
-        <li><code>keep</code> holds the list while you are on a detail, so coming back is instant.</li>
-        <li>Writes that arrive together share one disk flush, so a burst of edits can keep up.</li>
+      <ul className="rows">
+        <li><Monitor strokeWidth={1.25} /> Rows already on the device paint before the server answers, so a familiar screen has no spinner.</li>
+        <li><List strokeWidth={1.25} /> A write wakes only queries that read it, so a title edit does not redraw a status count.</li>
+        <li><Users strokeWidth={1.25} /> People with the same access share one run, so a team does not pay once per person.</li>
+        <li><Share2 strokeWidth={1.25} /> That result is encoded once, so everyone receives the same update together.</li>
+        <li><Database strokeWidth={1.25} /> <span><code>keep</code> holds the list while you are on a detail, so coming back is instant.</span></li>
+        <li><HardDrive strokeWidth={1.25} /> Writes that arrive together share one disk flush, so a burst of edits can keep up.</li>
       </ul>
-    </>
+    </div>
   );
 }
 
 function Benchmarks() {
   const rows = [
-    { name: "triple-sdk", ms: 42.73, tone: "" },
-    { name: "Convex", ms: 134.15, tone: "slow" },
-    { name: "Triplit", ms: 67.82, tone: "other" },
+    { name: "triple-sdk", ms: 42.73, tone: "mint" },
+    { name: "Triplit", ms: 67.82, tone: "blue" },
+    { name: "Convex", ms: 134.15, tone: "amber" },
   ];
   const max = 134.15;
   return (
-    <>
-      <p className="kicker">Two neighbors</p>
-      <h2>How long until someone else sees a write.</h2>
+    <div className="fill">
+      <header>
+        <p className="kicker">Two neighbors</p>
+        <h2>How long until someone else sees a write.</h2>
+      </header>
       <div className="bars" aria-label="Typical update time">
         {rows.map((row) => (
           <div className="bar-row" key={row.name}>
             <div>{row.name}</div>
             <div className="track">
-              <div className={`fill ${row.tone}`} style={{ width: `${(row.ms / max) * 100}%` }} />
+              <div className={`fillbar ${row.tone}`} style={{ width: `${(row.ms / max) * 100}%` }} />
             </div>
-            <div>{row.ms.toFixed(2)} ms</div>
+            <div>{row.ms.toFixed(0)} ms</div>
           </div>
         ))}
       </div>
-      <div className="stats">
-        <article className="card">
-          <h3>Burst, kept up</h3>
-          <p>Four people writing every 50 ms, without waiting.</p>
-          <p><strong>triple-sdk 808 / 808</strong> · Triplit 807 / 807 · Convex 629 / 807</p>
-        </article>
-        <article className="card">
-          <h3>Server memory</h3>
-          <p>Triplit 183 MB · triple-sdk 327 MB · Convex 1,517 MB</p>
-          <p>Triplit uses less memory. The speed above is update time and keeping up, not memory.</p>
-        </article>
+      <div className="figures">
+        <figure>
+          <Zap strokeWidth={1.25} />
+          <div>
+            <strong>808 / 808</strong>
+            <span>Burst writes kept up. Triplit 807 / 807. Convex 629 / 807.</span>
+          </div>
+        </figure>
+        <figure>
+          <Server strokeWidth={1.25} />
+          <div>
+            <strong>327 MB</strong>
+            <span>Server memory. Triplit 183 MB. Convex 1,517 MB. Triplit is lighter.</span>
+          </div>
+        </figure>
       </div>
       <p className="note">
-        Convex is the use case, an app backend with server functions. Triplit is the approach, a triple store.
+        Convex is the use case, an app backend. Triplit is the approach, a triple store.
         Triplit’s adapter uses synchronous=NORMAL and fsyncs at checkpoint. Its writer returns on the device, and is not waiting for the server.
-        The slowest 1% was 80 ms, 466 ms, and 86 ms. With about 15 ms of delay each way, the typical times were 78 ms, 152 ms, and 84 ms.
+        Slowest 1%: triple-sdk 80 ms, Triplit 86 ms, Convex 466 ms. With about 15 ms of delay each way: 78 ms, 84 ms, and 152 ms.
       </p>
-    </>
+    </div>
   );
 }
 
 function Recap() {
   return (
-    <>
-      <p className="kicker">Take it with you</p>
-      <h2>Instant when you know the rows. Live for the people who share them. The server decides.</h2>
-      <ul className="bullets">
-        <li>The list paints from what is already here, and <code>keep</code> holds it while you step away.</li>
-        <li>A write moves only the screens that read those facts.</li>
-        <li>Rules on the model hide the rows you should not see, and the server’s answer replaces yours.</li>
-        <li>A dropped connection retries, resumes, and sends a waiting write once.</li>
-      </ul>
-      <p className="note">One workspace is one writer: a SQLite file, or one Durable Object. The longer pages are in docs/.</p>
-    </>
+    <div className="fill">
+      <header>
+        <p className="kicker">Take it with you</p>
+        <h2>Instant when you know the rows. Live for the people who share them. The server decides.</h2>
+      </header>
+      <div className="icon-row four">
+        <Mark icon={Monitor} title="Already here" text="The list paints from what is on the device, and keep holds it while you step away." />
+        <Mark icon={List} title="Only what changed" text="A write moves the screens that read those facts." />
+        <Mark icon={Lock} title="The server decides" text="Rules on the model hide rows, and the server’s answer replaces yours." />
+        <Mark icon={WifiOff} title="Still yours" text="A dropped connection retries, resumes, and sends a waiting write once." />
+      </div>
+    </div>
   );
 }
 
-function Node({ on, title, text }: { on: boolean; title: string; text: string }) {
+function Mark({
+  icon: Icon,
+  title,
+  text,
+  tone = "mint",
+}: {
+  icon: LucideIcon;
+  title: string;
+  text: string;
+  tone?: "mint" | "rose" | "amber" | "blue" | "dim";
+}) {
   return (
-    <article className={on ? "node on" : "node"}>
-      <h3>{title}</h3>
-      <p>{text}</p>
-    </article>
+    <figure className={`mark ${tone}`}>
+      <Icon strokeWidth={1.15} />
+      <figcaption>
+        <strong>{title}</strong>
+        <span>{text}</span>
+      </figcaption>
+    </figure>
+  );
+}
+
+function Node({
+  icon: Icon,
+  on,
+  label,
+  text,
+}: {
+  icon: LucideIcon;
+  on: boolean;
+  label: string;
+  text: string;
+}) {
+  return (
+    <figure className={on ? "node on" : "node"}>
+      <Icon strokeWidth={1.15} />
+      <figcaption>
+        <strong>{label}</strong>
+        <span>{text}</span>
+      </figcaption>
+    </figure>
+  );
+}
+
+function Arrow({ on, down = false }: { on: boolean; down?: boolean }) {
+  return (
+    <span className={on ? `arrow on${down ? " down" : ""}` : `arrow${down ? " down" : ""}`} aria-hidden="true">
+      <span className="shaft" />
+      <svg viewBox="0 0 16 24">
+        <polyline points="2,4 14,12 2,20" />
+      </svg>
+    </span>
   );
 }
 
