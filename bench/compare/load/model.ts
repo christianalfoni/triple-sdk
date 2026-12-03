@@ -25,9 +25,16 @@ export const Issue = Schema.from({
   status: Schema.string(),
   team: Schema.ref(Team),
 }).query((rules) => [rules.via("team", Member, "user")]);
+/** Session claim: the connection's actor is the team, with no membership read. */
+export const IssueClaim = Schema.from({
+  title: Schema.string(),
+  status: Schema.string(),
+  team: Schema.ref(Team),
+}).query((rules) => [rules.me("team")]);
 export const TeamModel = Team;
 export const UserModel = User;
 export const schema = Schema.build({ user: User, team: Team, member: Member, issue: Issue });
+export const claimSchema = Schema.build({ user: User, team: Team, member: Member, issue: IssueClaim });
 
 export const openCount = query(async (db, args: { team: Ref<typeof Team> }) => {
   const issues = await db.find(Issue, { team: args.team });
@@ -51,6 +58,30 @@ export const registry = defineRegistry({
   [openCount.hash]: openCount,
   [openList.hash]: openList,
   [issueDetail.hash]: issueDetail,
+});
+
+export const claimCount = query(async (db, args: { team: Ref<typeof Team> }) => {
+  const issues = await db.find(IssueClaim, { team: args.team });
+  return issues.filter((issue) => issue.status !== "done").length;
+});
+
+export const claimList = query(async (db, args: { team: Ref<typeof Team> }) => {
+  const issues = await db.find(IssueClaim, { team: args.team });
+  return issues
+    .filter((issue) => issue.status !== "done")
+    .map((issue) => ({ id: issue.id, title: issue.title, status: issue.status }));
+});
+
+export const claimDetail = query(async (db, args: { id: string }) => {
+  const issue = await db.get(IssueClaim, args.id);
+  if (!issue) return null;
+  return { id: issue.id, title: issue.title, status: issue.status };
+});
+
+export const claimRegistry = defineRegistry({
+  [claimCount.hash]: claimCount,
+  [claimList.hash]: claimList,
+  [claimDetail.hash]: claimDetail,
 });
 
 export function teamOf(index: number): number {

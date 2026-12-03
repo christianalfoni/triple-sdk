@@ -313,7 +313,13 @@ export class WebSocketTransport implements Transport {
           this.#pending.delete(message.id);
           return;
         }
-        if (message.kind) this.#onMessage?.(message as StreamMessage);
+        if (message.kind) {
+          // The ack is a reply on this same turn. Apply the stream on the
+          // next turn so a writer is not stuck behind a local re-run of the
+          // list it just changed.
+          const stream = message as StreamMessage;
+          setImmediate(() => this.#onMessage?.(stream));
+        }
       });
       socket.addEventListener("close", () => {
         if (!this.#stopped) this.#onMessage = this.#onMessage;

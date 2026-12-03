@@ -250,8 +250,10 @@ export class FunctionQueryHost {
     // flushed before the next query, instead of waiting out the whole batch.
     for (const exec of execs) {
       this.server.flushPending?.();
-      await this.#rerun(exec, version, delta);
+      // Let the ack's socket write and the client's next commit land before
+      // this query walks its rows.
       await new Promise((resolve) => setImmediate(resolve));
+      await this.#rerun(exec, version, delta);
     }
   }
 

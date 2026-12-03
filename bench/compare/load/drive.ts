@@ -27,6 +27,8 @@ type Sample = {
   writes: number;
   writeErrors: number;
   shapes: { count: number; list: number; detail: number };
+  ackP50?: number;
+  ackP99?: number;
 };
 
 type RunRow = {
@@ -46,6 +48,8 @@ type RunRow = {
   serverCpuMs?: number;
   serverCpuPct?: number;
   serverRssMb?: number;
+  ackP50?: number;
+  ackP99?: number;
   error?: string;
   note: string;
 };
@@ -229,6 +233,8 @@ function summarize(samples: Sample[], cpuMs: number, rssMb: number, base: Omit<R
     shapes,
     serverCpuMs: round(cpuMs),
     serverRssMb: round(rssMb),
+    ackP50: samples.some((sample) => sample.ackP50 !== undefined) ? round(median(samples.map((sample) => sample.ackP50 ?? 0))) : undefined,
+    ackP99: samples.some((sample) => sample.ackP99 !== undefined) ? round(median(samples.map((sample) => sample.ackP99 ?? 0))) : undefined,
   };
 }
 
@@ -284,15 +290,20 @@ async function workers(system: string, baseUrl: string, goFile: string, extra: R
   });
 }
 
-async function triple(profile: "loopback" | "netem"): Promise<RunRow[]> {
+async function triple(profile: "loopback" | "netem", grant: "member" | "claim"): Promise<RunRow[]> {
   const port = profile === "loopback" ? "8788" : "8790";
   const url = `ws://127.0.0.1:${port}/api/ws`;
-  const db = `/tmp/triple-bench-${profile}.db`;
+  const db = `/tmp/triple-bench-${grant}-${profile}.db`;
   rmSync(db, { force: true });
   rmSync(`${db}-wal`, { force: true });
   rmSync(`${db}-shm`, { force: true });
-  const server = tsx("../../bench/compare/load/triple-serve.ts", { PORT: "8788", TRIPLE_DB: db });
+  const server = tsx("../../bench/compare/load/triple-serve.ts", {
+    PORT: "8788",
+    TRIPLE_DB: db,
+    GRANT: grant,
+  });
   const note = "SQLite on disk, journal_mode=WAL, synchronous=FULL. WebSocket. Four client processes. 20 teams × 500 issues. 200 subscribers. 4 writers, one every 500ms, for 12s after 4s warmup.";
+  const system = grant === "claim" ? "triple-sdk claim" : "triple-sdk";
   try {
     await waitReady(server, "ready ", 60_000);
     const rows: RunRow[] = [];
@@ -300,14 +311,15 @@ async function triple(profile: "loopback" | "netem"): Promise<RunRow[]> {
       const before = await serverStat();
       const rss: number[] = [];
       const sampler = setInterval(() => rss.push(rssOf(server.pid ?? 0)), 500);
-      const samples = await workers("triple", url, resolve(outDir, `go-${profile}-${run}`), {
+      const samples = await workers("triple", url, resolve(outDir, `go-${grant}-${profile}-${run}`), {
         COUNTER_BASE: String(20 + (run - 1) * 40),
+        GRANT: grant,
       });
       clearInterval(sampler);
       const after = await serverStat();
       rows.push(
         summarize(samples, Math.max(0, after.cpuMs - before.cpuMs), Math.max(...rss, after.rssMb, 0), {
-          system: "triple-sdk",
+          system,
           profile,
           run,
           version: process.version,
@@ -319,11 +331,11 @@ async function triple(profile: "loopback" | "netem"): Promise<RunRow[]> {
     }
     if (profile === "loopback") {
       const before = await serverStat();
-      const samples = await workers("triple", url, resolve(outDir, "go-fast"), { ...FAST, COUNTER_BASE: "140" });
+      const samples = await workers("triple", url, resolve(outDir, `go-${grant}-fast`), { ...FAST, COUNTER_BASE: "140", GRANT: grant });
       const after = await serverStat();
       rows.push(
         summarize(samples, Math.max(0, after.cpuMs - before.cpuMs), after.rssMb, {
-          system: "triple-sdk",
+          system,
           profile: "loopback-fast",
           run: 1,
           version: process.version,
@@ -337,7 +349,7 @@ async function triple(profile: "loopback" | "netem"): Promise<RunRow[]> {
   } catch (error) {
     return [
       {
-        system: "triple-sdk",
+        system,
         profile,
         run: 0,
         subscribers: SUBSCRIBERS,
@@ -686,8 +698,15 @@ if (!docker) {
 } else {
   const tripleNote = "SQLite file, WAL, synchronous=FULL (commit waits for the WAL flush). WebSocket. Clients are four Node processes. Function-query maxMs is the library default, 100.";
   try {
-    const measured = await phaseStep("triple-sdk loopback", 6 * 60 * 1000, triple("loopback"));
-    rows.push(...measured.map((row) => ({ ...row, note: tripleNote })));
+    const measured = await phaseStep("triple-sdk loopback", 6 * 60 * 1000, triple("loopback", "member"));
+    rows.push(...measured.map((row) => ({ ...row, note: `${tripleNote} Grant reads team membership.` })));
+    const claimed = await phaseStep("triple-sdk claim loopback", 6 * 60 * 1000, triple("loopback", "claim"));
+    rows.push(
+      ...claimed.map((row) => ({
+        ...row,
+        note: `${tripleNote} Grant is the session team (the connection actor), with no membership read.`,
+      })),
+    );
   } catch (error) {
     rows.push(missed("triple-sdk", "loopback", error, tripleNote));
   }
@@ -709,11 +728,18 @@ if (!docker) {
   }
   if (netemUp) {
     try {
-      const measured = await phaseStep("triple-sdk netem", 6 * 60 * 1000, triple("netem"));
+      const measured = await phaseStep("triple-sdk netem", 6 * 60 * 1000, triple("netem", "member"));
       rows.push(
         ...measured.map((row) => ({
           ...row,
-          note: `${tripleNote} Clients connect through the netem proxy on port 8790. tc reported ready: 15ms ± 5ms each way on the proxy egress.`,
+          note: `${tripleNote} Grant reads team membership. Clients connect through the netem proxy on port 8790. tc reported ready: 15ms ± 5ms each way on the proxy egress.`,
+        })),
+      );
+      const claimed = await phaseStep("triple-sdk claim netem", 6 * 60 * 1000, triple("netem", "claim"));
+      rows.push(
+        ...claimed.map((row) => ({
+          ...row,
+          note: `${tripleNote} Grant is the session team, with no membership read. Through the netem proxy on port 8790.`,
         })),
       );
     } catch (error) {

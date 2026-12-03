@@ -13,6 +13,10 @@ import {
   WORKERS,
   WRITE_EVERY_MS,
   WRITER_TEAMS,
+  claimDetail,
+  claimList,
+  claimCount,
+  claimSchema,
   issueDetail,
   openCount,
   openList,
@@ -85,6 +89,7 @@ async function main(): Promise<void> {
   let writes = 0;
   let writeErrors = 0;
   let seq = 0;
+  const ackLatencies: number[] = [];
   for (const watch of watches) {
     if (watch.kind !== "count") continue;
     const initial = Number(watch.read());
@@ -130,7 +135,9 @@ async function main(): Promise<void> {
     const at = performance.now() - started;
     try {
       const counterBase = Number(process.env.COUNTER_BASE ?? 20);
+      const sent = performance.now();
       await write(key, token, `issue_${writerTeam}_${counterBase + seq}`, "done");
+      if (at >= warmupMs) ackLatencies.push(performance.now() - sent);
       pending.push({ at, token, detail });
       writes++;
     } catch {
@@ -140,7 +147,12 @@ async function main(): Promise<void> {
   }
   await sleep(5_000);
   clearInterval(timer);
-  process.stdout.write(`${JSON.stringify({ latencies, writes, writeErrors, shapes, worker })}\n`);
+  ackLatencies.sort((a, b) => a - b);
+  const ackAt = (q: number) =>
+    ackLatencies.length === 0 ? undefined : Math.round(ackLatencies[Math.min(ackLatencies.length - 1, Math.floor((q / 100) * ackLatencies.length))]! * 100) / 100;
+  process.stdout.write(
+    `${JSON.stringify({ latencies, writes, writeErrors, shapes, worker, ackP50: ackAt(50), ackP99: ackAt(99) })}\n`,
+  );
   for (const close of closes) close();
   process.exit(0);
 }
@@ -153,12 +165,14 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
   const clients: TripleClient[] = [];
   for (const index of mine) {
     const team = teamOf(index);
-    const transport = new WebSocketTransport(`${base}?actor=${encodeURIComponent(`user_${index}`)}`);
-    const client = new TripleClient({ schema, transport });
+    const claim = process.env.GRANT === "claim";
+    const actor = claim ? `team_${team}` : `user_${index}`;
+    const transport = new WebSocketTransport(`${base}?actor=${encodeURIComponent(actor)}`);
+    const client = new TripleClient({ schema: claim ? claimSchema : schema, transport });
     client.connect();
     const kind = shapeOf(index);
     if (kind === "count") {
-      const live = client.watch(openCount, { team: { id: `team_${team}` } });
+      const live = client.watch(claim ? claimCount : openCount, { team: { id: `team_${team}` } });
       let ready = false;
       void live.ready.then(() => {
         ready = true;
@@ -172,7 +186,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
         read: () => (ready ? String(live.data ?? "") : ""),
       });
     } else if (kind === "list") {
-      const live = client.watch(openList, { team: { id: `team_${team}` } });
+      const live = client.watch(claim ? claimList : openList, { team: { id: `team_${team}` } });
       let ready = false;
       void live.ready.then(() => {
         ready = true;
@@ -195,7 +209,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
         },
       });
     } else {
-      const live = client.watch(issueDetail, { id: `issue_${team}_0` });
+      const live = client.watch(claim ? claimDetail : issueDetail, { id: `issue_${team}_0` });
       let ready = false;
       void live.ready.then(() => {
         ready = true;
@@ -223,7 +237,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
       write = async (key, token, counterKey, counterStatus) => {
         const result = await transport.transact({
           kind: "transact",
-          schema: schema.hash,
+          schema: (process.env.GRANT === "claim" ? claimSchema : schema).hash,
           mutationId: token,
           operations: [
             { op: "set", subject: key, predicate: "issue/status", value: "open" },

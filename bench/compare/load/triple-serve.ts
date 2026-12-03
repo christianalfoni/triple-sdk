@@ -8,12 +8,15 @@ import { SqliteStorage } from "../../../packages/sdk/src/sdk/server/sqlite.ts";
 import { listenTripleSockets } from "../../../packages/sdk/src/sdk/server/ws.ts";
 import {
   Issue,
+  IssueClaim,
   Member,
   PER_TEAM,
   SUBSCRIBERS,
   TEAMS,
   TeamModel,
   UserModel,
+  claimRegistry,
+  claimSchema,
   registry,
   schema,
 } from "./model.ts";
@@ -22,13 +25,18 @@ const port = Number(process.env.PORT ?? 8788);
 const file = process.env.TRIPLE_DB ?? "/tmp/triple-bench.db";
 mkdirSync(file.slice(0, file.lastIndexOf("/")) || ".", { recursive: true });
 
+const claim = process.env.GRANT === "claim";
 const storage = new SqliteStorage(file);
-const server = new TripleServer({ schema, queries: registry, storage });
+const server = new TripleServer({
+  schema: claim ? claimSchema : schema,
+  queries: claim ? claimRegistry : registry,
+  storage,
+});
 const tx = server.transaction();
 for (let team = 0; team < TEAMS; team++) {
   tx.edit(TeamModel, `team_${team}`).name = `Team ${team}`;
   for (let index = 0; index < PER_TEAM; index++) {
-    const issue = tx.edit(Issue, `issue_${team}_${index}`);
+    const issue = tx.edit(claim ? IssueClaim : Issue, `issue_${team}_${index}`);
     issue.title = `Issue ${team}.${index}`;
     issue.status = "open";
     issue.team = { id: `team_${team}` };

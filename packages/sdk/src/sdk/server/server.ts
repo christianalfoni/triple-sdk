@@ -361,14 +361,21 @@ export class TripleServer {
     }
     const committed = applied.filter((entry): entry is LogEntry => entry !== null);
     for (const entry of committed) this.#compactIfDue(entry.version);
+    let deliver: (() => void) | undefined;
     if (committed.length > 0) {
       const merged = mergeDeltas(committed.map((entry) => entry.delta));
       const last = committed[committed.length - 1]!;
       const fan = this.#batchFanOut(batch, applied);
-      // One encoded frame for the batch, then the acks. Re-runs start on the
-      // next turn and yield between queries so the next flush can land.
-      if (fan) this.#send(fan.subscribers, last.version, fan.actor);
-      if (!isEmptyDelta(merged)) this.functions.deferAfterWrite(merged, last.version);
+      // Acks are the WAL flush. Fan-out and re-runs are the next turn, so a
+      // writer is not stuck behind the query that walks the team.
+      if (!isEmptyDelta(merged)) this.functions.hold();
+      deliver = () => {
+        if (fan) this.#send(fan.subscribers, last.version, fan.actor);
+        if (!isEmptyDelta(merged)) {
+          this.functions.unhold();
+          this.functions.afterWrite(merged, last.version);
+        }
+      };
     }
     for (let index = 0; index < batch.length; index++) {
       const entry = applied[index];
@@ -389,6 +396,7 @@ export class TripleServer {
         delta: item.fanOut.ackDelta ?? entry.delta,
       });
     }
+    if (deliver) setImmediate(deliver);
     if (this.#group.length > 0) this.#flushGroup();
   }
 
