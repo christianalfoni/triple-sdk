@@ -554,9 +554,9 @@ function Scale() {
 
 function Offline(step: number) {
   const events = [
-    ["1", "load and save are synchronous", "localStorage in a browser."],
-    ["2", "A triple lives while a watch holds it", "The last close waits 200ms, then the next save drops it."],
-    ["3", "Reload boots from that save", "The outbox sends each call again, with its seed."],
+    ["1", "One read, then memory", "IndexedDB. await client.ready before the first paint."],
+    ["2", "A triple lives while a watch holds it", "The last close waits 200ms, then the next flush deletes it."],
+    ["3", "The outbox replays its seeds", "A write made before ready waits, then queues behind them."],
     ["4", "A new schema drops the cache", "An unsent write that still compiles is carried."],
   ];
   const mark = (n: number) => (step === n ? true : undefined);
@@ -578,22 +578,21 @@ function Offline(step: number) {
         <Code
           dense
           lines={[
-            { code: "const persistence = {", focus: mark(0) },
-            { code: "  load: () => localStorage.getItem(\"triple\"), // synchronous", focus: mark(0) },
-            { code: "  save: (state) => localStorage.setItem(\"triple\", state),", focus: mark(0) },
-            { code: "};", focus: mark(0) },
-            { code: "const client = new TripleClient({ schema, transport, persistence });", focus: mark(0) },
-            { code: "// saved, 100ms after a change: confirmed triples,", focus: mark(0) },
-            { code: "// outbox calls with their seeds, cursors, covered keys", focus: mark(0) },
+            { code: "const client = new TripleClient({", focus: mark(0) },
+            { code: "  schema,", focus: mark(0) },
+            { code: "  transport,", focus: mark(0) },
+            { code: "  persistence: indexedDbPersistence({ name: \"app\" }),", focus: mark(0) },
+            { code: "});", focus: mark(0) },
+            { code: "await client.ready; // one read: triples, outbox, cursors, meta", focus: mark(0) },
+            { code: "// later flushes put or delete one triple at a time", focus: mark(0) },
             { code: "" },
             { code: "const held = client.watch(openForMe); // refcount stays above 0", focus: mark(1) },
             { code: "const screen = client.watch(openForMe);", focus: mark(1) },
             { code: "screen.close();", focus: mark(1) },
-            { code: "// the last close waits fnGraceMs (200), then the triple is removed", focus: mark(1) },
-            { code: "// and the next save omits it", focus: mark(1) },
+            { code: "// the last close waits fnGraceMs (200), then that triple is deleted", focus: mark(1) },
             { code: "" },
-            { code: "// the constructor calls load() before any await", focus: mark(2) },
-            { code: "// each outbox call is sent again with its seed", focus: mark(2) },
+            { code: "// a reload awaits ready, then sends each outbox call", focus: mark(2) },
+            { code: "// with the seed it was queued with", focus: mark(2) },
             { code: "" },
             { code: "// schema hash differs: the triples are not restored", focus: mark(3) },
             { code: "// an outbox entry that still compiles is carried and replayed", focus: mark(3) },
