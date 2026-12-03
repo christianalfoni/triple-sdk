@@ -36,31 +36,31 @@ import { openForMe } from "./fn/queries.ts";
 import { testMutations } from "./fnmutate.ts";
 import { testCollab } from "./collab.ts";
 
-const openCount = query(schema, async ({ issues }, { me }) => {
-  const open = await issues.where({ owner: me, status: not("done") });
+const openCount = query<typeof schema>()(async (db, { me }) => {
+  const open = await db.issues.where({ owner: me, status: not("done") });
   return open.length;
 });
 
-const openByStatus = query(schema, async ({ issues }) => {
-  const open = await issues.where({ status: "open" });
+const openByStatus = query<typeof schema>()(async (db) => {
+  const open = await db.issues.where({ status: "open" });
   return open.length;
 });
 
-const inWindow = query(schema, async ({ issues }) => {
-  const issuesInWindow = await issues.where({ updatedAt: { gte: 10, lt: 20 } });
-  return issuesInWindow.map((issue) => issue.id).sort();
+const inWindow = query<typeof schema>()(async (db) => {
+  const rows = await db.issues.where({ updatedAt: { gte: 10, lt: 20 } });
+  return rows.map((issue) => issue.id).sort();
 });
 
-const statusOf = query(schema, async ({ issues }, _ctx, args: { id: string }) => {
-  const issue = await issues.get(args.id);
+const statusOf = query<typeof schema>()(async (db, _ctx, args: { id: string }) => {
+  const issue = await db.issues.get(args.id);
   return issue ? issue.status : null;
 });
 
-const ownerNames = query(schema, async ({ issues }, { me }) => {
-  const open = await issues.where({ owner: me, status: not("done") });
+const ownerNames = query<typeof schema>()(async (db, { me }) => {
+  const open = await db.issues.where({ owner: me, status: not("done") });
   const names: string[] = [];
   for (const issue of open) {
-    const owner = await issues.follow(issue, "owner");
+    const owner = await db.issues.follow(issue, "owner");
     if (owner) names.push(owner.name);
   }
   return names;
@@ -393,8 +393,8 @@ async function testAccess(): Promise<void> {
 }
 
 async function testDemoPolicy(): Promise<void> {
-  const texts = query(demoSchema, async ({ todos }) => {
-    const rows = await todos.where({});
+  const texts = query<typeof demoSchema>()(async (db) => {
+    const rows = await db.todos.where({});
     return rows.map((todo) => todo.text).sort();
   });
   const server = new TripleServer({
@@ -413,7 +413,7 @@ async function testDemoPolicy(): Promise<void> {
 
   const [subject] = server.storage.match([undefined, "todo/text", "Ada's private todo"])[0] ?? [];
   check("private id is in the store", typeof subject === "string");
-  const one = query(demoSchema, async ({ todos }, _ctx, args: { id: string }) => todos.get(args.id));
+  const one = query<typeof demoSchema>()(async (db, _ctx, args: { id: string }) => db.todos.get(args.id));
   const server2 = new TripleServer({
     schema: demoSchema,
     policy: demoPolicy,
@@ -660,12 +660,13 @@ async function testAccessClass(): Promise<void> {
     status: Schema.string(),
     team: Schema.ref(ATeam),
   });
-  const AIssue = Schema.grants({ user: AUser, team: ATeam, member: AMember, issue: aIssue }).issue.query(
-    ({ issues, members }, me) => issues.where({ team: members.where({ user: me }).pick("team") }),
+  const accessApp = Schema.define({ user: AUser, team: ATeam, member: AMember, issue: aIssue });
+  const AIssue = accessApp.issue.query((db, me) =>
+    db.issues.where({ team: db.members.where({ user: me }).pick("team") }),
   );
-  const accessSchema = Schema.build({ user: AUser, team: ATeam, member: AMember, issue: AIssue });
-  const titles = query(accessSchema, async ({ issues }, _ctx, args: { team: Ref }) => {
-    const rows = await issues.where({ team: args.team });
+  const accessSchema = accessApp.schema;
+  const titles = query<typeof accessSchema>()(async (db, _ctx, args: { team: Ref }) => {
+    const rows = await db.issues.where({ team: args.team });
     return rows.map((issue) => issue.title).sort();
   });
   const server = new TripleServer({

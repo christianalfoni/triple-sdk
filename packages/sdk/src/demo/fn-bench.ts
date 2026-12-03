@@ -24,8 +24,8 @@ const OWNERS = 20;
 const PER_OWNER = 25;
 const SUBSCRIBERS = [100, 1000];
 
-const openCount = query(schema, async ({ issues }, _ctx, args: { owner: Ref }) => {
-  const open = await issues.where({ owner: args.owner, status: not("done") });
+const openCount = query<typeof schema>()(async (db, _ctx, args: { owner: Ref }) => {
+  const open = await db.issues.where({ owner: args.owner, status: not("done") });
   return open.length;
 });
 
@@ -206,20 +206,18 @@ const benchIssue = Schema.from({
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
 });
-const BenchIssue = Schema.grants({
+const accessApp = Schema.define({
   user: BenchUser,
   team: BenchTeam,
   member: BenchMember,
   issue: benchIssue,
-}).issue.query(({ issues, members }, me) => issues.where({ team: members.where({ user: me }).pick("team") }));
-const accessSchema = Schema.build({
-  user: BenchUser,
-  team: BenchTeam,
-  member: BenchMember,
-  issue: BenchIssue,
 });
-const teamTitles = query(accessSchema, async ({ issues }, _ctx, args: { team: Ref }) => {
-  const rows = await issues.where({ team: args.team });
+const BenchIssue = accessApp.issue.query((db, me) =>
+  db.issues.where({ team: db.members.where({ user: me }).pick("team") }),
+);
+const accessSchema = accessApp.schema;
+const teamTitles = query<typeof accessSchema>()(async (db, _ctx, args: { team: Ref }) => {
+  const rows = await db.issues.where({ team: args.team });
   return rows.map((issue) => issue.title);
 });
 const accessRegistry = defineRegistry({ [teamTitles.hash]: teamTitles });

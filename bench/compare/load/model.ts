@@ -31,32 +31,32 @@ const issueClaim = Schema.from({
   status: Schema.string(),
   team: Schema.ref(Team),
 });
-const models = Schema.grants({ user: User, team: Team, member: Member, issue });
-const claims = Schema.grants({ user: User, team: Team, member: Member, issue: issueClaim });
-export const Issue = models.issue.query(({ issues, members }, me) =>
-  issues.where({ team: members.where({ user: me }).pick("team") }),
+const app = Schema.define({ user: User, team: Team, member: Member, issue });
+const claimApp = Schema.define({ user: User, team: Team, member: Member, issue: issueClaim });
+export const Issue = app.issue.query((db, me) =>
+  db.issues.where({ team: db.members.where({ user: me }).pick("team") }),
 );
 /** Session claim: the connection's actor is the team, with no membership read. */
-export const IssueClaim = claims.issue.query(({ issues }, me) => issues.where({ team: me }));
+export const IssueClaim = claimApp.issue.query((db, me) => db.issues.where({ team: me }));
 export const TeamModel = Team;
 export const UserModel = User;
-export const schema = Schema.build({ user: User, team: Team, member: Member, issue: Issue });
-export const claimSchema = Schema.build({ user: User, team: Team, member: Member, issue: IssueClaim });
+export const schema = app.schema;
+export const claimSchema = claimApp.schema;
 
-export const openCount = query(schema, async ({ issues }, _ctx, args: { team: Ref<typeof Team> }) => {
-  const open = await issues.where({ team: args.team, status: not("done") });
+export const openCount = query<typeof schema>()(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+  const open = await db.issues.where({ team: args.team, status: not("done") });
   return open.length;
 });
 
-export const openList = query(schema, async ({ issues }, _ctx, args: { team: Ref<typeof Team> }) => {
-  const open = await issues.where({ team: args.team, status: not("done") });
-  return open.map((issue) => ({ id: issue.id, title: issue.title, status: issue.status }));
+export const openList = query<typeof schema>()(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+  const open = await db.issues.where({ team: args.team, status: not("done") });
+  return open.map((row) => ({ id: row.id, title: row.title, status: row.status }));
 });
 
-export const issueDetail = query(schema, async ({ issues }, _ctx, args: { id: string }) => {
-  const issue = await issues.get(args.id);
-  if (!issue) return null;
-  return { id: issue.id, title: issue.title, status: issue.status };
+export const issueDetail = query<typeof schema>()(async (db, _ctx, args: { id: string }) => {
+  const row = await db.issues.get(args.id);
+  if (!row) return null;
+  return { id: row.id, title: row.title, status: row.status };
 });
 
 export const registry = defineRegistry({
@@ -65,20 +65,20 @@ export const registry = defineRegistry({
   [issueDetail.hash]: issueDetail,
 });
 
-export const claimCount = query(claimSchema, async ({ issues }, _ctx, args: { team: Ref<typeof Team> }) => {
-  const open = await issues.where({ team: args.team, status: not("done") });
+export const claimCount = query<typeof claimSchema>()(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+  const open = await db.issues.where({ team: args.team, status: not("done") });
   return open.length;
 });
 
-export const claimList = query(claimSchema, async ({ issues }, _ctx, args: { team: Ref<typeof Team> }) => {
-  const open = await issues.where({ team: args.team, status: not("done") });
-  return open.map((issue) => ({ id: issue.id, title: issue.title, status: issue.status }));
+export const claimList = query<typeof claimSchema>()(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+  const open = await db.issues.where({ team: args.team, status: not("done") });
+  return open.map((row) => ({ id: row.id, title: row.title, status: row.status }));
 });
 
-export const claimDetail = query(claimSchema, async ({ issues }, _ctx, args: { id: string }) => {
-  const issue = await issues.get(args.id);
-  if (!issue) return null;
-  return { id: issue.id, title: issue.title, status: issue.status };
+export const claimDetail = query<typeof claimSchema>()(async (db, _ctx, args: { id: string }) => {
+  const row = await db.issues.get(args.id);
+  if (!row) return null;
+  return { id: row.id, title: row.title, status: row.status };
 });
 
 export const claimRegistry = defineRegistry({

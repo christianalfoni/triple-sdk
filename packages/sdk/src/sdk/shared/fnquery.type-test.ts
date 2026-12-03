@@ -21,8 +21,8 @@ const Issue = Schema.from({
 
 const schema = Schema.build({ user: User, issue: Issue });
 
-const openForMe = query(schema, async ({ issues }, { me }) => {
-  const open = await issues.where({ owner: me, status: not("done") });
+const openForMe = query<typeof schema>()(async (db, { me }) => {
+  const open = await db.issues.where({ owner: me, status: not("done") });
   return open.map((issue) => ({ id: issue.id, title: issue.title }));
 });
 
@@ -36,7 +36,7 @@ type _result = Expect<Equal<FunctionQueryResult<typeof openForMe>, { id: string;
 export type _anchors = [_title, _note, _owner, _updated, _result, FieldBuilder<"string", false, false>];
 
 // A caller id is a string. The read coerces it to `{ id }` on a ref field.
-query(schema, async ({ issues }, { me }) => issues.where({ owner: me }));
+query<typeof schema>()(async (db, { me }) => db.issues.where({ owner: me }));
 
 // @ts-expect-error no such field
-query(schema, async ({ issues }) => issues.where({ missing: true }));
+query<typeof schema>()(async (db) => db.issues.where({ missing: true }));

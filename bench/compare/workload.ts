@@ -18,16 +18,15 @@ const issue = Schema.from({
   status: Schema.string(),
   team: Schema.ref(Team),
 });
-export const Issue = Schema.grants({ user: User, team: Team, member: Member, issue }).issue.query(({ issues, members }, me) =>
-  issues.where({ team: members.where({ user: me }).pick("team") }),
-);
+const app = Schema.define({ user: User, team: Team, member: Member, issue });
+export const Issue = app.issue.query((db, me) => db.issues.where({ team: db.members.where({ user: me }).pick("team") }));
 export const TeamModel = Team;
 export const UserModel = User;
 
-export const schema = Schema.build({ user: User, team: Team, member: Member, issue: Issue });
+export const schema = app.schema;
 
-export const openCount = query(schema, async ({ issues }, _ctx, args: { team: Ref<typeof Team> }) => {
-  const open = await issues.where({ team: args.team, status: not("done") });
+export const openCount = query<typeof schema>()(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+  const open = await db.issues.where({ team: args.team, status: not("done") });
   return open.length;
 });
 

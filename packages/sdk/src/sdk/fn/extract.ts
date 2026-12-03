@@ -61,11 +61,7 @@ export function transformQueryModule(
   const found: { call: ts.CallExpression; name: string }[] = [];
 
   const visit = (node: ts.Node): void => {
-    if (
-      ts.isCallExpression(node) &&
-      isRegisteredCallee(node.expression) &&
-      node.arguments.some((argument) => isFunction(argument))
-    ) {
+    if (ts.isCallExpression(node) && isRegisteredCall(node) && registeredFunction(node)) {
       const name = exportedName(node);
       if (!name) {
         const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
@@ -82,8 +78,8 @@ export function transformQueryModule(
   const edits: { pos: number; text: string }[] = [];
   const entries: ExtractedQuery[] = [];
   for (const { call, name } of found) {
-    const fnIndex = call.arguments.findIndex((argument) => isFunction(argument));
-    const fn = call.arguments[fnIndex]!;
+    const fn = registeredFunction(call)!;
+    const fnIndex = call.arguments.indexOf(fn);
     const stamped = call.arguments[fnIndex + 1];
     const hash =
       stamped !== undefined && ts.isStringLiteral(stamped) ? stamped.text : hashQueryAst(fn.getText(sourceFile));
@@ -153,7 +149,18 @@ function isRegisteredCallee(expression: ts.Expression): boolean {
   return ts.isIdentifier(expression) && (expression.text === "query" || expression.text === "mutation");
 }
 
-function isFunction(node: ts.Node): boolean {
+/** `query(fn)`, `mutation(fn)`, or `query<typeof schema>()()(fn)`. */
+function isRegisteredCall(node: ts.CallExpression): boolean {
+  if (isRegisteredCallee(node.expression)) return true;
+  return ts.isCallExpression(node.expression) && isRegisteredCallee(node.expression.expression);
+}
+
+function registeredFunction(node: ts.CallExpression): ts.ArrowFunction | ts.FunctionExpression | undefined {
+  const direct = node.arguments.find((argument) => isFunction(argument));
+  return direct && isFunction(direct) ? direct : undefined;
+}
+
+function isFunction(node: ts.Node): node is ts.ArrowFunction | ts.FunctionExpression {
   return ts.isArrowFunction(node) || ts.isFunctionExpression(node);
 }
 

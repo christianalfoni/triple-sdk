@@ -672,7 +672,11 @@ export class ReadCapture {
 
 /** A store view that records every pattern it is asked for. Policy reads go through this. */
 export function recordingReadable(base: Readable, log: ReadCapture): Readable {
-  return {
+  const view: Readable & { version: number } = {
+    get version(): number {
+      const version = (base as { version?: number }).version;
+      return typeof version === "number" ? version : 0;
+    },
     match(pattern: Pattern): Triple[] {
       log.check();
       const triples = base.match(pattern);
@@ -697,6 +701,7 @@ export function recordingReadable(base: Readable, log: ReadCapture): Readable {
       return triples;
     },
   };
+  return view;
 }
 
 export function readRange(store: Readable, predicate: string, range: EncodedRange): Triple[] {
@@ -777,9 +782,11 @@ type ModelsOf<Es> = {
     : never;
 };
 
-export type QuerySets<Es extends Record<string, EntityDef>> = {
+export type QuerySets<Es> = {
   [K in keyof ModelsOf<Es> as Plural<K & string>]: QueryModel<ModelsOf<Es>[K]>;
 };
+
+type SchemaEntities<S> = S extends AppSchema<infer Es> ? Es : S;
 
 /**
  * The handle a function query receives. `get` / `find` load a whole entity in
@@ -1389,13 +1396,16 @@ export class FunctionQuery<Args extends object, Result> {
   }
 }
 
-export function query<Es extends Record<string, EntityDef>, Args extends object = Record<string, never>, Result = unknown>(
-  schema: AppSchema<Es>,
-  fn: (sets: QuerySets<Es>, ctx: QueryCtx, args: Args) => Result | Promise<Result>,
+/**
+ * `query<typeof schema>()(async (db, { me }) => db.issues.where(...))`.
+ * The schema type argument is erased. It is how `db.issues` is typed.
+ * `me` is the signed-in caller, not an argument.
+ */
+export function query<S extends AppSchema<any>>(): <Args extends object, Result>(
+  fn: (db: QuerySets<SchemaEntities<S>>, ctx: QueryCtx, args: Args) => Result | Promise<Result>,
   hash?: string,
-): FunctionQuery<Args, Result> {
-  void schema;
-  return new FunctionQuery(fn as FunctionQuery<Args, Result>["fn"], hash);
+) => FunctionQuery<Args, Result> {
+  return (fn, hash) => new FunctionQuery(fn as never, hash);
 }
 
 /** Sharing key. A function that reads `me` is keyed by the caller as well as the policy. */

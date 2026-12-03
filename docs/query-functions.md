@@ -3,8 +3,8 @@
 A query is an async function. The build hashes it. The client sends the hash and the arguments. The server runs the copy it registered under that hash.
 
 ```ts
-export const openForMe = query(schema, async ({ issues }, { me }) => {
-  return await issues.where({ owner: me, status: not("done") });
+export const openForMe = query<typeof schema>()(async (db, { me }) => {
+  return await db.issues.where({ owner: me, status: not("done") });
 });
 ```
 
@@ -22,11 +22,11 @@ Each entity is loaded with one EAV scan. A proxy records the fields the function
 
 | Call | What it does |
 | --- | --- |
-| `issues.get(id)` | One entity, or null. A point get that then reads no field records the whole entity. |
-| `issues.where({ owner: me, status: not("done") })` | Equality, plus an exclusion on the same index. A value may be an array (`IN`) or a bound (`{ gte, lt }`). |
-| `issues.where({ team: members.where({ user: me }).pick("team") })` | Semi-join. The picked ids are the `IN` list. |
-| `issues.where({})` | Every entity of that type. This warns, and widens to attribute keys. |
-| `issues.follow(issue, "owner")` | The target of a ref. A list of refs follows to a list. |
+| `db.issues.get(id)` | One entity, or null. A point get that then reads no field records the whole entity. |
+| `db.issues.where({ owner: me, status: not("done") })` | Equality, plus an exclusion on the same index. A value may be an array (`IN`) or a bound (`{ gte, lt }`). |
+| `db.issues.where({ team: db.members.where({ user: me }).pick("team") })` | Semi-join. The picked ids are the `IN` list. |
+| `db.issues.where({})` | Every entity of that type. This warns, and widens to attribute keys. |
+| `db.issues.follow(issue, "owner")` | The target of a ref. A list of refs follows to a list. |
 
 An entity the actor may not see is null or missing from the list. A field the actor may not read is absent on the row. The client does not re-check this: its store only contains triples it was allowed to hold.
 

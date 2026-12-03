@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import {
   CornerUpLeft,
   Database,
+  Eye,
   EyeOff,
   FileCode,
   FileText,
@@ -16,6 +17,7 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Send,
   Server,
   Share2,
@@ -38,6 +40,11 @@ const slides: Slide[] = [
   { steps: 1, render: Feel },
   { steps: 1, render: Model },
   { steps: 1, render: Functions },
+  { steps: 1, render: WhyReads },
+  { steps: 1, render: WhyOptimistic },
+  { steps: 1, render: WhyShared },
+  { steps: 1, render: WhySecure },
+  { steps: 1, render: WhyRetry },
   { steps: 5, render: QueryFlow },
   { steps: 2, render: LiveUpdates },
   { steps: 6, render: MutationFlow },
@@ -184,14 +191,14 @@ function Model() {
       <div className="split">
         <pre>{code(
           <>
-            Issue.<span className="c-fn">query</span>(({ "{"} issues, members {"}"}, me) =&gt; [
-            {"\n"}  issues.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-str">&quot;draft&quot;</span> {"}"}),
-            {"\n"}  issues.<span className="c-fn">where</span>({ "{"}
-            {"\n"}    team: members.<span className="c-fn">where</span>({ "{"} user: me {"}"}).<span className="c-fn">pick</span>(<span className="c-str">&quot;team&quot;</span>),
+            app.issue.<span className="c-fn">query</span>((db, me) =&gt; [
+            {"\n"}  db.issues.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-str">&quot;draft&quot;</span> {"}"}),
+            {"\n"}  db.issues.<span className="c-fn">where</span>({ "{"}
+            {"\n"}    team: db.members.<span className="c-fn">where</span>({ "{"} user: me {"}"}).<span className="c-fn">pick</span>(<span className="c-str">&quot;team&quot;</span>),
             {"\n"}    status: <span className="c-fn">not</span>(<span className="c-str">&quot;draft&quot;</span>),
             {"\n"}  {"}"}),
-            {"\n"}]).<span className="c-fn">mutate</span>(({ "{"} issues {"}"}, me) =&gt;
-            {"\n"}  issues.<span className="c-fn">where</span>({ "{"} owner: me {"}"}))
+            {"\n"}]).<span className="c-fn">mutate</span>((db, me) =&gt;
+            {"\n"}  db.issues.<span className="c-fn">where</span>({ "{"} owner: me {"}"}))
           </>,
         )}</pre>
         <div className="legend">
@@ -214,9 +221,8 @@ function Functions() {
       <div className="split">
         <pre>{code(
           <>
-            <span className="c-key">export const</span> openForMe = <span className="c-fn">query</span>(schema, <span className="c-key">async</span> ({ "{"} issues {"}"}, {"{"} me {"}"}) =&gt; {"{"}
-            {"\n"}  <span className="c-key">return</span> <span className="c-key">await</span> issues.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-fn">not</span>(<span className="c-str">&quot;done&quot;</span>) {"}"});
-            {"\n"}{"}"});
+            <span className="c-key">export const</span> openForMe = <span className="c-fn">query</span>(<span className="c-key">async</span> (db, {"{"} me {"}"}) =&gt;
+            {"\n"}  db.issues.<span className="c-fn">where</span>({ "{"} owner: me, status: <span className="c-fn">not</span>(<span className="c-str">&quot;done&quot;</span>) {"}"}));
           </>,
         )}</pre>
         <div className="flow tall">
@@ -227,6 +233,95 @@ function Functions() {
           <Node icon={Server} on label="The server" text="Runs the function it already has." />
         </div>
       </div>
+    </div>
+  );
+}
+
+function WhyReads() {
+  return (
+    <div className="fill">
+      <header>
+        <p className="kicker">Why a function</p>
+        <h2>It records exactly what it reads.</h2>
+      </header>
+      <div className="flow">
+        <Node icon={Eye} on label="The run" text="Every read happens inside a tracking context." />
+        <Arrow on />
+        <Node icon={List} on label="The facts" text="Status, not the whole row, if that is all you touched." />
+        <Arrow on />
+        <Node icon={Type} on label="A title write" text="Does not re-run a count that never read the title." />
+      </div>
+      <p className="step-line">Live updates, without waking every screen that happens to be open.</p>
+    </div>
+  );
+}
+
+function WhyOptimistic() {
+  return (
+    <div className="fill">
+      <header>
+        <p className="kicker">Why a function</p>
+        <h2>The same function paints first, then the server decides.</h2>
+      </header>
+      <div className="flow">
+        <Node icon={Monitor} on label="Your screen" text="Runs it on rows already here. The list updates immediately." />
+        <Arrow on />
+        <Node icon={Server} on label="The server" text="Runs it again. That result is the authority." />
+        <Arrow on />
+        <Node icon={RotateCcw} on label="Confirm or roll back" text="If the server says no, the optimistic change comes off the screen." />
+      </div>
+      <p className="step-line">Instant UI, and you are not stuck with a guess.</p>
+    </div>
+  );
+}
+
+function WhyShared() {
+  return (
+    <div className="fill">
+      <header>
+        <p className="kicker">Why a function</p>
+        <h2>People with the same inputs share one run.</h2>
+      </header>
+      <div className="icon-row three">
+        <Mark icon={Users} title="Same access, same arguments" text="Two teammates watching the same list are not two executions." />
+        <Mark icon={Server} title="One run" text="A write re-runs it once, not once per person." />
+        <Mark icon={Share2} title="One answer" text="That result is encoded once and sent to everyone on it." />
+      </div>
+    </div>
+  );
+}
+
+function WhySecure() {
+  return (
+    <div className="fill">
+      <header>
+        <p className="kicker">Why a function</p>
+        <h2>The client never gets the database.</h2>
+      </header>
+      <div className="icon-row three">
+        <Mark icon={Hash} title="A name, not a query" text="The app calls a function by the hash the build stamped. The source stays on the server." />
+        <Mark icon={ShieldCheck} title="Only what was registered" text="An unknown hash is an error. There is no raw read or write from the client." />
+        <Mark icon={Lock} title="me is the connection" text="Who you are is not an argument you can set. The server takes it from the sign-in." />
+      </div>
+    </div>
+  );
+}
+
+function WhyRetry() {
+  return (
+    <div className="fill">
+      <header>
+        <p className="kicker">Why a function</p>
+        <h2>A retry after a drop is the same write.</h2>
+      </header>
+      <div className="flow">
+        <Node icon={WifiOff} on label="The connection drops" text="The close is still on your screen." />
+        <Arrow on />
+        <Node icon={RefreshCw} on label="The same call" text="db.now and db.id come from a seed chosen once." />
+        <Arrow on />
+        <Node icon={Server} on label="The original result" text="The server returns the ack it already made. It does not apply the mutation twice." />
+      </div>
+      <p className="step-line">Mutations are deterministic, so a shaky network does not duplicate the write.</p>
     </div>
   );
 }

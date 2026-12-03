@@ -183,19 +183,46 @@ function pickHolds(store: Readable, pick: PickCmp, actual: Value, actor: Id): bo
   return false;
 }
 
+/**
+ * Membership lookups repeat for every query in a walk. The store version
+ * changes on commit, so a cache keyed by it is one probe per caller per
+ * flush, not one per query.
+ */
+const linkCache = new Map<string, Id[]>();
+let linkCacheVersion = Number.NaN;
+
 function linksFor(store: Readable, pick: PickCmp, actor: Id, deps?: Set<string>): Id[] {
   const bound = Object.entries(pick.where).find(([, value]) => isActor(value) || isScalarCmp(value));
   if (!bound) return [];
   const [field, expected] = bound;
   const predicate = predicateOf(pick.entity, field);
   const probe = isActor(expected) ? actorValue(pick.entity, field, actor) : (expected as Value);
-  if (deps) deps.add(keyAV(predicate, encodeValue(probe)));
+  const encoded = encodeValue(probe);
+  if (deps) deps.add(keyAV(predicate, encoded));
+  const version = storeVersion(store);
+  const cacheKey = `${version}\u0000${actor}\u0000${predicate}\u0000${encoded}\u0000${pick.field}`;
+  if (version === linkCacheVersion) {
+    const hit = linkCache.get(cacheKey);
+    if (hit) {
+      if (deps) for (const link of hit) deps.add(keyEA(link, predicateOf(pick.entity, pick.field)));
+      return hit;
+    }
+  } else {
+    linkCache.clear();
+    linkCacheVersion = version;
+  }
   const links: Id[] = [];
   for (const [link] of store.match([undefined, predicate, probe])) {
     if (deps) deps.add(keyEA(link, predicateOf(pick.entity, pick.field)));
     links.push(link);
   }
+  linkCache.set(cacheKey, links);
   return links;
+}
+
+function storeVersion(store: Readable): number {
+  const version = (store as { version?: number }).version;
+  return typeof version === "number" ? version : 0;
 }
 
 function restHolds(store: Readable, pick: PickCmp, link: Id, actor: Id): boolean {

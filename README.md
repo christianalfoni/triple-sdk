@@ -31,39 +31,43 @@ const comment = Schema.from({
   issue: Schema.ref(issue),
 });
 
-// Keys are singular. A policy receives the plurals: issue → issues.
-const { member: Member, issue: Issue, comment: Comment } = Schema.grants({
-  user, team, member, issue, comment,
-});
+// Keys are singular. Policies and queries see the plurals on db: issue → db.issues.
+const app = Schema.define({ user, team, member, issue, comment });
 
-Member
-  // Rows where you are the user. This describes rows. It does not run a query.
-  .query(({ members }, me) => members.where({ user: me }))
+app.member
+  // Describes rows. It does not run a query.
+  .query((db, me) => db.members.where({ user: me }))
   .mutate(() => []); // an empty list denies every client write
 
-Issue
+app.issue
   // A list is a union. where() is equalities. pick() is a semi-join.
-  .query(({ issues, members }, me) => [
-    issues.where({ owner: me, status: "draft" }), // your drafts
-    issues.where({ assignee: me }), // issues assigned to you
-    issues.where({
-      team: members.where({ user: me }).pick("team"),
+  .query((db, me) => [
+    db.issues.where({ owner: me, status: "draft" }), // your drafts
+    db.issues.where({ assignee: me }), // issues assigned to you
+    db.issues.where({
+      team: db.members.where({ user: me }).pick("team"),
       status: not("draft"), // teammates, once it leaves draft
     }),
   ])
   // Narrower than read: a teammate who can see it still cannot change it.
-  .mutate(({ issues }, me) => issues.where({ owner: me }));
+  .mutate((db, me) => db.issues.where({ owner: me }));
 
-Comment
-  .query(({ comments }, me) => comments.where({ author: me }))
-  .mutate(({ comments }, me) => comments.where({ author: me }));
+app.comment
+  .query((db, me) => db.comments.where({ author: me }))
+  .mutate((db, me) => db.comments.where({ author: me }));
 
-export const schema = Schema.build({ user, team, member, issue: Issue, comment: Comment });
+export const Issue = app.issue;
+export const schema = app.schema;
 
 // me is the signed-in caller, from the connection. It is not an argument.
-export const openForMe = query(schema, async ({ issues }, { me }) => {
-  const open = await issues.where({ owner: me, status: not("done") });
+export const openForMe = query<typeof schema>()(async (db, { me }) => {
+  const open = await db.issues.where({ owner: me, status: not("done") });
   return open.map((row) => ({ id: row.id, title: row.title }));
+});
+
+export const issueDetail = query<typeof schema>()(async (db, _ctx, args: { id: string }) => {
+  const row = await db.issues.get(args.id);
+  return row ? { id: row.id, title: row.title, status: row.status } : null;
 });
 
 export const closeIssue = mutation(async (db, { id }: { id: Ref<typeof Issue> }) => {
@@ -72,14 +76,16 @@ export const closeIssue = mutation(async (db, { id }: { id: Ref<typeof Issue> })
   await db.set(id, { status: "done", closedAt: db.now() });
 });
 
+const client = new TripleClient({ schema, transport, actor: me });
 const live = client.watch(openForMe);
+const detail = client.watch(issueDetail, { id: issueId });
 await client.mutate(closeIssue, { id: issueId });
 ```
 
 | Form | What it allows | Shared execution |
 | --- | --- | --- |
 | `where({ author: me })` | The actor is that field | Yes. Callers with the same id |
-| `where({ team: members.where({ user: me }).pick("team") })` | A membership row links the actor to that team | Yes. Callers who pick the same team ids |
+| `db.members.where({ user: me }).pick("team")` | A membership row links the actor to that team | Yes. Callers who pick the same team ids |
 | `where({ status: "draft" })` and `not("draft")` | The row's field must match, or must not | Yes. Literals do not split callers |
 | no `.query()` | Anyone can read | Yes, when the caller's other inputs match |
 | `.mutate(() => [])` | No client writes | |

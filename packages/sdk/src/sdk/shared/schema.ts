@@ -187,13 +187,13 @@ export type Entities = Record<string, EntityDef>;
  * A query policy is a description of rows (§6.11), not a query that runs.
  * `where` is an equality, `pick` is a semi-join, an array is a union.
  * The engine compiles that description over the unfiltered store.
- * There is no JS predicate. Names are the plurals of the `Schema.build` keys
- * (`issue` → `issues`), from `Schema.grants`.
+ * There is no JS predicate. Names are the plurals of the `Schema.define` keys
+ * (`issue` → `issues`). `db.issues.where` describes rows. It does not run.
  *
- *   Issue.query(({ issues, members }, me) => [
- *     issues.where({ owner: me, status: "draft" }),
- *     issues.where({
- *       team: members.where({ user: me }).pick("team"),
+ *   app.issue.query((db, me) => [
+ *     db.issues.where({ owner: me, status: "draft" }),
+ *     db.issues.where({
+ *       team: db.members.where({ user: me }).pick("team"),
  *       status: not("draft"),
  *     }),
  *   ])
@@ -300,17 +300,21 @@ type ModelsOf<Es> = {
     : never;
 };
 
-export type PolicySets<Es extends Entities> = {
+/** `db` inside a policy. `db.issues.where(...)` describes rows. It does not run. */
+export type PolicyDb<Es extends Entities> = {
   [K in keyof ModelsOf<Es> as Plural<K & string>]: PolicyModel<ModelsOf<Es>[K]>;
 };
 
 type GrantFn<Es extends Entities> = (
-  sets: PolicySets<Es>,
+  db: PolicyDb<Es>,
   me: Actor,
 ) => RowSet | readonly RowSet[];
 
-/** Models whose `.query()` / `.mutate()` callbacks are typed against every name in `Es`. */
-export type Granted<Es extends Entities> = {
+/** Models whose `.query()` / `.mutate()` callbacks see every model as `db.issues`, `db.members`, …. */
+export type Defined<Es extends Entities> = {
+  /** Built on first read, after policies attached above this line have been stored. */
+  readonly schema: AppSchema<Es>;
+} & {
   [K in keyof Es]: WithGrants<Es[K], Es>;
 };
 
@@ -325,7 +329,7 @@ export type WithGrants<E extends EntityDef, Es extends Entities> = E & {
 
 type LooseGrant = (sets: { [name: string]: PolicyModel<EntityDef> }, me: Actor) => RowSet | readonly RowSet[];
 
-/** The fields object. `.query()` / `.mutate()` are typed by `Schema.grants`, not here. */
+/** The fields object. `.query()` / `.mutate()` are typed by `Schema.define`. */
 export type Ruled<F extends EntityDef> = F;
 
 /** `not("done")` — the field must not hold that value. Still an index check. */
@@ -480,12 +484,26 @@ export const Schema = {
   },
 
   /**
-   * Type the policy callbacks against every model. Keys are singular; the
-   * callback receives their plurals (`issue` → `issues`). Call this before
-   * `Schema.build`, and attach `.query()` / `.mutate()` on the result.
+   * Group the models so a policy can say `db.issues` and `db.members`.
+   * Keys are singular. The callback sees the plurals. Attach `.query()` and
+   * `.mutate()` before reading `.schema`: that is when the fingerprint is taken.
    */
-  grants<Es extends { [K in keyof Es]: EntityDef }>(entities: Es): Granted<Es> {
-    return entities as Granted<Es>;
+  define<Es extends { [K in keyof Es]: EntityDef }>(entities: Es): Defined<Es> {
+    for (const entity of Object.values(entities)) {
+      Object.defineProperty(entity, MODELS, {
+        value: entities,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    let built: AppSchema<Es> | undefined;
+    const api = {
+      get schema(): AppSchema<Es> {
+        if (!built) built = new AppSchema(entities);
+        return built;
+      },
+    };
+    return Object.assign(api, entities) as Defined<Es>;
   },
 
   string: () =>

@@ -18,10 +18,11 @@ const issueM = Schema.from({
   assignee: Schema.ref(UserM).optional(),
   closedAt: Schema.number().optional(),
 });
-const IssueM = Schema.grants({ user: UserM, issue: issueM }).issue
-  .query(({ issues }, me) => [issues.where({ owner: me }), issues.where({ assignee: me })])
-  .mutate(({ issues }, me) => issues.where({ owner: me }));
-const schema = Schema.build({ user: UserM, issue: IssueM });
+const app = Schema.define({ user: UserM, issue: issueM });
+const IssueM = app.issue
+  .query((db, me) => [db.issues.where({ owner: me }), db.issues.where({ assignee: me })])
+  .mutate((db, me) => db.issues.where({ owner: me }));
+const schema = app.schema;
 
 const closeIssue = mutation(async (db, args: { id: Ref<typeof IssueM> }) => {
   const issue = await db.get(args.id);
@@ -37,8 +38,8 @@ const mintIssue = mutation(async (db, args: { owner: Ref<typeof UserM> }) => {
   return id.id;
 });
 
-const openCount = query(schema, async ({ issues }, { me }) => {
-  const open = await issues.where({ owner: me, status: not("done") });
+const openCount = query<typeof schema>()(async (db, { me }) => {
+  const open = await db.issues.where({ owner: me, status: not("done") });
   return open.length;
 });
 

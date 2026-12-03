@@ -17,12 +17,12 @@ A value that does not match the field is rejected at the write, on the client dr
 ## Query grant
 
 ```ts
-const { issue: Issue } = Schema.grants({ user, team, member, issue });
+const app = Schema.define({ user, team, member, issue });
 
-Issue.query(({ issues, members }, me) => [
-  issues.where({ owner: me, status: "draft" }),
-  issues.where({
-    team: members.where({ user: me }).pick("team"),
+app.issue.query((db, me) => [
+  db.issues.where({ owner: me, status: "draft" }),
+  db.issues.where({
+    team: db.members.where({ user: me }).pick("team"),
     status: not("draft"),
   }),
 ]);
@@ -39,7 +39,7 @@ The sharing key is what the policy reads that varies by caller. `owner: me` keys
 ## Mutate grant
 
 ```ts
-.mutate(({ issues }, me) => issues.where({ owner: me }))
+.mutate((db, me) => db.issues.where({ owner: me }))
 ```
 
 `.mutate()` uses the same row set. It is checked against the row the write leaves behind, so a create that sets `owner` to the actor passes `where({ owner: me })`. A delete is checked against the row that is about to disappear.

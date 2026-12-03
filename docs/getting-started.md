@@ -20,12 +20,12 @@ const issue = Schema.from({
   closedAt: Schema.number().optional(),
 });
 
-const { issue: Issue } = Schema.grants({ user, issue });
-Issue
-  .query(({ issues }, me) => issues.where({ owner: me }))
-  .mutate(({ issues }, me) => issues.where({ owner: me }));
+const app = Schema.define({ user, issue });
+app.issue
+  .query((db, me) => db.issues.where({ owner: me }))
+  .mutate((db, me) => db.issues.where({ owner: me }));
 
-export const schema = Schema.build({ user, issue: Issue });
+export const schema = app.schema;
 ```
 
 `.query()` describes the rows a caller may read. It does not run a query. `.mutate()` describes the rows they may write. Omit `.mutate()` and writes use the query grant. An array of descriptions is a union. `where({ owner: me })` is the rows whose `owner` is the signed-in caller. The name `issues` is the plural of the `issue` key. `.access()` and `.write()` are the old names and still work. See [Schema and access](schema-and-access.md).
@@ -36,8 +36,8 @@ export const schema = Schema.build({ user, issue: Issue });
 import { query } from "triple-sdk/fn";
 import type { Ref } from "triple-sdk/types";
 
-export const openForMe = query(schema, async ({ issues }, { me }) => {
-  const open = await issues.where({ owner: me, status: not("done") });
+export const openForMe = query<typeof schema>()(async (db, { me }) => {
+  const open = await db.issues.where({ owner: me, status: not("done") });
   return open.map((row) => ({ id: row.id, title: row.title }));
 });
 ```

@@ -25,13 +25,13 @@ const bump = mutation(async (db, args: { id: Ref<typeof Doc> }) => {
   return next;
 });
 
-const titleOf = query(schema, async ({ docs }, _ctx, args: { id: Ref<typeof Doc> }) => {
-  const doc = await docs.get(args.id);
+const titleOf = query<typeof schema>()(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
+  const doc = await db.docs.get(args.id);
   return doc?.title ?? null;
 });
 
-const bodyOf = query(schema, async ({ docs }, _ctx, args: { id: Ref<typeof Doc> }) => {
-  const doc = await docs.get(args.id);
+const bodyOf = query<typeof schema>()(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
+  const doc = await db.docs.get(args.id);
   return doc?.body ?? "";
 });
 
