@@ -33,7 +33,7 @@ const slides: Slide[] = [
   { steps: 4, render: Seed },
   { steps: 1, render: Collab },
   { steps: 1, render: Presence },
-  { steps: 1, render: Keep },
+  { steps: 4, render: Offline },
   { steps: 1, render: Scale },
   { steps: 1, render: Close },
 ];
@@ -552,29 +552,54 @@ function Scale() {
   );
 }
 
-function Keep() {
+function Offline(step: number) {
+  const events = [
+    ["1", "load and save are synchronous", "localStorage in a browser."],
+    ["2", "A triple lives while a watch holds it", "The last close waits 200ms, then the next save drops it."],
+    ["3", "Reload boots from that save", "The outbox sends each call again, with its seed."],
+    ["4", "A new schema drops the cache", "An unsent write that still compiles is carried."],
+  ];
+  const mark = (n: number) => (step === n ? true : undefined);
   return (
     <div className="frame tight">
-      <Head kicker="The cache" title="Leave the list, and that watch closes." />
-      <Code
-        lines={[
-          { code: "const client = new TripleClient({" },
-          { code: "  schema," },
-          { code: "  transport," },
-          { code: "  actor: me, // local runs only. The server uses the connection." },
-          { code: "  sync: [keep(openForMe)], // held for the life of the client" },
-          { code: "});" },
-          { code: "" },
-          { code: "const list = client.watch(openForMe);" },
-          { code: "list.close(); // this screen's watch ends. The kept one still has the rows." },
-          { code: "" },
-          { code: "const detail = client.watch(issueDetail, { id });" },
-          { code: "detail.close();" },
-          { code: "" },
-          { code: "// the keys this watch reads are already local" },
-          { code: "client.watch(openForMe);" },
-        ]}
-      />
+      <Head kicker="Offline storage" title="What you can read offline is what a watch holds." />
+      <div className="story">
+        <ol className="timeline">
+          {events.map(([n, label, detail], index) => (
+            <li className={index === step ? "on" : ""} key={n}>
+              <i>{n}</i>
+              <div>
+                <strong>{label}</strong>
+                <span>{detail}</span>
+              </div>
+            </li>
+          ))}
+        </ol>
+        <Code
+          dense
+          lines={[
+            { code: "const persistence = {", focus: mark(0) },
+            { code: "  load: () => localStorage.getItem(\"triple\"), // synchronous", focus: mark(0) },
+            { code: "  save: (state) => localStorage.setItem(\"triple\", state),", focus: mark(0) },
+            { code: "};", focus: mark(0) },
+            { code: "const client = new TripleClient({ schema, transport, persistence });", focus: mark(0) },
+            { code: "// saved, 100ms after a change: confirmed triples,", focus: mark(0) },
+            { code: "// outbox calls with their seeds, cursors, covered keys", focus: mark(0) },
+            { code: "" },
+            { code: "const held = client.watch(openForMe); // refcount stays above 0", focus: mark(1) },
+            { code: "const screen = client.watch(openForMe);", focus: mark(1) },
+            { code: "screen.close();", focus: mark(1) },
+            { code: "// the last close waits fnGraceMs (200), then the triple is removed", focus: mark(1) },
+            { code: "// and the next save omits it", focus: mark(1) },
+            { code: "" },
+            { code: "// the constructor calls load() before any await", focus: mark(2) },
+            { code: "// each outbox call is sent again with its seed", focus: mark(2) },
+            { code: "" },
+            { code: "// schema hash differs: the triples are not restored", focus: mark(3) },
+            { code: "// an outbox entry that still compiles is carried and replayed", focus: mark(3) },
+          ]}
+        />
+      </div>
     </div>
   );
 }
