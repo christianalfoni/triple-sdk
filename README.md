@@ -34,13 +34,19 @@ await client.mutate(closeIssue, { id: issueId });
 
 ## Benchmark
 
-Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. [Run 47118224352](https://github.com/christianalfoni/triple-sdk/actions/runs/47118224352). Steady load is three runs, median p50 and p99, write to visible. The probe is open-loop: four writers issue a write every 50 ms and do not wait.
+Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. The middle of three runs, [run 47118224352](https://github.com/christianalfoni/triple-sdk/actions/runs/47118224352).
 
-| | loopback p50 | loopback p99 | netem p50 | netem p99 | probe confirmed | probe visible p50 | probe visible p99 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| triple-sdk, membership | 42.73 ms | 80.13 ms | 77.82 ms | 218.69 ms | 808/808 | 55.94 ms | 92.55 ms |
-| Convex | 134.15 ms | 465.72 ms | 151.61 ms | 325.37 ms | 629/807 | 12,267 ms | 19,150 ms |
-| Triplit | 67.82 ms | 85.51 ms | 83.83 ms | 119.69 ms | 807/807 | 130.35 ms | 192.97 ms |
+| | Typical update | Slowest 1% | With 15 ms delay each way | Burst writes kept up | Server memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| triple-sdk, membership | 42.73 ms | 80.13 ms | 77.82 ms | 808 / 808 | 327 MB |
+| Convex | 134.15 ms | 465.72 ms | 151.61 ms | 629 / 807 | 1,517 MB |
+| Triplit | 67.82 ms | 85.51 ms | 83.83 ms | 807 / 807 | 183 MB |
+
+Steady load is a write every 500 ms. Typical update and the slowest 1% are how long until another screen shows it. The delay column is that typical time when each message waits about 15 ms going out and again coming back. The slowest 1% on that delay was 218.69 ms, 325.37 ms, and 119.69 ms.
+
+Burst is 4 users writing every 50 ms without waiting. Kept up is how many of those writes the server finished, out of how many were sent.
+
+Server memory is from the steady test on this same run. Triplit uses less memory than triple-sdk. The speed in the table is update time and keeping up with writes, not memory.
 
 Triplit's SQLite adapter uses `synchronous=NORMAL`, which fsyncs at checkpoint. Triplit's confirm is a local return. Details are in [Performance](docs/performance.md#sustained-load).
 
@@ -58,6 +64,39 @@ Triplit's SQLite adapter uses `synchronous=NORMAL`, which fsyncs at checkpoint. 
 
 How the read set is recorded is in [Performance](docs/performance.md#how-it-works).
 
+### A query
+
+```mermaid
+sequenceDiagram
+  participant Build
+  participant Client
+  participant Server
+  Build->>Client: Stamp the function's hash
+  Client->>Server: Subscribe with the hash and the arguments
+  Server->>Server: Run the registered function on rows the access rules allow
+  Server->>Server: Record the keys that run read
+  Note over Server: Same hash, arguments, and access share one execution
+  Server-->>Client: Encode the result once and send that frame
+```
+
+### A mutation
+
+```mermaid
+sequenceDiagram
+  participant Client
+  participant Server
+  participant Disk as SQLite
+  participant Others as Other clients
+  Client->>Client: Apply the mutation locally and paint
+  Client->>Server: Send the hash, the arguments, and a seed
+  Server->>Server: Run the registered mutation
+  Server->>Disk: Group the burst into one commit and fsync the WAL
+  Server-->>Client: Ack, with this mutation's own version
+  Server->>Server: Re-run queries whose read set the write overlaps
+  Server-->>Others: Send that result, encoded once per query
+  Client->>Client: Confirm, or roll the local write back
+```
+
 The Vite plugin stamps the source hash at bundle time. Point the server at the registry that import produces.
 
 ```ts
@@ -72,7 +111,28 @@ export default { plugins: [functionQueries()] };
 new TripleServer({ schema, queries: queryRegistry, mutations: mutationRegistry });
 ```
 
-`keep(openForMe, { me })` on the client's `sync` option warms that read set at startup. A dropped connection retries with backoff and sends the same mutation seed again, so the server returns the original result instead of applying it twice. `Field.collabText()` is the one Yjs field. `client.presence(room)` is cursors and who's viewing, and it is never written to the log.
+`keep(fn, args)` holds a watch for the life of the client. Put it on screens the user leaves and comes back to. When the screen unmounts, its own watch closes, and the kept one still holds the execution and the synced rows, so the next visit paints immediately.
+
+```ts
+const client = new TripleClient({
+  schema,
+  transport,
+  sync: [keep(openForMe, { me })],
+});
+
+// The list screen. Closing it does not drop the kept watch.
+const list = client.watch(openForMe, { me });
+list.close();
+
+// The detail screen, while the list rows stay on the client.
+const detail = client.watch(issueDetail, { id });
+detail.close();
+
+// Back on the list. The rows are already here.
+const again = client.watch(openForMe, { me });
+```
+
+A dropped connection retries with backoff and sends the same mutation seed again, so the server returns the original result instead of applying it twice. `Field.collabText()` is the one Yjs field. `client.presence(room)` is cursors and who's viewing, and it is never written to the log.
 
 ## Docs
 
