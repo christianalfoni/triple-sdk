@@ -3,7 +3,6 @@ import type { ReactNode } from "react";
 import {
   CornerUpLeft,
   Database,
-  EyeOff,
   FileCode,
   FileText,
   GitMerge,
@@ -21,6 +20,7 @@ import {
   Type,
   UserCheck,
   Users,
+  EyeOff,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
@@ -35,12 +35,13 @@ const slides: Slide[] = [
   { steps: 1, render: Problem },
   { steps: 1, render: TriplesVsDocuments },
   { steps: 1, render: Strengths },
+  { steps: 1, triples: true, render: Relation },
   { steps: 1, triples: true, render: Rules },
   { steps: 1, triples: true, render: SelectFields },
-  { steps: 1, render: Functions },
+  { steps: 1, render: QueryFn },
+  { steps: 1, render: MutationFn },
   { steps: 1, render: Seed },
   { steps: 2, triples: true, render: LiveUpdates },
-  { steps: 4, render: MutationFlow },
   { steps: 1, render: Shared },
   { steps: 1, render: Keep },
   { steps: 1, render: Benchmarks },
@@ -131,12 +132,12 @@ function Title() {
     <div className="frame title-slide">
       <div>
         <p className="kicker">triple-sdk</p>
-        <h1>Apps that feel instant, and stay live.</h1>
+        <h1>The best of both, on a screen that feels instant.</h1>
       </div>
       <div className="marks three">
-        <Mark icon={Monitor} title="Already there" text="Open a screen and the list is on it." />
-        <Mark icon={Users} title="Seen together" text="Change it, and the people who care see it." />
-        <Mark icon={CornerUpLeft} title="No wait on return" text="Come back, and you do not wait." />
+        <Mark icon={FileCode} title="From Convex" text="Functions are the API, and the server is the authority." />
+        <Mark icon={Database} title="From Triplit" text="A typed schema of fields, on the device." />
+        <Mark icon={Monitor} title="The result" text="Open a list and it is already there. Change it, and the right people see it." />
       </div>
     </div>
   );
@@ -156,63 +157,55 @@ function Problem() {
   );
 }
 
-const triples: [string, string, string][] = [
-  ["title", "\"Fix login\"", "t12"],
-  ["status", "\"open\"", "t15"],
-  ["notes", "\"Repro on Safari\"", "t9"],
-  ["owner", "user_3", "t4"],
-  ["team", "team_1", "t4"],
-];
-
 function TriplesVsDocuments() {
+  const docs = [
+    '{ "_id": "issue_17", "title": "Fix login", "status": "open", "notes": "Repro on Safari", "owner": "user_3", "team": "team_1" }',
+    '{ "_id": "issue_18", "title": "Slow query", "status": "draft", "notes": "Only on the dashboard", "owner": "user_9", "team": "team_1" }',
+  ];
+  const facts: [string, string, string][] = [
+    ["issue_17", "title", "Fix login"],
+    ["issue_17", "status", "open"],
+    ["issue_17", "owner", "user_3"],
+    ["issue_18", "title", "Slow query"],
+    ["issue_18", "status", "draft"],
+    ["issue_18", "owner", "user_9"],
+  ];
   return (
     <div className="frame">
       <Head kicker="The unit of a fact" title="One document per issue, or one fact per field." />
-      <div className="compare">
+      <div className="compare rows-compare">
         <section>
-          <h3><FileText strokeWidth={1.4} className="rose" /> Convex</h3>
-          <span className="stack-label">issues table · one document per issue</span>
-          <div className="stack">
-            <div className="stack-ghost two" />
-            <div className="stack-ghost one" />
-            <Code
-              lines={[
-                { code: "{" },
-                { code: "  _id: \"issue_17\"," },
-                { code: "  title: \"Fix login\"," },
-                { code: "  status: \"open\"," },
-                { code: "  notes: \"Repro on Safari\"," },
-                { code: "  owner: \"user_3\", team: \"team_1\"," },
-                { code: "}" },
-              ]}
-            />
-          </div>
-          <ul className="facts">
-            <li>Each issue is one JSON document with an <code>_id</code>, in a table.</li>
-            <li>A patch stores a new version of that document.</li>
-            <li>A subscription tracks the documents and index ranges its query read.</li>
-          </ul>
-        </section>
-        <section>
-          <h3><Database strokeWidth={1.4} /> Triplit</h3>
-          <span className="stack-label">issue_17 · one fact per attribute</span>
-          <div className="triples">
-            {triples.map(([attribute, value, time]) => (
-              <div className="triple" key={attribute}>
-                <span className="t-attr">{attribute}</span>
-                <span className="t-val">{value}</span>
-                <span className="t-time">{time}</span>
+          <h3><FileText strokeWidth={1.4} className="rose" /> Convex, one row per issue</h3>
+          <div className="doc-rows">
+            {docs.map((json) => (
+              <div className="doc-row" key={json}>
+                <code>{json}</code>
               </div>
             ))}
           </div>
           <ul className="facts">
-            <li>Each attribute of the issue is stored with its own timestamp.</li>
-            <li>Different attributes never conflict. On the same one, the last writer wins.</li>
-            <li>Sync sends the attribute-level changes.</li>
+            <li>Each issue is one JSON document, with an <code>_id</code>, in a table.</li>
+            <li>A patch stores a new version of that whole document.</li>
+          </ul>
+        </section>
+        <section>
+          <h3><Database strokeWidth={1.4} /> Triplit, one row per field</h3>
+          <div className="fact-table">
+            <div className="fact-head"><span>entity</span><span>attribute</span><span>value</span></div>
+            {facts.map(([entity, attribute, value]) => (
+              <div className="fact-row" key={`${entity}-${attribute}`}>
+                <span>{entity}</span>
+                <span>{attribute}</span>
+                <span>{value}</span>
+              </div>
+            ))}
+          </div>
+          <ul className="facts">
+            <li>Each attribute has its own timestamp. Different fields never collide.</li>
+            <li>Two issues are more rows of the same shape, not two blobs.</li>
           </ul>
         </section>
       </div>
-      <p className="foot">The cost of triples: more rows, and the screen assembles them back into an issue.</p>
     </div>
   );
 }
@@ -224,25 +217,48 @@ function Strengths() {
       <div className="strengths">
         <section>
           <h3>Convex</h3>
-          <Row icon={FileCode} title="Functions are the API" text="Queries and mutations are TypeScript functions on the server." />
-          <Row icon={ShieldCheck} title="Serializable transactions" text="A mutation behaves as if it ran alone." />
-          <Row icon={Radio} title="Reactive queries" text="A write that overlaps a query’s read set re-runs it." />
-          <Row icon={UserCheck} title="Identity in the function" text="ctx.auth.getUserIdentity() comes from the token." />
+          <Row icon={FileCode} title="Functions are the API" text="One function owns the logic. The client cannot send its own query." />
+          <Row icon={ShieldCheck} title="Serializable transactions" text="Two edits of one issue never interleave. One runs, then the other." />
+          <Row icon={Radio} title="Reactive queries" text="The screen updates when the data it showed changes. Nobody polls." />
+          <Row icon={UserCheck} title="Identity in the function" text="The function sees who called, from their token." />
         </section>
         <section>
           <h3>Triplit</h3>
-          <Row icon={HardDrive} title="A database on the client" text="Queries run on a local cache, and work offline by default." />
-          <Row icon={GitMerge} title="Merge per attribute" text="Each attribute has its own timestamp." />
-          <Row icon={ListChecks} title="Select attributes" text="A query returns the attributes it names." />
-          <Row icon={Lock} title="Permissions on the schema" text="Roles from the token, a filter per collection." />
+          <Row icon={HardDrive} title="A database on the client" text="The list is on the device, so a screen opens with no round trip." />
+          <Row icon={GitMerge} title="Merge per attribute" text="Two people edit different fields, and both edits stay." />
+          <Row icon={ListChecks} title="Select attributes" text="Ask for the title, and the title is what comes back." />
+          <Row icon={Lock} title="Permissions on the schema" text="Access is declared once, beside the collection." />
         </section>
       </div>
-      <div className="band">
-        <strong>triple-sdk</strong>
-        <span>Functions are the API, and run on the client too.</span>
-        <span><code>me</code> comes from the connection.</span>
-        <span>One fact per field, selected and merged per field.</span>
-        <span>Roles and field rules on the schema.</span>
+    </div>
+  );
+}
+
+function Relation() {
+  return (
+    <div className="frame">
+      <Head kicker="A relation" title="Members point at the team. The team does not store them." />
+      <div className="code-split">
+        <Code
+          lines={[
+            { code: "const Team = Schema.from({" },
+            { code: "  name: Schema.string()," },
+            { code: "  members: Schema.many(() => Member, \"team\"),", focus: true, mark: 1 },
+            { code: "})" },
+            { code: "" },
+            { code: "const Member = Schema.from({" },
+            { code: "  team: Schema.ref(Team),", focus: true, mark: 2 },
+            { code: "  user: Schema.ref(User)," },
+            { code: "})" },
+          ]}
+        />
+        <Notes
+          items={[
+            { title: "Not a column", text: "members is a reverse relation. Team has no list of member ids." },
+            { title: "The stored fact", text: "Member.team is the triple. members finds every Member whose team is this one." },
+            { title: "An index", text: "That find is a lookup on the team field, not a scan of the table." },
+          ]}
+        />
       </div>
     </div>
   );
@@ -250,36 +266,42 @@ function Strengths() {
 
 function Rules() {
   return (
-    <div className="frame">
+    <div className="frame tight">
       <Head kicker="On the model" title="A role is a path. A rule names it." />
-      <div className="code-split">
-        <Code
-          lines={[
-            { code: "const Issue = Schema.from({" },
-            { code: "  title: Schema.string()," },
-            { code: "  status: Schema.oneOf(\"draft\", \"open\", \"done\")," },
-            { code: "  notes: Schema.string()," },
-            { code: "  owner: Schema.ref(User), team: Schema.ref(Team)," },
-            { code: "})" },
-            { code: "  .roles({ owner: \"owner\", teammate: \"team.members.user\" })", focus: true, mark: 1 },
-            { code: "  .rules({" },
-            { code: "    read: [\"owner\",", focus: true, mark: 2 },
-            { code: "      { role: \"teammate\", when: { status: Schema.not(\"draft\") } }],", focus: true, mark: 2 },
-            { code: "    write: [\"owner\"]," },
-            { code: "    fields: {" },
-            { code: "      notes: { read: [\"owner\"] },", focus: true, mark: 3 },
-            { code: "      status: { write: [\"owner\", \"teammate\"] },", focus: true, mark: 3 },
-            { code: "    }," },
-            { code: "  });" },
-          ]}
-        />
-        <Notes
-          items={[
-            { title: "A path to you", text: "team.members.user is an index lookup to the caller, not a scan." },
-            { title: "A condition", text: "A teammate reads the issue once it is no longer a draft." },
-            { title: "One field", text: "Notes stay with the owner. A teammate may set status, not title." },
-          ]}
-        />
+      <Code
+        dense
+        lines={[
+          { code: "const Issue = Schema.from({" },
+          { code: "  title: Schema.string()," },
+          { code: "  status: Schema.oneOf(\"draft\", \"open\", \"done\")," },
+          { code: "  notes: Schema.string()," },
+          { code: "  owner: Schema.ref(User)," },
+          { code: "  team: Schema.ref(Team)," },
+          { code: "  comments: Schema.many(() => Comment, \"issue\")," },
+          { code: "})" },
+          { code: "  .roles({" },
+          { code: "    owner: \"owner\"," },
+          { code: "    teammate: \"team.members.user\",", focus: true, mark: 1 },
+          { code: "    admin: \"$me.isAdmin\"," },
+          { code: "  })" },
+          { code: "  .rules({" },
+          { code: "    read: [" },
+          { code: "      \"owner\"," },
+          { code: "      { role: \"teammate\", when: { status: Schema.not(\"draft\") } },", focus: true, mark: 2 },
+          { code: "      \"admin\"," },
+          { code: "    ]," },
+          { code: "    write: [\"owner\", \"admin\"]," },
+          { code: "    fields: {" },
+          { code: "      notes: { read: [\"owner\", \"admin\"] },", focus: true, mark: 3 },
+          { code: "      status: { write: [\"owner\", \"teammate\", \"admin\"] },", focus: true, mark: 3 },
+          { code: "    }," },
+          { code: "  });" },
+        ]}
+      />
+      <div className="marks three compact">
+        <Mark icon={Users} title="A path to you" text="team.members.user looks up the caller. It does not scan the team." />
+        <Mark icon={EyeOff} title="A condition" text="A teammate reads the issue once it is no longer a draft." />
+        <Mark icon={Lock} title="One field" text="Notes stay with the owner. A teammate may set status, not title." />
       </div>
     </div>
   );
@@ -291,18 +313,24 @@ function SelectFields() {
       <Head kicker="Ask for the fields" title="What you select is what can wake the query." />
       <div className="code-split">
         <Code
-          large
           lines={[
             { code: "db.issues.get(id).select({" },
-            { code: "  title: true, status: true,", focus: true, mark: 1 },
-            { code: "  owner: { name: true },", focus: true, mark: 2 },
-            { code: "  comments: { body: true },", focus: true, mark: 2 },
+            { code: "  title: true,", focus: true, mark: 1 },
+            { code: "  status: true,", focus: true, mark: 1 },
+            { code: "  notes: true," },
+            { code: "  owner: {" },
+            { code: "    name: true,", focus: true, mark: 2 },
+            { code: "  }," },
+            { code: "  comments: {" },
+            { code: "    body: true,", focus: true },
+            { code: "    author: { name: true }," },
+            { code: "  }," },
             { code: "})" },
           ]}
         />
         <Notes
           items={[
-            { title: "One triple each", text: "true reads that field, and only that field enters the read set." },
+            { title: "One triple each", text: "true reads that field. Only those fields enter the read set." },
             { title: "Follow a relation", text: "A nested object follows a ref, or a many-relation back to this issue." },
             { title: "Still ruled", text: "A field you may not read is undefined, and is never loaded." },
           ]}
@@ -312,27 +340,58 @@ function SelectFields() {
   );
 }
 
-function Functions() {
+function QueryFn() {
   return (
     <div className="frame">
-      <Head kicker="One function" title="Write it once. The client and the server both run it." />
+      <Head kicker="A query" title="Write it once. The client and the server both run it." />
       <div className="code-split">
         <Code
-          large
           lines={[
-            { code: "export const openForMe = app.query(", focus: true, mark: 1 },
-            { code: "  async (db, { me }) =>", focus: true, mark: 2 },
-            { code: "    db.issues" },
-            { code: "      .where({ owner: me, status: Query.not(\"done\") })" },
-            { code: "      .select({ title: true, status: true })," },
+            { code: "export const openForMe = app.query(" },
+            { code: "  async (db, { me }) =>", focus: true, mark: 1 },
+            { code: "    db.issues.where({" },
+            { code: "      owner: me,", focus: true, mark: 2 },
+            { code: "      status: Query.not(\"done\")," },
+            { code: "    }).select({" },
+            { code: "      title: true," },
+            { code: "      status: true," },
+            { code: "    })," },
             { code: ");" },
           ]}
         />
         <Notes
           items={[
-            { title: "A tracked run", text: "Every read is recorded, so the server knows which writes affect it." },
-            { title: "me", text: "The signed-in connection. Not an argument the client can set." },
-            { title: "A hash on the wire", text: "The call carries a hash and the arguments, never the source." },
+            { title: "me", text: "The signed-in connection. It is not an argument the client can set." },
+            { title: "On the device first", text: "If those rows are already here, the list paints before the server answers." },
+            { title: "Then the server", text: "It runs the same function, records the reads, and that result replaces the paint." },
+          ]}
+        />
+      </div>
+    </div>
+  );
+}
+
+function MutationFn() {
+  return (
+    <div className="frame">
+      <Head kicker="A mutation" title="The same function closes it, here first." />
+      <div className="code-split">
+        <Code
+          lines={[
+            { code: "export const closeIssue = app.mutation(" },
+            { code: "  async (db, { me }, { id }) => {", focus: true, mark: 1 },
+            { code: "    await db.issues.update(id, {" },
+            { code: "      status: \"done\"," },
+            { code: "    });" },
+            { code: "  }," },
+            { code: ");" },
+          ]}
+        />
+        <Notes
+          items={[
+            { title: "me, then the arguments", text: "The second argument is the connection. id is what the caller passed." },
+            { title: "Optimistic", text: "The client runs it on rows already here. The issue shows done before the server answers." },
+            { title: "Then the authority", text: "The server runs it again. That result replaces the paint, or the close comes back off." },
           ]}
         />
       </div>
@@ -343,81 +402,61 @@ function Functions() {
 function Seed() {
   return (
     <div className="frame">
-      <Head kicker="The seed" title="One time and one nonce, picked once, used on both sides." />
-      <div className="code-split">
-        <Code
-          large
-          lines={[
-            { code: "// picked by client.mutate, sent with the hash" },
-            { code: "seed = {" },
-            { code: "  now: 1733250000000," },
-            { code: "  nonce: \"9f2c41ab\"," },
-            { code: "}" },
-            { code: "" },
-            { code: "// inside the mutation, on both sides" },
-            { code: "db.now()        // 1733250000000" },
-            { code: "db.id(Comment)  // \"comment_9f2c41ab_0\"" },
-          ]}
-        />
-        <Notes
-          items={[
-            { title: "Where it comes from", text: "The client picks it per call, and sends it with the hash and the arguments." },
-            { title: "Why the paint is instant", text: "The function runs on rows already here, with that seed. Its ids and times are the ones the server will write." },
-            { title: "When the server answers", text: "Its triples replace the paint in one step. A denial takes it back off." },
-            { title: "After a drop", text: "The same seed is sent again. The server returns the original ack." },
-          ]}
-          plain
-        />
+      <Head kicker="The seed" title="The optimistic row and the stored row are the same row." />
+      <div className="seed-grid">
+        <div>
+          <p className="seed-kicker">Picked once, on the client, per call</p>
+          <Code
+            lines={[
+              { code: "seed = {" },
+              { code: "  now: 1733250000000,", focus: true, mark: 1 },
+              { code: "  nonce: \"9f2c41ab\",", focus: true, mark: 1 },
+              { code: "}" },
+              { code: "" },
+              { code: "db.now()", focus: true, mark: 2 },
+              { code: "// 1733250000000" },
+              { code: "" },
+              { code: "db.comments.create({ issue, body, author: me })", focus: true, mark: 3 },
+              { code: "// id is Comment_9f2c41ab_0" },
+            ]}
+          />
+        </div>
+        <div className="swap">
+          <div className="swap-card">
+            <span>On the screen, immediately</span>
+            <strong>Comment_9f2c41ab_0</strong>
+            <em>1733250000000</em>
+          </div>
+          <div className="swap-arrow" aria-hidden="true" />
+          <div className="swap-card">
+            <span>After the server answers</span>
+            <strong>Comment_9f2c41ab_0</strong>
+            <em>1733250000000</em>
+          </div>
+        </div>
       </div>
+      <p className="foot">
+        The client generates the timestamp and the nonce, and sends them with the call. Both runs read them, so the ids and the times match.
+        The optimistic row is replaced by the real one in place: no flicker, no remapping. The same seed again returns the original ack.
+      </p>
     </div>
   );
 }
 
 function LiveUpdates(step: number) {
-  const status = step === 0;
   return (
     <div className="frame">
-      <Head kicker="A change reaches the right screens" title={status ? "You change a status." : "You change a title."} />
+      <Head kicker="A change reaches the right screens" title="A write wakes the query that read that field." />
       <div className="pair">
-        <Mark
-          big
-          icon={List}
-          tone={status ? "mint" : "dim"}
-          title="Open count"
-          text={status ? "It read status, so it runs again." : "It never read title, so it stays put."}
-        />
+        <Mark big icon={List} tone={step === 0 ? "mint" : "dim"} title="Open count" text="This query reads status." />
         <div className="hairline" />
-        <Mark
-          big
-          icon={Type}
-          tone={status ? "dim" : "mint"}
-          title="Issue title"
-          text={status ? "It never read status, so it stays put." : "It read title, so it runs again."}
-        />
+        <Mark big icon={Type} tone={step === 1 ? "mint" : "dim"} title="Issue title" text="This query reads title." />
       </div>
-      <p className="foot">The read set is fields, not documents.</p>
-    </div>
-  );
-}
-
-const mutationSteps = [
-  "You close an issue.",
-  "The same function runs on rows already here. The list shows it closed.",
-  "The server runs it with the same seed. That run is the one that is stored.",
-  "Other screens get one update. Yours confirms, or the close comes back off.",
-];
-
-function MutationFlow(step: number) {
-  return (
-    <div className="frame">
-      <Head kicker="Closing an issue" title={mutationSteps[step] ?? ""} />
-      <div className="flow">
-        <Node icon={Monitor} on={step >= 0} label="Your screen" text={step >= 1 ? "Closed, from the same function." : "You press close."} />
-        <Arrow on={step >= 2} />
-        <Node icon={HardDrive} on={step >= 2} label="The server" text="Same seed. One commit, the authority." />
-        <Arrow on={step >= 3} />
-        <Node icon={Users} on={step >= 3} label="Everyone else" text="One update. Yours confirms, or rolls back." />
-      </div>
+      <p className="foot caption">
+        {step === 0
+          ? "You change a status. The count runs again. The title stays put."
+          : "You change a title. The title runs again. The count stays put."}
+      </p>
     </div>
   );
 }
@@ -481,8 +520,8 @@ function Benchmarks() {
         ))}
       </div>
       <p className="foot">
-        One GitHub Actions job, run 47171093685. 10,000 issues, 200 subscribers, 3 runs. triple-sdk waits for a WAL fsync on every commit
-        (synchronous=FULL). Triplit’s server adapter uses synchronous=NORMAL. Convex self-hosted keeps SQLite’s defaults.
+        Run 47171093685. 10,000 issues, 200 subscribers, 3 runs, one job. triple-sdk waits for a WAL fsync on every commit
+        (synchronous=FULL). Triplit’s server adapter uses synchronous=NORMAL.
       </p>
     </div>
   );
@@ -553,9 +592,9 @@ function Row({ icon: Icon, title, text }: { icon: LucideIcon; title: string; tex
   );
 }
 
-function Notes({ items, plain = false }: { items: { title: string; text: string }[]; plain?: boolean }) {
+function Notes({ items }: { items: { title: string; text: string }[] }) {
   return (
-    <ol className={plain ? "notes plain" : "notes"}>
+    <ol className="notes">
       {items.map((item, index) => (
         <li key={item.title}>
           <i>{index + 1}</i>
@@ -594,15 +633,13 @@ function Arrow({ on }: { on: boolean }) {
 
 type Line = { code: string; focus?: boolean; mark?: number };
 
-function Code({ lines, large = false }: { lines: Line[]; large?: boolean }) {
-  const focused = lines.some((line) => line.focus);
+function Code({ lines, dense = false }: { lines: Line[]; dense?: boolean }) {
   return (
-    <pre className={large ? "code large" : "code"}>
+    <pre className={dense ? "code dense" : "code"}>
       {lines.map((line, index) => {
-        const state = line.focus ? " focus" : focused ? " dim" : "";
         const first = line.mark !== undefined && lines[index - 1]?.mark !== line.mark;
         return (
-          <span className={`ln${state}`} key={index}>
+          <span className={line.focus ? "ln focus" : "ln"} key={index}>
             {first ? <i className="pin">{line.mark}</i> : null}
             {line.code === "" ? "\u00a0" : highlight(line.code)}
           </span>
