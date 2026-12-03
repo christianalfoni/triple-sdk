@@ -26,7 +26,7 @@ const Issue = Schema.from({
 })
   .roles({ owner: "owner", teammate: "team.members.user", admin: "$me.isAdmin" })
   .rules({
-    read: ["owner", { role: "teammate", when: { status: Schema.not("draft") } }, "admin"],
+    read: ["owner", { role: "teammate", when: { status: Query.not("draft") } }, "admin"],
     write: ["owner", "admin"],
     fields: {
       notes: { read: ["owner", "admin"] },
@@ -37,7 +37,7 @@ const Issue = Schema.from({
 
 A role is a path. `"owner"` means the caller is that user. `"team.members.user"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, and ends at the user. `"$me"` means this row is the caller. `"$me.isAdmin"` is a boolean on the caller. The path is checked as you type it: a bad segment is an error, a row path must end at the caller entity, and `$me.x` must end at a boolean.
 
-`read` and `write` name those roles, or `"everyone"`. `{ role, when }` adds a condition. `when` is a literal, `Schema.not(...)`, or a `$me` path. Several entries are a union.
+`read` and `write` name those roles, or `"everyone"`. `{ role, when }` adds a condition. `when` is a where-clause on the row: a literal, `Query.not(...)`, or a `$me` path. `Query.not` is the same helper a query uses, and a `oneOf` rejects a literal outside the enum. Several entries are a union.
 
 No `.rules()` means anyone can read and write. That is the right default for a fixture and the wrong default for a user table. `read: []` is the opposite: nobody. If you omit `write`, it uses `read`. An empty write list denies every client write.
 

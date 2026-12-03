@@ -44,7 +44,7 @@ Convex and Triplit are the two neighbors this harness actually runs. The design 
 
 **Partial sync only.** Zero, Electric, and LiveStore will put a defined subset on the device and answer from it. We put the triples a watch has read, and a read of anything else stays `provisional` rather than answer. There is no "the table is here." `keep` is a list of watches, not a replica spec.
 
-**Permissions are paths, not a policy language.** A role is a path the engine can compile to index lookups: a user ref, a chain through refs and `Schema.many`, or `$me` / `$me.isAdmin`. `when` adds literals and `Schema.not`. A closure `Policy` still exists for a rule a path cannot say, and it is not shared. Instant's rule language and Firestore's security rules express more, and have more people depending on them. No `.rules()` is public. An empty list denies.
+**Permissions are paths, not a policy language.** A role is a path the engine can compile to index lookups: a user ref, a chain through refs and `Schema.many`, or `$me` / `$me.isAdmin`. `when` adds literals and `Query.not`. A closure `Policy` still exists for a rule a path cannot say, and it is not shared. Instant's rule language and Firestore's security rules express more, and have more people depending on them. No `.rules()` is public. An empty list denies.
 
 **The sandbox is a hash.** The server runs code it imported. It does not run code in an isolate, and `maxMs` is checked at `db` calls, not continuously. A registered function can spin. Convex, by running your code on their servers, has the same class of problem with a longer operational history.
 

@@ -238,13 +238,6 @@ export function isNotCmp(value: unknown): value is NotCmp {
   );
 }
 
-/** `Schema.not("done")` / `Query.not("done")`. The literal is kept, including through a const variable. */
-export function not<const T extends string | number | boolean>(
-  value: T | readonly T[],
-): { readonly not: T | readonly T[] } {
-  return { not: value };
-}
-
 type Depth = 0 | 1 | 2 | 3 | 4 | 5;
 type DecDepth = { 0: 0; 1: 0; 2: 1; 3: 2; 4: 3; 5: 4 };
 
@@ -319,7 +312,7 @@ type WhenValue<E, B> = B extends FieldBuilder<"boolean", boolean, boolean, any>
     ? "$me" | Id | Ref | { readonly not: "$me" | Id | Ref | readonly ("$me" | Id | Ref)[] }
     : LitOf<B> | readonly LitOf<B>[] | { readonly not: LitOf<B> | readonly LitOf<B>[] };
 
-/** Row conditions on a rule. Values are literals, `Schema.not(...)`, or a `$me` path. */
+/** Row conditions on a rule. Values are literals, `Query.not(...)`, or a `$me` path. */
 export type When<E> = {
   [K in StoredKey<E>]?: WhenValue<E, E[K]>;
 };
@@ -699,9 +692,6 @@ export const Schema = {
   ): ManyBuilder<E, FK> {
     return new ManyBuilder(target, field);
   },
-
-  /** A value the row must not hold. Generic, so `Schema.not("dne")` fails against a `oneOf`. */
-  not,
 
   /**
    * A field holding any of several scalar types: `Schema.union(Schema.string(),

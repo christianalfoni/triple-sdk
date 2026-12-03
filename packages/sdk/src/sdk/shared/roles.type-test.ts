@@ -67,7 +67,7 @@ const Issue: IssueFields = Schema.from({
 })
   .roles({ owner: "owner", teammate: "team.members.user", admin: "$me.isAdmin" })
   .rules({
-    read: ["owner", { role: "teammate", when: { status: Schema.not("draft") } }, "admin"],
+    read: ["owner", { role: "teammate", when: { status: Query.not("draft") } }, "admin"],
     write: ["owner", "admin"],
     fields: {
       notes: { read: ["owner", "admin"] },
@@ -125,7 +125,7 @@ type _comments = Expect<Equal<Detail["comments"][number]["body"], string>>;
 const kept = Query.not("done");
 export const keptStatus = app.query(async (db) => db.issues.where({ status: kept }));
 
-export type _anchors = [_openTitle, _openStatus, _notes, _detailTitle, _ownerName, _comments, typeof closeIssue, typeof addComment, typeof myTeams, Selected<IssueFields, { title: true }>];
+export type _anchors = [_openTitle, _openStatus, _notes, _detailTitle, _ownerName, _comments, _noSchemaNot, typeof closeIssue, typeof addComment, typeof myTeams, Selected<IssueFields, { title: true }>];
 
 Schema.from({ name: Schema.string() }).roles({ self: "$me" });
 
@@ -146,6 +146,18 @@ BadRules.rules({ read: "owner", fields: { missing: { read: ["owner"] } } });
 
 // @ts-expect-error "dne" is not one of draft | open | done
 app.query(async (db) => db.issues.where({ status: Query.not("dne") }));
+
+const notDraft = Query.not("draft");
+Schema.from({ status: Schema.oneOf("draft", "open", "done"), owner: Schema.ref(User) })
+  .roles({ owner: "owner" })
+  .rules({ read: [{ role: "owner", when: { status: notDraft } }] });
+
+Schema.from({ status: Schema.oneOf("draft", "open", "done"), owner: Schema.ref(User) })
+  .roles({ owner: "owner" })
+  // @ts-expect-error "dne" is not one of draft | open | done
+  .rules({ read: [{ role: "owner", when: { status: Query.not("dne") } }] });
+
+type _noSchemaNot = Expect<Equal<"not" extends keyof typeof Schema ? true : false, false>>;
 
 // @ts-expect-error unknown select field
 app.query(async (db) => db.issues.where({}).select({ nope: true }));

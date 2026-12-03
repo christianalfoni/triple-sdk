@@ -29,7 +29,7 @@ const Issue = Schema.from({
 })
   .roles({ owner: "owner", teammate: "team.members.user", admin: "$me.isAdmin" })
   .rules({
-    read: ["owner", { role: "teammate", when: { status: Schema.not("draft") } }, "admin"],
+    read: ["owner", { role: "teammate", when: { status: Query.not("draft") } }, "admin"],
     write: ["owner", "admin"],
     fields: {
       notes: { read: ["owner", "admin"] },
@@ -72,7 +72,7 @@ client.watch(issueDetail, { id });
 await client.mutate(closeIssue, { id });
 ```
 
-A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each side. TypeScript cannot infer it. That is the same constraint a mutual `Schema.ref` already has, and the compiling version is `packages/sdk/src/sdk/shared/roles.type-test.ts`. `app.query` and `app.mutation` type `db` from the models passed to `Schema.define`. `Query.not` is the negative comparison. `Query.from(Todo)` is still the declarative query, a different entry point.
+A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each side. TypeScript cannot infer it. That is the same constraint a mutual `Schema.ref` already has, and the compiling version is `packages/sdk/src/sdk/shared/roles.type-test.ts`. `app.query` and `app.mutation` type `db` from the models passed to `Schema.define`. `Query.not` is the only negation. A `where` and a rule's `when` both use it, and a `oneOf` rejects a literal outside the enum. `Query.from(Todo)` is still the declarative query, a different entry point.
 
 | Form | What it allows | Shared execution |
 | --- | --- | --- |
