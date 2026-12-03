@@ -4,7 +4,7 @@
  * tc-netem proxy. Three runs. No estimated numbers.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { cpus } from "node:os";
 import { connect } from "node:net";
 import { dirname, resolve } from "node:path";
@@ -48,12 +48,58 @@ type RunRow = {
 };
 
 const FAST = { WRITE_EVERY_MS: "50", DURATION_MS: "8000", WARMUP_MS: "2000" };
+const children = new Set<ChildProcess>();
+let epoch = 0;
+
+function phase(message: string): void {
+  writeSync(1, `${new Date().toISOString()} ${message}\n`);
+}
+
+function killChildren(): void {
+  epoch++;
+  for (const child of children) child.kill("SIGKILL");
+}
+
+function deadline<T>(label: string, ms: number, work: Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function phaseStep<T>(label: string, ms: number, work: Promise<T>): Promise<T> {
+  phase(label);
+  try {
+    return await deadline(label, ms, work);
+  } catch (error) {
+    killChildren();
+    throw error;
+  }
+}
 
 function tsx(script: string, env: Record<string, string>): ChildProcess {
-  return spawn("pnpm", ["--filter", "triple-sdk", "exec", "tsx", script], {
+  const mine = epoch;
+  const child = spawn("pnpm", ["--filter", "triple-sdk", "exec", "tsx", script], {
     cwd: repo,
     env: { ...process.env, ...env, NODE_PATH: resolve(compare, "node_modules") },
   });
+  children.add(child);
+  child.on("close", () => children.delete(child));
+  const drop = () => {
+    if (mine !== epoch) child.kill("SIGKILL");
+  };
+  child.on("spawn", drop);
+  setTimeout(drop, 0);
+  return child;
 }
 
 function linesOf(child: ChildProcess): { text: () => string; json: () => unknown[] } {
@@ -113,11 +159,14 @@ function waitPort(port: number, ms: number): Promise<void> {
         socket.end();
         resolve();
       });
-      socket.on("error", () => {
+      const fail = () => {
         socket.destroy();
         if (Date.now() > deadline) reject(new Error(`port ${port} did not open`));
         else setTimeout(attempt, 200);
-      });
+      };
+      socket.setTimeout(2_000);
+      socket.on("timeout", fail);
+      socket.on("error", fail);
     };
     attempt();
   });
@@ -289,29 +338,52 @@ async function triple(profile: "loopback" | "netem"): Promise<RunRow[]> {
 }
 
 async function deployConvex(): Promise<void> {
-  const { execFile } = await import("node:child_process");
-  const { promisify } = await import("node:util");
-  const exec = promisify(execFile);
-  const { stdout } = await exec("docker", ["compose", "-f", composeFile, "exec", "-T", "convex", "./generate_admin_key.sh"], {
-    timeout: 30_000,
-  });
+  const stdout = await runKill("docker", ["compose", "-f", composeFile, "exec", "-T", "convex", "./generate_admin_key.sh"], 30_000);
   const adminKey = stdout.split("\n").map((line) => line.trim()).filter(Boolean).at(-1);
   if (!adminKey) throw new Error(stdout.slice(0, 400));
   const env = { ...process.env, CONVEX_SELF_HOSTED_URL: "http://127.0.0.1:3210", CONVEX_SELF_HOSTED_ADMIN_KEY: adminKey };
-  await exec("npx", ["convex", "codegen", "--typecheck", "disable"], { cwd: compare, env, timeout: 120_000 });
-  await exec("npx", ["convex", "dev", "--once", "--typecheck", "disable", "--tail-logs", "disable"], {
-    cwd: compare,
-    env,
-    timeout: 180_000,
-  });
+  await runKill("npx", ["convex", "codegen", "--typecheck", "disable"], 120_000, env, compare);
+  await runKill("npx", ["convex", "dev", "--once", "--typecheck", "disable", "--tail-logs", "disable"], 180_000, env, compare);
   const { ConvexHttpClient } = await import("convex/browser");
   const { anyApi } = await import("convex/server");
   const http = new ConvexHttpClient("http://127.0.0.1:3210");
   for (let team = 0; team < TEAMS; team++) {
     for (let start = 0; start < PER_TEAM; start += 100) {
-      await http.mutation(anyApi.issues.seedBatch, { team, start });
+      await deadline(`convex seed team ${team} at ${start}`, 20_000, http.mutation(anyApi.issues.seedBatch, { team, start }));
     }
   }
+}
+
+function runKill(command: string, args: string[], ms: number, env?: NodeJS.ProcessEnv, cwd?: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    children.add(child);
+    let out = "";
+    let settled = false;
+    const finish = (error?: Error, value?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      children.delete(child);
+      if (error) reject(error);
+      else resolve(value ?? "");
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(new Error(`${command} timed out after ${Math.round(ms / 1000)}s\n${out.slice(-600)}`));
+    }, ms);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      out += chunk.toString();
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      out += chunk.toString();
+    });
+    child.on("error", (error) => finish(error));
+    child.on("close", (code) => {
+      if (code === 0) finish(undefined, out);
+      else finish(new Error(`${command} exit ${code}\n${out.slice(-800)}`));
+    });
+  });
 }
 
 async function seedTriplit(): Promise<void> {
@@ -339,13 +411,22 @@ async function seedTriplit(): Promise<void> {
     logLevel: "error",
   });
   for (let team = 0; team < TEAMS; team++) {
-    for (let index = 0; index < PER_TEAM; index++) {
-      await client.insert("issues", {
-        id: `issue_${team}_${index}`,
-        team: `team_${team}`,
-        title: `Issue ${team}.${index}`,
-        status: "open",
-      });
+    for (let start = 0; start < PER_TEAM; start += 100) {
+      const end = Math.min(start + 100, PER_TEAM);
+      await deadline(
+        `triplit seed team ${team} at ${start}`,
+        20_000,
+        client.transact(async (tx) => {
+          for (let index = start; index < end; index++) {
+            await tx.insert("issues", {
+              id: `issue_${team}_${index}`,
+              team: `team_${team}`,
+              title: `Issue ${team}.${index}`,
+              status: "open",
+            });
+          }
+        }),
+      );
     }
   }
 }
@@ -483,123 +564,174 @@ function markdown(rows: RunRow[]): string {
   return lines.join("\n");
 }
 
-mkdirSync(outDir, { recursive: true });
-const rows: RunRow[] = [];
-const docker = await dockerOk();
-if (!docker) {
-  rows.push({
-    system: "convex",
-    profile: "loopback",
+function missed(system: string, profile: RunRow["profile"], error: unknown, note: string, version?: string): RunRow {
+  return {
+    system,
+    profile,
     run: 0,
+    version,
     subscribers: SUBSCRIBERS,
     issues: TEAMS * PER_TEAM,
     writes: 0,
     writeErrors: 0,
     samples: 0,
-    error: "docker info failed",
-    note: "No containers were started.",
-  });
+    error: error instanceof Error ? error.message : String(error),
+    note,
+  };
+}
+
+function flush(rows: RunRow[]): void {
+  mkdirSync(outDir, { recursive: true });
+  const summary = markdown(rows);
+  writeFileSync(resolve(outDir, "results.json"), JSON.stringify(rows, null, 2));
+  writeFileSync(resolve(outDir, "summary.md"), summary);
+  writeSync(1, `${summary}\n`);
+}
+
+mkdirSync(outDir, { recursive: true });
+const rows: RunRow[] = [];
+const watchdog = setTimeout(() => {
+  rows.push(
+    missed(
+      "harness",
+      "loopback",
+      new Error("harness budget of 34 min elapsed; later steps were not started"),
+      "The process wrote this file and exited so the job could upload a partial result.",
+    ),
+  );
+  killChildren();
+  flush(rows);
+  process.exit(0);
+}, 34 * 60 * 1000);
+
+const docker = await dockerOk();
+if (!docker) {
+  rows.push(missed("convex", "loopback", new Error("docker info failed"), "No containers were started."));
 } else {
   const tripleNote = "SQLite file, WAL, synchronous=FULL (commit waits for the WAL flush). WebSocket. Clients are four Node processes.";
-  rows.push(...(await triple("loopback")).map((row) => ({ ...row, note: tripleNote })));
   try {
-    await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"]);
-    await waitPort(8790, 90_000);
-    const delayLog = await logs(composeFile, "delay");
-    if (!delayLog.includes("netem ready")) {
-      throw new Error(`tc netem did not install. ${delayLog.slice(-500)}`);
-    }
+    const measured = await phaseStep("triple-sdk loopback", 6 * 60 * 1000, triple("loopback"));
+    rows.push(...measured.map((row) => ({ ...row, note: tripleNote })));
   } catch (error) {
-    rows.push({
-      system: "triple-sdk",
-      profile: "netem",
-      run: 0,
-      subscribers: SUBSCRIBERS,
-      issues: TEAMS * PER_TEAM,
-      writes: 0,
-      writeErrors: 0,
-      samples: 0,
-      error: error instanceof Error ? error.message : String(error),
-      note: "tc netem proxy did not start",
-    });
+    rows.push(missed("triple-sdk", "loopback", error, tripleNote));
   }
-  if (!rows.some((row) => row.profile === "netem" && row.error)) {
+  let netemUp = false;
+  try {
+    await phaseStep(
+      "netem proxy",
+      3 * 60 * 1000,
+      (async () => {
+        await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"], 150_000);
+        await waitPort(8790, 60_000);
+        const delayLog = await logs(composeFile, "delay");
+        if (!delayLog.includes("netem ready")) throw new Error(`tc netem did not install. ${delayLog.slice(-500)}`);
+      })(),
+    );
+    netemUp = true;
+  } catch (error) {
+    rows.push(missed("triple-sdk", "netem", error, "tc netem proxy did not start"));
+  }
+  if (netemUp) {
     try {
-      rows.push(...(await triple("netem")).map((row) => ({ ...row, note: `${tripleNote} Clients connect through the netem proxy on port 8790. tc reported ready: 15ms ± 5ms each way on the proxy egress.` })));
+      const measured = await phaseStep("triple-sdk netem", 6 * 60 * 1000, triple("netem"));
+      rows.push(
+        ...measured.map((row) => ({
+          ...row,
+          note: `${tripleNote} Clients connect through the netem proxy on port 8790. tc reported ready: 15ms ± 5ms each way on the proxy egress.`,
+        })),
+      );
     } catch (error) {
-      rows.push({
-        system: "triple-sdk",
-        profile: "netem",
-        run: 0,
-        subscribers: SUBSCRIBERS,
-        issues: TEAMS * PER_TEAM,
-        writes: 0,
-        writeErrors: 0,
-        samples: 0,
-        error: error instanceof Error ? error.message : String(error),
-        note: "netem",
-      });
+      rows.push(missed("triple-sdk", "netem", error, "netem"));
     }
   }
-  await compose(composeFile, ["--profile", "netem", "stop", "delay"]).catch(() => undefined);
+  await compose(composeFile, ["--profile", "netem", "stop", "delay"], 60_000).catch(() => undefined);
 
   const convexVersion = "ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4";
   const convexNote =
     "Image pinned to that digest (the latest tag on 2026-12-03). SQLite inside the container, Convex's own default pragmas (this harness does not set them). APPLICATION_MAX_CONCURRENT_QUERIES=2048, image default 16. APPLICATION_MAX_CONCURRENT_MUTATIONS=128. Visibility is the team argument, not an authenticated session.";
+  let convexUp = false;
   try {
-    await compose(composeFile, ["--profile", "convex", "up", "-d", "convex"]);
-    await waitHttp("http://127.0.0.1:3210/version", 90_000);
-    await deployConvex();
-    rows.push(...(await serviceRuns("convex", "loopback", "http://127.0.0.1:3210", convexVersion, convexNote)));
-    await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"]);
-    rows.push(...(await serviceRuns("convex", "netem", "http://127.0.0.1:3212", convexVersion, `${convexNote} Through the netem proxy.`)));
-    await compose(composeFile, ["--profile", "netem", "stop", "delay"]).catch(() => undefined);
-    await compose(composeFile, ["--profile", "convex", "stop", "convex"]).catch(() => undefined);
+    await phaseStep(
+      "convex up and seed",
+      12 * 60 * 1000,
+      (async () => {
+        await compose(composeFile, ["--profile", "convex", "up", "-d", "convex"], 8 * 60 * 1000);
+        await waitHttp("http://127.0.0.1:3210/version", 90_000);
+        await deployConvex();
+      })(),
+    );
+    convexUp = true;
   } catch (error) {
-    rows.push({
-      system: "convex",
-      profile: "loopback",
-      run: 0,
-      version: convexVersion,
-      subscribers: SUBSCRIBERS,
-      issues: TEAMS * PER_TEAM,
-      writes: 0,
-      writeErrors: 0,
-      samples: 0,
-      error: `${error instanceof Error ? error.message : String(error)}\n${await logs(composeFile, "convex")}`.slice(0, 2000),
-      note: convexNote,
-    });
+    rows.push(missed("convex", "loopback", `${error instanceof Error ? error.message : String(error)}\n${await logs(composeFile, "convex")}`, convexNote, convexVersion));
+  }
+  if (convexUp) {
+    try {
+      rows.push(...(await phaseStep("convex loopback", 8 * 60 * 1000, serviceRuns("convex", "loopback", "http://127.0.0.1:3210", convexVersion, convexNote))));
+    } catch (error) {
+      rows.push(missed("convex", "loopback", error, convexNote, convexVersion));
+    }
+    try {
+      await phaseStep("netem proxy for convex", 3 * 60 * 1000, (async () => {
+        await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"], 150_000);
+        await waitPort(3212, 60_000);
+      })());
+      rows.push(
+        ...(await phaseStep(
+          "convex netem",
+          8 * 60 * 1000,
+          serviceRuns("convex", "netem", "http://127.0.0.1:3212", convexVersion, `${convexNote} Through the netem proxy.`),
+        )),
+      );
+    } catch (error) {
+      rows.push(missed("convex", "netem", error, convexNote, convexVersion));
+    }
+    await compose(composeFile, ["--profile", "netem", "stop", "delay"], 60_000).catch(() => undefined);
+    await compose(composeFile, ["--profile", "convex", "stop", "convex"], 60_000).catch(() => undefined);
   }
 
   const triplitVersion = "aspencloud/triplit-server@sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992";
   const triplitNote =
-    "aspencloud/triplit-server:1.0.50, LOCAL_DATABASE_URL=/tmp/triplit.db. No extra durability flags. Service token bypasses permission rules. Visibility is the team filter in the client query.";
+    "aspencloud/triplit-server:1.0.50, LOCAL_DATABASE_URL=/tmp/triplit.db. No extra durability flags. Service token bypasses permission rules. Visibility is the team filter in the client query. Seed is batches of 100 inserts.";
+  let triplitUp = false;
   try {
-    await compose(composeFile, ["--profile", "triplit", "up", "-d", "triplit"]);
-    await waitHttp("http://127.0.0.1:6543/", 60_000);
-    await seedTriplit();
-    rows.push(...(await serviceRuns("triplit", "loopback", "http://127.0.0.1:6543", triplitVersion, triplitNote)));
-    await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"]);
-    rows.push(...(await serviceRuns("triplit", "netem", "http://127.0.0.1:6544", triplitVersion, `${triplitNote} Through the netem proxy.`)));
+    await phaseStep(
+      "triplit up and seed",
+      8 * 60 * 1000,
+      (async () => {
+        await compose(composeFile, ["--profile", "triplit", "up", "-d", "triplit"], 4 * 60 * 1000);
+        await waitHttp("http://127.0.0.1:6543/", 60_000);
+        await seedTriplit();
+      })(),
+    );
+    triplitUp = true;
   } catch (error) {
-    rows.push({
-      system: "triplit",
-      profile: "loopback",
-      run: 0,
-      version: triplitVersion,
-      subscribers: SUBSCRIBERS,
-      issues: TEAMS * PER_TEAM,
-      writes: 0,
-      writeErrors: 0,
-      samples: 0,
-      error: `${error instanceof Error ? error.message : String(error)}\n${await logs(composeFile, "triplit")}`.slice(0, 2000),
-      note: triplitNote,
-    });
+    rows.push(missed("triplit", "loopback", `${error instanceof Error ? error.message : String(error)}\n${await logs(composeFile, "triplit")}`, triplitNote, triplitVersion));
   }
-  await compose(composeFile, ["down"]).catch(() => undefined);
+  if (triplitUp) {
+    try {
+      rows.push(...(await phaseStep("triplit loopback", 8 * 60 * 1000, serviceRuns("triplit", "loopback", "http://127.0.0.1:6543", triplitVersion, triplitNote))));
+    } catch (error) {
+      rows.push(missed("triplit", "loopback", error, triplitNote, triplitVersion));
+    }
+    try {
+      await phaseStep("netem proxy for triplit", 3 * 60 * 1000, (async () => {
+        await compose(composeFile, ["--profile", "netem", "up", "-d", "delay"], 150_000);
+        await waitPort(6544, 60_000);
+      })());
+      rows.push(
+        ...(await phaseStep(
+          "triplit netem",
+          8 * 60 * 1000,
+          serviceRuns("triplit", "netem", "http://127.0.0.1:6544", triplitVersion, `${triplitNote} Through the netem proxy.`),
+        )),
+      );
+    } catch (error) {
+      rows.push(missed("triplit", "netem", error, triplitNote, triplitVersion));
+    }
+  }
+  await compose(composeFile, ["down"], 60_000).catch(() => undefined);
 }
 
-const summary = markdown(rows);
-writeFileSync(resolve(outDir, "results.json"), JSON.stringify(rows, null, 2));
-writeFileSync(resolve(outDir, "summary.md"), summary);
-process.stdout.write(summary + "\n");
+clearTimeout(watchdog);
+flush(rows);
+process.exit(0);

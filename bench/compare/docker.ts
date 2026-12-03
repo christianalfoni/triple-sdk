@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { parseDockerMem } from "./stats.ts";
 
@@ -13,12 +13,34 @@ export async function dockerOk(): Promise<boolean> {
   }
 }
 
-export async function compose(file: string, args: string[]): Promise<string> {
-  const { stdout, stderr } = await exec("docker", ["compose", "-f", file, ...args], {
-    timeout: 180_000,
-    maxBuffer: 8 * 1024 * 1024,
+export async function compose(file: string, args: string[], timeoutMs = 180_000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("docker", ["compose", "-f", file, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let settled = false;
+    const finish = (error?: Error, value?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(value ?? "");
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(new Error(`docker compose timed out after ${Math.round(timeoutMs / 1000)}s\n${out.slice(-800)}`));
+    }, timeoutMs);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      out += chunk.toString();
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      out += chunk.toString();
+    });
+    child.on("error", (error) => finish(error));
+    child.on("close", (code) => {
+      if (code === 0) finish(undefined, out.trim());
+      else finish(new Error(`docker compose exit ${code}\n${out.slice(-800)}`));
+    });
   });
-  return `${stdout}\n${stderr}`.trim();
 }
 
 export async function psql(file: string, database: string, sql: string): Promise<void> {
@@ -78,7 +100,7 @@ export async function waitHttp(url: string, ms: number): Promise<void> {
   let last = "no response";
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(url);
+      const response = await fetch(url, { signal: AbortSignal.timeout(3_000) });
       if (response.status < 500) return;
       last = `HTTP ${response.status}`;
     } catch (error) {

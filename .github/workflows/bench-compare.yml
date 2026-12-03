@@ -9,7 +9,7 @@ jobs:
   compare:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'bench-compare'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -25,6 +25,7 @@ jobs:
         working-directory: bench/compare
         run: npm ci
       - name: Run the shared workload
+        timeout-minutes: 40
         run: ulimit -n 65535 && pnpm bench:compare
       - name: Upload results
         if: always()
