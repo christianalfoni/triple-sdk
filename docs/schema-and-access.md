@@ -33,7 +33,7 @@ const Issue = schema.from({
 })
   .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
   .rules({
-    read: ["owner", "teammate", "admin"],
+    read: ["owner", "admin", { roles: ["teammate"], where: { status: Query.not("draft") } }],
     update: ["owner", "admin"],
     fields: {
       notes: { read: ["owner", "admin"] },
@@ -48,11 +48,11 @@ const app = schema.define({ User, Issue });
 
 A role is a path of field names that ends on a `$Auth` ref, or `"$auth.<field>"` for a boolean on the auth row. `"owner.auth"` walks the user and then `auth`, and holds when that id is `auth._id`. `"team.members.user.auth"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, then the user, then `auth`. `"$auth.isAdmin"` holds when that boolean is true. A path that stops earlier, such as `"owner"`, is a type error. So is an unknown field or a field that is not boolean. The server throws the same errors when it starts. The path is not extended past its last segment.
 
-`.rules({ read: ["owner", "admin"], update: ["owner"] })` allows a verb when any named role holds. An omitted verb denies. `update` covers create and delete when those are omitted. A field read list that does not match hides the triple and types the value as `T | undefined`. A field with no read list stays visible once the row is readable. A field write list falls back to `update` when it is omitted. A function `.rules((role) => ({ read: role.owner && role.teammate }))` or `read: (role) => role.owner && role.teammate` combines roles. It does not receive the row, so a condition on a field such as `status` is not this form. A field with a read rule is typed `T | undefined` even when the schema field is required. `optional()` is a different fact: the writer may omit the value.
+`.rules({ read: ["owner", "admin"], update: ["owner"] })` allows a verb when any listed entry holds. An entry is a role name, or `{ roles: ["teammate"], where: { status: Query.not("draft") } }`. The `roles` inside one entry all have to hold (`{ roles: ["owner", "teammate"] }` is both), and the `where` uses the same operators as a query, including `Query.not` and a nested ref (`where: { owner: { name: "Ada" } }`). An omitted verb denies. `update` covers create and delete when those are omitted. A field read list that does not match hides the triple and types the value as `T | undefined`. A field with no read list stays visible once the row is readable. A field write list falls back to `update` when it is omitted. Field read and write lists take the same entries, so a teammate can read `notes` on an open row and not on a draft. A field with a read rule is typed `T | undefined` even when the schema field is required. `optional()` is a different fact: the writer may omit the value. The sharing key is the roles. A where filters the rows inside the shared run, and the engine does not try it against an empty row.
 
 No `.rules()` means anyone can read and write. That is the right default for a fixture and the wrong default for a user table.
 
-A create or update is checked per field on the row the write leaves behind. A delete uses `delete` when the function returns it, and `update` otherwise.
+A create or update is checked per field on the row the write leaves behind. A delete uses `delete` when the rule lists it, and `update` otherwise.
 
 Every path is an index lookup. The sharing key is the auth fields, the team ids for a many-path, and the caller id when a direct role is what grants the read. Callers with the same inputs share one execution. An auth write refreshes the in-memory row for each connection on that id and re-runs their queries, including removals. See [Live queries and sharing](live-queries.md).
 

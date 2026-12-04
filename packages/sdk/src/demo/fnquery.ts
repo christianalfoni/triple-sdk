@@ -24,7 +24,7 @@ import {
 import { SchemaMismatchError, type FnResultMessage } from "../sdk/shared/protocol.ts";
 import { hashQueryAst } from "../sdk/fn/extract.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
-import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
+import { Schema, modelRules, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import { tripleKey } from "../sdk/shared/value.ts";
 import type { Ref } from "../sdk/shared/types.ts";
@@ -152,6 +152,7 @@ async function main(): Promise<void> {
   await testAccessClass();
   await testFieldRules();
   await testAuth();
+  await testRowCondition();
   await testNestedWhere();
   await testCoverage();
   await testMutations();
@@ -1087,7 +1088,7 @@ async function testAuth(): Promise<void> {
 
   const Draft = auth.from({ status: Schema.string(), author: Schema.ref(User) })
     .roles({ author: "author.auth", admin: "$auth.isAdmin" })
-    .rules((role) => ({ read: role.author && role.admin }));
+    .rules({ read: [{ roles: ["author", "admin"] }] });
   const draftApp = auth.define({ User, Draft });
   const draftTitles = draftApp.query(async (db) => {
     const rows = await db.drafts.where({});
@@ -1113,7 +1114,7 @@ async function testAuth(): Promise<void> {
     "$Auth_ada",
   );
   check(
-    "a function rule sees roles, not the row",
+    "author and admin are both required",
     JSON.stringify(draftView.result) === JSON.stringify([]),
     JSON.stringify(draftView.result),
   );
@@ -1191,6 +1192,275 @@ async function testAuth(): Promise<void> {
   );
   server.auth.delete("bea");
   stop();
+}
+
+async function testRowCondition(): Promise<void> {
+  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  type TeamFields = {
+    name: FieldBuilder<"string", false, false>;
+    members: ManyBuilder<MemberFields, "team">;
+  };
+  type MemberFields = {
+    team: FieldBuilder<"ref", false, false, TeamFields>;
+    user: FieldBuilder<"ref", false, false, typeof User>;
+  };
+  const Team: TeamFields = auth.from({
+    name: Schema.string(),
+    members: Schema.many((): MemberFields => Member, "team"),
+  });
+  const Member: MemberFields = auth.from({
+    team: Schema.ref((): TeamFields => Team),
+    user: Schema.ref(User),
+  });
+  const Post = auth
+    .from({
+      title: Schema.string(),
+      status: Schema.string(),
+      notes: Schema.string(),
+      owner: Schema.ref(User),
+      team: Schema.ref(Team),
+    })
+    .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
+    .rules({
+      read: ["owner", "teammate"],
+      fields: {
+        notes: { read: ["owner", { roles: ["teammate"], where: { status: Query.not("draft") } }] },
+      },
+    });
+  const app = auth.define({ user: User, team: Team, member: Member, post: Post });
+  const posts = app.query(async (db) => {
+    const rows = await db.posts.where({});
+    return rows
+      .map((row) => ({ title: row.title, status: row.status, notes: row.notes }))
+      .sort((a, b) => a.title.localeCompare(b.title));
+  });
+  const server = new TripleServer({
+    schema: app.schema,
+    queries: defineRegistry({ [posts.hash]: posts }),
+  });
+  const tx = server.transaction();
+  tx.edit(app.$Auth, "$Auth_ada").isAdmin = false;
+  tx.edit(app.$Auth, "$Auth_bea").isAdmin = false;
+  tx.edit(app.$Auth, "$Auth_cy").isAdmin = false;
+  tx.edit(app.$Auth, "$Auth_dee").isAdmin = false;
+  tx.edit(User, "user_ada").name = "Ada";
+  tx.edit(User, "user_ada").auth = { _id: "$Auth_ada" };
+  tx.edit(User, "user_bea").name = "Bea";
+  tx.edit(User, "user_bea").auth = { _id: "$Auth_bea" };
+  tx.edit(User, "user_cy").name = "Cy";
+  tx.edit(User, "user_cy").auth = { _id: "$Auth_cy" };
+  tx.edit(User, "user_dee").name = "Dee";
+  tx.edit(User, "user_dee").auth = { _id: "$Auth_dee" };
+  tx.edit(Team, "team_1").name = "Platform";
+  for (const [id, user] of [
+    ["member_ada", "user_ada"],
+    ["member_bea", "user_bea"],
+    ["member_cy", "user_cy"],
+  ] as const) {
+    tx.edit(Member, id).team = { _id: "team_1" };
+    tx.edit(Member, id).user = { _id: user };
+  }
+  const draft = tx.edit(Post, "post_draft");
+  draft.title = "Draft";
+  draft.status = "draft";
+  draft.notes = "secret";
+  draft.owner = { _id: "user_ada" };
+  draft.team = { _id: "team_1" };
+  const open = tx.edit(Post, "post_open");
+  open.title = "Open";
+  open.status = "open";
+  open.notes = "shared";
+  open.owner = { _id: "user_ada" };
+  open.team = { _id: "team_1" };
+  const beaPost = tx.edit(Post, "post_bea");
+  beaPost.title = "Bea";
+  beaPost.status = "open";
+  beaPost.notes = "bea";
+  beaPost.owner = { _id: "user_bea" };
+  beaPost.team = { _id: "team_1" };
+  server.commit(tx);
+
+  const postReq = { kind: "fn" as const, schema: app.schema.hash, hash: posts.hash, args: {}, watch: true };
+  const ada = await server.functions.watch(postReq, "$Auth_ada");
+  const bea = await server.functions.watch(postReq, "$Auth_bea");
+  const adaRows = ada.result as { title: string; status: string; notes?: string }[];
+  const beaRows = bea.result as { title: string; status: string; notes?: string }[];
+  const byTitle = (rows: { title: string; notes?: string }[], title: string) => rows.find((row) => row.title === title);
+  check(
+    "the owner reads the draft and its notes",
+    adaRows.length === 3 && byTitle(adaRows, "Draft")?.notes === "secret" && byTitle(adaRows, "Open")?.notes === "shared",
+    JSON.stringify(ada.result),
+  );
+  check(
+    "a teammate reads the draft row without its notes",
+    beaRows.length === 3 &&
+      byTitle(beaRows, "Draft")?.notes === undefined &&
+      byTitle(beaRows, "Open")?.notes === "shared" &&
+      byTitle(beaRows, "Bea")?.notes === "bea",
+    JSON.stringify(bea.result),
+  );
+  server.functions.resetStats();
+  const rename = server.transaction();
+  rename.edit(Post, "post_open").title = "Opened";
+  server.commit(rename);
+  await server.functions.idle();
+  check("an owner and a non-owner do not share one re-run", server.functions.stats.runs === 2, String(server.functions.stats.runs));
+  const adaAfter = await server.functions.run(postReq, "$Auth_ada");
+  const beaAfter = await server.functions.run(postReq, "$Auth_bea");
+  check(
+    "the owner still sees the draft after the shared write",
+    JSON.stringify(adaAfter.result).includes("Draft") && JSON.stringify(adaAfter.result).includes("secret"),
+    JSON.stringify(adaAfter.result),
+  );
+  check(
+    "the non-owner still does not see the draft notes",
+    JSON.stringify(beaAfter.result).includes("Draft") && !JSON.stringify(beaAfter.result).includes("secret"),
+    JSON.stringify(beaAfter.result),
+  );
+
+  const cards = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const CardUser = cards.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  type CardTeamFields = {
+    name: FieldBuilder<"string", false, false>;
+    members: ManyBuilder<CardMemberFields, "team">;
+  };
+  type CardMemberFields = {
+    team: FieldBuilder<"ref", false, false, CardTeamFields>;
+    user: FieldBuilder<"ref", false, false, typeof CardUser>;
+  };
+  const CardTeam: CardTeamFields = cards.from({
+    name: Schema.string(),
+    members: Schema.many((): CardMemberFields => CardMember, "team"),
+  });
+  const CardMember: CardMemberFields = cards.from({
+    team: Schema.ref((): CardTeamFields => CardTeam),
+    user: Schema.ref(CardUser),
+  });
+  const Card = cards
+    .from({
+      title: Schema.string(),
+      status: Schema.string(),
+      owner: Schema.ref(CardUser),
+      team: Schema.ref(CardTeam),
+    })
+    .roles({ teammate: "team.members.user.auth" })
+    .rules({
+      read: [{ roles: ["teammate"], where: { status: Query.not("draft"), owner: { name: "Ada" } } }],
+    });
+  const cardApp = cards.define({ user: CardUser, team: CardTeam, member: CardMember, card: Card });
+  const cardTitles = cardApp.query(async (db) => {
+    const rows = await db.cards.where({});
+    return rows.map((row) => row.title).sort();
+  });
+  const cardServer = new TripleServer({
+    schema: cardApp.schema,
+    queries: defineRegistry({ [cardTitles.hash]: cardTitles }),
+  });
+  const seedCards = cardServer.transaction();
+  seedCards.edit(cardApp.$Auth, "$Auth_ada").isAdmin = false;
+  seedCards.edit(cardApp.$Auth, "$Auth_bea").isAdmin = false;
+  seedCards.edit(cardApp.$Auth, "$Auth_cy").isAdmin = false;
+  seedCards.edit(cardApp.$Auth, "$Auth_dee").isAdmin = false;
+  seedCards.edit(CardUser, "user_ada").name = "Ada";
+  seedCards.edit(CardUser, "user_ada").auth = { _id: "$Auth_ada" };
+  seedCards.edit(CardUser, "user_bea").name = "Bea";
+  seedCards.edit(CardUser, "user_bea").auth = { _id: "$Auth_bea" };
+  seedCards.edit(CardUser, "user_cy").name = "Cy";
+  seedCards.edit(CardUser, "user_cy").auth = { _id: "$Auth_cy" };
+  seedCards.edit(CardUser, "user_dee").name = "Dee";
+  seedCards.edit(CardUser, "user_dee").auth = { _id: "$Auth_dee" };
+  seedCards.edit(CardTeam, "team_1").name = "Platform";
+  for (const [id, user] of [
+    ["member_ada", "user_ada"],
+    ["member_bea", "user_bea"],
+    ["member_cy", "user_cy"],
+  ] as const) {
+    seedCards.edit(CardMember, id).team = { _id: "team_1" };
+    seedCards.edit(CardMember, id).user = { _id: user };
+  }
+  const cardDraft = seedCards.edit(Card, "card_draft");
+  cardDraft.title = "Card draft";
+  cardDraft.status = "draft";
+  cardDraft.owner = { _id: "user_ada" };
+  cardDraft.team = { _id: "team_1" };
+  const cardOpen = seedCards.edit(Card, "card_open");
+  cardOpen.title = "Card open";
+  cardOpen.status = "open";
+  cardOpen.owner = { _id: "user_ada" };
+  cardOpen.team = { _id: "team_1" };
+  const cardBea = seedCards.edit(Card, "card_bea");
+  cardBea.title = "Card bea";
+  cardBea.status = "open";
+  cardBea.owner = { _id: "user_bea" };
+  cardBea.team = { _id: "team_1" };
+  cardServer.commit(seedCards);
+  const cardReq = {
+    kind: "fn" as const,
+    schema: cardApp.schema.hash,
+    hash: cardTitles.hash,
+    args: {},
+    watch: true,
+  };
+  const cyCards = await cardServer.functions.watch(cardReq, "$Auth_cy");
+  const beaCards = await cardServer.functions.watch(cardReq, "$Auth_bea");
+  const deeCards = await cardServer.functions.run(cardReq, "$Auth_dee");
+  check(
+    "a teammate reads the open row whose owner matches the nested where",
+    JSON.stringify(cyCards.result) === JSON.stringify(["Card open"]) &&
+      JSON.stringify(beaCards.result) === JSON.stringify(["Card open"]),
+    JSON.stringify({ cy: cyCards.result, bea: beaCards.result }),
+  );
+  check("someone outside the team sees no row", JSON.stringify(deeCards.result) === "[]", JSON.stringify(deeCards.result));
+  cardServer.functions.resetStats();
+  const publish = cardServer.transaction();
+  publish.edit(Card, "card_draft").status = "open";
+  cardServer.commit(publish);
+  await cardServer.functions.idle();
+  check(
+    "two non-owners with the same roles share one re-run",
+    cardServer.functions.stats.runs === 1,
+    String(cardServer.functions.stats.runs),
+  );
+  const revealed = await cardServer.functions.run(cardReq, "$Auth_cy");
+  check(
+    "the row condition hides the draft until its status matches",
+    JSON.stringify(revealed.result) === JSON.stringify(["Card draft", "Card open"]),
+    JSON.stringify(revealed.result),
+  );
+
+  let threw = false;
+  try {
+    auth.from({ title: Schema.string() }).rules((() => ({})) as never);
+  } catch {
+    threw = true;
+  }
+  check("rules() rejects a function", threw);
+
+  const finger = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const Person = finger.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const Plain = finger
+    .from({ status: Schema.string(), owner: Schema.ref(Person) })
+    .roles({ owner: "owner.auth" })
+    .rules({ read: ["owner"] });
+  const Filtered = finger
+    .from({ status: Schema.string(), owner: Schema.ref(Person) })
+    .roles({ owner: "owner.auth" })
+    .rules({ read: [{ roles: ["owner"], where: { status: Query.not("draft") } }] });
+  check(
+    "a where is part of the schema fingerprint",
+    modelRules(Plain)!.toString() !== modelRules(Filtered)!.toString(),
+  );
+
+  const badAuth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const Bad = badAuth.from({ title: Schema.string() }).rules({ read: [{ where: { missing: true } }] } as never);
+  let badField = false;
+  try {
+    new TripleServer({ schema: badAuth.define({ Bad }).schema });
+  } catch {
+    badField = true;
+  }
+  check("a where names a real field", badField);
 }
 
 async function testNestedWhere(): Promise<void> {

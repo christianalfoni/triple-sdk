@@ -62,14 +62,14 @@ const Issue: IssueFields = schema.from({
   comments: Schema.many((): CommentFields => Comment, "issue"),
 })
   .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
-  .rules((role) => ({
-    read: role.owner || role.teammate || role.admin,
-    update: role.owner || role.admin,
+  .rules({
+    read: ["owner", "teammate", "admin", { roles: ["owner", "teammate"], where: { status: Query.not("draft") } }],
+    update: ["owner", "admin"],
     fields: {
-      notes: { read: role.owner || role.admin },
-      status: { write: role.owner || role.teammate || role.admin },
+      notes: { read: ["owner", "admin"] },
+      status: { write: ["owner", "teammate", "admin"] },
     },
-  }));
+  });
 
 const Comment: CommentFields = schema.from({
   body: Schema.string(),
@@ -148,6 +148,8 @@ export type _anchors = [
   typeof replaceMeta,
   _listedNotes,
   _listedTitle,
+  _conditionedNotes,
+  _conditionedTitle,
   Selected<IssueFields, { title: true }>,
 ];
 
@@ -187,20 +189,44 @@ type ListedRow = Awaited<ReturnType<typeof listedNotes.fn>> extends (infer R)[] 
 type _listedNotes = Expect<Equal<ListedRow["notes"], string | undefined>>;
 type _listedTitle = Expect<Equal<ListedRow["title"], string>>;
 
-schema.from({ title: Schema.string(), owner: Schema.ref(User) })
+const conditioned = schema
+  .from({
+    title: Schema.string(),
+    status: Schema.oneOf("draft", "open", "done"),
+    notes: Schema.string(),
+    owner: Schema.ref(User),
+  })
   .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
-  .rules((role) => {
-    const _role: boolean = role.owner;
-    const _admin: boolean = role.admin;
-    return { read: _role || _admin };
+  .rules({
+    read: [{ roles: ["admin"], where: { status: Query.not("draft"), owner: { name: "Ada" } } }],
+    fields: { notes: { read: [{ roles: ["owner"], where: { status: Query.not("draft") } }] } },
+  });
+const conditionedApp = schema.define({ Conditioned: conditioned });
+const conditionedNotes = conditionedApp.query(async (db) => db.conditioneds.where({}).select({ notes: true, title: true }));
+type ConditionedRow = Awaited<ReturnType<typeof conditionedNotes.fn>> extends (infer R)[] ? R : never;
+type _conditionedNotes = Expect<Equal<ConditionedRow["notes"], string | undefined>>;
+type _conditionedTitle = Expect<Equal<ConditionedRow["title"], string>>;
+
+schema
+  .from({ title: Schema.string(), status: Schema.string(), owner: Schema.ref(User) })
+  .roles({ owner: "owner.auth" })
+  .rules({
+    read: [
+      {
+        roles: ["owner"],
+        where: {
+          // @ts-expect-error unknown field
+          missing: true,
+        },
+      },
+    ],
   });
 
-schema.from({ title: Schema.string(), owner: Schema.ref(User) })
+schema
+  .from({ title: Schema.string(), owner: Schema.ref(User) })
   .roles({ owner: "owner.auth" })
-  .rules((role) =>
-    // @ts-expect-error unknown role
-    ({ read: role.nope }),
-  );
+  // @ts-expect-error a function is not a rule list
+  .rules((role: { readonly owner: boolean }) => ({ read: role.owner }));
 
 schema
   .from({ title: Schema.string(), owner: Schema.ref(User) })
@@ -211,7 +237,7 @@ schema
 app.query(async (db, { auth }) =>
   db.issues.where({
     owner: {
-      // @ts-expect-error $Auth has no name field, and a ref value is { id }
+      // @ts-expect-error $Auth has no name field, and a ref value is { _id }
       auth: { name: auth?._id },
     },
   }),

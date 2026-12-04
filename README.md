@@ -32,14 +32,14 @@ const Issue = schema.from({
   comments: Schema.many(() => Comment, "issue"),
 })
   .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
-  .rules((role) => ({
-    read: role.owner || role.teammate || role.admin,
-    update: role.owner || role.admin,
+  .rules({
+    read: ["owner", "admin", { roles: ["teammate"], where: { status: Query.not("draft") } }],
+    update: ["owner", "admin"],
     fields: {
-      notes: { read: role.owner || role.admin },
-      status: { write: role.owner || role.teammate || role.admin },
+      notes: { read: ["owner", "admin"] },
+      status: { write: ["owner", "teammate", "admin"] },
     },
-  }));
+  });
 
 const Comment = schema.from({ body: Schema.string(), author: Schema.ref(User), issue: Schema.ref(Issue) })
   .roles({ author: "author.auth", reader: "issue.team.members.user.auth" })
@@ -92,13 +92,13 @@ A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each 
 | `"owner.auth"` | The path ends on a `$Auth` ref. It holds when that id is `auth._id` | Keyed by the caller, unless an auth boolean alone grants the read |
 | `"team.members.user.auth"` | The path ends on `$Auth` through the member rows | Keyed by the team ids |
 | `"$auth.isAdmin"` | A boolean on the auth row. It holds when the field is true | Callers with the same auth fields share one run |
-| `read: (role) => role.owner && role.teammate` | The function form combines roles. It does not see the row | Same key as the array form |
+| `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` | Every named role, and the row matches the where. The same operators as a query, including a nested ref | The key uses the roles. The where filters rows inside that shared run |
 | no `.rules()` | Anyone can read and write | Yes |
 | omitted verb | The verb is denied. `update` covers create and delete when those are omitted | |
 | `fields.notes.read` | Stricter than the row. Absent callers get `string \| undefined`, and the triple is not loaded | |
 | `fields.status.write` | That field's own write bit. A teammate can set status and cannot set title | |
 
-`.rules({ read: ["owner", "admin"] })` allows the verb when any listed role holds. A path that stops before `$Auth`, or a non-boolean `auth` field, is a type error, and the server throws when it starts. The function form `.rules((role) => ...)` and `read: (role) => role.owner && role.teammate` combine roles. The function does not receive the row. No `.rules()` means the model is public. A delete uses `delete` when the rule returns it, and `update` otherwise. A create or update checks each field you set: a field with its own write bit uses that bit, and every other field uses `update`. Clients cannot write `$Auth`. The server writes it from the verified token with `server.auth.upsert(id, fields)`.
+`.rules({ read: ["owner", "admin"] })` allows the verb when any listed entry holds. A string is one role. `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` allows when every named role holds and the row matches the where. The where uses the same operators as a query, including a nested ref and `Query.not`. The sharing key reads the role names. The where is applied to real rows, so a draft stays hidden from a teammate and visible to the owner, and those two do not share an execution. A path that stops before `$Auth`, or a non-boolean `auth` field, is a type error, and the server throws when it starts. No `.rules()` means the model is public. A delete uses `delete` when the rule lists it, and `update` otherwise. A create or update checks each field you set: a field with its own write bit uses that bit, and every other field uses `update`. Clients cannot write `$Auth`. The server writes it from the verified token with `server.auth.upsert(id, fields)`.
 
 `select` names the fields. `true` is one triple. A nested object follows a ref or a `Schema.many`. Only those fields enter the read set, so a change to a field you did not select does not re-run the query. A field read rule applies inside the select. `_id` is on every row and every ref. The system assigns it, and a patch cannot set it. `where({ owner: { auth } })` compares the auth object by that id. A mutation stores a ref as `{ _id }` whether the caller passed a string or an object that has `_id`.
 

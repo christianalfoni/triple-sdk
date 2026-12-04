@@ -369,7 +369,7 @@ function Roles() {
 function Rules() {
   return (
     <div className="frame tight">
-      <Head kicker="Rules" title="A verb lists the roles that allow it." />
+      <Head kicker="Rules" title="A verb lists roles. A where filters the row." />
       <Code
         lines={[
           { code: ".roles({" },
@@ -378,14 +378,16 @@ function Rules() {
           { code: "  admin: \"$auth.isAdmin\"," },
           { code: "})" },
           { code: ".rules({" },
-          { code: "  read: [\"owner\", \"teammate\", \"admin\"], // any one allows" },
+          { code: "  read: [" },
+          { code: "    \"owner\", \"admin\", // any one allows" },
+          { code: "    { roles: [\"teammate\"], where: { status: Query.not(\"draft\") } }," },
+          { code: "  ]," },
           { code: "  update: [\"owner\", \"admin\"], // also create and delete" },
           { code: "  fields: {" },
           { code: "    notes: { read: [\"owner\", \"admin\"] }, // hidden: string | undefined" },
           { code: "    status: { write: [\"owner\", \"teammate\", \"admin\"] }," },
           { code: "  }," },
           { code: "})" },
-          { code: "// read: (role) => role.owner && role.teammate" },
         ]}
       />
     </div>

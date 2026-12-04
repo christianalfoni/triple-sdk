@@ -29,7 +29,7 @@
  * lazily, with interface annotations breaking the TYPE cycle (§4.4).
  */
 
-import type { FunctionQuery, QuerySets } from "./fnquery.ts";
+import type { FunctionQuery, QuerySets, QueryWhere } from "./fnquery.ts";
 import type { FunctionMutation, MutSets } from "./fnmutate.ts";
 import type { Id, Value } from "./types.ts";
 import type { ValueOfField } from "./query.ts";
@@ -219,8 +219,9 @@ export type Entities = Record<string, EntityDef>;
  * Roles and rules live on the model. A role is either a field path that ends
  * on a `$Auth` ref (`"author.auth"`) or a boolean on the auth row
  * (`"$auth.isAdmin"`). `.rules({ read: ["author"] })` allows a verb when any
- * listed role holds. A function of `auth`, `role`, and `row` is the fallback.
- * No `.rules()` means the model is public.
+ * listed entry holds. An entry is a role name, or `{ roles, where }` where
+ * every named role holds and the row matches `where`. No `.rules()` means
+ * the model is public.
  */
 const ROLES = Symbol("roles");
 const RULES = Symbol("rules");
@@ -300,16 +301,29 @@ export type RoleValue<E, A> = AuthPath<E> | AuthFlag<A>;
 
 type RoleNames<R> = keyof R & string;
 
-/** The default rule: each verb is the role names that allow it, or a function of those roles. Any match allows. */
-export type RuleList<R extends Record<string, string>> = {
-  read?: RoleCheck<R>;
-  create?: RoleCheck<R>;
-  update?: RoleCheck<R>;
-  delete?: RoleCheck<R>;
+/**
+ * One entry in a verb list. A role name allows on its own. `{ roles, where }`
+ * allows when every named role holds and the row matches `where` (the same
+ * operators as a query, including a nested ref). The list allows when any
+ * entry does. `roles` inside one entry is an and: `{ roles: ["owner", "teammate"] }`.
+ */
+export type RuleClause<R, E extends EntityDef> = {
+  readonly roles?: readonly RoleNames<R>[];
+  readonly where?: QueryWhere<E>;
+};
+
+export type RuleTerm<R, E extends EntityDef> = RoleNames<R> | RuleClause<R, E>;
+
+/** Each verb is a list of role names and row clauses. Any entry allows. */
+export type RuleList<R extends Record<string, string>, E extends EntityDef> = {
+  read?: readonly RuleTerm<R, E>[];
+  create?: readonly RuleTerm<R, E>[];
+  update?: readonly RuleTerm<R, E>[];
+  delete?: readonly RuleTerm<R, E>[];
   fields?: {
     [field: string]: {
-      read?: RoleCheck<R>;
-      write?: RoleCheck<R>;
+      read?: readonly RuleTerm<R, E>[];
+      write?: readonly RuleTerm<R, E>[];
     };
   };
 };
@@ -321,16 +335,6 @@ type ListedReadKeys<Spec> = Spec extends { fields?: infer Fields }
   : never;
 
 type ListMarks<Spec> = [ListedReadKeys<Spec>] extends [never] ? {} : FieldReads<ListedReadKeys<Spec> & string>;
-
-type ReadKeys<Fields> = {
-  [K in keyof Fields]: Fields[K] extends { read: unknown } ? K : never;
-}[keyof Fields];
-
-type FieldMarks<U> = U extends { fields?: infer Fields }
-  ? [ReadKeys<Fields>] extends [never]
-    ? {}
-    : FieldReads<ReadKeys<Fields> & string>
-  : {};
 
 /** A model whose named fields come back as `T | undefined`, because a read rule can hide them. */
 export type FieldReads<Keys extends string> = { readonly [FIELD_READ]: { readonly [K in Keys]: true } };
@@ -353,19 +357,13 @@ type AuthFieldsOf<A> = {
   readonly [K in keyof A]: OptionalField<A[K]> extends true ? ValueOfField<A[K]> | undefined : ValueOfField<A[K]>;
 };
 
-export type RoleMap<R> = { readonly [K in keyof R]: boolean };
-
-/** A verb lists role names, or a function of those roles. It does not see the row. */
-export type RoleCheck<R> = readonly RoleNames<R>[] | ((role: RoleMap<R>) => boolean);
-
-type Ruled<F, R extends Record<string, string>> = F & {
-  rules<const D extends RuleDecision>(fn: (role: RoleMap<R>) => D): F & FieldMarks<D>;
-  rules<const Spec extends RuleList<R>>(spec: Spec): F & ListMarks<Spec>;
+type Ruled<F extends EntityDef, R extends Record<string, string>> = F & {
+  rules<const Spec extends RuleList<R, F>>(spec: Spec): F & ListMarks<Spec>;
 };
 
-export type AuthModel<F, A> = F & {
+export type AuthModel<F extends EntityDef, A> = F & {
   roles<const R extends Record<string, RoleValue<F, A>>>(spec: R): Ruled<F, R>;
-  rules<const D extends RuleDecision>(fn: (role: RoleMap<Record<string, never>>) => D): F & FieldMarks<D>;
+  rules<const Spec extends RuleList<Record<string, never>, F>>(spec: Spec): F & ListMarks<Spec>;
 };
 
 export function modelRoles(entity: EntityDef): Readonly<Record<string, string>> | undefined {
@@ -525,30 +523,28 @@ function checkFields(fields: EntityDef): void {
   }
 }
 
-type RoleEntry = readonly string[] | ((role: Readonly<Record<string, boolean>>) => boolean);
+/** A role name, or every named role plus a row `where`. */
+export type RuleTermInput =
+  | string
+  | { readonly roles?: readonly string[]; readonly where?: Readonly<Record<string, unknown>> };
 
-type RuleListInput = {
-  read?: RoleEntry;
-  create?: RoleEntry;
-  update?: RoleEntry;
-  delete?: RoleEntry;
-  fields?: Record<string, { read?: RoleEntry; write?: RoleEntry } | undefined>;
+export type RuleListInput = {
+  read?: readonly RuleTermInput[];
+  create?: readonly RuleTermInput[];
+  update?: readonly RuleTermInput[];
+  delete?: readonly RuleTermInput[];
+  fields?: Record<string, { read?: readonly RuleTermInput[]; write?: readonly RuleTermInput[] } | undefined>;
 };
+
+/** The list a compiled rule closes over. Absent on the built-in `$Auth` self-read. */
+export function ruleList(fn: RuleFn): RuleListInput | undefined {
+  return (fn as { list?: RuleListInput }).list;
+}
 
 /** A field path (`author.auth`) or one boolean on the auth row (`auth.isAdmin`). */
 function isRoleValue(path: string): boolean {
   if (path.startsWith("$auth.")) return /^\$auth\.[A-Za-z_][A-Za-z0-9_]*$/.test(path);
   return /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(path);
-}
-
-function assertRoleNames(list: readonly string[] | undefined, known: Readonly<Record<string, string>>, where: string): void {
-  if (list === undefined) return;
-  if (!Array.isArray(list)) throw new Error(`rules().${where} is a list of role names.`);
-  for (const name of list) {
-    if (typeof name !== "string" || !(name in known)) {
-      throw new Error(`rules().${where} names an unknown role "${String(name)}".`);
-    }
-  }
 }
 
 function assertRuleList(spec: RuleListInput, known: Readonly<Record<string, string>>): void {
@@ -560,54 +556,60 @@ function assertRuleList(spec: RuleListInput, known: Readonly<Record<string, stri
 }
 
 function assertRoleCheck(value: unknown, known: Readonly<Record<string, string>>, where: string): void {
-  if (typeof value === "function" || value === undefined) return;
-  assertRoleNames(value as readonly string[] | undefined, known, where);
+  if (value === undefined) return;
+  if (!Array.isArray(value)) {
+    throw new Error(
+      `rules().${where} is a list of role names or { roles: ["teammate"], where: { status: Query.not("draft") } }.`,
+    );
+  }
+  for (const term of value) assertTerm(term, known, where);
 }
 
-/** An omitted verb stays omitted, so `update` still covers create and delete. */
-function compileRuleList(spec: RuleListInput): RuleFn {
-  const holds = (entry: RoleEntry | undefined, role: Readonly<Record<string, boolean>>) => {
-    if (typeof entry === "function") return entry(role) === true;
-    return entry?.some((name) => role[name] === true) ?? false;
-  };
-  const fn: RuleFn = ({ role }) => {
-    const decision: RuleDecision = {};
-    if (spec.read) decision.read = holds(spec.read, role);
-    if (spec.create) decision.create = holds(spec.create, role);
-    if (spec.update) decision.update = holds(spec.update, role);
-    if (spec.delete) decision.delete = holds(spec.delete, role);
-    if (spec.fields) {
-      const fields: NonNullable<RuleDecision["fields"]> = {};
-      for (const [field, bits] of Object.entries(spec.fields)) {
-        const out: { read?: boolean; write?: boolean } = {};
-        if (bits?.read) out.read = holds(bits.read, role);
-        if (bits?.write) out.write = holds(bits.write, role);
-        fields[field] = out;
-      }
-      decision.fields = fields;
+function assertTerm(term: unknown, known: Readonly<Record<string, string>>, where: string): void {
+  if (typeof term === "string") {
+    if (!(term in known)) throw new Error(`rules().${where} names an unknown role "${term}".`);
+    return;
+  }
+  if (term === null || typeof term !== "object" || Array.isArray(term)) {
+    throw new Error(`rules().${where} takes a role name or { roles, where }.`);
+  }
+  const clause = term as { roles?: unknown; where?: unknown };
+  for (const key of Object.keys(clause)) {
+    if (key !== "roles" && key !== "where") throw new Error(`rules().${where} has an unknown key "${key}".`);
+  }
+  if (clause.roles === undefined && clause.where === undefined) {
+    throw new Error(`rules().${where} needs roles or a where.`);
+  }
+  if (clause.roles !== undefined) {
+    if (!Array.isArray(clause.roles) || clause.roles.some((name) => typeof name !== "string")) {
+      throw new Error(`rules().${where} roles is a list of role names.`);
     }
-    return decision;
-  };
-  Object.defineProperty(fn, "toString", { value: () => `rules(${printRuleList(spec)})` });
-  return fn;
+    if (clause.roles.length === 0) throw new Error(`rules().${where} roles is a list of role names.`);
+    for (const name of clause.roles) {
+      if (!(name in known)) throw new Error(`rules().${where} names an unknown role "${name}".`);
+    }
+  }
+  if (clause.where !== undefined && !isWhereRecord(clause.where)) {
+    throw new Error(`rules().${where} where is an object, the same shape as a query where.`);
+  }
 }
 
-function printRuleList(spec: RuleListInput): string {
-  const verb = (entry: RoleEntry | undefined) => (typeof entry === "function" ? entry.toString() : entry);
-  return JSON.stringify({
-    read: verb(spec.read),
-    create: verb(spec.create),
-    update: verb(spec.update),
-    delete: verb(spec.delete),
-    fields: spec.fields
-      ? Object.fromEntries(
-          Object.entries(spec.fields).map(([field, bits]) => [
-            field,
-            { read: verb(bits?.read), write: verb(bits?.write) },
-          ]),
-        )
-      : undefined,
-  });
+function isWhereRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The list is stored on the function. The engine reads the role names for the
+ * sharing key and applies `where` to a real row. An omitted verb stays omitted,
+ * so `update` still covers create and delete.
+ */
+function compileRuleList(spec: RuleListInput): RuleFn {
+  const fn: RuleFn = () => {
+    throw new Error("A rule list is evaluated by the engine, against the row.");
+  };
+  Object.defineProperty(fn, "list", { value: spec });
+  Object.defineProperty(fn, "toString", { value: () => `rules(${JSON.stringify(spec)})` });
+  return fn;
 }
 
 function assertAuthField(name: string, builder: unknown): void {
@@ -682,16 +684,11 @@ export const Schema = {
     const from = <F extends EntityDef>(modelFields: F): AuthModel<F, A> => {
       checkFields(modelFields);
       const attachRules = (known: Readonly<Record<string, string>>) => {
-        const rules = (spec: ((role: Readonly<Record<string, boolean>>) => RuleDecision) | RuleListInput) => {
-          if (typeof spec === "function") {
-            const user = spec;
-            const wrapped: RuleFn = ({ role }) => user(role) ?? {};
-            Object.defineProperty(wrapped, "toString", { value: () => user.toString() });
-            Object.defineProperty(modelFields, RULES, { value: wrapped, enumerable: false, configurable: true });
-            return modelFields;
-          }
-          if (spec === null || typeof spec !== "object" || Array.isArray(spec)) {
-            throw new Error("rules() takes { read: [\"owner\"] } or a function of the roles.");
+        const rules = (spec: RuleListInput) => {
+          if (typeof spec === "function" || spec === null || typeof spec !== "object" || Array.isArray(spec)) {
+            throw new Error(
+              'rules() takes { read: ["owner", { roles: ["teammate"], where: { status: Query.not("draft") } }] }.',
+            );
           }
           assertRuleList(spec, known);
           Object.defineProperty(modelFields, RULES, {
