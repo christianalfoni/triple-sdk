@@ -505,7 +505,7 @@ async function testClient(): Promise<void> {
       return server.subscribe("user_a", onMessage, since > 0 ? since : undefined);
     },
   };
-  const client = new TripleClient({ app, transport, actor: "user_a" });
+  const client = new TripleClient({ app, transport, auth: "user_a" });
   const live = client.watch(openCount);
   await live.ready;
   check("client watch is live", live.data === 2, String(live.data));
@@ -1577,7 +1577,7 @@ async function testCoverage(): Promise<void> {
 
   const client = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     fnGraceMs: 40,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -1955,7 +1955,7 @@ async function testFirstPaint(): Promise<void> {
   const writeWaiters: (() => void)[] = [];
   const client = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),
       transact: async (message) => {
@@ -2025,7 +2025,7 @@ async function testFirstPaint(): Promise<void> {
 
   const titled = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),
       transact: async (message) => {
@@ -2067,7 +2067,7 @@ async function testFirstPaint(): Promise<void> {
 
   const overlapping = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),
       transact: async () => new Promise(() => {}),
@@ -2155,7 +2155,7 @@ async function testGrace(server: TripleServer): Promise<void> {
   const waiters: (() => void)[] = [];
   const client = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     fnGraceMs: 40,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2228,7 +2228,7 @@ async function testWarm(server: TripleServer): Promise<void> {
   };
   const client = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     transport,
     persistence,
   });
@@ -2256,7 +2256,7 @@ async function testWarm(server: TripleServer): Promise<void> {
   });
   const restored = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     persistence,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2376,7 +2376,7 @@ async function testUnreadableResync(): Promise<void> {
   });
   const reader = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     persistence: cache,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2431,7 +2431,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
   const store = memoryPersistence();
   const client = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     fnGraceMs: 30,
     persistence: store,
     transport: {
@@ -2485,7 +2485,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
   const rejected: string[] = [];
   const moved = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     persistence: mismatched,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2534,7 +2534,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
   });
   const restored = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     persistence: replayed,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2581,7 +2581,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
   let settledWrite = false;
   const waiting = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     persistence: gated,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2617,7 +2617,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
   });
   const epochClient = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     persistence: epochStore,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2678,7 +2678,7 @@ async function testReconnect(server: TripleServer): Promise<void> {
   const requests: { since?: number; resume?: boolean }[] = [];
   const client = new TripleClient({
     app,
-    actor: "user_a",
+    auth: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),

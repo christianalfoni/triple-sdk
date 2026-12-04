@@ -19,7 +19,7 @@ import { seed } from "../demo/server/seed.ts";
 type Env = { CELL: DurableObjectNamespace };
 
 // The demo trusts a header for identity; production would verify a token here.
-const resolveActor = (request: Request): string =>
+const resolveAuth = (request: Request): string =>
   request.headers.get("x-actor") ?? DEMO_USER;
 
 export class WorkspaceCell {
@@ -33,7 +33,7 @@ export class WorkspaceCell {
       retainLog: 10_000,
     });
     if (server.storage.version === 0) seed(server);
-    this.#handle = createFetchHandler(server, resolveActor);
+    this.#handle = createFetchHandler(server, resolveAuth);
   }
 
   fetch(request: Request): Promise<Response> {

@@ -197,7 +197,7 @@ A watch you leave open holds its triples. A screen that unmounts closes its own 
 const client = new TripleClient({
   app,
   transport,
-  actor: me, // local runs only. The server uses the connection.
+  auth: me, // local runs only. The server uses the connection.
 });
 
 const open = client.watch(openForMe);
@@ -222,7 +222,7 @@ import { indexedDbPersistence } from "triple-sdk/client";
 const client = new TripleClient({
   app,
   transport,
-  actor: me,
+  auth: me,
   persistence: indexedDbPersistence({ name: "app" }),
 });
 await client.ready; // one read, then the cache is in memory

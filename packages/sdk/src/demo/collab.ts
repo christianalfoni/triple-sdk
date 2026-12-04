@@ -116,14 +116,14 @@ export async function testCollab(): Promise<void> {
   const versionBefore = server.storage.version;
   const adaRoom = ada.presence<{ cursor: number }>("doc_1");
   const beaRoom = bea.presence<{ cursor: number }>("doc_1");
-  let seen: { actor: string; state: { cursor: number } }[] = [];
+  let seen: { auth: string; state: { cursor: number } }[] = [];
   beaRoom.watch((peers) => {
     seen = peers;
   });
   await flush();
   adaRoom.set({ cursor: 4 });
   await flush();
-  check("presence is visible to the room", seen.some((peer) => peer.actor === "user_a" && peer.state.cursor === 4), JSON.stringify(seen));
+  check("presence is visible to the room", seen.some((peer) => peer.auth === "user_a" && peer.state.cursor === 4), JSON.stringify(seen));
   check("presence is not written to the log", server.storage.version === versionBefore);
 
   const adaText = ada.collabText(Doc, "doc_1", "body");
@@ -140,7 +140,7 @@ export async function testCollab(): Promise<void> {
 
   ada.disconnect();
   await flush();
-  check("a disconnect drops presence", !seen.some((peer) => peer.actor === "user_a"), JSON.stringify(seen));
+  check("a disconnect drops presence", !seen.some((peer) => peer.auth === "user_a"), JSON.stringify(seen));
 
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => {

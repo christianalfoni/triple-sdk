@@ -547,7 +547,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
         send({
           kind: "delta",
           version: entry.version,
-          ...(isEmptyDelta(visible) ? {} : { actor: entry.actor }),
+          ...(isEmptyDelta(visible) ? {} : { auth: entry.actor }),
           delta: visible,
         });
       }
@@ -647,7 +647,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     if (committed.kind === "reject") return committed;
     const notice: StreamMessage = {
       kind: "collab",
-      actor,
+      auth: actor,
       subject: message.subject,
       field: message.field,
       update: message.update,
@@ -670,7 +670,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
    * Ephemeral presence for a room (cursors, who's viewing). Memory only.
    * A disconnect drops the actor from every room.
    */
-  presence(actor: Id, message: RoomMessage): { actor: Id; state: unknown }[] {
+  presence(actor: Id, message: RoomMessage): { auth: Id; state: unknown }[] {
     let watchers = this.#roomWatch.get(message.room);
     if (!watchers) this.#roomWatch.set(message.room, (watchers = new Set()));
     let states = this.#roomState.get(message.room);
@@ -683,12 +683,12 @@ export class TripleServer<A extends AnyApp = AnyApp> {
       states.set(actor, message.state);
       watchers.add(actor);
     }
-    const peers = [...states].map(([id, state]) => ({ actor: id, state }));
+    const peers = [...states].map(([id, state]) => ({ auth: id, state }));
     this.#sendRoom(message.room, peers);
     return peers;
   }
 
-  #sendRoom(room: string, peers: { actor: Id; state: unknown }[]): void {
+  #sendRoom(room: string, peers: { auth: Id; state: unknown }[]): void {
     const watchers = this.#roomWatch.get(room);
     if (!watchers || watchers.size === 0) return;
     const message: StreamMessage = { kind: "room", room, peers };
@@ -703,7 +703,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
       const watched = watchers.delete(actor);
       const stated = states?.delete(actor) ?? false;
       if (!watched && !stated) continue;
-      const peers = [...(states ?? [])].map(([id, state]) => ({ actor: id, state }));
+      const peers = [...(states ?? [])].map(([id, state]) => ({ auth: id, state }));
       this.#sendRoom(room, peers);
     }
   }
@@ -722,7 +722,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     for (const subscriber of this.#subscribers) {
       let ok = verdicts.get(subscriber.actor);
       if (ok === undefined) verdicts.set(subscriber.actor, (ok = visible(subscriber.actor)));
-      if (ok) subscriber.send({ kind: "ephemeral", actor, payload });
+      if (ok) subscriber.send({ kind: "ephemeral", auth: actor, payload });
     }
   }
 
@@ -995,7 +995,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
       const message = {
         kind: "delta" as const,
         version,
-        ...(isEmptyDelta(visible) || actor === undefined ? {} : { actor }),
+        ...(isEmptyDelta(visible) || actor === undefined ? {} : { auth: actor }),
         delta: visible,
       };
       if (encodedDelta !== visible || encoded === undefined) {

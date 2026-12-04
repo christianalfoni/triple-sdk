@@ -475,7 +475,7 @@ async function testCacheOwner(): Promise<void> {
   const app = AppSchema.build({ note: AppSchema.from({ text: Schema.string() }) });
   const saved = {
     schema: app.schema.hash,
-    actor: "$Auth_ada",
+    auth: "$Auth_ada",
     version: 3,
     triples: [["note_1", "note/text", "Ada's private note"]] as Triple[],
     outbox: [
@@ -489,11 +489,11 @@ async function testCacheOwner(): Promise<void> {
     covered: [],
   };
   const offline = {} as Transport;
-  const same = new TripleClient({ app, transport: offline, actor: "$Auth_ada", persistence: memoryPersistence(saved) });
+  const same = new TripleClient({ app, transport: offline, auth: "$Auth_ada", persistence: memoryPersistence(saved) });
   await same.ready;
   check("the same caller gets their cache back", same.size > 0 && same.outboxCount === 1);
 
-  const other = new TripleClient({ app, transport: offline, actor: "$Auth_bea", persistence: memoryPersistence(saved) });
+  const other = new TripleClient({ app, transport: offline, auth: "$Auth_bea", persistence: memoryPersistence(saved) });
   await other.ready;
   const rejected: string[] = [];
   other.onRejected((id) => rejected.push(id));

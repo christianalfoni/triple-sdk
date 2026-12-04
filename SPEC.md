@@ -969,7 +969,7 @@ read one from the message body — it takes the identity the **transport** estab
 when it authenticated the connection:
 
 ```
-createHttpHandler(server, resolveActor)      // resolveActor: (req) => Id | null
+createHttpHandler(server, resolveAuth)      // resolveAuth: (req) => Id | null
                           ^^^^^^^^^^^^^
                           session cookie, verified bearer token, mTLS peer — whatever
                           this deployment authenticates with. null ⇒ 401.
@@ -1461,7 +1461,7 @@ Invariants: workspace↔DB is 1:1 forever; exactly ONE process owns a workspace 
 time (the log's single-writer guarantee). A mega-workspace scales by log-fed read
 processes (§3, §7), never by splitting its DB. Cross-workspace features are built by
 shipping every cell's identical log into one warehouse stream, not by cross-cell
-queries. Membership auth belongs in the host's `resolveActor(req, workspace)`.
+queries. Membership auth belongs in the host's `resolveAuth(req, workspace)`.
 
 ---
 

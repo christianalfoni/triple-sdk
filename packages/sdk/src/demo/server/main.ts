@@ -21,9 +21,9 @@ const storage = process.env.RDF_DB ? new SqliteStorage(process.env.RDF_DB) : und
 const triples = new TripleServer({ app, policy, ...(storage ? { storage } : {}) });
 if (triples.storage.version === 0) seed(triples);
 
-const resolveActor = () => DEMO_USER;
+const resolveAuth = () => DEMO_USER;
 
-const http = createServer(createHttpHandler(triples, resolveActor));
+const http = createServer(createHttpHandler(triples, resolveAuth));
 
 http.listen(PORT, () => {
   const { version, triples: all } = triples.storage.snapshot();

@@ -183,7 +183,7 @@ async function testClientRoundTrip(): Promise<void> {
     return host.mutations.run(message, "$Auth_a");
   };
 
-  const client = new TripleClient({ app, transport, actor: "$Auth_a" });
+  const client = new TripleClient({ app, transport, auth: "$Auth_a" });
   const live = client.watch(openCount);
   await live.ready;
   check("the watch starts at one open issue", live.data === 1, String(live.data));
@@ -208,7 +208,7 @@ async function testClientRoundTrip(): Promise<void> {
   await host.functions.idle();
   const reader = new TripleClient({
     app,
-    actor: "$Auth_a",
+    auth: "$Auth_a",
     transport: {
       query: async (message) => host.query(message, "$Auth_a"),
       transact: async (message) => host.transact(message, "$Auth_a"),
@@ -235,7 +235,7 @@ async function testClientRoundTrip(): Promise<void> {
 
   fail = true;
   block = false;
-  const offlineClient = new TripleClient({ app, transport, actor: "$Auth_a" });
+  const offlineClient = new TripleClient({ app, transport, auth: "$Auth_a" });
   const offlineWatch = offlineClient.watch(openCount);
   await offlineWatch.ready;
   // The owner's issue is done from the first close. Mint offline so there is a queued call.

@@ -89,10 +89,11 @@ export type TripleClientOptions = {
   /** How long an unwatched triple stays before it is dropped. Default 200ms. */
   fnGraceMs?: number;
   /**
-   * Who this client is, for local runs of a function that reads `me`.
-   * The server does not trust this. It uses the connection.
+   * The signed-in caller's auth id, the `_id` a query sees as `auth._id`.
+   * Local runs read the auth row through it, and the device cache is tied to
+   * it. The server does not trust this. It uses the connection.
    */
-  actor?: Id;
+  auth?: Id;
 };
 
 /**
@@ -124,7 +125,7 @@ export class TripleClient {
   #mutationCounter = 0;
   #disconnect?: () => void;
   #epoch?: number;
-  #ephemeralListeners = new Set<(actor: Id, payload: unknown) => void>();
+  #ephemeralListeners = new Set<(auth: Id, payload: unknown) => void>();
   #presenceListeners = new Set<(online: Id[]) => void>();
   #syncListeners = new Set<(status: TripleClient["syncStatus"]) => void>();
   #collab = new Map<string, CollabText>();
@@ -195,7 +196,7 @@ export class TripleClient {
     this.#transport = options.transport;
     this.#persistence = options.persistence;
     this.#fnGraceMs = options.fnGraceMs ?? 200;
-    this.#actor = options.actor;
+    this.#actor = options.auth;
     this.ready = new Promise((resolve) => {
       this.#resolveReady = resolve;
     });
@@ -223,7 +224,7 @@ export class TripleClient {
   #install(saved: PersistedSnapshot): void {
     // A cache saved before owners were recorded has none; it carries over once
     // and is stamped with this caller on the next flush.
-    if (saved.actor !== undefined && saved.actor !== this.#actor) {
+    if (saved.auth !== undefined && saved.auth !== this.#actor) {
       // Filled for someone else: their rows are not ours to show, and their
       // unsent writes must not go out on our connection. Start empty.
       for (const entry of saved.outbox) {
@@ -344,7 +345,7 @@ export class TripleClient {
     const batch: PersistenceBatch = {
       meta: {
         schema: this.#schemaHash,
-        ...(this.#actor !== undefined ? { actor: this.#actor } : {}),
+        ...(this.#actor !== undefined ? { auth: this.#actor } : {}),
         ...(this.#epoch !== undefined ? { epoch: this.#epoch } : {}),
         version: this.#version,
       },
@@ -604,7 +605,7 @@ export class TripleClient {
   }
 
   /** Ephemeral payloads from other clients (and echoes of our own). */
-  onEphemeral(listener: (actor: Id, payload: unknown) => void): () => void {
+  onEphemeral(listener: (auth: Id, payload: unknown) => void): () => void {
     this.#ephemeralListeners.add(listener);
     return () => this.#ephemeralListeners.delete(listener);
   }
@@ -623,7 +624,7 @@ export class TripleClient {
       return;
     }
     if (message.kind === "ephemeral") {
-      for (const listener of this.#ephemeralListeners) listener(message.actor, message.payload);
+      for (const listener of this.#ephemeralListeners) listener(message.auth, message.payload);
       return;
     }
     if (message.kind === "presence") {
@@ -1627,8 +1628,8 @@ export class CollabText {
 }
 
 export class Room<S = unknown> {
-  peers: { actor: string; state: S }[] = [];
-  #listeners = new Set<(peers: { actor: string; state: S }[]) => void>();
+  peers: { auth: string; state: S }[] = [];
+  #listeners = new Set<(peers: { auth: string; state: S }[]) => void>();
 
   constructor(
     readonly room: string,
@@ -1644,15 +1645,15 @@ export class Room<S = unknown> {
     void this.send({ kind: "room", room: this.room, state: null });
   }
 
-  watch(listener: (peers: { actor: string; state: S }[]) => void): () => void {
+  watch(listener: (peers: { auth: string; state: S }[]) => void): () => void {
     this.#listeners.add(listener);
     listener(this.peers);
     void this.send({ kind: "room", room: this.room, watch: true });
     return () => this.#listeners.delete(listener);
   }
 
-  apply(peers: { actor: string; state: unknown }[]): void {
-    this.peers = peers as { actor: string; state: S }[];
+  apply(peers: { auth: string; state: unknown }[]): void {
+    this.peers = peers as { auth: string; state: S }[];
     for (const listener of this.#listeners) listener(this.peers);
   }
 }

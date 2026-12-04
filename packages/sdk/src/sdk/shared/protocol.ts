@@ -177,14 +177,14 @@ export type RejectMessage = {
  *
  * A commit you may see NOTHING of still arrives — as an empty delta carrying
  * only its version, so every subscriber walks the same log positions and
- * "behind" stays one number for everyone. That envelope names no `actor`:
+ * "behind" stays one number for everyone. That envelope names no `auth`:
  * who wrote something you cannot see is not yours to know either.
  */
 export type DeltaMessage = {
   kind: "delta";
   version: number;
-  /** Absent when nothing in `delta` was visible to you. */
-  actor?: Id;
+  /** Who wrote it. Absent when nothing in `delta` was visible to you. */
+  auth?: Id;
   delta: Delta;
 };
 
@@ -221,7 +221,7 @@ export type ResyncMessage = {
  */
 export type EphemeralMessage = {
   kind: "ephemeral";
-  actor: Id;
+  auth: Id;
   payload: unknown;
 };
 
@@ -274,7 +274,7 @@ export type CollabResultMessage = {
 /** S → C: the update, so other editors can merge it. Not logged. */
 export type CollabStreamMessage = {
   kind: "collab";
-  actor: Id;
+  auth: Id;
   subject: Id;
   field: string;
   update: string;
@@ -283,7 +283,7 @@ export type CollabStreamMessage = {
 
 /**
  * C → S: ephemeral room presence. `state: null` leaves. Never written to the log.
- * `watch: true` subscribes this connection's actor to the roster.
+ * `watch: true` subscribes this connection's caller to the roster.
  */
 export type RoomMessage = {
   kind: "room";
@@ -296,7 +296,7 @@ export type RoomMessage = {
 export type RoomStreamMessage = {
   kind: "room";
   room: string;
-  peers: { actor: Id; state: unknown }[];
+  peers: { auth: Id; state: unknown }[];
 };
 
 export type StreamMessage =

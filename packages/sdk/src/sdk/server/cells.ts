@@ -14,13 +14,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Id } from "../shared/types.ts";
 import type { TripleServer } from "./server.ts";
-import { createHttpHandler, type ResolveActor } from "./http.ts";
+import { createHttpHandler, type ResolveAuth } from "./http.ts";
 
 export type CellHostOptions = {
   /** Build a workspace's cell on first touch — its storage decides durability. */
   createCell: (workspace: string) => TripleServer;
   /** Authenticate a request FOR a workspace: membership checks belong here. */
-  resolveActor: (req: IncomingMessage, workspace: string) => Id | null;
+  resolveAuth: (req: IncomingMessage, workspace: string) => Id | null;
   /** Reject silly or hostile workspace ids before they reach the filesystem. */
   isWorkspaceId?: (workspace: string) => boolean;
 };
@@ -43,8 +43,8 @@ export function createCellHost(options: CellHostOptions) {
     let handler = cells.get(workspace!);
     if (!handler) {
       const cell = options.createCell(workspace!);
-      const resolveActor: ResolveActor = (r) => options.resolveActor(r, workspace!);
-      handler = createHttpHandler(cell, resolveActor);
+      const resolveAuth: ResolveAuth = (r) => options.resolveAuth(r, workspace!);
+      handler = createHttpHandler(cell, resolveAuth);
       cells.set(workspace!, handler);
     }
 

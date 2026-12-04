@@ -189,7 +189,7 @@ await new Promise<void>((resolve) => {
     const versionOnly =
       envelope !== undefined &&
       envelope.version === server.storage.version &&
-      envelope.actor === undefined &&
+      envelope.auth === undefined &&
       envelope.delta.added.length === 0 &&
       envelope.delta.removed.length === 0;
     if (!versionOnly) {

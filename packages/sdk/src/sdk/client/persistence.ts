@@ -24,7 +24,7 @@ export type PersistedOutboxEntry = {
 export type PersistedSnapshot = {
   schema: string;
   /** Who the cache was filled for. A different caller does not inherit it. */
-  actor?: string;
+  auth?: string;
   epoch?: number;
   version: number;
   triples: Triple[];
@@ -40,7 +40,7 @@ export type PersistedSnapshot = {
  * change that then puts back the triples that still validate).
  */
 export type PersistenceBatch = {
-  meta: { schema: string; actor?: string; epoch?: number; version: number };
+  meta: { schema: string; auth?: string; epoch?: number; version: number };
   putTriples: Triple[];
   deleteTripleKeys: string[];
   outbox?: PersistedOutboxEntry[];
@@ -56,7 +56,7 @@ export interface ClientPersistence {
 
 type MemoryState = {
   schema: string;
-  actor?: string;
+  auth?: string;
   epoch?: number;
   version: number;
   triples: Map<string, Triple>;
@@ -77,7 +77,7 @@ export type MemoryPersistence = ClientPersistence & {
 function cloneSnapshot(state: MemoryState): PersistedSnapshot {
   return {
     schema: state.schema,
-    ...(state.actor !== undefined ? { actor: state.actor } : {}),
+    ...(state.auth !== undefined ? { auth: state.auth } : {}),
     ...(state.epoch !== undefined ? { epoch: state.epoch } : {}),
     version: state.version,
     triples: [...state.triples.values()].map((triple) => structuredClone(triple)),
@@ -90,7 +90,7 @@ function cloneSnapshot(state: MemoryState): PersistedSnapshot {
 function stateFromSnapshot(snapshot: PersistedSnapshot): MemoryState {
   return {
     schema: snapshot.schema,
-    ...(snapshot.actor !== undefined ? { actor: snapshot.actor } : {}),
+    ...(snapshot.auth !== undefined ? { auth: snapshot.auth } : {}),
     ...(snapshot.epoch !== undefined ? { epoch: snapshot.epoch } : {}),
     version: snapshot.version,
     triples: new Map(snapshot.triples.map((triple) => [tripleKey(triple), structuredClone(triple)])),
@@ -120,8 +120,8 @@ export function memoryPersistence(initial?: PersistedSnapshot | null): MemoryPer
       };
       if (batch.meta.epoch !== undefined) next.epoch = batch.meta.epoch;
       else delete next.epoch;
-      if (batch.meta.actor !== undefined) next.actor = batch.meta.actor;
-      else delete next.actor;
+      if (batch.meta.auth !== undefined) next.auth = batch.meta.auth;
+      else delete next.auth;
       next.schema = batch.meta.schema;
       next.version = batch.meta.version;
       if (batch.replaceTriples) next.triples.clear();
@@ -143,7 +143,7 @@ export function memoryPersistence(initial?: PersistedSnapshot | null): MemoryPer
 
 const STORES = ["triples", "meta", "outbox", "cursors", "covered"] as const;
 
-type MetaRecord = { schema: string; version: number; epoch?: number; actor?: string };
+type MetaRecord = { schema: string; version: number; epoch?: number; auth?: string };
 
 function transactionDone(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -207,7 +207,7 @@ export function indexedDbPersistence(options?: { name?: string }): ClientPersist
       const covered = (coveredReq.result as IDBValidKey[]).filter((key): key is string => typeof key === "string");
       return {
         schema: meta.schema,
-        ...(typeof meta.actor === "string" ? { actor: meta.actor } : {}),
+        ...(typeof meta.auth === "string" ? { auth: meta.auth } : {}),
         ...(meta.epoch !== undefined ? { epoch: meta.epoch } : {}),
         version: meta.version,
         triples,
@@ -227,7 +227,7 @@ export function indexedDbPersistence(options?: { name?: string }): ClientPersist
       for (const triple of batch.putTriples) triples.put(triple, tripleKey(triple));
       const meta: MetaRecord = { schema: batch.meta.schema, version: batch.meta.version };
       if (batch.meta.epoch !== undefined) meta.epoch = batch.meta.epoch;
-      if (batch.meta.actor !== undefined) meta.actor = batch.meta.actor;
+      if (batch.meta.auth !== undefined) meta.auth = batch.meta.auth;
       tx.objectStore("meta").put(meta, "meta");
       if (batch.outbox) tx.objectStore("outbox").put(batch.outbox, "outbox");
       if (batch.cursors) {

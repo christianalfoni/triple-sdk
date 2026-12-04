@@ -32,18 +32,18 @@ import type { Id } from "../shared/types.ts";
 import type { TripleServer } from "./server.ts";
 
 /**
- * Derive the writer's identity from the request: a session cookie, a verified bearer
+ * Derive the caller's auth id from the request: a session cookie, a verified bearer
  * token, a mTLS peer certificate — whatever this deployment authenticates with.
  * Return null to reject the request as unauthenticated.
  */
-export type ResolveActor = (req: IncomingMessage) => Id | null;
+export type ResolveAuth = (req: IncomingMessage) => Id | null;
 
-export function createHttpHandler(server: TripleServer, resolveActor: ResolveActor) {
+export function createHttpHandler(server: TripleServer, resolveAuth: ResolveAuth) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? "/", "http://localhost");
 
     if (req.method === "GET" && url.pathname === "/api/subscribe") {
-      const actor = resolveActor(req);
+      const actor = resolveAuth(req);
       if (actor === null) return json(res, 401, { error: "Not authenticated" });
 
       // Server-Sent Events over plain node:http — no dependency, and the wire
@@ -79,7 +79,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
       // Pings keep proxies from timing out the idle stream — and double as the
       // session heartbeat: a revoked session's stream ends within one interval.
       const ping = setInterval(() => {
-        if (resolveActor(req) === null) {
+        if (resolveAuth(req) === null) {
           res.end();
           return;
         }
@@ -93,7 +93,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
     }
 
     if (req.method === "POST" && url.pathname === "/api/broadcast") {
-      const actor = resolveActor(req);
+      const actor = resolveAuth(req);
       if (actor === null) return json(res, 401, { error: "Not authenticated" });
       const body = await readBody(req);
       // §13 — ephemeral payloads fan to everyone; a large one is amplification.
@@ -110,7 +110,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
     }
 
     if (req.method === "POST" && (url.pathname === "/api/fn" || url.pathname === "/api/fn/unwatch")) {
-      const actor = resolveActor(req);
+      const actor = resolveAuth(req);
       if (actor === null) return json(res, 401, { error: "Not authenticated" });
       let body: unknown;
       try {
@@ -140,7 +140,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
     }
 
     if (req.method === "POST" && url.pathname === "/api/collab") {
-      const actor = resolveActor(req);
+      const actor = resolveAuth(req);
       if (actor === null) return json(res, 401, { error: "Not authenticated" });
       let message: CollabMessage;
       try {
@@ -156,7 +156,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
     }
 
     if (req.method === "POST" && url.pathname === "/api/presence") {
-      const actor = resolveActor(req);
+      const actor = resolveAuth(req);
       if (actor === null) return json(res, 401, { error: "Not authenticated" });
       let message: RoomMessage;
       try {
@@ -168,7 +168,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
     }
 
     if (req.method === "POST" && url.pathname === "/api/mutate") {
-      const actor = resolveActor(req);
+      const actor = resolveAuth(req);
       if (actor === null) return json(res, 401, { error: "Not authenticated" });
       let message: MutateMessage;
       try {
@@ -184,7 +184,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
     }
 
     if (req.method === "POST" && url.pathname === "/api/query") {
-      const actor = resolveActor(req);
+      const actor = resolveAuth(req);
       if (actor === null) return json(res, 401, { error: "Not authenticated" });
 
       let message: QueryMessage;
@@ -206,7 +206,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
     }
 
     if (req.method === "POST" && url.pathname === "/api/transact") {
-      const actor = resolveActor(req);
+      const actor = resolveAuth(req);
       if (actor === null) {
         return json(res, 401, { error: "Not authenticated" });
       }
