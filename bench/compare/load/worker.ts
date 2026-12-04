@@ -97,6 +97,8 @@ async function main(): Promise<void> {
   const writeEveryMs = Number(process.env.WRITE_EVERY_MS ?? WRITE_EVERY_MS);
   const pending: { at: number; token: string; detail: boolean }[] = [];
   const latencies: number[] = [];
+  /** The same latencies split by what the subscriber watches, to show which shape owns the tail. */
+  const byShape: Record<Watch["kind"], number[]> = { count: [], list: [], detail: [] };
   const shapes = { count: 0, list: 0, detail: 0 };
   let writes = 0;
   let confirmed = 0;
@@ -125,6 +127,7 @@ async function main(): Promise<void> {
           const item = pending[watch.matched]!;
           watch.matched++;
           if (item.at >= warmupMs) {
+            byShape.count.push(at - started - item.at);
             latencies.push(at - started - item.at);
             shapes.count++;
           }
@@ -137,6 +140,7 @@ async function main(): Promise<void> {
         if (!text.includes(item.token)) continue;
         watch.seen.add(item.token);
         if (item.at >= warmupMs) {
+          byShape[watch.kind].push(at - started - item.at);
           latencies.push(at - started - item.at);
           shapes[watch.kind]++;
         }
@@ -196,7 +200,7 @@ async function main(): Promise<void> {
       ? undefined
       : Math.round(confirmLatencies[Math.min(confirmLatencies.length - 1, Math.floor((q / 100) * confirmLatencies.length))]! * 100) / 100;
   process.stdout.write(
-    `${JSON.stringify({ latencies, writes, confirmed, rejections, writeErrors, shapes, worker, confirmP50: confirmAt(50), confirmP99: confirmAt(99) })}\n`,
+    `${JSON.stringify({ latencies, byShape, writes, confirmed, rejections, writeErrors, shapes, worker, confirmP50: confirmAt(50), confirmP99: confirmAt(99) })}\n`,
   );
   for (const close of closes) close();
   process.exit(0);

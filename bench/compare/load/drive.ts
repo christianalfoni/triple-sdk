@@ -24,6 +24,7 @@ const outDir = resolve(compare, "results");
 
 type Sample = {
   latencies: number[];
+  byShape?: Record<"count" | "list" | "detail", number[]>;
   writes: number;
   writeErrors: number;
   shapes: { count: number; list: number; detail: number };
@@ -62,6 +63,8 @@ type RunRow = {
   note: string;
   /** Phase timings from the triple-sdk server, when WRITE_TRACE is on. */
   trace?: Record<string, number>;
+  /** Write-to-visible by what the subscriber watches. */
+  byShape?: Record<"count" | "list" | "detail", { n: number; p50: number; p99: number }>;
   /** The server's longest pauses in this run: garbage collection and event-loop lag, in ms. */
   pauses?: { gcMax: number; gcP99: number; gcN: number; lagMax: number; lagP99: number; walMax: number; checkpointMax: number; stalls?: StallPhases };
 };
@@ -270,8 +273,15 @@ function summarize(samples: Sample[], cpuMs: number, rssMb: number, base: Omit<R
     }),
     { count: 0, list: 0, detail: 0 },
   );
+  const byShape = Object.fromEntries(
+    (["count", "list", "detail"] as const).map((kind) => {
+      const list = samples.flatMap((sample) => sample.byShape?.[kind] ?? []);
+      return [kind, { n: list.length, p50: list.length ? round(percentile(list, 50)) : 0, p99: list.length ? round(percentile(list, 99)) : 0 }];
+    }),
+  ) as RunRow["byShape"];
   return {
     ...base,
+    byShape,
     writes: samples.reduce((sum, sample) => sum + sample.writes, 0),
     writeErrors: samples.reduce((sum, sample) => sum + sample.writeErrors, 0),
     samples: latencies.length,
@@ -408,6 +418,8 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
           stalls: stallLog ? stallPhases(stallLog, run) : undefined,
         };
       }
+      // The write breakdown for steady runs too, not only the probe.
+      if (t) row.trace = t;
       rows.push(row);
     }
     stallRun = 0;
@@ -743,6 +755,22 @@ function markdown(rows: RunRow[]): string {
   }
   lines.push(
     "",
+    "### Latency by watch shape",
+    "",
+    "Write-to-visible split by what the subscriber watches: the open count, the 500-row list, or one issue. `n` is how many changes that shape saw.",
+    "",
+    "| system | profile | run | count p50 | count p99 | list p50 | list p99 | detail p50 | detail p99 | n (count / list / detail) |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+  );
+  for (const row of rows) {
+    const b = row.byShape;
+    if (!b || b.count.n + b.list.n + b.detail.n === 0) continue;
+    lines.push(
+      `| ${row.system} | ${row.profile} | ${row.run} | ${b.count.p50} ms | ${b.count.p99} ms | ${b.list.p50} ms | ${b.list.p99} ms | ${b.detail.p50} ms | ${b.detail.p99} ms | ${b.count.n} / ${b.list.n} / ${b.detail.n} |`,
+    );
+  }
+  lines.push(
+    "",
     "### Failures",
     "",
   );
@@ -810,7 +838,8 @@ const watchdog = setTimeout(() => {
   process.exit(0);
 }, 38 * 60 * 1000);
 
-const docker = await dockerOk();
+// BENCH_LOCAL=1 runs triple-sdk on loopback only, without Docker, for quick local iterations.
+const docker = process.env.BENCH_LOCAL === "1" ? false : await dockerOk();
 if (!docker) {
   rows.push(missed("convex", "loopback", new Error("docker info failed"), "No containers were started."));
   rows.push(missed("triplit", "loopback", new Error("docker info failed"), "No containers were started."));
