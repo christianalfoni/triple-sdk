@@ -1,6 +1,6 @@
 <section id="wake" class="dark" data-transition="fade">
 <div class="head">
-<p class="eyebrow">Mechanisms · invalidation</p>
+<p class="eyebrow">Reading · invalidation</p>
 <h2>A write wakes only the runs it hits</h2>
 </div>
 <p class="code"><span class="kw">const</span> openCount = app.<span class="fn">query</span>(<span class="kw">async</span> (db, { auth }) =&gt;<br>&#160;&#160;(<span class="kw">await</span> db.issues.<span class="fn">where</span>({ owner: { auth }, status: <span class="st">"open"</span> })).length);<br><span class="cm">// read set for Ada: (issue/owner, user_ada), (issue/status, "open")</span></p>

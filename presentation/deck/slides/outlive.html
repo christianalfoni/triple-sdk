@@ -1,10 +1,10 @@
 <section id="outlive" data-transition="fade">
 <div class="head">
-<p class="eyebrow">Instant · the partial cache</p>
+<p class="eyebrow">Reading · the partial cache</p>
 <h2>Keep a watch open and the next visit is local</h2>
 </div>
 <div class="split">
-<p class="code"><span class="kw">const</span> client = <span class="kw">new</span> <span class="fn">TripleClient</span>({<br>&#160;&#160;app, transport,<br>&#160;&#160;persistence: <span class="fn">indexedDbPersistence</span>({ name: <span class="st">"app"</span> }),<br>});<br><span class="kw">await</span> client.ready;&#160;&#160;<span class="cm">// one IndexedDB read into memory</span><br><br><span class="cm">// app level: opened once, never closed</span><br><span class="kw">const</span> open = client.<span class="fn">watch</span>(openForMe);<br><br><span class="cm">// the list screen</span><br><span class="kw">const</span> list = client.<span class="fn">watch</span>(openForMe);<br>list.<span class="fn">close</span>();&#160;&#160;<span class="cm">// unmount: the rows stay</span><br><br><span class="cm">// back on the list: paints before the round trip</span><br><span class="kw">const</span> again = client.<span class="fn">watch</span>(openForMe);</p>
+<p class="code" style="font-size:22px; line-height:1.4"><span class="kw">const</span> client = <span class="kw">new</span> <span class="fn">TripleClient</span>({<br>&#160;&#160;app,<br>&#160;&#160;transport,<br>&#160;&#160;persistence: <span class="fn">indexedDbPersistence</span>({ name: <span class="st">"app"</span> }),<br>});<br><span class="cm">// one IndexedDB read into memory</span><br><span class="kw">await</span> client.ready;<br><br><span class="cm">// app level: opened once, never closed</span><br><span class="kw">const</span> open = client.<span class="fn">watch</span>(openForMe);<br><br><span class="cm">// the list screen; on unmount the rows stay</span><br><span class="kw">const</span> list = client.<span class="fn">watch</span>(openForMe);<br>list.<span class="fn">close</span>();<br><br><span class="cm">// back on the list: paints before the round trip</span><br><span class="kw">const</span> again = client.<span class="fn">watch</span>(openForMe);</p>
 <div class="col">
 <p class="lead">The client store is not a replica. It is the triples the open watches asked for, plus unacknowledged optimistic writes.</p>
 <table class="tbl">

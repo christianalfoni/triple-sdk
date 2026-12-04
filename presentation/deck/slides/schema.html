@@ -1,6 +1,6 @@
 <section id="schema" data-transition="fade">
 <div class="head">
-<p class="eyebrow">The tech · the schema</p>
+<p class="eyebrow">Data · the schema</p>
 <h2>Schema first, then models, then the app</h2>
 </div>
 <div class="split-even" style="gap:32px">
@@ -12,5 +12,5 @@
 </div>
 </div>
 </div>
-<aside>Order matters: Schema.configure comes first, with the auth fields when the app has signed-in callers. It creates $Auth, the signed-in caller's row, written only by the server; auth takes primitive fields only. A User is ordinary app data whose auth field points at that row. Team has a back reference: members is Schema.many(() => Member, "team"), meaning every Member row whose team field points at this team. It stores nothing; it is answered by the index the Member.team ref already has. That reverse relation is what the next slide's rule walks: team.members.user.auth goes from an issue's team, to its members, to each member's user, to that user's auth. AppSchema.build assembles the models into app, which both the server and the client take, and which types db in queries and mutations. build stamps each model key as the id prefix and attribute namespace, issue/title. In real code, a cycle like Team and Member referring to each other needs a type alias on each side, because TypeScript cannot infer it; the compiling version is packages/sdk/src/sdk/shared/roles.type-test.ts.</aside>
+<aside>Order matters: Schema.configure comes first, with the auth fields when the app has signed-in callers. It creates $Auth, the signed-in caller's row, written only by the server; auth takes primitive fields only. A User is ordinary app data whose auth field points at that row. Team has a back reference: members is Schema.many(() => Member, "team"), meaning every Member row whose team field points at this team. It stores nothing; it is answered by the index the Member.team ref already has. That reverse relation is what the teammate role walks, in the access section: team.members.user.auth goes from an issue's team, to its members, to each member's user, to that user's auth. AppSchema.build assembles the models into app, which both the server and the client take, and which types db in queries and mutations. build stamps each model key as the id prefix and attribute namespace, issue/title. In real code, a cycle like Team and Member referring to each other needs a type alias on each side, because TypeScript cannot infer it; the compiling version is packages/sdk/src/sdk/shared/roles.type-test.ts.</aside>
 </section>

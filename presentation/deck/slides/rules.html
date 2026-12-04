@@ -1,10 +1,10 @@
 <section id="rules" data-transition="fade">
 <div class="head">
-<p class="eyebrow">The tech · roles and rules</p>
+<p class="eyebrow">Access · roles and rules</p>
 <h2>Access is declared on the model</h2>
 </div>
 <div class="split">
-<p class="code">Issue<br>&#160;&#160;.<span class="fn">roles</span>({<br>&#160;&#160;&#160;&#160;owner: <span class="st">"owner.auth"</span>,<br>&#160;&#160;&#160;&#160;teammate: <span class="st">"team.members.user.auth"</span>,<br>&#160;&#160;&#160;&#160;admin: <span class="st">"$auth.isAdmin"</span>,<br>&#160;&#160;})<br>&#160;&#160;.<span class="fn">rules</span>({<br>&#160;&#160;&#160;&#160;read: [<span class="st">"owner"</span>, <span class="st">"admin"</span>,<br>&#160;&#160;&#160;&#160;&#160;&#160;{ roles: [<span class="st">"teammate"</span>],<br>&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;where: { status: Query.<span class="fn">not</span>(<span class="st">"draft"</span>) } }],<br>&#160;&#160;&#160;&#160;update: [<span class="st">"owner"</span>, <span class="st">"admin"</span>],<br>&#160;&#160;&#160;&#160;fields: { notes: { read: [<span class="st">"owner"</span>, <span class="st">"admin"</span>] } },<br>&#160;&#160;});</p>
+<p class="code" style="font-size:22px; line-height:1.4">Issue<br>&#160;&#160;.<span class="fn">roles</span>({<br>&#160;&#160;&#160;&#160;owner: <span class="st">"owner.auth"</span>,<br>&#160;&#160;&#160;&#160;teammate: <span class="st">"team.members.user.auth"</span>,<br>&#160;&#160;&#160;&#160;admin: <span class="st">"$auth.isAdmin"</span>,<br>&#160;&#160;})<br>&#160;&#160;.<span class="fn">rules</span>({<br>&#160;&#160;&#160;&#160;read: [<br>&#160;&#160;&#160;&#160;&#160;&#160;<span class="st">"owner"</span>,<br>&#160;&#160;&#160;&#160;&#160;&#160;<span class="st">"admin"</span>,<br>&#160;&#160;&#160;&#160;&#160;&#160;{ roles: [<span class="st">"teammate"</span>], where: { status: Query.<span class="fn">not</span>(<span class="st">"draft"</span>) } },<br>&#160;&#160;&#160;&#160;],<br>&#160;&#160;&#160;&#160;update: [<span class="st">"owner"</span>, <span class="st">"admin"</span>],<br>&#160;&#160;&#160;&#160;fields: {<br>&#160;&#160;&#160;&#160;&#160;&#160;notes: { read: [<span class="st">"owner"</span>, <span class="st">"admin"</span>] },<br>&#160;&#160;&#160;&#160;},<br>&#160;&#160;});</p>
 <ul class="list">
 <li>A <b>role</b> is a path of fields ending on $Auth. <span class="c">owner.auth</span> holds when it reaches the caller’s <span class="c">auth._id</span>.</li>
 <li><span class="c">$auth.isAdmin</span> is a boolean on the caller’s auth row.</li>
