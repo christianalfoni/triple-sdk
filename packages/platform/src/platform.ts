@@ -11,7 +11,7 @@
  * open an app" is exactly "who can read its App row".
  */
 import type { TripleServer } from "triple-sdk/server";
-import { subjectEntityName, type AppSchema, type EntityDef } from "triple-sdk/schema";
+import { subjectEntityName, type BuiltSchema, type EntityDef } from "triple-sdk/schema";
 import {
   Query,
   runQuery,
@@ -31,7 +31,7 @@ export type Served = { status: number; body: string; contentType: string };
 
 export function createPlatform(options: {
   server: TripleServer;
-  schema: AppSchema;
+  schema: BuiltSchema;
   /** The workspace's declared entities and rules — what get_schema prints and set_schema replaces. */
   declaration: WorkspaceDeclaration;
 }) {

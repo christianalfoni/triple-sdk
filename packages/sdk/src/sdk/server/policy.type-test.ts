@@ -12,20 +12,22 @@
 import { definePolicy } from "./policy.ts";
 import { Schema } from "../shared/schema.ts";
 
-const User = Schema.from({
+const AppSchema = Schema.configure();
+
+const User = AppSchema.from({
   name: Schema.string(),
   role: Schema.oneOf("admin", "member", "appUser"),
 });
-const Team = Schema.from({
+const Team = AppSchema.from({
   name: Schema.string(),
   member: Schema.ref(User).multiple(),
 });
-const Todo = Schema.from({
+const Todo = AppSchema.from({
   text: Schema.string(),
   owner: Schema.ref(User),
   team: Schema.ref(Team),
 });
-const schema = Schema.build({ user: User, team: Team, todo: Todo });
+const schema = AppSchema.build({ user: User, team: Team, todo: Todo }).schema;
 
 const Policy = definePolicy({ actor: User });
 

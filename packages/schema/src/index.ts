@@ -13,16 +13,20 @@
 import { Schema } from "triple-sdk/schema";
 import { platformEntities, platformUserFields } from "workspace-platform/schema";
 
+/** The workspace's configured schema. Every entity, fixed and declared, is derived from it. */
+export const WorkspaceSchema = Schema.configure();
+
 /** A member of the workspace — `role` and `email` come from the identity provider (see platformUserFields). */
-export const User = Schema.from({
+export const User = WorkspaceSchema.from({
   name: Schema.string(),
   ...platformUserFields,
 });
 
-export const platform = platformEntities(User);
+export const platform = platformEntities(WorkspaceSchema, User);
 export const App = platform.app;
 export const DraftFile = platform.draftFile;
 export const Release = platform.release;
 export const ReleaseFile = platform.releaseFile;
 
-export const schema = Schema.build({ user: User, ...platform });
+export const app = WorkspaceSchema.build({ user: User, ...platform });
+export const schema = app.schema;

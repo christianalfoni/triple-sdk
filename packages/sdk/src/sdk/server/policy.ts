@@ -21,8 +21,8 @@
  *     overrides: { notes: { read: … } },            // per-field override (read only)
  *   })
  *
- *   const policy = Policy.build(schema, { user: userPolicy, team: teamPolicy, … })
- *   new TripleServer({ schema, policy })
+ *   const policy = Policy.build(app.schema, { user: userPolicy, team: teamPolicy, … })
+ *   new TripleServer({ app, policy })
  *   // coverage checked at build(): a missing entity's policy does not compile
  *
  * `ctx.actor` is the actor's OWN record — their id plus every field of the actor
@@ -51,7 +51,7 @@ import {
   refTarget,
   subjectEntityName,
   type AnyFieldBuilder,
-  type AppSchema,
+  type BuiltSchema,
   type Entities,
   type EntityDef,
   type Schema,
@@ -154,7 +154,7 @@ export type EntityPolicy = {
 
 export type Policy = {
   /** The schema these rules were built FROM — the server verifies it got the same one. */
-  app: AppSchema;
+  app: BuiltSchema;
   schema: Schema;
   /** §10.2 — the entity actors are instances of, and the (all-fields) selection that loads their record. */
   actor: { entity: EntityDef; selection: RuntimeSelection };
@@ -186,7 +186,7 @@ export type EntityPolicyFor<E extends EntityDef> = Omit<EntityPolicy, "entity"> 
  *
  *   const Policy = definePolicy({ actor: User });
  *   export const todoPolicy = Policy.from(Todo, { fields, read, … });
- *   export const policy = Policy.build(schema, { user: userPolicy, todo: todoPolicy });
+ *   export const policy = Policy.build(app.schema, { user: userPolicy, todo: todoPolicy });
  *
  * Declared ONCE, because it is a fact about the workspace, not about any one
  * entity's rules — which is also why it is a factory and not a parameter of
@@ -249,7 +249,7 @@ export function definePolicy<A extends EntityDef>(options: { actor: A }) {
      * the gap. `TripleServer` takes the result alongside the schema it came from.
      */
     build<Es extends Entities>(
-      schema: AppSchema<Es>,
+      schema: BuiltSchema<Es>,
       policies: { [K in keyof Es]: EntityPolicyFor<Es[K]> },
     ): Policy {
       return assemblePolicies(schema, actorEntity, policies as Record<string, EntityPolicy>);
@@ -259,7 +259,7 @@ export function definePolicy<A extends EntityDef>(options: { actor: A }) {
 
 /** @internal — `Policy.build` without the generics: checks, then assembly. */
 function assemblePolicies(
-  app: AppSchema,
+  app: BuiltSchema,
   actorEntity: EntityDef,
   policies: Record<string, EntityPolicy>,
 ): Policy {

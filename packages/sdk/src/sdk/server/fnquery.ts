@@ -18,7 +18,7 @@
 import { createReadFilter, canSeeSubject, type Policy } from "./policy.ts";
 import { accessAllows, accessGrants } from "../shared/access.ts";
 import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
-import { subjectEntityName, type AppSchema } from "../shared/schema.ts";
+import { subjectEntityName, type BuiltSchema } from "../shared/schema.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
@@ -58,7 +58,7 @@ import {
 export type FnServer = {
   readonly storage: StorageAdapter;
   readonly policy?: Policy;
-  readonly app: AppSchema;
+  readonly built: BuiltSchema;
   readonly acceptedSchemas: ReadonlySet<string>;
   /** Commit any writes that arrived while a re-run was in progress. */
   flushPending?: () => void;
@@ -632,7 +632,7 @@ export class FunctionQueryHost {
         query,
         args,
         store: this.server.storage,
-        schema: this.server.app,
+        schema: this.server.built,
         limits: this.#limits,
         widen: true,
         access: (log) => this.#access(log, actor),
@@ -661,7 +661,7 @@ export class FunctionQueryHost {
     return {
       actor,
       canSee: (subject: Id) => {
-        const entity = this.server.app.entities[subjectEntityName(subject)];
+        const entity = this.server.built.entities[subjectEntityName(subject)];
         if (!entity) return false;
         return accessAllows(recording, entity, actor, subject);
       },
@@ -689,7 +689,7 @@ export class FunctionQueryHost {
     if (this.server.policy) {
       return { key: `closure:${actor}`, deps: { keys: new Set(), ranges: [], widened: false } };
     }
-    return accessGrants(this.server.storage, this.server.app, actor);
+    return accessGrants(this.server.storage, this.server.built, actor);
   }
 
   #require(hash: string): AnyFunctionQuery {

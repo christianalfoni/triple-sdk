@@ -33,7 +33,7 @@ import {
   type Platform,
   type WorkspaceDeclaration,
 } from "workspace-platform";
-import { platform as platformEntities, schema as fixedSchema, User } from "app-schema";
+import { platform as platformEntities, schema as fixedSchema, User, WorkspaceSchema } from "app-schema";
 import { inviteMember, type Env } from "./auth.ts";
 
 export class WorkspaceCell {
@@ -68,9 +68,14 @@ export class WorkspaceCell {
     this.#declaration = latest ? (JSON.parse(latest.declaration) as WorkspaceDeclaration) : EMPTY_DECLARATION;
 
     this.#storage = new DurableStorage(this.#state.storage);
-    const workspace = buildWorkspace({ User, platform: platformEntities, declaration: this.#declaration });
+    const workspace = buildWorkspace({
+      schema: WorkspaceSchema,
+      User,
+      platform: platformEntities,
+      declaration: this.#declaration,
+    });
     this.#server = new TripleServer({
-      schema: workspace.schema,
+      app: workspace.app,
       policy: workspace.policy,
       storage: this.#storage,
       retainLog: 10_000,
@@ -90,7 +95,8 @@ export class WorkspaceCell {
     const declaration = validateDeclaration(input);
     const problems = migrationProblems(this.#declaration, declaration, this.#storage);
     if (problems.length > 0) throw new Error(problems.join("\n"));
-    const workspace = buildWorkspace({ User, platform: platformEntities, declaration }); // throws with the reason
+    // Throws with the reason.
+    const workspace = buildWorkspace({ schema: WorkspaceSchema, User, platform: platformEntities, declaration });
     const generation = workspace.schema.hash;
     this.#sql.exec(
       "INSERT OR REPLACE INTO workspace_schema (generation, declaration, at) VALUES (?, ?, ?)",
@@ -100,7 +106,7 @@ export class WorkspaceCell {
     );
     if (!this.#generations.includes(generation)) this.#generations.push(generation);
     this.#declaration = declaration;
-    this.#server.reload({ schema: workspace.schema, policy: workspace.policy, compatibleSchemas: this.#compatible() });
+    this.#server.reload({ app: workspace.app, policy: workspace.policy, compatibleSchemas: this.#compatible() });
     this.#platform = createPlatform({ server: this.#server, schema: workspace.schema, declaration });
     return { generation, entities: Object.keys(declaration.entities) };
   }

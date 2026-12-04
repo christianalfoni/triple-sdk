@@ -6,8 +6,8 @@
  */
 import { readFileSync } from "node:fs";
 import { TripleClient, HttpTransport } from "triple-sdk/client";
-import { Schema, entitiesFromDeclaration } from "triple-sdk/schema";
-import { platform, User } from "app-schema";
+import { entitiesFromDeclaration } from "triple-sdk/schema";
+import { platform, User, WorkspaceSchema } from "app-schema";
 import { todos } from "./declarations/todos.ts";
 
 const base = process.env.SEED_URL ?? "http://localhost:8787";
@@ -33,15 +33,15 @@ const declared = JSON.parse(await mcp("set_schema", { declaration: todos })) as 
 console.log(`schema: todo declared, generation ${declared.generation}`);
 
 // 2. A client speaking that generation: fixed entities + the declared ones, built identically.
-const entities = entitiesFromDeclaration(todos, { user: User, ...platform });
-const schema = Schema.build({ user: User, ...platform, ...entities });
+const entities = entitiesFromDeclaration(WorkspaceSchema, todos, { user: User, ...platform });
+const app = WorkspaceSchema.build({ user: User, ...platform, ...entities });
 const Todo = entities.todo!;
 
 const who = await fetch(`${base}/w/${org}/api/me`, { headers: alice });
 if (!who.ok) throw new Error(`not signed in to ${org}: ${who.status} — set SEED_TOKEN (console → agent token)`);
 const me = ((await who.json()) as { actor: string }).actor;
 
-const client = new TripleClient({ schema, transport: new HttpTransport(`${base}/w/${org}/api`, alice) });
+const client = new TripleClient({ app, transport: new HttpTransport(`${base}/w/${org}/api`, alice) });
 await client.connect();
 const outcome = await client.transact((tx) => {
   tx.create(Todo, { text: "private: water the plants", completed: false, shared: false, owner: { _id: me }, tags: [] } as never);

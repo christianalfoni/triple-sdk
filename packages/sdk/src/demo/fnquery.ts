@@ -31,7 +31,7 @@ import type { Ref } from "../sdk/shared/types.ts";
 import { renderRegistry, transformQueryModule } from "../sdk/fn/extract.ts";
 import { policy as demoPolicy } from "./server/policy.ts";
 import { seed as demoSeed } from "./server/seed.ts";
-import { app as demoApp, schema as demoSchema } from "./shared/schema.ts";
+import { app as demoApp } from "./shared/schema.ts";
 import { Issue, User, app, schema } from "./fn/schema.ts";
 import { openForMe } from "./fn/queries.ts";
 import { testMutations } from "./fnmutate.ts";
@@ -91,7 +91,7 @@ function serverFor(options: {
   registry?: ReturnType<typeof defineRegistry>;
 }): TripleServer {
   return new TripleServer({
-    schema,
+    app,
     storage: options.storage,
     ...(options.withPolicy ? { policy } : {}),
     queries: options.registry ?? defineRegistry({
@@ -403,7 +403,7 @@ async function testDemoPolicy(): Promise<void> {
     return rows.map((todo) => todo.text).sort();
   });
   const server = new TripleServer({
-    schema: demoSchema,
+    app: demoApp,
     policy: demoPolicy,
     queries: defineRegistry({ [texts.hash]: texts }),
   });
@@ -420,7 +420,7 @@ async function testDemoPolicy(): Promise<void> {
   check("private id is in the store", typeof subject === "string");
   const one = demoApp.query(async (db, _ctx, args: { id: string }) => db.todos.get(args.id));
   const server2 = new TripleServer({
-    schema: demoSchema,
+    app: demoApp,
     policy: demoPolicy,
     queries: defineRegistry({ [one.hash]: one }),
   });
@@ -498,7 +498,7 @@ async function testClient(): Promise<void> {
       return server.subscribe("user_a", onMessage, since > 0 ? since : undefined);
     },
   };
-  const client = new TripleClient({ schema, transport, actor: "user_a" });
+  const client = new TripleClient({ app, transport, actor: "user_a" });
   const live = client.watch(openCount);
   await live.ready;
   check("client watch is live", live.data === 2, String(live.data));
@@ -578,7 +578,7 @@ async function testExtract(): Promise<void> {
     check("registry serves the stamped function", registered?.hash === hash);
     check("unknown hash is absent", loaded.queryRegistry.get("deadbeef") === undefined);
 
-    const server = new TripleServer({ schema, queries: loaded.queryRegistry });
+    const server = new TripleServer({ app, queries: loaded.queryRegistry });
     seed(server);
     const result = await server.functions.run(req(hash, {}), "user_a");
     const rows = result.result as { title: string }[];
@@ -642,7 +642,7 @@ async function testHashAndSchema(): Promise<void> {
   check("schema fingerprint mismatch is schema_mismatch", wrong instanceof SchemaMismatchError, String(wrong));
 
   const grace = new TripleServer({
-    schema,
+    app,
     queries: defineRegistry(
       { [openCount.hash]: openCount },
       { previous: { previoushash: openCount } },
@@ -654,7 +654,7 @@ async function testHashAndSchema(): Promise<void> {
 }
 
 async function testAccessClass(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const AUser = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   type ATeamFields = {
     name: FieldBuilder<"string", false, false>;
@@ -679,14 +679,14 @@ async function testAccessClass(): Promise<void> {
   })
     .roles({ member: "team.members.user.auth" })
     .rules({ read: ["member"], update: ["member"] });
-  const accessApp = auth.define({ user: AUser, team: ATeam, member: AMember, issue: AIssue });
+  const accessApp = auth.build({ user: AUser, team: ATeam, member: AMember, issue: AIssue });
   const accessSchema = accessApp.schema;
   const titles = accessApp.query(async (db, _ctx, args: { team: Ref }) => {
     const rows = await db.issues.where({ team: args.team });
     return rows.map((issue) => issue.title).sort();
   });
   const server = new TripleServer({
-    schema: accessSchema,
+    app: accessApp,
     queries: defineRegistry({ [titles.hash]: titles }),
   });
   const tx = server.transaction();
@@ -759,7 +759,7 @@ async function testAccessClass(): Promise<void> {
   check("another team's issue stays hidden", JSON.stringify(hidden.result) === "[]", JSON.stringify(hidden.result));
 
   const fresh = new TripleServer({
-    schema: accessSchema,
+    app: accessApp,
     queries: defineRegistry({ [titles.hash]: titles }),
   });
   const seedTx = fresh.transaction();
@@ -850,7 +850,7 @@ async function testAccessClass(): Promise<void> {
 }
 
 async function testFieldRules(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   type TeamFields = {
     name: FieldBuilder<"string", false, false>;
     members: ManyBuilder<MemberFields, "team">;
@@ -884,7 +884,7 @@ async function testFieldRules(): Promise<void> {
         status: { write: ["owner", "teammate", "admin"] },
       },
     });
-  const fieldApp = auth.define({ user: Owner, team: Team, member: Mate, issue: Item });
+  const fieldApp = auth.build({ user: Owner, team: Team, member: Mate, issue: Item });
   const fieldSchema = fieldApp.schema;
   const detail = fieldApp.query(async (db, _ctx, args: { id: string }) => {
     const row = await db.issues.get(args.id).select({ title: true, notes: true, status: true });
@@ -899,7 +899,7 @@ async function testFieldRules(): Promise<void> {
     return rows.map((row) => row.name);
   });
   const server = new TripleServer({
-    schema: fieldSchema,
+    app: fieldApp,
     queries: defineRegistry({ [detail.hash]: detail, [teams.hash]: teams }),
     mutations: defineMutations({}),
   });
@@ -950,7 +950,7 @@ async function testFieldRules(): Promise<void> {
     await db.issues.update(args.id, { title: args.title });
   });
   const host = new TripleServer({
-    schema: fieldSchema,
+    app: fieldApp,
     queries: defineRegistry({}),
     mutations: defineMutations({ [setStatus.hash]: setStatus, [setTitle.hash]: setTitle }),
   });
@@ -985,7 +985,7 @@ async function testFieldRules(): Promise<void> {
 }
 
 async function testAuth(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   const Note = auth.from({
     text: Schema.string(),
@@ -994,13 +994,13 @@ async function testAuth(): Promise<void> {
   })
     .roles({ author: "author.auth", admin: "$auth.isAdmin" })
     .rules({ read: ["author", "admin"], update: ["author", "admin"] });
-  const app = auth.define({ User, Note });
+  const app = auth.build({ User, Note });
   const titles = app.query(async (db) => {
     const rows = await db.notes.where({});
     return rows.map((row) => row.text).sort();
   });
   const server = new TripleServer({
-    schema: app.schema,
+    app,
     queries: defineRegistry({ [titles.hash]: titles }),
   });
   // The verified token is what writes auth. The client never does.
@@ -1038,7 +1038,7 @@ async function testAuth(): Promise<void> {
 
   let refField = false;
   try {
-    Schema.withAuth({ owner: Schema.ref(User) } as never);
+    Schema.configure({ auth: { owner: Schema.ref(User) } as never });
   } catch {
     refField = true;
   }
@@ -1046,41 +1046,41 @@ async function testAuth(): Promise<void> {
 
   const Orphan = auth.from({ name: Schema.string() });
   const Bad = auth.from({ owner: Schema.ref(Orphan) }).roles({ member: "owner" } as never);
-  const badApp = auth.define({ Orphan, Bad });
+  const badApp = auth.build({ Orphan, Bad });
   let badPath = false;
   try {
-    new TripleServer({ schema: badApp.schema });
+    new TripleServer({ app: badApp });
   } catch {
     badPath = true;
   }
   check("a role path that does not end on $Auth is rejected", badPath);
 
   const Linked = auth.from({ author: Schema.ref(User) }).roles({ author: "author" } as never);
-  const linkedApp = auth.define({ User, Linked });
+  const linkedApp = auth.build({ User, Linked });
   let stopped = false;
   try {
-    new TripleServer({ schema: linkedApp.schema });
+    new TripleServer({ app: linkedApp });
   } catch {
     stopped = true;
   }
   check("a path that stops before $Auth is not completed", stopped);
 
   const Missing = auth.from({ name: Schema.string() }).roles({ admin: "$auth.nope" } as never);
-  const missingApp = auth.define({ Missing });
+  const missingApp = auth.build({ Missing });
   let missingFlag = false;
   try {
-    new TripleServer({ schema: missingApp.schema });
+    new TripleServer({ app: missingApp });
   } catch {
     missingFlag = true;
   }
   check("an unknown auth field is rejected", missingFlag);
 
-  const labeled = Schema.withAuth({ label: Schema.string() });
+  const labeled = Schema.configure({ auth: { label: Schema.string() } });
   const Tagged = labeled.from({ name: Schema.string() }).roles({ tag: "$auth.label" } as never);
-  const taggedApp = labeled.define({ Tagged });
+  const taggedApp = labeled.build({ Tagged });
   let stringFlag = false;
   try {
-    new TripleServer({ schema: taggedApp.schema });
+    new TripleServer({ app: taggedApp });
   } catch {
     stringFlag = true;
   }
@@ -1089,13 +1089,13 @@ async function testAuth(): Promise<void> {
   const Draft = auth.from({ status: Schema.string(), author: Schema.ref(User) })
     .roles({ author: "author.auth", admin: "$auth.isAdmin" })
     .rules({ read: [{ roles: ["author", "admin"] }] });
-  const draftApp = auth.define({ User, Draft });
+  const draftApp = auth.build({ User, Draft });
   const draftTitles = draftApp.query(async (db) => {
     const rows = await db.drafts.where({});
     return rows.map((row) => row.status).sort();
   });
   const draftServer = new TripleServer({
-    schema: draftApp.schema,
+    app: draftApp,
     queries: defineRegistry({ [draftTitles.hash]: draftTitles }),
   });
   draftServer.auth.upsert("ada", { isAdmin: false });
@@ -1131,11 +1131,11 @@ async function testAuth(): Promise<void> {
 
   let foreign = false;
   try {
-    auth.define({ Foreign: Schema.from({ name: Schema.string() }) });
+    auth.build({ Foreign: Schema.configure().from({ name: Schema.string() }) });
   } catch {
     foreign = true;
   }
-  check("define accepts only models from this schema", foreign);
+  check("build accepts only models derived from this schema", foreign);
 
   const sneak = server.transaction();
   sneak.edit(app.$Auth, "$Auth_ada").isAdmin = true;
@@ -1195,7 +1195,7 @@ async function testAuth(): Promise<void> {
 }
 
 async function testRowCondition(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   type TeamFields = {
     name: FieldBuilder<"string", false, false>;
@@ -1228,7 +1228,7 @@ async function testRowCondition(): Promise<void> {
         notes: { read: ["owner", { roles: ["teammate"], where: { status: Query.not("draft") } }] },
       },
     });
-  const app = auth.define({ user: User, team: Team, member: Member, post: Post });
+  const app = auth.build({ user: User, team: Team, member: Member, post: Post });
   const posts = app.query(async (db) => {
     const rows = await db.posts.where({});
     return rows
@@ -1236,7 +1236,7 @@ async function testRowCondition(): Promise<void> {
       .sort((a, b) => a.title.localeCompare(b.title));
   });
   const server = new TripleServer({
-    schema: app.schema,
+    app,
     queries: defineRegistry({ [posts.hash]: posts }),
   });
   const tx = server.transaction();
@@ -1319,7 +1319,7 @@ async function testRowCondition(): Promise<void> {
     JSON.stringify(beaAfter.result),
   );
 
-  const cards = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const cards = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const CardUser = cards.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   type CardTeamFields = {
     name: FieldBuilder<"string", false, false>;
@@ -1348,13 +1348,13 @@ async function testRowCondition(): Promise<void> {
     .rules({
       read: [{ roles: ["teammate"], where: { status: Query.not("draft"), owner: { name: "Ada" } } }],
     });
-  const cardApp = cards.define({ user: CardUser, team: CardTeam, member: CardMember, card: Card });
+  const cardApp = cards.build({ user: CardUser, team: CardTeam, member: CardMember, card: Card });
   const cardTitles = cardApp.query(async (db) => {
     const rows = await db.cards.where({});
     return rows.map((row) => row.title).sort();
   });
   const cardServer = new TripleServer({
-    schema: cardApp.schema,
+    app: cardApp,
     queries: defineRegistry({ [cardTitles.hash]: cardTitles }),
   });
   const seedCards = cardServer.transaction();
@@ -1437,7 +1437,7 @@ async function testRowCondition(): Promise<void> {
   }
   check("rules() rejects a function", threw);
 
-  const finger = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const finger = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const Person = finger.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   const Plain = finger
     .from({ status: Schema.string(), owner: Schema.ref(Person) })
@@ -1452,11 +1452,11 @@ async function testRowCondition(): Promise<void> {
     modelRules(Plain)!.toString() !== modelRules(Filtered)!.toString(),
   );
 
-  const badAuth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const badAuth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const Bad = badAuth.from({ title: Schema.string() }).rules({ read: [{ where: { missing: true } }] } as never);
   let badField = false;
   try {
-    new TripleServer({ schema: badAuth.define({ Bad }).schema });
+    new TripleServer({ app: badAuth.build({ Bad }) });
   } catch {
     badField = true;
   }
@@ -1464,14 +1464,14 @@ async function testRowCondition(): Promise<void> {
 }
 
 async function testNestedWhere(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   const Issue = auth.from({
     title: Schema.string(),
     status: Schema.string(),
     owner: Schema.ref(User),
   });
-  const app = auth.define({ User, Issue });
+  const app = auth.build({ User, Issue });
   const open = app.query(async (db, { auth }) => {
     const rows = await db.issues.where({ owner: { auth }, status: Query.not("done") });
     return rows.map((row) => row.title).sort();
@@ -1485,7 +1485,7 @@ async function testNestedWhere(): Promise<void> {
     return rows.map((row) => row.title).sort();
   });
   const server = new TripleServer({
-    schema: app.schema,
+    app,
     queries: defineRegistry({ [open.hash]: open, [byId.hash]: byId, [byAuth.hash]: byAuth }),
   });
   server.auth.upsert("ada", { isAdmin: false });
@@ -1569,7 +1569,7 @@ async function testCoverage(): Promise<void> {
   });
 
   const client = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     fnGraceMs: 40,
     transport: {
@@ -1645,7 +1645,7 @@ async function testGrace(server: TripleServer): Promise<void> {
   let blocked = false;
   const waiters: (() => void)[] = [];
   const client = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     fnGraceMs: 40,
     transport: {
@@ -1718,7 +1718,7 @@ async function testWarm(server: TripleServer): Promise<void> {
     deltas: () => () => {},
   };
   const client = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     transport,
     persistence,
@@ -1746,7 +1746,7 @@ async function testWarm(server: TripleServer): Promise<void> {
     release = resolve;
   });
   const restored = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     persistence,
     transport: {
@@ -1775,14 +1775,15 @@ async function testWarm(server: TripleServer): Promise<void> {
 }
 
 async function testSchemaChange(): Promise<void> {
-  const Who = Schema.from({ name: Schema.string() });
-  const Item = Schema.from({
+  const Evolved = Schema.configure();
+  const Who = Evolved.from({ name: Schema.string() });
+  const Item = Evolved.from({
     title: Schema.string(),
     status: Schema.oneOf("open", "done"),
     owner: Schema.ref(Who),
     priority: Schema.number().optional(),
   });
-  const evolved = Schema.define({ who: Who, item: Item }).schema;
+  const evolved = Evolved.build({ who: Who, item: Item });
   const store = memoryPersistence({
     schema: "00000000",
     version: 4,
@@ -1800,7 +1801,7 @@ async function testSchemaChange(): Promise<void> {
     covered: ["q"],
   });
   const client = new TripleClient({
-    schema: evolved,
+    app: evolved,
     persistence: store,
     transport: {
       query: async () => {
@@ -1825,7 +1826,7 @@ async function testSchemaChange(): Promise<void> {
   check("a ref field drops a value that is not a ref", !has("item_1", "item/owner", "who_1"));
   await settled(() => {
     const snap = store.snapshot();
-    return snap?.schema === evolved.hash && snap.cursors.length === 0 && snap.covered.length === 0;
+    return snap?.schema === evolved.schema.hash && snap.cursors.length === 0 && snap.covered.length === 0;
   });
   const snap = store.snapshot()!;
   check(
@@ -1865,7 +1866,7 @@ async function testUnreadableResync(): Promise<void> {
     covered: ["old"],
   });
   const reader = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     persistence: cache,
     transport: {
@@ -1920,7 +1921,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
   const predicate = Object.keys(schema.flat)[0]!;
   const store = memoryPersistence();
   const client = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     fnGraceMs: 30,
     persistence: store,
@@ -1974,7 +1975,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
   });
   const rejected: string[] = [];
   const moved = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     persistence: mismatched,
     transport: {
@@ -2023,7 +2024,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
     outbox: [carried],
   });
   const restored = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     persistence: replayed,
     transport: {
@@ -2070,7 +2071,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
   gated.load = () => gate.then(() => load());
   let settledWrite = false;
   const waiting = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     persistence: gated,
     transport: {
@@ -2106,7 +2107,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
     covered: ["watch"],
   });
   const epochClient = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     persistence: epochStore,
     transport: {
@@ -2167,7 +2168,7 @@ async function testReconnect(server: TripleServer): Promise<void> {
   const seen: FnResultMessage[] = [];
   const requests: { since?: number; resume?: boolean }[] = [];
   const client = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),

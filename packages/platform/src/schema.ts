@@ -5,7 +5,8 @@
  *
  * A factory rather than constants, because `Release.publishedBy` points at the
  * workspace's own user entity, which the platform does not define. Call it
- * once next to `Schema.build` and spread the result in — the registry keys are
+ * once with the workspace's configured schema and spread the result into that
+ * schema's `build` — the registry keys are
  * fixed ("app", "draftFile", "release", "releaseFile") so the runtime can find
  * them again by name (`platformEntitiesOf`).
  *
@@ -15,11 +16,11 @@
  * not a replay. Unchanged files are duplicated across releases on purpose —
  * KB-scale strings in SQLite do not warrant content addressing.
  */
-import { Schema, type AppSchema, type EntityDef, type FieldBuilder } from "triple-sdk/schema";
+import { Schema, type BuiltSchema, type EntityDef, type FieldBuilder, type ModelSource } from "triple-sdk/schema";
 
 /**
  * What the platform needs of the workspace's USER entity — spread these in:
- * `Schema.from({ name: Schema.string(), ...platformUserFields })`.
+ * `WorkspaceSchema.from({ name: Schema.string(), ...platformUserFields })`.
  *
  * `role` is the actor's standing in the workspace, MIRRORED from the identity
  * provider at the edge boundary and never written by a client (the workspace
@@ -61,15 +62,15 @@ export type ReleaseFields<U extends EntityDef> = {
   publishedAt: FieldBuilder<"number", false, false>;
 };
 
-export function platformEntities<U extends EntityDef & PlatformUserFields>(User: U) {
-  const App: AppFields<U> = Schema.from({
+export function platformEntities<U extends EntityDef & PlatformUserFields>(schema: ModelSource, User: U) {
+  const App: AppFields<U> = schema.from({
     name: Schema.string(),
     live: Schema.ref((): ReleaseFields<U> => Release).optional(),
     audience: Schema.oneOf("members", "invited", "public"),
     invited: Schema.string().multiple(),
   });
 
-  const Release: ReleaseFields<U> = Schema.from({
+  const Release: ReleaseFields<U> = schema.from({
     app: Schema.ref(App),
     version: Schema.number(),
     schemaGeneration: Schema.string(),
@@ -78,14 +79,14 @@ export function platformEntities<U extends EntityDef & PlatformUserFields>(User:
   });
 
   /** The agent's workbench: write_file edits THESE. One row per (app, path). */
-  const DraftFile = Schema.from({
+  const DraftFile = schema.from({
     app: Schema.ref(App),
     path: Schema.string(),
     content: Schema.string(),
   });
 
   /** A frozen copy of one draft at publish time. What …/apps/<name>/ serves. */
-  const ReleaseFile = Schema.from({
+  const ReleaseFile = schema.from({
     release: Schema.ref(Release),
     path: Schema.string(),
     content: Schema.string(),
@@ -98,11 +99,11 @@ export type PlatformEntities<U extends EntityDef & PlatformUserFields = EntityDe
   ReturnType<typeof platformEntities<U>>;
 
 /** Find the platform's entities in a built workspace schema, by their fixed registry keys. */
-export function platformEntitiesOf(schema: AppSchema): PlatformEntities {
+export function platformEntitiesOf(schema: BuiltSchema): PlatformEntities {
   const { app, draftFile, release, releaseFile } = schema.entities as unknown as Partial<PlatformEntities>;
   if (!app || !draftFile || !release || !releaseFile) {
     throw new Error(
-      "The workspace schema must spread platformEntities(User) into Schema.build — " +
+      "The workspace schema must spread platformEntities(schema, User) into build — " +
         'keys "app", "draftFile", "release", "releaseFile".',
     );
   }

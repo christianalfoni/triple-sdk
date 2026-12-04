@@ -45,7 +45,14 @@ import {
   type FunctionQuery,
   type SealedReadSet,
 } from "../shared/fnquery.ts";
-import { predicateOf, validateValue, type AppSchema, type EntityDef, type Schema } from "../shared/schema.ts";
+import {
+  predicateOf,
+  validateValue,
+  type AnyApp,
+  type BuiltSchema,
+  type EntityDef,
+  type Schema,
+} from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
 import { encodeValue, tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
@@ -75,8 +82,8 @@ export function takeLiveReruns(): number {
 export { indexedDbPersistence, memoryPersistence, type ClientPersistence, type PersistedSnapshot, type PersistenceBatch };
 
 export type TripleClientOptions = {
-  /** The app's schema — the same `Schema.build({...})` the server holds (SPEC §10.1). */
-  schema: AppSchema;
+  /** The app — the same `Schema.configure(...).build({...})` the server holds (SPEC §10.1). */
+  app: AnyApp;
   transport: Transport;
   persistence?: ClientPersistence;
   /** How long an unwatched triple stays before it is dropped. Default 200ms. */
@@ -96,7 +103,7 @@ export class TripleClient {
   /** The flat predicate map. The triple layer speaks predicates, not entities. */
   readonly schema: Schema;
   /** The entity registry, kept so a function query can run locally (§6.11). */
-  readonly #app: AppSchema;
+  readonly #app: BuiltSchema;
 
   /**
    * SPEC §8.1 — two layers, never merged.
@@ -182,9 +189,9 @@ export class TripleClient {
   #writeQueued = false;
 
   constructor(options: TripleClientOptions) {
-    this.#app = options.schema;
-    this.schema = options.schema.flat;
-    this.#schemaHash = options.schema.hash;
+    this.#app = options.app.schema;
+    this.schema = this.#app.flat;
+    this.#schemaHash = this.#app.hash;
     this.#transport = options.transport;
     this.#persistence = options.persistence;
     this.#fnGraceMs = options.fnGraceMs ?? 200;

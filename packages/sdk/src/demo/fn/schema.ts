@@ -1,11 +1,13 @@
 // Shape shared by the function-query tests. Policy stays in the test file.
 import { Schema } from "../../sdk/shared/schema.ts";
 
-export const User = Schema.from({
+const AppSchema = Schema.configure();
+
+export const User = AppSchema.from({
   name: Schema.string(),
 });
 
-export const Issue = Schema.from({
+export const Issue = AppSchema.from({
   title: Schema.string(),
   status: Schema.string(),
   note: Schema.string().optional(),
@@ -13,5 +15,5 @@ export const Issue = Schema.from({
   updatedAt: Schema.number(),
 });
 
-export const app = Schema.define({ user: User, issue: Issue });
+export const app = AppSchema.build({ user: User, issue: Issue });
 export const schema = app.schema;

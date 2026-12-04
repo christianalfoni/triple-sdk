@@ -10,13 +10,15 @@ import { defineRegistry } from "../sdk/shared/fnquery.ts";
 import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 
-const User = Schema.from({ name: Schema.string() });
-const Doc = Schema.from({
+const AppSchema = Schema.configure();
+
+const User = AppSchema.from({ name: Schema.string() });
+const Doc = AppSchema.from({
   title: Schema.string(),
   body: Schema.collabText(),
   owner: Schema.ref(User),
 });
-const app = Schema.define({ user: User, doc: Doc });
+const app = AppSchema.build({ user: User, doc: Doc });
 const schema = app.schema;
 
 const bump = app.mutation(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
@@ -69,7 +71,7 @@ function clientFor(server: TripleServer, actor: string): TripleClient {
       return server.subscribe(actor, onMessage, since > 0 ? since : undefined);
     },
   };
-  const client = new TripleClient({ schema, transport });
+  const client = new TripleClient({ app, transport });
   client.connect();
   return client;
 }
@@ -84,7 +86,7 @@ export async function testCollab(): Promise<void> {
   check("backoff caps at 30s", capped === 30_000, String(capped));
 
   const server = new TripleServer({
-    schema,
+    app,
     queries: defineRegistry({ [titleOf.hash]: titleOf, [bodyOf.hash]: bodyOf }),
     mutations: defineMutations({ [bump.hash]: bump }),
   });
@@ -145,7 +147,7 @@ export async function testCollab(): Promise<void> {
     release = resolve;
   });
   const waiting = new TripleClient({
-    schema,
+    app,
     transport: {
       query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),

@@ -37,7 +37,7 @@ import {
   isMany,
   isNotCmp,
   manyTarget,
-  type AppSchema,
+  type BuiltSchema,
   type AnyFieldBuilder,
   type Collection,
   type EntityDef,
@@ -538,7 +538,7 @@ export class ReadCapture {
     }
   }
 
-  seal(schema: AppSchema, widen: boolean): SealedReadSet {
+  seal(schema: BuiltSchema, widen: boolean): SealedReadSet {
     for (const id of this.pointReads) {
       if (!this.touched.has(id) && !this.fullEntities.has(id)) {
         this.#e(id);
@@ -610,7 +610,7 @@ export class ReadCapture {
    * That wakes on any write of the attribute — a false positive, never a miss.
    * (E) keys of one model collapse to that model's attributes the same way.
    */
-  #widen(schema: AppSchema): void {
+  #widen(schema: BuiltSchema): void {
     const size = () => this.points.size + this.ranges.length;
     if (size() <= this.limits.maxKeys) return;
     this.widened = true;
@@ -743,7 +743,7 @@ export type FollowOne<E extends EntityDef, K extends RefKeys<E>> = E[K] extends 
  * The caller, supplied by the server from the connection (and by the client
  * for a local run). It is not a query argument. Reading `auth` puts the
  * caller in the sharing key, so two people do not share that execution.
- * With `Schema.withAuth`, `auth` is the auth row, or null when it has not
+ * With `Schema.configure({ auth })`, `auth` is the auth row, or null when it has not
  * been upserted. Without one, it is `{ _id }` of the connection.
  * `_id` is assigned by the system and is not writable.
  */
@@ -1459,7 +1459,7 @@ function plainValue(value: unknown): unknown {
   return value;
 }
 
-function querySets(db: QueryDb, schema: AppSchema, me: Id): QuerySets<Record<string, EntityDef>> {
+function querySets(db: QueryDb, schema: BuiltSchema, me: Id): QuerySets<Record<string, EntityDef>> {
   const sets: Record<string, QueryModel<EntityDef>> = {};
   for (const [name, entity] of Object.entries(schema.entities)) {
     sets[collectionName(name)] = queryModel(db, entity, me);
@@ -1674,7 +1674,7 @@ export class FunctionQuery<Args extends object, Result> {
 
 /**
  * `Query.not("done")` keeps the literal, so a `oneOf` rejects `Query.not("dne")`.
- * A function query is `app.query`, on the value `Schema.define` returns.
+ * A function query is `app.query`, on the value `Schema.configure(...).build` returns.
  */
 export const Query = {
   not<const T extends string | number | boolean>(value: T | readonly T[]): { readonly not: T | readonly T[] } {
@@ -1766,7 +1766,7 @@ export async function executeFunctionQuery(options: {
   query: AnyFunctionQuery;
   args: object;
   store: Readable;
-  schema: AppSchema;
+  schema: BuiltSchema;
   limits?: Partial<FnLimits>;
   /** When false, keep every fine key. The client does; the server widens. */
   widen?: boolean;

@@ -7,7 +7,9 @@ Every field except this one is last-write-wins per triple. A title, a status, an
 ```ts
 import { Schema } from "triple-sdk/schema";
 
-export const Doc = Schema.from({
+const AppSchema = Schema.configure();
+
+export const Doc = AppSchema.from({
   title: Schema.string(),
   body: Schema.collabText(),
 });

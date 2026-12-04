@@ -14,7 +14,7 @@ import { Query, toPayload } from "../sdk/shared/query.ts";
 import { Transaction } from "../sdk/shared/transaction.ts";
 import type { Triple } from "../sdk/shared/types.ts";
 import { policy } from "./server/policy.ts";
-import { Team, Todo, schema as appSchema } from "./shared/schema.ts";
+import { Team, Todo, app as demoApp } from "./shared/schema.ts";
 
 const USERS = 20;
 const TODOS = 20_000;      // 1k per user
@@ -43,7 +43,7 @@ function bench(label: string, storage: StorageAdapter) {
   const t0 = performance.now();
   storage.apply({ added: seedTriples, removed: [] }, "system");
   const seedMs = performance.now() - t0;
-  const server = new TripleServer({ schema: appSchema, policy, storage });
+  const server = new TripleServer({ app: demoApp, policy, storage });
 
   const q = Query.from(Todo).where("owner", { _id: "user_3" }).select({ text: true, completed: true });
   const query = time(
@@ -125,7 +125,7 @@ const direct: Transport = {
   transact: async (m) => memory.transact(m, "user_3"),
   broadcast: async (m) => memory.broadcast("user_3", m.payload),
 };
-const client = new TripleClient({ schema: appSchema, transport: direct });
+const client = new TripleClient({ app: demoApp, transport: direct });
 const live = client.watch(Query.from(Todo).where("owner", { _id: "user_3" }).select({ text: true, completed: true }));
 await live.ready;
 const rerun = time(() => {

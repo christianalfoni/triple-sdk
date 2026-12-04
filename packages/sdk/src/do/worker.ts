@@ -12,7 +12,7 @@ import type { DurableObjectState, DurableObjectNamespace } from "@cloudflare/wor
 import { TripleServer } from "../sdk/server/server.ts";
 import { DurableStorage } from "../sdk/server/durable.ts";
 import { createFetchHandler } from "../sdk/server/fetch.ts";
-import { schema, DEMO_USER } from "../demo/shared/schema.ts";
+import { app, DEMO_USER } from "../demo/shared/schema.ts";
 import { policy } from "../demo/server/policy.ts";
 import { seed } from "../demo/server/seed.ts";
 
@@ -27,7 +27,7 @@ export class WorkspaceCell {
 
   constructor(state: DurableObjectState) {
     const server = new TripleServer({
-      schema,
+      app,
       policy,
       storage: new DurableStorage(state.storage),
       retainLog: 10_000,

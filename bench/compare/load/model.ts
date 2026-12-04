@@ -15,7 +15,7 @@ export const DURATION_MS = 12_000;
 export const WRITE_EVERY_MS = 500;
 export const RUNS = 3;
 
-const auth = Schema.withAuth({ isAdmin: Schema.boolean(), teamId: Schema.string().optional() });
+const auth = Schema.configure({ auth: { isAdmin: Schema.boolean(), teamId: Schema.string().optional() } });
 const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
 const Team = auth.from({
   name: Schema.string(),
@@ -40,8 +40,8 @@ export const IssueClaim = auth.from({
 })
   .roles({ member: "team.members.user.auth" })
   .rules({ read: ["member"], update: ["member"] });
-const app = auth.define({ user: User, team: Team, member: Member, issue: Issue });
-const claimApp = auth.define({ user: User, team: Team, member: Member, issue: IssueClaim });
+export const app = auth.build({ user: User, team: Team, member: Member, issue: Issue });
+export const claimApp = auth.build({ user: User, team: Team, member: Member, issue: IssueClaim });
 export const Auth = app.$Auth;
 export const TeamModel = Team;
 export const UserModel = User;

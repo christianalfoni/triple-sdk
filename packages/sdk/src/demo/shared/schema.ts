@@ -11,16 +11,18 @@
 
 import { Schema } from "../../sdk/shared/schema.ts";
 
-export const User = Schema.from({
+const AppSchema = Schema.configure();
+
+export const User = AppSchema.from({
   name: Schema.string(),
 });
 
-export const Team = Schema.from({
+export const Team = AppSchema.from({
   name: Schema.string(),
   member: Schema.ref(User).multiple(),
 });
 
-export const Todo = Schema.from({
+export const Todo = AppSchema.from({
   text: Schema.string(), // required → `string`, no ?? "" anywhere
   completed: Schema.boolean(),
   owner: Schema.ref(User),
@@ -32,7 +34,7 @@ export const Todo = Schema.from({
 });
 
 // an entity is just its fields — the KEY here is its name (and its id prefix)
-export const app = Schema.define({ user: User, team: Team, todo: Todo });
+export const app = AppSchema.build({ user: User, team: Team, todo: Todo });
 export const schema = app.schema;
 
 export const DEMO_USER = "user_christian";

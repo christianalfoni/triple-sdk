@@ -16,11 +16,11 @@ import {
   TEAMS,
   TeamModel,
   UserModel,
+  app,
+  claimApp,
   claimRegistry,
-  claimSchema,
   mutations,
   registry,
-  schema,
 } from "./model.ts";
 
 process.env.WRITE_TRACE = "1";
@@ -31,7 +31,7 @@ mkdirSync(file.slice(0, file.lastIndexOf("/")) || ".", { recursive: true });
 const claim = process.env.GRANT === "claim";
 const storage = new SqliteStorage(file);
 const server = new TripleServer({
-  schema: claim ? claimSchema : schema,
+  app: claim ? claimApp : app,
   queries: claim ? claimRegistry : registry,
   mutations,
   storage,

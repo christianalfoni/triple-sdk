@@ -14,7 +14,7 @@ import { pathToFileURL } from "node:url";
 import { HttpTransport, TripleClient } from "triple-sdk/client";
 import { Query } from "triple-sdk/query";
 import { Schema, entitiesFromDeclaration } from "triple-sdk/schema";
-import { App, platform, User, schema as fixedSchema } from "app-schema";
+import { App, platform, User, schema as fixedSchema, WorkspaceSchema } from "app-schema";
 import type { WorkspaceDeclaration } from "workspace-platform";
 import { todos } from "./declarations/todos.ts";
 
@@ -24,10 +24,11 @@ const org = `org_smoke_${Math.floor(Math.random() * 1e6)}`;
 // The client's view of the declared schema: fixed entities + the declaration,
 // built the same way the cell builds it — same hash by construction.
 const fixed = { user: User, ...platform };
-const declared = entitiesFromDeclaration(todos, fixed);
-const schema = Schema.build({ ...fixed, ...declared });
+const declared = entitiesFromDeclaration(WorkspaceSchema, todos, fixed);
+const app = WorkspaceSchema.build({ ...fixed, ...declared });
+const schema = app.schema;
 // A typing shim: the declared entity, seen through the shape the code expects.
-const TodoShape = Schema.from({
+const TodoShape = WorkspaceSchema.from({
   text: Schema.string(),
   completed: Schema.boolean(),
   shared: Schema.boolean(),
@@ -49,7 +50,7 @@ function identity(actor: string, name: string, role = "member", email?: string):
 
 function member(actor: string, name: string, role = "member", email?: string): TripleClient {
   const client = new TripleClient({
-    schema,
+    app,
     transport: new HttpTransport(`${base}/w/${org}/api`, identity(actor, name, role, email)),
   });
   client.connect();
@@ -339,7 +340,7 @@ const modulePath = new URL("./.smoke-schema.mjs", import.meta.url);
 writeFileSync(modulePath, moduleText);
 const served = (await import(pathToFileURL(modulePath.pathname).href)) as { schema: { hash: string }; Todo: object };
 unlinkSync(modulePath);
-const rebuilt = Schema.build({ ...fixed, ...entitiesFromDeclaration(withOptional, fixed) }).hash;
+const rebuilt = WorkspaceSchema.build({ ...fixed, ...entitiesFromDeclaration(WorkspaceSchema, withOptional, fixed) }).schema.hash;
 // The browser resolves the module's imports through the platform bundle: it must export them.
 const bundle = await (await fetch(`${base}/platform/sdk.js`)).text();
 for (const name of moduleText.match(/import \{([^}]+)\}/)![1]!.split(",").map((n) => n.trim())) {

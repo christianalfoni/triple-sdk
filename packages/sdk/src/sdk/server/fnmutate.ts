@@ -155,7 +155,7 @@ export class MutationHost {
         mutation: fn,
         args: message.args,
         store: view,
-        schema: this.server.app,
+        schema: this.server.built,
         seed,
         actor,
         visible: (subject) => this.#visible(subject, actor, view),
@@ -180,7 +180,7 @@ export class MutationHost {
       const written = new Set<Id>();
       for (const triple of [...compiled.delta.added, ...compiled.delta.removed]) written.add(triple[0]);
       for (const subject of written) {
-        const entity = this.server.app.entities[subjectEntityName(subject)];
+        const entity = this.server.built.entities[subjectEntityName(subject)];
         if (!entity) continue;
         // A delete is authorized against the row that is going away. A create or
         // update is authorized per field against the row the write leaves behind.
@@ -238,7 +238,7 @@ export class MutationHost {
       const filter = createReadFilter(view, this.server.policy, actor);
       return triples.some((triple) => filter(triple));
     }
-    const entity = this.server.app.entities[subjectEntityName(subject)];
+    const entity = this.server.built.entities[subjectEntityName(subject)];
     if (!entity) return false;
     return accessAllows(view, entity, actor, subject);
   }

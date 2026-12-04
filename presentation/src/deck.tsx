@@ -325,12 +325,12 @@ function SchemaModels() {
       <Head kicker="Schema" title="Models, fields, and refs." />
       <Code
         lines={[
-          { code: "const Team = Schema.from({" },
+          { code: "const Team = AppSchema.from({" },
           { code: "  name: Schema.string(), // one attribute" },
           { code: "  members: Schema.many(() => Member, \"team\"), // nothing is stored" },
           { code: "})" },
           { code: "" },
-          { code: "const Member = Schema.from({" },
+          { code: "const Member = AppSchema.from({" },
           { code: "  team: Schema.ref(Team), // the stored triple: Member/team" },
           { code: "  user: Schema.ref(User)," },
           { code: "})" },
@@ -346,12 +346,12 @@ function Roles() {
       <Head kicker="Roles" title="A role ends on $Auth, or reads a boolean." />
       <Code
         lines={[
-          { code: "const schema = Schema.withAuth({ isAdmin: Schema.boolean() })" },
-          { code: "const User = schema.from({" },
+          { code: "const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } })" },
+          { code: "const User = AppSchema.from({" },
           { code: "  name: Schema.string()," },
           { code: "  auth: Schema.ref(\"$Auth\"), // the path ends on this ref" },
           { code: "})" },
-          { code: "const Issue = schema.from({" },
+          { code: "const Issue = AppSchema.from({" },
           { code: "  author: Schema.ref(User)," },
           { code: "  team: Schema.ref(Team)," },
           { code: "})" },
@@ -638,7 +638,7 @@ function Collab() {
       <Head kicker="Collaborative text" title="One field merges. The rest of the row does not." />
       <Code
         lines={[
-          { code: "const Doc = Schema.from({" },
+          { code: "const Doc = AppSchema.from({" },
           { code: "  title: Schema.string()," },
           { code: "  body: Schema.collabText(), // one triple. The value is a Yjs document." },
           { code: "});" },
@@ -776,7 +776,7 @@ function OfflineVisual({ step }: { step: number }) {
       <Code
         lines={[
           { code: "const client = new TripleClient({" },
-          { code: "  schema," },
+          { code: "  app," },
           { code: "  transport," },
           { code: "  persistence: indexedDbPersistence({ name: \"app\" })," },
           { code: "});" },

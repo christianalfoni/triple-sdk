@@ -4,19 +4,19 @@ A workspace is a schema, a set of functions, and one server. The client never se
 
 ## Schema
 
-Names come from the keys in `Schema.build`. A ref's id prefix is that name: `issue_…` is an issue.
+Configure the schema first, derive the models from it, then build the app from those models. Names come from the keys in `build`. A ref's id prefix is that name: `issue_…` is an issue.
 
 ```ts
 import { Schema } from "triple-sdk/schema";
 
-const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 
-const User = auth.from({
+const User = AppSchema.from({
   name: Schema.string(),
   auth: Schema.ref("$Auth"),
 });
 
-const Issue = auth.from({
+const Issue = AppSchema.from({
   title: Schema.string(),
   status: Schema.string(),
   owner: Schema.ref(User),
@@ -25,8 +25,7 @@ const Issue = auth.from({
   .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
   .rules({ read: ["owner", "admin"], update: ["owner", "admin"] });
 
-const app = auth.define({ User, Issue });
-export const schema = app.schema;
+export const app = AppSchema.build({ User, Issue });
 ```
 
 `.roles()` names a path that ends on a `$Auth` ref, or a boolean on the auth row. `"owner.auth"` holds when that id is `auth._id`. `"$auth.isAdmin"` holds when the boolean is true. `.rules({ read: ["owner", { roles: ["teammate"], where: { status: Query.not("draft") } }] })` allows the verb when any entry holds. A string is one role. A `{ roles, where }` entry requires every named role and a row that matches the where. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
@@ -65,14 +64,14 @@ import { createHttpHandler } from "triple-sdk/server/http";
 import { queryRegistry, mutationRegistry } from "./queries.registry.ts";
 
 const server = new TripleServer({
-  schema,
+  app,
   queries: queryRegistry,
   mutations: mutationRegistry,
 });
 
 // createHttpHandler(server, (req) => actorIdFrom(req))
 // The verified token writes the auth row. Clients cannot.
-server.auth.upsert(actorId, { isAdmin });
+server.auth.upsert(actorId, { isAdmin }); // typed: the fields come from Schema.configure({ auth })
 ```
 
 Identity comes from the connection. It is not a field of the message. `server.auth.upsert` and `server.auth.delete` commit through the normal path, so a connected caller is refreshed and their queries re-run. An unknown hash is an error. A schema fingerprint the server does not accept is `schema_mismatch`.
@@ -85,7 +84,7 @@ The registry is generated. See [Build step and versioning](build-and-versioning.
 import { TripleClient, HttpTransport, indexedDbPersistence } from "triple-sdk/client";
 
 const client = new TripleClient({
-  schema,
+  app,
   transport: new HttpTransport("/api"),
   persistence: indexedDbPersistence({ name: "app" }),
 });

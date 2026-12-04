@@ -81,13 +81,13 @@ function mainTransport(server: TripleServer, actor: string): Transport {
 }
 
 async function benchMain(subscribers: number): Promise<void> {
-  const server = new TripleServer({ schema });
+  const server = new TripleServer({ app });
   seed(server);
   const clients: TripleClient[] = [];
   const ready: Promise<void>[] = [];
   for (let index = 0; index < subscribers; index++) {
     const owner = `user_${index % OWNERS}`;
-    const client = new TripleClient({ schema, transport: mainTransport(server, `sub_${index}`) });
+    const client = new TripleClient({ app, transport: mainTransport(server, `sub_${index}`) });
     client.connect();
     const live = client.watch(
       Rows.from(Issue).where("owner", { _id: owner }).select({ title: true, status: true }),
@@ -133,7 +133,7 @@ async function benchMain(subscribers: number): Promise<void> {
 }
 
 async function benchFn(subscribers: number): Promise<void> {
-  const server = new TripleServer({ schema, queries: registry });
+  const server = new TripleServer({ app, queries: registry });
   seed(server);
   for (let index = 0; index < subscribers; index++) {
     const owner = `user_${index % OWNERS}`;
@@ -195,7 +195,7 @@ async function timed(fn: () => void | Promise<void>, writes: number): Promise<nu
   return (performance.now() - start) / writes;
 }
 
-const benchAuth = Schema.withAuth({ isAdmin: Schema.boolean() });
+const benchAuth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 const BenchUser = benchAuth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
 type BenchTeamFields = {
   name: FieldBuilder<"string", false, false>;
@@ -222,7 +222,7 @@ const BenchIssue = benchAuth.from({
 })
   .roles({ member: "team.members.user.auth" })
   .rules({ read: ["member"], update: ["member"] });
-const accessApp = benchAuth.define({
+const accessApp = benchAuth.build({
   user: BenchUser,
   team: BenchTeam,
   member: BenchMember,
@@ -284,7 +284,7 @@ function retitle(server: TripleServer): void {
 }
 
 async function benchShared(subscribers: number): Promise<void> {
-  const server = new TripleServer({ schema: accessSchema, queries: accessRegistry });
+  const server = new TripleServer({ app: accessApp, queries: accessRegistry });
   seedTeams(server, subscribers);
   await watchTeams(server, subscribers);
   server.functions.resetStats();
@@ -333,7 +333,7 @@ async function benchPerActor(subscribers: number): Promise<void> {
       delete: () => true,
     }),
   });
-  const server = new TripleServer({ schema: accessSchema, policy: closure, queries: accessRegistry });
+  const server = new TripleServer({ app: accessApp, policy: closure, queries: accessRegistry });
   seedTeams(server, subscribers);
   await watchTeams(server, subscribers);
   server.functions.resetStats();
@@ -374,7 +374,7 @@ console.log(
 await benchCoverage();
 
 async function benchCoverage(): Promise<void> {
-  const server = new TripleServer({ schema, queries: registry });
+  const server = new TripleServer({ app, queries: registry });
   seed(server);
   const owner = { owner: { _id: "user_0" } };
   let wireBytes = 0;
@@ -396,7 +396,7 @@ async function benchCoverage(): Promise<void> {
   });
 
   server.functions.resetStats();
-  const client = new TripleClient({ schema, transport: transportFor("user_0") });
+  const client = new TripleClient({ app, transport: transportFor("user_0") });
   const coldStart = performance.now();
   const cold = client.watch(openCount, owner);
   await cold.ready;
@@ -451,7 +451,7 @@ async function benchMutations(): Promise<void> {
     await db.issues.update(args.id, { status: "done" });
   });
   const mutations = defineMutations({ [closeOne.hash]: closeOne });
-  const server = new TripleServer({ schema, queries: registry, mutations });
+  const server = new TripleServer({ app, queries: registry, mutations });
   seed(server);
   const subscribers = 100;
   for (let index = 0; index < subscribers; index++) {
@@ -491,7 +491,7 @@ async function benchMutations(): Promise<void> {
     release = resolve;
   });
   const client = new TripleClient({
-    schema,
+    app,
     transport: {
       query: async (message) => server.query(message, "user_0"),
       transact: async (message) => server.transact(message, "user_0"),

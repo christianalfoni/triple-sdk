@@ -12,7 +12,7 @@ import { TripleClient } from "../../packages/sdk/src/sdk/client/index.ts";
 import { WebSocketTransport } from "../../packages/sdk/src/sdk/client/transport.ts";
 import { listenTripleSockets } from "../../packages/sdk/src/sdk/server/ws.ts";
 import { TripleServer } from "../../packages/sdk/src/sdk/server/server.ts";
-import { Auth, Issue, Member, PER_TEAM, TEAMS, TeamModel, UserModel, openCount, registry, schema } from "./workload.ts";
+import { Auth, Issue, Member, PER_TEAM, TEAMS, TeamModel, UserModel, openCount, registry, schema, app } from "./workload.ts";
 import { mb, percentile, round } from "./stats.ts";
 
 const PORT = Number(process.env.PORT ?? 8788);
@@ -44,7 +44,7 @@ function seed(server: TripleServer, subscribers: number): void {
 
 if (process.argv.includes("--serve")) {
   const subscribers = Number(process.env.SUBSCRIBERS ?? 10_000);
-  const server = new TripleServer({ schema, queries: registry });
+  const server = new TripleServer({ app, queries: registry });
   seed(server, subscribers);
   const listening = await listenTripleSockets(server, PORT);
   process.stdout.write(`ready ${PORT} subscribers=${subscribers}\n`);
@@ -80,7 +80,7 @@ async function measure(subscribers: number): Promise<void> {
       const team = index % TEAMS;
       const transport = new WebSocketTransport(`${URL}?actor=${encodeURIComponent(`$Auth_${index}`)}`);
       transports.push(transport);
-      const client = new TripleClient({ schema, transport });
+      const client = new TripleClient({ app, transport });
       const started = performance.now();
       client.connect();
       const live = client.watch(openCount, { team: { _id: `team_${team}` } });

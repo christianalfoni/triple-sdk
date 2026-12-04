@@ -2,21 +2,22 @@
  * SPEC §4 — Schema.
  *
  * Entities, not bare predicates. An entity is JUST its fields — a plain object —
- * and its name is the key it is registered under in `Schema.build`, stated exactly
+ * and its name is the key it is registered under in `build`, stated exactly
  * once. The namespaced predicate (`todo/text`) is GENERATED for the triple layer,
  * which is unchanged underneath (§1–§3).
  *
- *   const User = Schema.from({ name: Schema.string() });
- *   const Team = Schema.from({ member: Schema.ref(User).multiple() });
- *   const Todo = Schema.from({
+ *   const AppSchema = Schema.configure();
+ *   const User = AppSchema.from({ name: Schema.string() });
+ *   const Team = AppSchema.from({ member: Schema.ref(User).multiple() });
+ *   const Todo = AppSchema.from({
  *     text: Schema.string(),
  *     owner: Schema.ref(User),      // a ref KNOWS its target entity
  *     team: Schema.ref(Team),
  *   });
- *   const schema = Schema.build({ user: User, team: Team, todo: Todo });
+ *   const app = AppSchema.build({ user: User, team: Team, todo: Todo });
  *
- * `from` defines ONE unit, `build` assembles them — the same pairing the policy
- * side uses (`Policy.from` / `Policy.build` under `definePolicy`, §10). `Schema.build` STAMPS each
+ * The schema is configured first (`auth`, when the app has callers), models are
+ * derived from it with `from`, and `build` assembles them. `build` STAMPS each
  * entity with its key (a hidden symbol property), which is how `Query.from(Todo)`
  * and `tx.edit(Todo, …)` know the predicate namespace without being handed the
  * registry — see `entityName`.
@@ -199,7 +200,7 @@ export type ObjectShape = Record<
 
 /**
  * One entity: its fields, plus a many-relation or the non-enumerable
- * `.roles()` / `.rules()` chain. The NAME is the key in `Schema.build` (§4.6).
+ * `.roles()` / `.rules()` chain. The NAME is the key in `build` (§4.6).
  */
 export type EntityDef = Record<string, AnyFieldBuilder | AnyMany | ((...args: any[]) => any)>;
 
@@ -392,9 +393,29 @@ type Uncap<S extends string> = S extends `${infer Head}${infer Tail}` ? `${Lower
 /** `Issue` and `issue` both name the collection `issues`. */
 export type Collection<S extends string> = Plural<Uncap<S>>;
 
-/** Models grouped by `Schema.define`, plus the built schema and its functions. */
-export type Defined<Es extends Entities, Auth = { readonly _id: string }> = {
-  readonly schema: AppSchema<Es>;
+/** Type only: carries an app's auth row. Nothing is stored under it. */
+export declare const AUTH_ROW: unique symbol;
+
+/** Any auth row: an id and unknown fields. What a server sees when its app's auth type is not known. */
+export type AnyAuthRow = { readonly _id: string; readonly [field: string]: unknown };
+
+/**
+ * What the server and the client read from an app: the built schema. The auth
+ * row type rides along on `AUTH_ROW`, so `server.auth.upsert` is typed.
+ */
+export type AnyApp = { readonly schema: BuiltSchema; readonly [AUTH_ROW]?: unknown };
+
+/** The auth row an app was configured with, or `AnyAuthRow` when that is not known. */
+export type AuthOf<A> = A extends { readonly [AUTH_ROW]?: infer Auth }
+  ? unknown extends Auth
+    ? AnyAuthRow
+    : Auth
+  : AnyAuthRow;
+
+/** What `configure(...).build` returns: the models, the built schema, and its functions. */
+export type App<Es extends Entities = Entities, Auth = { readonly _id: string }> = {
+  readonly schema: BuiltSchema<Es>;
+  readonly [AUTH_ROW]?: Auth;
   query<Args extends object, Result>(
     fn: (db: QuerySets<Es>, ctx: { readonly auth: Auth | null }, args: Args) => Result | Promise<Result>,
     hash?: string,
@@ -423,7 +444,7 @@ function functionBuilder(kind: "query" | "mutation"): FunctionBuilder {
   return builder;
 }
 
-/** Plural of a `Schema.build` key. `issue` → `issues`, `issueClaim` → `issueClaims`. */
+/** Plural of a `build` key. `issue` → `issues`, `issueClaim` → `issueClaims`. */
 export function pluralize(name: string): string {
   if (/(?:ch|sh|s|x|z)$/.test(name)) return `${name}es`;
   if (/[^aeiou]y$/.test(name)) return `${name.slice(0, -1)}ies`;
@@ -447,9 +468,9 @@ const MODELS = Symbol("schemaModels");
 /**
  * The name an entity was registered under. Everything downstream of the schema —
  * the query builder, transactions, policy assembly — resolves names through this,
- * so the object key in `Schema.build` is the ONLY place a name is ever written.
+ * so the object key in `build` is the ONLY place a name is ever written.
  */
-/** The models `Schema.define` grouped this entity with, if it has been grouped. */
+/** The models `build` grouped this entity with, if it has been built. */
 export function entityModels(entity: EntityDef): Entities | undefined {
   return (entity as { [MODELS]?: Entities })[MODELS];
 }
@@ -458,7 +479,7 @@ export function entityName(entity: EntityDef): string {
   const name = (entity as { [ENTITY_NAME]?: string })[ENTITY_NAME];
   if (name === undefined) {
     throw new Error(
-      "This entity has no name yet: names come from the key in Schema.build({ … }). " +
+      "This entity has no name yet: names come from the key in build({ … }). " +
         "Register the entity there (in the module that defines it) before using it.",
     );
   }
@@ -482,7 +503,7 @@ export function predicateOf(entity: EntityDef, field: string): string {
  * Shared by both sides. Pure DATA — this module knows nothing about policies;
  * the server pairs rules with it via `Policy.build(schema, …)` (§10.1).
  */
-export class AppSchema<Es extends Entities = Entities> {
+export class BuiltSchema<Es extends Entities = Entities> {
   /** The flat predicate map (`"todo/text" → Field`) the runtime layers consume. */
   readonly flat: Schema;
   /** The schema generation (§7.3). */
@@ -649,115 +670,79 @@ function schemaRef(
   return new FieldBuilder({ type: "ref", multiple: false, optional: false }, target as EntityDef);
 }
 
-export const Schema = {
-  /**
-   * Define ONE entity: `Schema.from({ text: Schema.string(), … })`. Runtime-wise
-   * an entity IS its fields object — this returns it unchanged — but declaring
-   * through `from` checks every value is a field builder AT THE DEFINITION, not
-   * three files away where the registry assembles.
-   */
-  from<F extends EntityDef>(fields: F): F {
-    checkFields(fields);
-    return fields;
-  },
+/** Auth fields are primitives: a string, a number, a boolean, or `Schema.oneOf`. */
+export type AuthShape = Record<string, FieldBuilder<"string" | "number" | "boolean", false, boolean, unknown, unknown>>;
 
-  /**
-   * An auth shape, then the models. Fields are primitives: a boolean, a string,
-   * a number, or `Schema.oneOf`. Refs are rejected. `$Auth` is created for you
-   * and `schema.define` accepts only models from this factory.
-   *
-   *   const schema = Schema.withAuth({ isAdmin: Schema.boolean() })
-   *   const User = schema.from({ name: Schema.string(), auth: Schema.ref("$Auth") })
-   */
-  withAuth<const A extends Record<string, FieldBuilder<"string" | "number" | "boolean", false, boolean, unknown, unknown>>>(
-    fields: A,
-  ) {
-    const factory = nextFactory++;
-    for (const [name, builder] of Object.entries(fields)) {
+/**
+ * What `Schema.configure` returns. Models are derived from it with `from`, and
+ * the app is built from those models with `build`. `build` accepts only models
+ * from this same configured schema.
+ */
+export type ConfiguredSchema<A, Extra extends Entities, Auth> = {
+  from<F extends EntityDef>(fields: F): AuthModel<F, A>;
+  build<Es extends Record<string, EntityDef>>(entities: Es): App<Es & Extra, Auth>;
+};
+
+function configureSchema(auth: AuthShape | undefined) {
+  const factory = nextFactory++;
+  let authFields: EntityDef | undefined;
+  if (auth) {
+    for (const [name, builder] of Object.entries(auth)) {
       assertAuthField(name, builder);
     }
-    const authFields = { ...fields };
-    const self: RuleFn = ({ auth, row }) => ({ read: auth?._id === row._id });
+    authFields = { ...auth };
+    const self: RuleFn = ({ auth: caller, row }) => ({ read: caller?._id === row._id });
     Object.defineProperty(authFields, RULES, { value: self, enumerable: false });
     Object.defineProperty(authFields, FACTORY, { value: factory });
+  }
 
-    const from = <F extends EntityDef>(modelFields: F): AuthModel<F, A> => {
-      checkFields(modelFields);
-      const attachRules = (known: Readonly<Record<string, string>>) => {
-        const rules = (spec: RuleListInput) => {
-          if (typeof spec === "function" || spec === null || typeof spec !== "object" || Array.isArray(spec)) {
-            throw new Error(
-              'rules() takes { read: ["owner", { roles: ["teammate"], where: { status: Query.not("draft") } }] }.',
-            );
-          }
-          assertRuleList(spec, known);
-          Object.defineProperty(modelFields, RULES, {
-            value: compileRuleList(spec),
-            enumerable: false,
-            configurable: true,
-          });
-          return modelFields;
-        };
-        Object.defineProperty(modelFields, "rules", { enumerable: false, configurable: true, value: rules });
-      };
-      attachRules({});
-      const roles = (spec: Record<string, string>) => {
-        for (const [name, path] of Object.entries(spec)) {
-          if (typeof path !== "string" || !isRoleValue(path)) {
-            throw new Error(`Role "${name}" needs a path ending on $Auth, or "$auth.<boolean>".`);
-          }
+  const from = (modelFields: EntityDef) => {
+    checkFields(modelFields);
+    const attachRules = (known: Readonly<Record<string, string>>) => {
+      const rules = (spec: RuleListInput) => {
+        if (typeof spec === "function" || spec === null || typeof spec !== "object" || Array.isArray(spec)) {
+          throw new Error(
+            'rules() takes { read: ["owner", { roles: ["teammate"], where: { status: Query.not("draft") } }] }.',
+          );
         }
-        Object.defineProperty(modelFields, ROLES, { value: spec, enumerable: false, configurable: true });
-        attachRules(spec);
+        assertRuleList(spec, known);
+        Object.defineProperty(modelFields, RULES, {
+          value: compileRuleList(spec),
+          enumerable: false,
+          configurable: true,
+        });
         return modelFields;
       };
-      Object.defineProperty(modelFields, "roles", { enumerable: false, configurable: true, value: roles });
-      Object.defineProperty(modelFields, FACTORY, { value: factory });
-      return modelFields as AuthModel<F, A>;
+      Object.defineProperty(modelFields, "rules", { enumerable: false, configurable: true, value: rules });
     };
-
-    const define = <Es extends Record<string, EntityDef>>(entities: Es) => {
-      for (const [name, entity] of Object.entries(entities)) {
-        if (name === "$Auth") throw new Error('"$Auth" is reserved for the auth entity.');
-        if (modelFactory(entity) !== factory) {
-          throw new Error(`"${name}" was not built from this schema. Use schema.from().`);
+    attachRules({});
+    const roles = (spec: Record<string, string>) => {
+      for (const [name, path] of Object.entries(spec)) {
+        if (typeof path !== "string" || !isRoleValue(path)) {
+          throw new Error(`Role "${name}" needs a path ending on $Auth, or "$auth.<boolean>".`);
         }
       }
-      const all = { ...entities, $Auth: authFields } as Es & { $Auth: A };
-      resolveNamedRefs(all);
-      return Schema.define(all as unknown as Es & { $Auth: EntityDef }) as unknown as Defined<
-        Es & { $Auth: A },
-        AuthFieldsOf<A>
-      >;
+      Object.defineProperty(modelFields, ROLES, { value: spec, enumerable: false, configurable: true });
+      attachRules(spec);
+      return modelFields;
     };
+    Object.defineProperty(modelFields, "roles", { enumerable: false, configurable: true, value: roles });
+    Object.defineProperty(modelFields, FACTORY, { value: factory });
+    return modelFields;
+  };
 
-    return { from, define };
-  },
-
-  /** Assemble the app's schema: `Schema.build({ user: User, team: Team, todo: Todo })`. */
-  build<Es extends Entities>(entities: Es): AppSchema<Es> {
-    return new AppSchema(entities);
-  },
-
-  /**
-   * Group the models. A query sees each key as a plural on `db`: `Issue` and
-   * `issue` are both `db.issues`. Attach `.roles()` and `.rules()` before
-   * reading `.schema`: that is when the fingerprint is taken.
-   */
-  define<Es extends { [K in keyof Es]: EntityDef }>(entities: Es): Defined<Es> {
-    for (const entity of Object.values(entities)) {
-      Object.defineProperty(entity, MODELS, {
-        value: entities,
-        enumerable: false,
-        configurable: true,
-      });
+  const build = (entities: Entities) => {
+    for (const [name, entity] of Object.entries(entities)) {
+      if (name === "$Auth") throw new Error('"$Auth" is reserved for the auth entity.');
+      if (modelFactory(entity) !== factory) {
+        throw new Error(`"${name}" was not derived from this schema. Use schema.from().`);
+      }
     }
-    let built: AppSchema<Es> | undefined;
+    const all: Entities = authFields ? { ...entities, $Auth: authFields } : { ...entities };
+    resolveNamedRefs(all);
+    const built = new BuiltSchema(all);
     const api = {
-      get schema(): AppSchema<Es> {
-        if (!built) built = new AppSchema(entities);
-        return built;
-      },
+      schema: built,
       query(fn: (...args: never[]) => unknown, hash?: string) {
         return functionBuilder("query")(fn, hash);
       },
@@ -765,8 +750,33 @@ export const Schema = {
         return functionBuilder("mutation")(fn, hash);
       },
     };
-    return Object.assign(api, entities) as Defined<Es>;
-  },
+    return Object.assign(api, all);
+  };
+
+  return { from, build };
+}
+
+function configure<const A extends AuthShape>(options: {
+  auth: A;
+}): ConfiguredSchema<A, { $Auth: A }, AuthFieldsOf<A>>;
+function configure(options?: { auth?: undefined }): ConfiguredSchema<{}, {}, { readonly _id: string }>;
+function configure(options: { auth?: AuthShape } = {}): unknown {
+  return configureSchema(options.auth);
+}
+
+export const Schema = {
+  /**
+   * Configure the schema first. Models are derived from it, and the app is
+   * built from those models:
+   *
+   *   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } })
+   *   const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") })
+   *   const app = AppSchema.build({ User })
+   *
+   * `auth` is optional. Without it there is no `$Auth` entity, and a role
+   * cannot name one.
+   */
+  configure,
 
   string: () =>
     new FieldBuilder<"string", false, false>({
@@ -1029,7 +1039,7 @@ export function schemaHash(entities: Entities): string {
           optional: builder.field.optional,
           shape: builder.field.shape ?? null,
           values: builder.field.values ?? null,
-          // Ref targets are named too — stamped by the AppSchema constructor
+          // Ref targets are named too — stamped by the BuiltSchema constructor
           // before this runs. An unregistered target throws a naming error here,
           // which is the eager failure we want.
           target: builder.field.type === "ref" ? entityName(refTarget(builder)!) : null,
@@ -1076,13 +1086,18 @@ export type SchemaDeclaration = { entities: Record<string, EntityDeclaration> };
 const ENTITY_NAME_RULE = /^[a-z][a-zA-Z0-9]*$/; // ids are `<name>_…`, so no underscores
 const FIELD_NAME_RULE = /^[a-z][a-zA-Z0-9]*$/;
 
+/** The part of a configured schema that derives a model. */
+export type ModelSource = { from<F extends EntityDef>(fields: F): F };
+
 /**
- * Build entities from a declaration. `base` are entities that already exist
- * (a workspace's fixed ones): declared refs may target them, and a declared
- * name may not shadow them. Returns ONLY the declared entities — spread them
- * next to `base` into `Schema.build`. Every problem is thrown with its path.
+ * Build entities from a declaration, derived from `schema` like any model.
+ * `base` are entities that already exist (a workspace's fixed ones): declared
+ * refs may target them, and a declared name may not shadow them. Returns ONLY
+ * the declared entities — spread them next to `base` into the same schema's
+ * `build`. Every problem is thrown with its path.
  */
 export function entitiesFromDeclaration(
+  schema: ModelSource,
   declaration: SchemaDeclaration,
   base: Entities = {},
 ): Entities {
@@ -1116,6 +1131,9 @@ export function entitiesFromDeclaration(
       out[name]![field] = builderFromDeclaration(spec, where, target);
     }
   }
+  // Derive each one only once its fields are in: `from` checks them. The
+  // object stays the same, so refs captured above still point at it.
+  for (const entity of Object.values(out)) schema.from(entity);
   return out;
 }
 

@@ -1,6 +1,6 @@
 # Schema and access
 
-`Schema.from` checks that every value is a field builder. `Schema.build` stamps each entity with the key you gave it. That key is the id prefix and the predicate namespace: field `title` on `issue` is the predicate `issue/title`.
+A schema is configured first: `Schema.configure()`, or `Schema.configure({ auth: { … } })` when the app has callers. Models are derived from it: `AppSchema.from` checks that every value is a field builder. `AppSchema.build` assembles the models into the app and stamps each entity with the key you gave it. That key is the id prefix and the predicate namespace: field `title` on `issue` is the predicate `issue/title`. `build` throws on a model derived from a different configured schema. The server and the client both take the app: `new TripleServer({ app })`, `new TripleClient({ app, transport })`.
 
 ```ts
 title: Schema.string()                 // required string
@@ -17,14 +17,14 @@ A value that does not match the field is rejected at the write, on the client dr
 ## Roles and rules
 
 ```ts
-const schema = Schema.withAuth({ isAdmin: Schema.boolean() });
+const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 
-const User = schema.from({
+const User = AppSchema.from({
   name: Schema.string(),
   auth: Schema.ref("$Auth"),
 });
 
-const Issue = schema.from({
+const Issue = AppSchema.from({
   title: Schema.string(),
   status: Schema.oneOf("draft", "open", "done"),
   notes: Schema.string(),
@@ -41,10 +41,10 @@ const Issue = schema.from({
     },
   });
 
-const app = schema.define({ User, Issue });
+const app = AppSchema.build({ User, Issue });
 ```
 
-`Schema.withAuth` takes primitives only: string, number, boolean, `oneOf`. A ref there is a type error and a runtime error. It creates the `$Auth` entity. Every row has `_id`, assigned by the system and not writable. `auth` in a query is that row, or null when the connection has no caller. `auth._id` is the caller. The `$` prefix is only the role string `"$auth.isAdmin"`. A User is ordinary app data whose `auth` ref points at `$Auth`.
+`auth` takes primitives only: string, number, boolean, `oneOf`. A ref there is a type error and a runtime error. It creates the `$Auth` entity. Every row has `_id`, assigned by the system and not writable. `auth` in a query is that row, or null when the connection has no caller. `auth._id` is the caller. The `$` prefix is only the role string `"$auth.isAdmin"`. A User is ordinary app data whose `auth` ref points at `$Auth`.
 
 A role is a path of field names that ends on a `$Auth` ref, or `"$auth.<field>"` for a boolean on the auth row. `"owner.auth"` walks the user and then `auth`, and holds when that id is `auth._id`. `"team.members.user.auth"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, then the user, then `auth`. `"$auth.isAdmin"` holds when that boolean is true. A path that stops earlier, such as `"owner"`, is a type error. So is an unknown field or a field that is not boolean. The server throws the same errors when it starts. The path is not extended past its last segment.
 

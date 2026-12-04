@@ -10,7 +10,7 @@ import { MutationRejected, defineMutations } from "../sdk/shared/fnmutate.ts";
 import { Query, defineRegistry, wireHash } from "../sdk/shared/fnquery.ts";
 import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
-const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 const UserM = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
 const IssueM = auth.from({
   title: Schema.string(),
@@ -21,7 +21,7 @@ const IssueM = auth.from({
 })
   .roles({ owner: "owner.auth", assignee: "assignee.auth" })
   .rules({ read: ["owner", "assignee"], update: ["owner"] });
-const app = auth.define({ user: UserM, issue: IssueM });
+const app = auth.build({ user: UserM, issue: IssueM });
 const schema = app.schema;
 
 const closeIssue = app.mutation(async (db, _ctx, args: { id: Ref<typeof IssueM> }) => {
@@ -55,7 +55,7 @@ function check(label: string, ok: boolean, detail?: string): void {
 }
 
 function server(): TripleServer {
-  const created = new TripleServer({ schema, queries: registry, mutations });
+  const created = new TripleServer({ app, queries: registry, mutations });
   const tx = created.transaction();
   tx.edit(app.$Auth, "$Auth_a").isAdmin = false;
   tx.edit(app.$Auth, "$Auth_b").isAdmin = false;
@@ -183,7 +183,7 @@ async function testClientRoundTrip(): Promise<void> {
     return host.mutations.run(message, "$Auth_a");
   };
 
-  const client = new TripleClient({ schema, transport, actor: "$Auth_a" });
+  const client = new TripleClient({ app, transport, actor: "$Auth_a" });
   const live = client.watch(openCount);
   await live.ready;
   check("the watch starts at one open issue", live.data === 1, String(live.data));
@@ -207,7 +207,7 @@ async function testClientRoundTrip(): Promise<void> {
   host.commit(reopen);
   await host.functions.idle();
   const reader = new TripleClient({
-    schema,
+    app,
     actor: "$Auth_a",
     transport: {
       query: async (message) => host.query(message, "$Auth_a"),
@@ -235,7 +235,7 @@ async function testClientRoundTrip(): Promise<void> {
 
   fail = true;
   block = false;
-  const offlineClient = new TripleClient({ schema, transport, actor: "$Auth_a" });
+  const offlineClient = new TripleClient({ app, transport, actor: "$Auth_a" });
   const offlineWatch = offlineClient.watch(openCount);
   await offlineWatch.ready;
   // The owner's issue is done from the first close. Mint offline so there is a queued call.

@@ -6,12 +6,14 @@ import { Query, type EntityRow, type FunctionQueryResult } from "./fnquery.ts";
 import { Schema, type FieldBuilder } from "./schema.ts";
 import type { Ref } from "./types.ts";
 
+const AppSchema = Schema.configure();
+
 type Equal<X, Y> =
   (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? true : false;
 type Expect<T extends true> = T;
 
-const User = Schema.from({ name: Schema.string() });
-const Issue = Schema.from({
+const User = AppSchema.from({ name: Schema.string() });
+const Issue = AppSchema.from({
   title: Schema.string(),
   status: Schema.string(),
   note: Schema.string().optional(),
@@ -19,7 +21,7 @@ const Issue = Schema.from({
   updatedAt: Schema.number(),
 });
 
-const app = Schema.define({ user: User, issue: Issue });
+const app = AppSchema.build({ user: User, issue: Issue });
 
 const openForMe = app.query(async (db, { auth }) => {
   const open = await db.issues.where({ owner: auth?._id, status: Query.not("done") }).select({ title: true });

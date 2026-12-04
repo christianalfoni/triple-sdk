@@ -21,11 +21,11 @@ const { TripleClient } = await import("../sdk/client/client.ts");
 const { createHooks } = await import("../sdk/client/react.ts");
 const { Query } = await import("../sdk/shared/query.ts");
 const { Transaction } = await import("../sdk/shared/transaction.ts");
-const { schema, Todo, User, DEMO_USER } = await import("./shared/schema.ts");
+const { app, Todo, User, DEMO_USER } = await import("./shared/schema.ts");
 const { policy } = await import("./server/policy.ts");
 type Transport = import("../sdk/client/transport.ts").Transport;
 
-const server = new TripleServer({ schema, policy, storage: new MemoryStorage() });
+const server = new TripleServer({ app, policy, storage: new MemoryStorage() });
 const seed = new Transaction(server.schema, server.storage);
 seed.edit(User, DEMO_USER).name = "Christian";
 seed.edit(Todo, "todo_h1").text = "hook it up";
@@ -43,7 +43,7 @@ const transport: Transport = {
   deltas: (getSince, onMessage) =>
     server.subscribe(DEMO_USER, onMessage, getSince() > 0 ? getSince() : undefined),
 };
-const client = new TripleClient({ schema, transport });
+const client = new TripleClient({ app, transport });
 client.connect();
 const { useQuery } = createHooks(client);
 

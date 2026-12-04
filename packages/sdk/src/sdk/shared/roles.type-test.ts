@@ -5,14 +5,15 @@
 import { Query, type Selected } from "./fnquery.ts";
 import { Schema, type FieldBuilder, type FieldReads, type ManyBuilder } from "./schema.ts";
 import type { Ref } from "./types.ts";
+import type { TripleServer } from "../server/server.ts";
 
 type Equal<X, Y> =
   (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? true : false;
 type Expect<T extends true> = T;
 
-const schema = Schema.withAuth({ isAdmin: Schema.boolean() });
+const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 
-const User = schema.from({
+const User = AppSchema.from({
   name: Schema.string(),
   email: Schema.string(),
   auth: Schema.ref("$Auth"),
@@ -42,18 +43,18 @@ type CommentFields = {
   issue: FieldBuilder<"ref", false, false, IssueFields>;
 };
 
-const Team: TeamFields = schema.from({
+const Team: TeamFields = AppSchema.from({
   name: Schema.string(),
   members: Schema.many((): MemberFields => Member, "team"),
   issues: Schema.many((): IssueFields => Issue, "team"),
 });
 
-const Member: MemberFields = schema.from({
+const Member: MemberFields = AppSchema.from({
   team: Schema.ref((): TeamFields => Team),
   user: Schema.ref(User),
 });
 
-const Issue: IssueFields = schema.from({
+const Issue: IssueFields = AppSchema.from({
   title: Schema.string(),
   status: Schema.oneOf("draft", "open", "done"),
   notes: Schema.string(),
@@ -71,7 +72,7 @@ const Issue: IssueFields = schema.from({
     },
   });
 
-const Comment: CommentFields = schema.from({
+const Comment: CommentFields = AppSchema.from({
   body: Schema.string(),
   author: Schema.ref(User),
   issue: Schema.ref((): IssueFields => Issue),
@@ -79,7 +80,7 @@ const Comment: CommentFields = schema.from({
   .roles({ author: "author.auth", reader: "issue.team.members.user.auth" })
   .rules({ read: ["author", "reader"], update: ["author"] });
 
-const app = schema.define({ User, Team, Member, Issue, Comment });
+const app = AppSchema.build({ User, Team, Member, Issue, Comment });
 
 const openByAuth = app.query(async (db, { auth }) =>
   db.issues.where({ owner: { auth }, status: Query.not("done") }).select({ title: true, status: true }),
@@ -127,8 +128,8 @@ type _comments = Expect<Equal<Detail["comments"][number]["body"], string>>;
 const kept = Query.not("done");
 export const keptStatus = app.query(async (db) => db.issues.where({ status: kept }));
 
-const Note = schema.from({ meta: Schema.object({ x: Schema.number(), y: Schema.number() }) });
-const notes = schema.define({ Note });
+const Note = AppSchema.from({ meta: Schema.object({ x: Schema.number(), y: Schema.number() }) });
+const notes = AppSchema.build({ Note });
 const replaceMeta = notes.mutation(async (db, _ctx, { id }: { id: Ref<typeof Note> }) => {
   await db.notes.update(id, { meta: { x: 1, y: 2 } });
 });
@@ -158,24 +159,24 @@ type _authAdmin = Expect<Equal<Awaited<ReturnType<typeof seesAdmin.fn>>, boolean
 type _noSchemaNot = Expect<Equal<"not" extends keyof typeof Schema ? true : false, false>>;
 
 // @ts-expect-error auth fields are primitives
-Schema.withAuth({ owner: Schema.ref(User) });
+Schema.configure({ auth: { owner: Schema.ref(User) } });
 
 // @ts-expect-error path must end on $Auth
-schema.from({ owner: Schema.ref(User) }).roles({ owner: "owner" });
+AppSchema.from({ owner: Schema.ref(User) }).roles({ owner: "owner" });
 
 // @ts-expect-error bad path segment
-schema.from({ owner: Schema.ref(User) }).roles({ owner: "ownerr.auth" });
+AppSchema.from({ owner: Schema.ref(User) }).roles({ owner: "ownerr.auth" });
 
 // @ts-expect-error unknown auth field
-schema.from({ owner: Schema.ref(User) }).roles({ admin: "$auth.nope" });
+AppSchema.from({ owner: Schema.ref(User) }).roles({ admin: "$auth.nope" });
 
-const labeled = Schema.withAuth({ isAdmin: Schema.boolean(), label: Schema.string() });
+const labeled = Schema.configure({ auth: { isAdmin: Schema.boolean(), label: Schema.string() } });
 const LabeledUser = labeled.from({ auth: Schema.ref("$Auth") });
 labeled.from({ owner: Schema.ref(LabeledUser) }).roles({ admin: "$auth.isAdmin" });
 // @ts-expect-error label is not a boolean
 labeled.from({ owner: Schema.ref(LabeledUser) }).roles({ tag: "$auth.label" });
 
-const listed = schema
+const listed = AppSchema
   .from({ title: Schema.string(), notes: Schema.string(), owner: Schema.ref(User) })
   .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
   .rules({
@@ -183,13 +184,13 @@ const listed = schema
     update: ["owner"],
     fields: { notes: { read: ["owner", "admin"] } },
   });
-const listedApp = schema.define({ Listed: listed });
+const listedApp = AppSchema.build({ Listed: listed });
 const listedNotes = listedApp.query(async (db) => db.listeds.where({}).select({ notes: true, title: true }));
 type ListedRow = Awaited<ReturnType<typeof listedNotes.fn>> extends (infer R)[] ? R : never;
 type _listedNotes = Expect<Equal<ListedRow["notes"], string | undefined>>;
 type _listedTitle = Expect<Equal<ListedRow["title"], string>>;
 
-const conditioned = schema
+const conditioned = AppSchema
   .from({
     title: Schema.string(),
     status: Schema.oneOf("draft", "open", "done"),
@@ -201,13 +202,13 @@ const conditioned = schema
     read: [{ roles: ["admin"], where: { status: Query.not("draft"), owner: { name: "Ada" } } }],
     fields: { notes: { read: [{ roles: ["owner"], where: { status: Query.not("draft") } }] } },
   });
-const conditionedApp = schema.define({ Conditioned: conditioned });
+const conditionedApp = AppSchema.build({ Conditioned: conditioned });
 const conditionedNotes = conditionedApp.query(async (db) => db.conditioneds.where({}).select({ notes: true, title: true }));
 type ConditionedRow = Awaited<ReturnType<typeof conditionedNotes.fn>> extends (infer R)[] ? R : never;
 type _conditionedNotes = Expect<Equal<ConditionedRow["notes"], string | undefined>>;
 type _conditionedTitle = Expect<Equal<ConditionedRow["title"], string>>;
 
-schema
+AppSchema
   .from({ title: Schema.string(), status: Schema.string(), owner: Schema.ref(User) })
   .roles({ owner: "owner.auth" })
   .rules({
@@ -222,13 +223,13 @@ schema
     ],
   });
 
-schema
+AppSchema
   .from({ title: Schema.string(), owner: Schema.ref(User) })
   .roles({ owner: "owner.auth" })
   // @ts-expect-error a function is not a rule list
   .rules((role: { readonly owner: boolean }) => ({ read: role.owner }));
 
-schema
+AppSchema
   .from({ title: Schema.string(), owner: Schema.ref(User) })
   .roles({ owner: "owner.auth" })
   // @ts-expect-error unknown role
@@ -261,3 +262,16 @@ app.mutation(async (db) => {
 
 // @ts-expect-error an object cannot hold a ref
 Schema.object({ owner: Schema.ref(User) });
+
+// The server takes the app, so `auth.upsert` is typed from the configured auth fields.
+declare const server: TripleServer<typeof app>;
+server.auth.upsert("ada", { isAdmin: false });
+// @ts-expect-error not an auth field
+server.auth.upsert("ada", { isAdmn: true });
+// @ts-expect-error isAdmin is a boolean
+server.auth.upsert("ada", { isAdmin: "yes" });
+// @ts-expect-error a required auth field cannot be left out
+server.auth.upsert("ada", {});
+
+// A model derived from one configured schema is not accepted by another's build at runtime;
+// the type does not see the factory, so this is checked by `fnquery.ts`, not here.

@@ -21,7 +21,7 @@ import {
   predicateOf,
   subjectEntityName,
   type AnyFieldBuilder,
-  type AppSchema,
+  type BuiltSchema,
   type Collection,
   type EntityDef,
   type Entities,
@@ -192,7 +192,7 @@ export async function executeMutation(options: {
   mutation: AnyFunctionMutation;
   args: object;
   store: Readable;
-  schema: AppSchema;
+  schema: BuiltSchema;
   seed: MutationSeed;
   /** The connection's caller. Writes are checked against the rules when this is set. */
   actor?: Id;
@@ -336,7 +336,7 @@ export async function executeMutation(options: {
 /** Post-state write check for one subject. A missing entity is a rejection. */
 export function subjectWriteAllowed(
   store: Readable,
-  schema: AppSchema,
+  schema: BuiltSchema,
   actor: Id,
   subject: Id,
 ): boolean {
@@ -349,7 +349,7 @@ function subjectOf(id: Ref | Id | { readonly _id: string }): Id {
   return typeof id === "string" ? id : id._id;
 }
 
-function rowFrom<E extends EntityDef>(store: Readable, schema: AppSchema, subject: Id): MutationRow<E> | null {
+function rowFrom<E extends EntityDef>(store: Readable, schema: BuiltSchema, subject: Id): MutationRow<E> | null {
   const triples = store.match([subject, undefined, undefined]);
   if (triples.length === 0) return null;
   const name = subjectEntityName(subject);

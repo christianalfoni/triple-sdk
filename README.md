@@ -3,15 +3,15 @@
 A local-first sync engine on triples. You write a query or a mutation as an ordinary async function. The same function runs on the client, against the rows it has already synced, and on the server, where it is the authority. The wire carries a hash and the arguments, never the source. One workspace is one writer — a SQLite file, or one Cloudflare Durable Object — so a commit is just a transaction.
 
 ```ts
-const schema = Schema.withAuth({ isAdmin: Schema.boolean() });
+const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 
-const User = schema.from({
+const User = AppSchema.from({
   name: Schema.string(),
   email: Schema.string(),
   auth: Schema.ref("$Auth"),
 });
 
-const Team = schema.from({
+const Team = AppSchema.from({
   name: Schema.string(),
   members: Schema.many(() => Member, "team"), // reverse relation: Member where team = this
   issues: Schema.many(() => Issue, "team"),
@@ -19,11 +19,11 @@ const Team = schema.from({
   .roles({ member: "members.user.auth", admin: "$auth.isAdmin" })
   .rules({ read: ["member", "admin"], update: ["admin"] });
 
-const Member = schema.from({ team: Schema.ref(Team), user: Schema.ref(User) })
+const Member = AppSchema.from({ team: Schema.ref(Team), user: Schema.ref(User) })
   .roles({ self: "user.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
   .rules({ read: ["self", "teammate", "admin"], update: ["admin"] });
 
-const Issue = schema.from({
+const Issue = AppSchema.from({
   title: Schema.string(),
   status: Schema.oneOf("draft", "open", "done"),
   notes: Schema.string(),
@@ -41,12 +41,11 @@ const Issue = schema.from({
     },
   });
 
-const Comment = schema.from({ body: Schema.string(), author: Schema.ref(User), issue: Schema.ref(Issue) })
+const Comment = AppSchema.from({ body: Schema.string(), author: Schema.ref(User), issue: Schema.ref(Issue) })
   .roles({ author: "author.auth", reader: "issue.team.members.user.auth" })
   .rules({ read: ["author", "reader"], update: ["author"] });
 
-export const app = schema.define({ User, Team, Member, Issue, Comment });
-export const schema = app.schema;
+export const app = AppSchema.build({ User, Team, Member, Issue, Comment });
 
 export const openForMe = app.query(async (db, { auth }) =>
   db.issues
@@ -79,13 +78,13 @@ export const addComment = app.mutation(async (db, { auth }, args: { issue: Ref<t
   await db.comments.create({ issue: args.issue, body: args.body, author: args.author });
 });
 
-const client = new TripleClient({ schema, transport });
+const client = new TripleClient({ app, transport });
 client.watch(openForMe);
 client.watch(issueDetail, { id });
 await client.mutate(closeIssue, { issueId });
 ```
 
-A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each side. TypeScript cannot infer it. That is the same constraint a mutual `Schema.ref` already has, and the compiling version is `packages/sdk/src/sdk/shared/roles.type-test.ts`. `app.query` and `app.mutation` type `db` from the models passed to `Schema.define`. `Query.not` is the only negation, and it belongs in `where`. A `oneOf` rejects a literal outside the enum. `Query.from(Todo)` is still the declarative query, a different entry point.
+A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each side. TypeScript cannot infer it. That is the same constraint a mutual `Schema.ref` already has, and the compiling version is `packages/sdk/src/sdk/shared/roles.type-test.ts`. `Schema.configure` comes first: the auth fields, when the app has callers. Models are derived from it with `AppSchema.from`, and `AppSchema.build` assembles them into the app. `build` accepts only models derived from that same configured schema. `app.query` and `app.mutation` type `db` from the models passed to `build`. The server and the client both take the `app`, and `server.auth.upsert` is typed from its auth fields. `Query.not` is the only negation, and it belongs in `where`. A `oneOf` rejects a literal outside the enum. `Query.from(Todo)` is still the declarative query, a different entry point.
 
 | Form | What it allows | Shared execution |
 | --- | --- | --- |
@@ -188,14 +187,15 @@ export default { plugins: [functionQueries()] };
 
 ```ts
 // server
-new TripleServer({ schema, queries: queryRegistry, mutations: mutationRegistry });
+const server = new TripleServer({ app, queries: queryRegistry, mutations: mutationRegistry });
+server.auth.upsert(authId, { isAdmin: false }); // typed from the configured auth
 ```
 
 A watch you leave open holds its triples. A screen that unmounts closes its own watch. Open the same query once when the app starts, and that watch outlives the screen, so the next visit paints from the rows already here.
 
 ```ts
 const client = new TripleClient({
-  schema,
+  app,
   transport,
   actor: me, // local runs only. The server uses the connection.
 });
@@ -220,7 +220,7 @@ A dropped connection retries with backoff and sends the same mutation seed again
 import { indexedDbPersistence } from "triple-sdk/client";
 
 const client = new TripleClient({
-  schema,
+  app,
   transport,
   actor: me,
   persistence: indexedDbPersistence({ name: "app" }),

@@ -8,7 +8,7 @@
 import { createServer } from "node:http";
 import { SqliteStorage, TripleServer } from "../../sdk/server/index.ts";
 import { createHttpHandler } from "../../sdk/server/http.ts";
-import { DEMO_USER, schema } from "../shared/schema.ts";
+import { DEMO_USER, app } from "../shared/schema.ts";
 import { policy } from "./policy.ts";
 import { seed } from "./seed.ts";
 
@@ -18,7 +18,7 @@ const PORT = 3000;
 // and reconnecting clients replay the log instead of resyncing. Default: in-memory.
 const storage = process.env.RDF_DB ? new SqliteStorage(process.env.RDF_DB) : undefined;
 
-const triples = new TripleServer({ schema, policy, ...(storage ? { storage } : {}) });
+const triples = new TripleServer({ app, policy, ...(storage ? { storage } : {}) });
 if (triples.storage.version === 0) seed(triples);
 
 const resolveActor = () => DEMO_USER;

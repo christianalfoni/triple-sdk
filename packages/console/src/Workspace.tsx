@@ -8,13 +8,13 @@ import { useMemo, useState, type FormEvent } from "react";
 import { HttpTransport, TripleClient, indexedDbPersistence } from "triple-sdk/client";
 import { Query } from "triple-sdk/query";
 import { createHooks } from "triple-sdk/react";
-import { App as AppEntity, schema, User } from "app-schema";
+import { App as AppEntity, app, User } from "app-schema";
 import type { Me, WorkspaceEntry } from "./App.tsx";
 
 export function Workspace({ me, workspace, onLeave }: { me: Me; workspace: WorkspaceEntry; onLeave: () => void }) {
   const hooks = useMemo(() => {
     const client = new TripleClient({
-      schema,
+      app,
       transport: new HttpTransport(`/w/${workspace.id}/api`),
       persistence: indexedDbPersistence({ name: `console:${workspace.id}` }),
     });

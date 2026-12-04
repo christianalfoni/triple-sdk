@@ -10,7 +10,15 @@ import { assertRolePaths, fieldsWriteAllowed } from "../shared/access.ts";
 import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
 import { ConnectionAuth } from "./auth.ts";
 import { mergeCollabUpdate, collabPlainText } from "../shared/collab.ts";
-import { FieldBuilder, predicateOf, subjectEntityName, type AppSchema, type Schema } from "../shared/schema.ts";
+import {
+  FieldBuilder,
+  predicateOf,
+  subjectEntityName,
+  type AnyApp,
+  type AuthOf,
+  type BuiltSchema,
+  type Schema,
+} from "../shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples } from "../shared/query.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
@@ -46,9 +54,9 @@ import { MutationHost } from "./fnmutate.ts";
 import { FunctionQueryHost } from "./fnquery.ts";
 import type { QueryRegistry, FnLimits } from "../shared/fnquery.ts";
 
-export type TripleServerOptions = {
-  /** The app's schema — `Schema.build({...})`, the same object clients hold. */
-  schema: AppSchema;
+export type TripleServerOptions<A extends AnyApp = AnyApp> = {
+  /** The app — `Schema.configure(...).build({...})`, the same object clients hold. */
+  app: A;
   /**
    * The access rules, assembled by `Policy.build(schema, { … })` from one
    * `Policy.from(Entity, …)` per entity (SPEC §10) — coverage is checked there,
@@ -102,18 +110,18 @@ type Subscriber = {
   send: (message: StreamMessage, encoded?: string) => void;
 };
 
-export class TripleServer {
+export class TripleServer<A extends AnyApp = AnyApp> {
   /** The flat predicate map (`"todo/text" → Field`) the runtime layers consume. */
   schema!: Schema;
-  /** The entity registry function queries read rows through (§6.11). */
-  app!: AppSchema;
+  /** The built schema: the entity registry function queries read rows through (§6.11). */
+  built!: BuiltSchema;
   readonly storage: StorageAdapter;
   /** §6.11 — registered function queries. Always present; empty unless `queries` was passed. */
   readonly functions: FunctionQueryHost;
   /** Registered function mutations. Always present; empty unless `mutations` was passed. */
   readonly mutations: MutationHost;
   /** Auth rows for live connections, and `upsert` / `delete` from a verified token. */
-  readonly auth: ConnectionAuth;
+  readonly auth: ConnectionAuth<AuthOf<A>>;
   policy?: Policy;
 
   readonly epoch: number;
@@ -132,12 +140,12 @@ export class TripleServer {
   readonly #required = new Map<string, string[]>();
   readonly #retainLog: number | undefined;
 
-  constructor(options: TripleServerOptions) {
+  constructor(options: TripleServerOptions<A>) {
     this.storage = options.storage ?? new MemoryStorage();
     this.#retainLog = options.retainLog;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
-    this.auth = new ConnectionAuth(this);
+    this.auth = new ConnectionAuth<AuthOf<A>>(this);
     this.functions = new FunctionQueryHost(this, options.queries, options.fnLimits);
     this.mutations = new MutationHost(this, options.mutations);
   }
@@ -149,7 +157,7 @@ export class TripleServer {
    * generation keeps working and one that is not freezes (§7.3). This is how a
    * workspace whose schema is data takes a new declaration without a restart.
    */
-  reload(options: Pick<TripleServerOptions, "schema" | "policy" | "compatibleSchemas">): void {
+  reload(options: Pick<TripleServerOptions<A>, "app" | "policy" | "compatibleSchemas">): void {
     this.#adopt(options);
     for (const subscriber of this.#subscribers) {
       subscriber.send({
@@ -162,13 +170,13 @@ export class TripleServer {
     }
   }
 
-  #adopt(options: Pick<TripleServerOptions, "schema" | "policy" | "compatibleSchemas">): void {
-    const app = options.schema;
-    this.app = app;
+  #adopt(options: Pick<TripleServerOptions<A>, "app" | "policy" | "compatibleSchemas">): void {
+    const app = options.app.schema;
+    this.built = app;
     if (options.policy && options.policy.app !== app) {
       throw new Error(
-        "This policy was built from a DIFFERENT schema — Policy.build(schema, …) " +
-          "must be given the same schema object this server runs.",
+        "This policy was built from a DIFFERENT schema — Policy.build(app.schema, …) " +
+          "must be given the schema of the app this server runs.",
       );
     }
     this.schema = app.flat;
@@ -600,7 +608,7 @@ export class TripleServer {
       return { kind: "reject", mutationId: "collab", reason: new SchemaMismatchError().message, code: "schema_mismatch" };
     }
     const name = subjectEntityName(message.subject);
-    const entity = this.app.entities[name];
+    const entity = this.built.entities[name];
     const builder = entity?.[message.field];
     if (!entity || !(builder instanceof FieldBuilder) || builder.field.type !== "collab") {
       return { kind: "reject", mutationId: "collab", reason: `${message.field} is not collaborative text.`, code: "invalid" };

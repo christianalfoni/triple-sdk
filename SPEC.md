@@ -172,9 +172,11 @@ the server replies with every entry after it. Versions are assigned by the serve
 
 Replaces the whole of RDFS for v1. No inference engine.
 
-The unit of declaration is the **entity**: a plain object of fields. Its NAME is
-the key it is registered under in `Schema.build` — stated once, nowhere else — and
-the wire predicates (`todo/text`) are generated from it. `Schema.build` stamps each
+The unit of declaration is the **entity**: a plain object of fields. A schema is
+configured first (`Schema.configure()`, with `auth` when the app has callers), and
+every entity is derived from it with `from`. Its NAME is the key it is registered
+under in that schema's `build` — stated once, nowhere else — and the wire
+predicates (`todo/text`) are generated from it. `build` stamps each
 entity with its key (a hidden symbol), which is how standalone call sites
 (`Query.from(Todo)`, `tx.edit(Todo, …)`) resolve predicates without being handed
 the registry. The triple layer (§1–§3) never sees an entity — `flattenEntities`
@@ -182,9 +184,10 @@ collapses the definitions into the flat `predicate → { type, multiple }` map i
 consumes.
 
 ```ts
-const User = Schema.from({ name: Schema.string() })
-const Team = Schema.from({ member: Schema.ref(User).multiple() })
-const Todo = Schema.from({
+const AppSchema = Schema.configure()
+const User = AppSchema.from({ name: Schema.string() })
+const Team = AppSchema.from({ member: Schema.ref(User).multiple() })
+const Todo = AppSchema.from({
   text:      Schema.string(),                 // required — the default (§4.5)
   completed: Schema.boolean(),
   owner:     Schema.ref(User),                // a ref KNOWS its target entity
@@ -193,11 +196,14 @@ const Todo = Schema.from({
   priority:  Schema.union(Schema.string(), Schema.number()),  // string | number
 })
 
-export const schema = Schema.build({ user: User, team: Team, todo: Todo })
+export const app = AppSchema.build({ user: User, team: Team, todo: Todo })
 ```
 
-`Schema.from` defines ONE entity; `Schema.build` assembles the registry — the same
-from/build pairing the policy side uses (§10.1).
+`from` defines ONE entity; `build` assembles the registry into the app — the same
+from/build pairing the policy side uses (§10.1). `build` rejects an entity that
+was derived from a different configured schema. The server and the client both
+take the app (`new TripleServer({ app })`, `new TripleClient({ app, transport })`);
+`app.schema` is the built registry.
 
 `Schema.ref(User)` carries its target in the type. That is what lets query selections
 (§6.5) and policy contexts (§10.2) nest with bare keys — nesting into `team` knows it
@@ -249,9 +255,9 @@ policy compares against it. Values must be distinct, and a `oneOf` may be
 ### 4.9 The schema as data — declarations
 
 ```ts
-const declared = entitiesFromDeclaration({ entities: { note: { fields: { text: "string", to: { ref: "user" } } } } }, fixed);
-const schema = Schema.build({ ...fixed, ...declared });        // the same builders, the same hash
-const declaration = declarationOf(schema.entities);            // …and back, exactly
+const declared = entitiesFromDeclaration(WorkspaceSchema, { entities: { note: { fields: { text: "string", to: { ref: "user" } } } } }, fixed);
+const app = WorkspaceSchema.build({ ...fixed, ...declared });  // the same builders, the same hash
+const declaration = declarationOf(app.schema.entities);        // …and back, exactly
 ```
 
 A schema may arrive at runtime — declared by an agent, stored in a cell,
@@ -283,11 +289,11 @@ type DogFields = {
   called: FieldBuilder<"string", false, false>;
   human: FieldBuilder<"ref", false, false, PersonFields>;
 };
-const Person: PersonFields = Schema.from({
+const Person: PersonFields = AppSchema.from({
   name: Schema.string(),
   dog: Schema.ref((): DogFields => Dog).optional(),
 });
-const Dog: DogFields = Schema.from({
+const Dog: DogFields = AppSchema.from({
   called: Schema.string(),
   human: Schema.ref((): PersonFields => Person),
 });
@@ -778,7 +784,7 @@ the client sent.
 **`db` is a small typed handle over the triple store.** `get` loads one entity
 by id. `find` filters by attribute equality, an `IN` list, or a range.
 `follow` loads the target of a ref. Each entity is fetched with one EAV read
-(every attribute in one call). The row is shaped from `Schema.from`, the same
+(every attribute in one call). The row is shaped from the model's fields, the same
 way a selection is. On the server every read is passed through the caller's
 policy (§10): an entity the actor may not see is absent, not an error, and a
 field the actor may not read is absent on the row.
@@ -1230,8 +1236,8 @@ export const todoPolicy = Policy.from(Todo, {
   overrides: { notes: { read: (ctx) => ctx.fields.owner?.id === ctx.actor } },
 })
 
-const policy = Policy.build(schema, { user: userPolicy, team: teamPolicy, todo: todoPolicy })
-new TripleServer({ schema, policy })
+const policy = Policy.build(app.schema, { user: userPolicy, team: teamPolicy, todo: todoPolicy })
+new TripleServer({ app, policy })
 // coverage is the KEYS: every entity name is a required property, so omitting
 // one is an ordinary missing-property error naming the gap
 ```

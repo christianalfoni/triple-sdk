@@ -22,7 +22,7 @@ const SIZES = (process.env.SIZES ?? "100,1000,5000").split(",").map((n) => Numbe
 const FRAMES = process.env.FRAMES;
 const RUNS = 5;
 
-const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
 const Team = auth.from({
   name: Schema.string(),
@@ -39,8 +39,7 @@ const Issue = auth.from({
 })
   .roles({ member: "team.members.user.auth" })
   .rules({ read: ["member"], update: ["member"] });
-const app = auth.define({ user: User, team: Team, member: Member, issue: Issue });
-const schema = app.schema;
+const app = auth.build({ user: User, team: Team, member: Member, issue: Issue });
 
 const openCount = app.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
   const open = await db.issues.where({ team: args.team, status: Query.not("done") });
@@ -114,7 +113,7 @@ async function until(predicate: () => boolean, ms: number): Promise<boolean> {
 }
 
 async function measure(subscribers: number): Promise<void> {
-  const server = new TripleServer({ schema, queries: registry });
+  const server = new TripleServer({ app, queries: registry });
   seed(server, subscribers);
   const heapBefore = process.memoryUsage().heapUsed;
   const rssBefore = process.memoryUsage().rss;
@@ -124,7 +123,7 @@ async function measure(subscribers: number): Promise<void> {
   for (let index = 0; index < subscribers; index++) {
     const team = index % TEAMS;
     const actor = `$Auth_${index}`;
-    const client = new TripleClient({ schema, transport: transport(server, actor) });
+    const client = new TripleClient({ app, transport: transport(server, actor) });
     client.connect();
     const started = performance.now();
     const live = client.watch(openCount, { team: { _id: `team_${team}` } });

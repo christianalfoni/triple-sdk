@@ -8,8 +8,10 @@ import { Schema, type FieldBuilder } from "./schema.ts";
 import { Transaction } from "./transaction.ts";
 import { Store } from "./store.ts";
 
-const User = Schema.from({ name: Schema.string() });
-const Todo = Schema.from({
+const AppSchema = Schema.configure();
+
+const User = AppSchema.from({ name: Schema.string() });
+const Todo = AppSchema.from({
   text: Schema.string(),
   completed: Schema.boolean(),
   owner: Schema.ref(User),
@@ -17,7 +19,7 @@ const Todo = Schema.from({
   tags: Schema.string().multiple(),
   position: Schema.object({ x: Schema.number(), y: Schema.number(), z: Schema.number().optional() }).optional(),
 });
-export const schema = Schema.build({ user: User, todo: Todo });
+export const schema = AppSchema.build({ user: User, todo: Todo }).schema;
 
 declare const tx: Transaction;
 
@@ -77,8 +79,8 @@ Schema.object({ owner: Schema.ref(User) });
 Schema.object({ tags: Schema.string().multiple() });
 
 // §4.8 — Schema.oneOf: the literal union on the draft, on create, and in results.
-const Member = Schema.from({ name: Schema.string(), role: Schema.oneOf("admin", "member", "appUser") });
-export const memberSchema = Schema.build({ member: Member });
+const Member = AppSchema.from({ name: Schema.string(), role: Schema.oneOf("admin", "member", "appUser") });
+export const memberSchema = AppSchema.build({ member: Member }).schema;
 {
   const tx = new Transaction(memberSchema.flat, new Store());
   const draft = tx.create(Member, { name: "Ada", role: "admin" });

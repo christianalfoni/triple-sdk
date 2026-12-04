@@ -28,7 +28,7 @@ live.subscribe((data) => {
 ## A watch that outlives the screen
 
 ```ts
-const client = new TripleClient({ schema, transport });
+const client = new TripleClient({ app, transport });
 const open = client.watch(openForMe);
 ```
 
@@ -42,7 +42,7 @@ Closing the last watch drops the triples after `fnGraceMs` (default 200ms). The 
 import { indexedDbPersistence } from "triple-sdk/client";
 
 const client = new TripleClient({
-  schema,
+  app,
   transport,
   persistence: indexedDbPersistence({ name: "app" }),
 });

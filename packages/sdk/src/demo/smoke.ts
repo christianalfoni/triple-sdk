@@ -9,11 +9,11 @@ import { HttpTransport, TripleClient } from "../sdk/client/index.ts";
 import { Query } from "../sdk/shared/query.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { newId } from "../sdk/shared/transaction.ts";
-import { DEMO_TEAM, DEMO_USER, OTHER_USER, schema, Team, Todo, User } from "./shared/schema.ts";
+import { DEMO_TEAM, DEMO_USER, OTHER_USER, app, Team, Todo, User } from "./shared/schema.ts";
 
 const api = process.env.SMOKE_API ?? "http://localhost:3000/api";
 const connect = () =>
-  new TripleClient({ schema, transport: new HttpTransport(api) });
+  new TripleClient({ app, transport: new HttpTransport(api) });
 
 const myTodos = Query.from(Todo)
   .where("owner", { _id: DEMO_USER })

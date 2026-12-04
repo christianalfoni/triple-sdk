@@ -8,19 +8,21 @@ import { platformPolicies } from "./src/policy.ts";
 import { buildWorkspace, userPolicy } from "./src/workspace.ts";
 import { compileRules, evaluate } from "./src/rules.ts";
 
-const User = Schema.from({ name: Schema.string(), ...platformUserFields });
-const platform = platformEntities(User);
+const WorkspaceSchema = Schema.configure();
+const User = WorkspaceSchema.from({ name: Schema.string(), ...platformUserFields });
+const platform = platformEntities(WorkspaceSchema, User);
 const todoFields = { text: "string", completed: "boolean", shared: "boolean", owner: { ref: "user" } } as const;
 const mine = { equals: ["fields.owner", "actor"] } as const;
 const board = { allOf: [{ equals: ["fields.shared", true] }, { in: ["actor.role", ["admin", "member"]] }] } as const;
 const rules = { read: { anyOf: [mine, board] }, create: mine, update: mine, delete: mine } as const;
 
 // A — declared: rules as data, compiled by the platform
-const declared = buildWorkspace({ User, platform, declaration: { entities: { todo: { fields: todoFields, rules } } } });
+const declared = buildWorkspace({ schema: WorkspaceSchema, User, platform, declaration: { entities: { todo: { fields: todoFields, rules } } } });
 
 // B — code: the same rules as lambdas, the same fields declared by hand
-const TodoCode = Schema.from({ text: Schema.string(), completed: Schema.boolean(), shared: Schema.boolean(), owner: Schema.ref(User) });
-const codeSchema = Schema.build({ user: User, ...platform, todo: TodoCode });
+const TodoCode = WorkspaceSchema.from({ text: Schema.string(), completed: Schema.boolean(), shared: Schema.boolean(), owner: Schema.ref(User) });
+const codeApp = WorkspaceSchema.build({ user: User, ...platform, todo: TodoCode });
+const codeSchema = codeApp.schema;
 const Policy = definePolicy({ actor: User });
 const isMember = (a: { role?: string }) => a.role === "admin" || a.role === "member";
 const codePolicy = Policy.build(codeSchema, {
@@ -32,8 +34,8 @@ const codePolicy = Policy.build(codeSchema, {
   }),
 } as never);
 
-function seeded(schema: typeof codeSchema, policy: typeof codePolicy, Todo: EntityDef, n: number) {
-  const server = new TripleServer({ schema, policy, storage: new MemoryStorage() });
+function seeded(app: typeof codeApp, policy: typeof codePolicy, Todo: EntityDef, n: number) {
+  const server = new TripleServer({ app, policy, storage: new MemoryStorage() });
   const tx = server.transaction();
   tx.edit(User, "user_a").name = "A"; (tx.edit(User, "user_a") as { role: string }).role = "member";
   tx.edit(User, "user_b").name = "B"; (tx.edit(User, "user_b") as { role: string }).role = "member";
@@ -44,8 +46,8 @@ function seeded(schema: typeof codeSchema, policy: typeof codePolicy, Todo: Enti
   return server;
 }
 const N = 20_000;
-const A = seeded(declared.schema as never, declared.policy as never, declared.declared.todo!, N);
-const B = seeded(codeSchema, codePolicy, TodoCode, N);
+const A = seeded(declared.app as never, declared.policy as never, declared.declared.todo!, N);
+const B = seeded(codeApp, codePolicy, TodoCode, N);
 const query = (Todo: EntityDef) => toPayload(Query.from(Todo).where("shared", true).select({ text: true } as never));
 const time = (label: string, run: () => number) => {
   run(); // warm

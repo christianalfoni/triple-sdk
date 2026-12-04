@@ -73,7 +73,7 @@ candidates): 30.4 ms declared vs 30.5 ms as lambdas; the rule alone ~48 ns vs
 Apps get the schema from the cell: `/w/<org>/schema.js` is the whole schema —
 fixed entities and declared — **as data**, rebuilt in the browser with the same
 builders, so the hash the client presents is the cell's own. One export per
-entity, PascalCase: `import { schema, Note, User } from "schema"`.
+entity, PascalCase: `import { app, Note, User } from "schema"`.
 
 ## The model
 
@@ -178,7 +178,7 @@ From inside an app, on either channel, `auth` is the third platform module:
 import { auth } from "auth";
 const me = await auth.me();                 // { actor, name, email?, role } — or null: nobody is signed in
 if (!me) auth.login();                      // AuthKit (Google, Microsoft, passkeys, …), then back here
-const client = new TripleClient({ schema, transport: new HttpTransport(auth.apiBase) });
+const client = new TripleClient({ app, transport: new HttpTransport(auth.apiBase) });
 ```
 
 Auth is ambient — a cookie the edge set at sign-in — so there is nothing to
@@ -291,9 +291,11 @@ A session, end to end:
 ```ts
 // the shared shape — the user entity carries the platform's fields; spread the entities in
 import { platformEntities, platformUserFields } from "workspace-platform/schema";
-export const User = Schema.from({ name: Schema.string(), ...platformUserFields });
-export const platform = platformEntities(User);
-export const schema = Schema.build({ user: User, todo: Todo, ...platform });
+export const WorkspaceSchema = Schema.configure();
+export const User = WorkspaceSchema.from({ name: Schema.string(), ...platformUserFields });
+export const platform = platformEntities(WorkspaceSchema, User);
+export const app = WorkspaceSchema.build({ user: User, todo: Todo, ...platform });
+export const schema = app.schema;
 
 // the server — rules run as a User; spread the platform's rules into the policy
 import { platformPolicies } from "workspace-platform/policy";

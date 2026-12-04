@@ -18,7 +18,7 @@ import {
   type FunctionQuery,
   type SealedReadSet,
 } from "../shared/fnquery.ts";
-import type { AppSchema } from "../shared/schema.ts";
+import type { BuiltSchema } from "../shared/schema.ts";
 import type { Readable, Triple } from "../shared/types.ts";
 import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
 import { SchemaMismatchError } from "./transport.ts";
@@ -34,7 +34,7 @@ export type FnSyncPatch = {
 };
 
 export type FnLiveHost = {
-  schema: AppSchema;
+  schema: BuiltSchema;
   schemaHash: string;
   actor?: string;
   /** False until the persisted cache has been read. */
