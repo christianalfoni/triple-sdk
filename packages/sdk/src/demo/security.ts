@@ -899,6 +899,119 @@ async function testMultipleRefRole(): Promise<void> {
 }
 
 /**
+ * A watch with two equalities, warm on the client, still answers locally while
+ * the server is slow. The server chooses which equality to start from by its
+ * counts; the client's partial cache would count differently, so a local run
+ * follows the server's choice, or it would record other keys and not count as
+ * covered. Only 3 of 30 issues are open: the server starts from status.
+ */
+async function testLocalPlan(): Promise<void> {
+  const AppSchema = Schema.configure({ rawWrites: true });
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const openWeb = app.query(async (db) => (await db.issues.where({ team: "web", status: "open" }).select({ title: true })).length);
+  for (const [label, openWhen] of [["status is rarer", (i: number) => i % 10 === 1], ["team is rarer", (i: number) => i % 2 === 1]] as const) {
+    const server = new TripleServer({ app, queries: defineRegistry({ [openWeb.hash]: openWeb }) });
+    const seed = server.transaction();
+    for (let i = 0; i < 30; i++) {
+      const issue = seed.edit(Issue, `issue_${i}`);
+      issue.title = `Issue ${i}`;
+      issue.team = i < 10 ? "web" : "api";
+      issue.status = openWhen(i) ? "open" : "done";
+    }
+    server.commit(seed);
+    let blocked = false;
+    const waiting: (() => void)[] = [];
+    const client = new TripleClient({
+      app,
+      auth: "user_a",
+      fnGraceMs: 40,
+      transport: {
+        query: async (message) => server.query(message, "user_a"),
+        transact: async (message) => server.transact(message, "user_a"),
+        broadcast: async () => {},
+        fn: async (message) => {
+          if (blocked) await new Promise<void>((resolve) => waiting.push(resolve));
+          return message.watch ? server.functions.watch(message, "user_a") : server.functions.run(message, "user_a");
+        },
+        fnUnwatch: async (message) => server.functions.unwatch(message, "user_a"),
+        deltas: () => () => {},
+      },
+    });
+    const first = client.watch(openWeb);
+    await first.ready;
+    blocked = true;
+    const second = client.watch(openWeb);
+    const answered = await Promise.race([second.ready.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 500))]);
+    check(`two equalities, ${label}: a warm watch answers locally`, answered && second.status === "local" && second.data === first.data, `${second.status} ${String(second.data)}`);
+    blocked = false;
+    for (const release of waiting.splice(0)) release();
+  }
+}
+
+/** `.orderBy(field, dir).limit(n)`: the cut is made before rows load, and a row moving into it wakes the run. */
+async function testOrderLimit(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.string(), status: Schema.string(), updatedAt: Schema.number().optional() });
+  const app = AppSchema.build({ issue: Issue });
+  const latest = app.query(async (db) =>
+    (await db.issues.where({ team: "web" }).orderBy("updatedAt", "desc").limit(3).select({ title: true })).map((row) => row.title),
+  );
+  const openLatest = app.query(async (db) =>
+    (await db.issues.where({ team: "web", status: Fn.not("done") }).orderBy("updatedAt", "desc").limit(3).select({ title: true })).map((row) => row.title),
+  );
+  const oldest = app.query(async (db) =>
+    (await db.issues.where({ team: "web" }).orderBy("updatedAt").select({ title: true })).map((row) => row.title),
+  );
+  const firstTwo = app.query(async (db) => (await db.issues.where({ team: "web" }).limit(2)).map((row) => row._id));
+  const server = new TripleServer({
+    app,
+    queries: defineRegistry({ [latest.hash]: latest, [openLatest.hash]: openLatest, [oldest.hash]: oldest, [firstTwo.hash]: firstTwo }),
+  });
+  server.auth.upsert("ada", { isAdmin: false });
+  const seed = server.transaction();
+  for (let i = 0; i < 10; i++) {
+    const issue = seed.edit(Issue, `issue_${i}`);
+    issue.title = `Issue ${i}`;
+    issue.team = "web";
+    issue.status = i === 9 ? "done" : "open";
+    if (i !== 0) issue.updatedAt = i * 10;
+  }
+  seed.edit(Issue, "issue_other").title = "Other team";
+  seed.edit(Issue, "issue_other").team = "api";
+  seed.edit(Issue, "issue_other").status = "open";
+  seed.edit(Issue, "issue_other").updatedAt = 1000;
+  server.commit(seed);
+  const watch = (hash: string) => server.functions.watch({ kind: "fn", schema: app.schema.hash, hash, args: {}, watch: true }, "$Auth_ada");
+  const top = await watch(latest.hash);
+  check("orderBy desc + limit: the three most recent of the team", JSON.stringify(top.result) === JSON.stringify(["Issue 9", "Issue 8", "Issue 7"]), JSON.stringify(top.result));
+  const shippedRows = new Set((top.triples ?? []).filter((triple) => triple[1] === "issue/title").map((triple) => triple[0]));
+  check("…and only those rows' titles are sent", shippedRows.size === 3, [...shippedRows].join(","));
+  check("Query.not is applied before the cut", JSON.stringify((await watch(openLatest.hash)).result) === JSON.stringify(["Issue 8", "Issue 7", "Issue 6"]));
+  const ascending = (await watch(oldest.hash)).result as string[];
+  check("a row without the sort field goes last", ascending[0] === "Issue 1" && ascending[ascending.length - 1] === "Issue 0", ascending.join(","));
+  check("limit without orderBy takes the first ids", JSON.stringify((await watch(firstTwo.hash)).result) === JSON.stringify(["issue_0", "issue_1"]));
+
+  const frames: unknown[] = [];
+  server.functions.attach("$Auth_ada", (message: StreamMessage) => {
+    if (message.kind === "fn" && (message as { hash?: string }).hash?.startsWith(latest.hash)) frames.push((message as { result?: unknown }).result);
+  });
+  const bump = server.transaction();
+  bump.edit(Issue, "issue_2").updatedAt = 500;
+  server.commit(bump);
+  await server.functions.idle();
+  await tick();
+  const seen = frames.map((frame) => JSON.stringify(frame));
+  check("a row moving into the top 3 updates the watch", seen.includes(JSON.stringify(["Issue 2", "Issue 9", "Issue 8"])), seen.join(" "));
+  server.functions.resetStats();
+  const elsewhere = server.transaction();
+  elsewhere.edit(Issue, "issue_other").updatedAt = 2000;
+  server.commit(elsewhere);
+  await server.functions.idle();
+  check("another team's updatedAt write does not wake it", server.functions.stats.runs === 0, `${server.functions.stats.runs} re-runs`);
+}
+
+/**
  * A per-caller read rule only splits the queries that can reach it. A query
  * that reads teams shares its run even though docs have an owner rule, and a
  * callback, which only sees the row, shares too.
@@ -1362,6 +1475,8 @@ export async function testSecurity(): Promise<void> {
   await testRuleCallbacks();
   await testMultipleRefRole();
   await testPerQuerySharing();
+  await testOrderLimit();
+  await testLocalPlan();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

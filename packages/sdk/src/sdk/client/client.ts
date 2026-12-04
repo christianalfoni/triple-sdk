@@ -935,6 +935,7 @@ export class TripleClient {
       applySync: (live, patch) => this.#applyFnSync(live as FunctionLive<any>, patch),
       covers: (read) =>
         coveredKeys(read).every((key) => this.#covered.has(key) || this.#graceKeys.has(key)),
+      knows: (key) => this.#covered.has(key) || this.#graceKeys.has(key),
       unconfirmed: () => this.#unconfirmed,
       noteCovered: () => {
         this.#rebuildCovered();

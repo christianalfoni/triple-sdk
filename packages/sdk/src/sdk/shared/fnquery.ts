@@ -882,10 +882,24 @@ export type Selected<E, S> = {
  * A many-relation in `where` is a semi-join. `select` reads only the fields
  * it names, including through refs and many-relations.
  */
+/** A scalar, single-valued field a find can be ordered by. */
+export type OrderKeys<E> = {
+  [K in keyof E]: E[K] extends FieldBuilder<"string" | "number" | "boolean", false, boolean, unknown, unknown> ? K & string : never;
+}[keyof E];
+
+/**
+ * The rows a `where` finds, as a promise you can refine in the same tick:
+ * `.orderBy("updatedAt", "desc").limit(10).select({ title: true })`. Only the
+ * rows that make the cut are loaded and sent.
+ */
+export type Found<E extends EntityDef> = Promise<EntityRow<E>[]> & {
+  select<const S extends SelectSpec<E>>(shape: S): Promise<Selected<E, S>[]>;
+  orderBy(field: OrderKeys<E>, direction?: "asc" | "desc"): Found<E>;
+  limit(count: number): Found<E>;
+};
+
 export type QueryModel<E extends EntityDef> = {
-  where(where: QueryWhere<E>): Promise<EntityRow<E>[]> & {
-    select<const S extends SelectSpec<E>>(shape: S): Promise<Selected<E, S>[]>;
-  };
+  where(where: QueryWhere<E>): Found<E>;
   get(id: Id | Ref): Promise<EntityRow<E> | null> & {
     select<const S extends SelectSpec<E>>(shape: S): Promise<Selected<E, S> | null>;
   };
@@ -960,6 +974,7 @@ class QueryDb {
     private readonly access: FnAccess,
     private readonly cache?: FindCache,
     private readonly written?: ReadonlyMap<string, ReadonlySet<string>>,
+    private readonly knows?: (key: string) => boolean,
   ) {}
 
   async get<E extends EntityDef>(entity: E, id: Id | Ref): Promise<EntityRow<E> | null> {
@@ -975,8 +990,9 @@ class QueryDb {
     entity: E,
     where?: Where<E> | Record<string, unknown>,
     fields?: readonly string[],
+    order?: FindOrder,
   ): Promise<EntityRow<E>[]> {
-    return this.#timed(() => this.#find(entity, where, fields));
+    return this.#timed(() => this.#find(entity, where, fields, order));
   }
 
   #timed<T>(body: () => T): T {
@@ -1084,12 +1100,75 @@ class QueryDb {
     entity: E,
     where: Where<E> | Record<string, unknown> | undefined,
     fields?: readonly string[],
+    order?: FindOrder,
   ): EntityRow<E>[] {
-    const selected = this.#selectIds(entity, where, fields);
+    const selected = this.#selectIds(entity, where, fields, order !== undefined);
+    let { idList, prefetched } = selected;
+    if (order) {
+      idList = this.#ordered(entity, idList, selected.keyEqualities, selected.negative, order);
+      if (!selected.fromCache) {
+        // Only the rows that made the cut are loaded.
+        prefetched = this.#prefetch(entity, idList, selected.wanted);
+        if (prefetched && this.cache) for (const [id, grouped] of prefetched) this.cache.rows.set(id, grouped);
+      }
+    }
     return this.#filterNot(
-      this.#materialize(entity, selected.idList, selected.keyEqualities, selected.equalities, selected.fromCache, selected.prefetched),
+      this.#materialize(entity, idList, selected.keyEqualities, selected.equalities, selected.fromCache, prefetched),
       selected.negative,
     );
+  }
+
+  /**
+   * The ids in `order`, cut to `order.limit`. The sort field and any
+   * `Query.not` field are read in one batch for every candidate, and recorded
+   * scoped to the find's key equalities, so a row moving into or out of the
+   * cut wakes the run. A row without the field sorts last either way.
+   */
+  #ordered<E extends EntityDef>(
+    entity: E,
+    ids: string[],
+    keyEqualities: { predicate: string; encoded: string }[],
+    negative: [string, unknown][],
+    order: FindOrder,
+  ): string[] {
+    const record = (predicate: string) => {
+      if (keyEqualities.length === 0) this.log.noteAttribute(predicate);
+      else for (const equality of keyEqualities) this.log.noteScoped(equality.predicate, equality.encoded, predicate);
+    };
+    const read = (predicate: string): Map<string, Value> => {
+      record(predicate);
+      const triples = this.base.matchSubjects
+        ? this.base.matchSubjects(ids, predicate)
+        : ids.flatMap((id) => this.base.match([id, predicate, undefined]));
+      this.log.charge(triples.length);
+      const values = new Map<string, Value>();
+      for (const triple of triples) {
+        if (this.access.allow && !this.access.allow(triple)) continue;
+        values.set(triple[0], triple[2]);
+      }
+      return values;
+    };
+    let kept = ids;
+    for (const [field, excluded] of negative) {
+      const values = read(predicateOf(entity, field));
+      kept = kept.filter((id) => !holds(values.get(id), excluded));
+    }
+    if (order.field) {
+      const values = read(predicateOf(entity, order.field));
+      const keys = new Map(kept.map((id) => [id, values.has(id) ? encodeValue(values.get(id)!) : undefined]));
+      const sign = order.direction === "desc" ? -1 : 1;
+      kept = [...kept].sort((a, b) => {
+        const left = keys.get(a);
+        const right = keys.get(b);
+        if (left === undefined || right === undefined) {
+          if (left !== right) return left === undefined ? 1 : -1;
+          return a < b ? -1 : a > b ? 1 : 0;
+        }
+        if (left !== right) return left < right ? -sign : sign;
+        return a < b ? -1 : a > b ? 1 : 0;
+      });
+    }
+    return order.limit === undefined ? kept : kept.slice(0, order.limit);
   }
 
   /**
@@ -1100,6 +1179,7 @@ class QueryDb {
     entity: E,
     where: Where<E> | Record<string, unknown> | undefined,
     fields?: readonly string[],
+    deferLoad = false,
   ): {
     idList: string[];
     /** Every plain equality: the access shortcut and the cache key read these. */
@@ -1109,6 +1189,8 @@ class QueryDb {
     negative: [string, unknown][];
     fromCache: boolean;
     prefetched?: Map<string, Map<string, Triple[]>>;
+    /** The fields to load for each row, when the find names them. */
+    wanted?: string[];
   } {
     const entries = Object.entries(where ?? {});
     const positive: [string, unknown][] = [];
@@ -1192,7 +1274,8 @@ class QueryDb {
     // The fields the where matched on prove each row exists, so they load
     // even when the selection does not name them.
     const wanted = fields ? [...new Set([...fields, ...positive.map(([field]) => field)])] : undefined;
-    const prefetched = this.#prefetch(entity, idList, wanted);
+    // An ordered or limited find loads its rows after the cut, not here.
+    const prefetched = deferLoad ? undefined : this.#prefetch(entity, idList, wanted);
     if (this.cache && equalities.length > 0) {
       this.cache.lists.set(cacheKey, idList);
       if (prefetched) {
@@ -1214,7 +1297,7 @@ class QueryDb {
         }
       }
     }
-    return { idList, equalities, keyEqualities, negative, fromCache: false, prefetched };
+    return { idList, equalities, keyEqualities, negative, fromCache: false, prefetched, wanted };
   }
 
   /**
@@ -1228,20 +1311,26 @@ class QueryDb {
     entity: E,
     positive: [string, unknown][],
   ): { drive: PlanStep; checks: PlanStep[]; fields: Set<string> } | undefined {
-    if (!this.base.count) return undefined;
     const plain = positive.filter(
       ([, expected]) => !Array.isArray(expected) && !isBound(expected) && expected !== undefined && expected !== null,
     );
     if (plain.length < 2) return undefined;
+    const steps = plain.map(([field, expected]) => {
+      const predicate = predicateOf(entity, field);
+      return { field, predicate, encoded: encodeValue(expected as Value), value: expected as Value, rows: 0 };
+    });
+    const fields = new Set(steps.map((step) => step.field));
+    if (this.knows) {
+      // The client follows the server's choice, which its covered keys show.
+      const drive = steps.find((step) => this.knows!(keyAV(step.predicate, step.encoded)));
+      if (!drive) return undefined;
+      return { drive, checks: steps.filter((step) => step !== drive), fields };
+    }
+    if (!this.base.count) return undefined;
     const cap = this.log.limits.maxReads + 1;
-    const steps = plain
-      .map(([field, expected]) => {
-        const predicate = predicateOf(entity, field);
-        const encoded = encodeValue(expected as Value);
-        return { field, predicate, encoded, value: expected as Value, rows: this.base.count!(predicate, encoded, cap) };
-      })
-      .sort((a, b) => a.rows - b.rows);
-    return { drive: steps[0]!, checks: steps.slice(1), fields: new Set(steps.map((step) => step.field)) };
+    for (const step of steps) step.rows = this.base.count(step.predicate, step.encoded, cap);
+    steps.sort((a, b) => a.rows - b.rows);
+    return { drive: steps[0]!, checks: steps.slice(1), fields };
   }
 
   /** Keep the ids that also hold `check`: one point lookup per row, batched where the store can. */
@@ -1645,16 +1734,35 @@ function queryModel<E extends EntityDef>(db: QueryDb, entity: E, me: Id): QueryM
   return {
     where(where: QueryWhere<E>) {
       const spec = coerceWhere(entity, where as Record<string, unknown>, me);
-      // `.select()` is called in the same tick, before this find runs, so the
-      // find can load just the fields the selection names.
+      // `.select()`, `.orderBy()` and `.limit()` are called in the same tick,
+      // before this find runs, so the find knows which fields to load, in what
+      // order, and how many rows.
       let fields: string[] | undefined;
-      const promise = Promise.resolve().then(() => db.find(entity, spec, fields));
-      return Object.assign(promise, {
+      const order: FindOrder = {};
+      const promise = Promise.resolve().then(() => db.find(entity, spec, fields, order.field || order.limit !== undefined ? order : undefined));
+      // The chain returns itself, so it is declared before it is built.
+      let found: unknown;
+      found = Object.assign(promise, {
         select(shape: Record<string, unknown>) {
           fields = Object.keys(shape).filter((key) => shape[key] !== false && entity[key] instanceof FieldBuilder);
           return promise.then((rows) => Promise.all(rows.map((row) => projectRow(db, entity, row as { _id: string }, shape))));
         },
+        orderBy(field: string, direction: "asc" | "desc" = "asc") {
+          const builder = entity[field];
+          if (!(builder instanceof FieldBuilder) || builder.field.multiple) {
+            throw new FnQueryError("invalid_args", `${entityName(entity)} cannot be ordered by "${field}": order by a single-valued field.`);
+          }
+          order.field = field;
+          order.direction = direction;
+          return found;
+        },
+        limit(count: number) {
+          if (!Number.isInteger(count) || count < 0) throw new FnQueryError("invalid_args", "limit takes a whole number of rows.");
+          order.limit = count;
+          return found;
+        },
       });
+      return found;
     },
     get(id: Id | Ref) {
       const promise = Promise.resolve().then(() => db.get(entity, id));
@@ -1667,7 +1775,7 @@ function queryModel<E extends EntityDef>(db: QueryDb, entity: E, me: Id): QueryM
     follow(row: EntityRow<E> | readonly EntityRow<E>[], field: string) {
       return Promise.resolve(db.follow(entity, row as EntityRow<E>, field as never));
     },
-  } as QueryModel<E>;
+  } as unknown as QueryModel<E>;
 }
 
 function coerceWhere(entity: EntityDef, where: Record<string, unknown>, me: Id): Record<string, unknown> {
@@ -1824,6 +1932,9 @@ function intersect(left: Set<string>, right: Set<string>): Set<string> {
 // `any` so a registry can hold queries whose args differ. The function
 // parameter is checked at each call site, not through the registry.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+/** How a find is ordered and cut, from `.orderBy()` and `.limit()`. */
+type FindOrder = { field?: string; direction?: "asc" | "desc"; limit?: number };
+
 /** One plain equality of a find, with the store's row count for it. */
 type PlanStep = { field: string; predicate: string; encoded: string; value: Value; rows: number };
 
@@ -2081,11 +2192,19 @@ export async function executeFunctionQuery(options: {
    * rest. The server sets it whenever `readsCaller` said the query is safe to share.
    */
   shared?: boolean;
+  /**
+   * The read-set keys the server recorded for this query, on the client. A
+   * find with several equalities then starts from the one the server started
+   * from, so the local run records the same keys and counts as covered. The
+   * client's counts come from a partial cache and could choose differently.
+   * Absent on the server, which chooses from its own counts.
+   */
+  knows?: (key: string) => boolean;
 }): Promise<ExecutedQuery> {
   const limits = resolveFnLimits(options.limits);
   const log = new ReadCapture(options.query.hash, limits, performance.now());
   const access = options.access?.(log) ?? {};
-  const db = new QueryDb(options.store, log, access, options.cache, options.written);
+  const db = new QueryDb(options.store, log, access, options.cache, options.written, options.knows);
   const sets = querySets(db, options.schema, options.actor ?? "");
   let returned: unknown;
   try {

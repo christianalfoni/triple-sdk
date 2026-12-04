@@ -54,6 +54,8 @@ export type FnLiveHost = {
   unwatch(message: FnUnwatchMessage): Promise<void>;
   applySync(live: FunctionLive<any>, patch: FnSyncPatch): void;
   covers(read: SealedReadSet): boolean;
+  /** Is this read-set key one the server recorded (or one still in grace)? */
+  knows(key: string): boolean;
   /** Schema change kept triples that the server has not reaffirmed yet. */
   unconfirmed(): boolean;
   noteCovered(): void;
@@ -306,6 +308,7 @@ export class FunctionLive<Result> {
         actor: this.#host.actor,
         limits: resolveFnLimits({ maxKeys: Number.MAX_SAFE_INTEGER }),
         widen: false,
+        knows: (key) => this.#host.knows(key),
       });
     } catch (cause) {
       if (this.#closed) return undefined;
