@@ -595,6 +595,29 @@ export function registerFieldPredicates(schema: Schema, policy: Policy): void {
 export type { QueryBuilder };
 
 /**
+ * `canSeeSubject` for many subjects and one caller: the fields loader and the
+ * caller's record are built once and shared by every check. A query run asks
+ * this for every row it returns.
+ */
+export function createSubjectFilter(store: Readable, policy: Policy, actor: Id): (subject: Id) => boolean {
+  const loadFields = fieldsLoader(store, policy.schema);
+  const me = actorRecord(loadFields, policy, actor);
+  const read = (s2: Id, p2: Id) => store.match([s2, p2, undefined]).map((t) => t[2]);
+  return (subject) => {
+    const entityPolicy = policy.byEntity[subjectEntityName(subject)];
+    if (!entityPolicy) return false;
+    return (
+      entityPolicy.read({
+        actor: me,
+        subject,
+        fields: loadFields(entityPolicy.fields, subject) as EntityResult<EntityDef, unknown, false>,
+        read,
+      }) === true
+    );
+  };
+}
+
+/**
  * §13 — may this actor see this SUBJECT at all? Used to scope ephemeral messages
  * tied to an entity; runs the entity's default read rule against its fields.
  */

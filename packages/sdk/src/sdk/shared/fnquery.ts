@@ -1255,10 +1255,12 @@ class QueryDb {
     for (const id of idList) this.log.scoped.set(id, equalities);
     for (const id of idList) {
       const grouped = fromCache ? this.cache?.rows.get(id) : prefetched?.get(id);
-      // A team-scoped find has one grant answer for every row. Cached rows
-      // already passed it, and membership did not change.
+      // A team-scoped find has one grant answer for every row. Otherwise each
+      // row is asked — a cached one too: the write that caused this re-run may
+      // have changed what the rule reads (an issue turned into a draft) without
+      // touching the fields that found it.
       const row = grouped
-        ? fromCache || uniform === true
+        ? uniform === true
           ? this.#proxy(entity, id, grouped)
           : this.#fromGrouped(entity, id, grouped)
         : this.#get(entity, id, false);

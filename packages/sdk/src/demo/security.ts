@@ -155,7 +155,10 @@ function issueApp() {
     return id._id;
   });
   const mutations = defineMutations({ [takeOver.hash]: takeOver, [setStatus.hash]: setStatus, [file.hash]: file });
-  const server = new TripleServer({ app, mutations });
+  const teamIssues = app.query(async (db, _ctx, args: { team: string }) =>
+    db.issues.where({ team: { _id: args.team } }).select({ title: true, status: true }),
+  );
+  const server = new TripleServer({ app, mutations, queries: defineRegistry({ [teamIssues.hash]: teamIssues }) });
 
   const seed = server.transaction();
   for (const [name, admin] of [["ada", false], ["bea", false], ["cy", false], ["root", true]] as const) {
@@ -181,7 +184,7 @@ function issueApp() {
       { kind: "mutate", schema: app.schema.hash, hash, args, seed: { now: n, nonce: `0000000${n}` }, mutationId: `m${n}` },
       actor,
     );
-  return { app, server, Issue, User, Member, takeOver, setStatus, file, mutate };
+  return { app, server, Issue, User, Member, takeOver, setStatus, file, teamIssues, mutate };
 }
 
 const has = (triples: readonly Triple[], predicate: string) => triples.some((triple) => triple[1] === predicate);
@@ -502,6 +505,40 @@ async function testCacheOwner(): Promise<void> {
   check("…and the previous caller's unsent write is reported, not sent", rejected.includes("ada_1"), rejected.join(","));
 }
 
+/**
+ * A re-run may reuse the rows its last run found. A row turned into a draft
+ * since then must be checked again: Bea sees her team's open issues, never
+ * its drafts.
+ */
+async function testCachedRows(): Promise<void> {
+  const { app, server, Issue, teamIssues } = issueApp();
+  const add = server.transaction();
+  const second = add.edit(Issue, "issue_2");
+  second.title = "Slow query";
+  second.status = "open";
+  second.notes = "";
+  second.owner = { _id: "user_ada" };
+  second.team = { _id: "team_1" };
+  server.commit(add);
+
+  const frames: unknown[] = [];
+  server.functions.attach("$Auth_bea", (message: StreamMessage) => {
+    if (message.kind === "fn") frames.push(message);
+  });
+  const first = await server.functions.watch(
+    { kind: "fn", schema: app.schema.hash, hash: teamIssues.hash, args: { team: "team_1" }, watch: true },
+    "$Auth_bea",
+  );
+  check("a teammate sees both open issues", JSON.stringify(first.result).includes("Slow query"));
+  const draft = server.transaction();
+  draft.edit(Issue, "issue_2").status = "draft";
+  server.commit(draft);
+  await server.functions.idle();
+  await tick();
+  const last = JSON.stringify((frames.at(-1) as { result?: unknown } | undefined)?.result ?? null);
+  check("a row turned into a draft leaves the teammate's re-run", frames.length > 0 && !last.includes("Slow query"), last.slice(0, 200));
+}
+
 export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
@@ -515,6 +552,7 @@ export async function testSecurity(): Promise<void> {
   await testMutationOrder();
   await testCreateIds();
   await testCacheOwner();
+  await testCachedRows();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

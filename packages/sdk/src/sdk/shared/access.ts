@@ -303,12 +303,48 @@ export function fieldReadable(
  * same reason. A where on a rule is per row, so each row is asked.
  */
 export function uniformAccess(
-  _store: Readable,
+  store: Readable,
   entity: EntityDef,
-  _actor: Id,
-  _equalities: readonly { predicate: string; encoded: string }[],
+  actor: Id,
+  equalities: readonly { predicate: string; encoded: string }[],
 ): boolean | undefined {
-  if (!modelRules(entity)) return true;
+  const fn = modelRules(entity);
+  if (!fn) return true;
+  const list = ruleList(fn);
+  if (!list) return undefined;
+  // An omitted read denies every row.
+  if (!list.read) return false;
+  const auth = callerAuth(store, entityModels(entity) ?? {}, actor);
+  const roles = modelRoles(entity) ?? {};
+  // A role that holds for every row this find can return, without looking at
+  // any one of them:
+  //  - a flag (`$auth.isAdmin`): the same for every row, and part of the
+  //    caller's access class;
+  //  - a membership role whose first hop is the equality being found, as in
+  //    `where({ team })` under `team.members.user.auth`: every row has that
+  //    team, so the answer is whether it is one of the caller's teams, which
+  //    the access class already tracks.
+  // A direct role (`owner.auth`) is left to the rows: its answer rides on a
+  // read (`user/auth`) this shortcut would not record.
+  const holdsForAll = (name: string): boolean => {
+    const path = roles[name];
+    if (path === undefined) return false;
+    const compiled = compileRole(entity, path);
+    if (compiled.kind === "flag") return auth?.[compiled.field] === true;
+    if (!auth?._id) return false;
+    const manyAt = compiled.steps.findIndex((step) => step.kind === "many");
+    const first = compiled.steps[0];
+    if (manyAt !== 1 || !first || first.kind !== "ref") return false;
+    const equality = equalities.find((entry) => entry.predicate === first.predicate);
+    if (!equality || !equality.encoded.startsWith("r:")) return false;
+    return cachedAnchors(store, compiled, auth._id).has(equality.encoded.slice(2));
+  };
+  for (const term of list.read) {
+    // A where reads the row, so a clause with one is asked per row.
+    if (typeof term !== "string" && term.where) continue;
+    const names = typeof term === "string" ? [term] : (term.roles ?? []);
+    if (names.length > 0 && names.every(holdsForAll)) return true;
+  }
   return undefined;
 }
 

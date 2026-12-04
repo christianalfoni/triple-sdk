@@ -15,7 +15,7 @@
  * matching execution once. The new result is sent only when it changed.
  */
 
-import { createReadFilter, canSeeSubject, type Policy } from "./policy.ts";
+import { createReadFilter, createSubjectFilter, type Policy } from "./policy.ts";
 import type { Guard } from "./guard.ts";
 import { accessAllows, accessGrants } from "../shared/access.ts";
 import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
@@ -699,8 +699,9 @@ export class FunctionQueryHost {
     const recording: Readable = recordingReadable(this.server.storage, log);
     if (policy) {
       const filter = createReadFilter(recording, policy, actor);
+      const canSee = createSubjectFilter(recording, policy, actor);
       return {
-        canSee: (subject: Id) => canSeeSubject(recording, policy, actor, subject),
+        canSee,
         allow: (triple: Triple) => filter(triple),
       };
     }
