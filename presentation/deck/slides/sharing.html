@@ -19,6 +19,5 @@
 <x-connector x1="1262" y1="200" x2="1344" y2="200"></x-connector>
 <x-connector x1="1262" y1="340" x2="1344" y2="340"></x-connector>
 </div>
-<p class="lead">1,000 people, 20 teams: a write re-ran <b class="hl">one run for 50 members, 2.57 ms</b>.</p>
 <aside>Read the diagram left to right. 1: a commit changes a status on team_web. 2: the server looks up which executions it touches. All 50 members of team_web watching the same function with the same arguments resolve to the same access class, team_web, so there is exactly one execution, and it re-runs once. 3: the result is encoded to JSON once. 4: that same string is written to every subscriber's socket. A new watcher joining also does not broadcast; it attaches to the running execution and gets the cached frame. What does not share: different arguments; a function that reads auth (like openForMe) is keyed per caller; and a read rule written as a callback, which is per caller. Honest footnote: README lists encode-once as a speed technique, but the encode-once vs per-subscriber stringify comparison in docs/performance.md was not faster in that harness; the big win here is the single re-run. The 2.57 ms is the in-process access-class bench in docs/performance.md; the escape hatch two slides back shows a rule that is about the row only, so it still shares.</aside>
 </section>
