@@ -12,7 +12,7 @@ import { TripleServer } from "../sdk/server/server.ts";
 import { rowWriteAllowed } from "../sdk/shared/access.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { FunctionQuery, Query as Fn, defineRegistry, executeFunctionQuery, readsCaller } from "../sdk/shared/fnquery.ts";
-import type { StreamMessage } from "../sdk/shared/protocol.ts";
+import { SchemaMismatchError, type StreamMessage } from "../sdk/shared/protocol.ts";
 import { Query, toPayload } from "../sdk/shared/query.ts";
 import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
 import { withDelta } from "../sdk/shared/store.ts";
@@ -568,6 +568,64 @@ async function testPartialCacheWrite(): Promise<void> {
   check("…and the server's answer stands", status === "done", String(status));
 }
 
+/**
+ * A write queued offline under the last schema, replayed after a deploy.
+ * Its wire hash still named the old schema, the server refused that as a
+ * mismatch, and the client froze as outdated with the write stuck at the
+ * head of its outbox — never reported. It is re-stamped with the current
+ * schema when carried: the server runs it, or says why not.
+ */
+async function testCarriedOutbox(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const Note = AppSchema.from({ text: Schema.string() });
+  const app = AppSchema.build({ note: Note });
+  const edit = app.mutation(async (db, _ctx, args: { text: string }) => {
+    await db.notes.update("note_1", { text: args.text });
+  });
+  const server = new TripleServer({ app, mutations: defineMutations({ [edit.hash]: edit }) });
+  const seed = server.transaction();
+  seed.edit(app.$Auth, "$Auth_a").isAdmin = false;
+  seed.edit(Note, "note_1").text = "before";
+  server.commit(seed);
+  const transport: Transport = {
+    query: async (message) => server.query(message, "$Auth_a"),
+    transact: async (message) => server.transact(message, "$Auth_a"),
+    broadcast: async () => {},
+    // Like the HTTP transport: a schema mismatch is a 409, thrown.
+    mutate: async (message) => {
+      const result = await server.mutations.run(message, "$Auth_a");
+      if (result.kind === "reject" && result.code === "schema_mismatch") throw new SchemaMismatchError();
+      return result;
+    },
+    deltas: () => () => {},
+  };
+  const saved = {
+    schema: "00000000",
+    auth: "$Auth_a",
+    version: 1,
+    triples: [] as Triple[],
+    outbox: [
+      {
+        mutationId: "offline_1",
+        operations: [],
+        delta: { added: [] as Triple[], removed: [] as Triple[] },
+        call: { hash: `${edit.hash}@00000000`, args: { text: "written offline" }, seed: { now: 1, nonce: "0123456789aa" } },
+      },
+    ],
+    cursors: [],
+    covered: [],
+  };
+  const client = new TripleClient({ app, transport, auth: "$Auth_a", persistence: memoryPersistence(saved) });
+  await client.ready;
+  client.connect();
+  for (let i = 0; i < 50 && client.outboxCount > 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  check("a write carried across a deploy is not left stuck", client.outboxCount === 0, `outbox ${client.outboxCount}`);
+  check("…and the client is not frozen as outdated", !client.outdated);
+  const text = server.storage.match(["note_1", "note/text", undefined])[0]?.[2];
+  check("…and the server ran it", text === "written offline", String(text));
+  client.disconnect();
+}
+
 export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
@@ -583,6 +641,7 @@ export async function testSecurity(): Promise<void> {
   await testCacheOwner();
   await testCachedRows();
   await testPartialCacheWrite();
+  await testCarriedOutbox();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

@@ -40,6 +40,7 @@ import {
   keyMA,
   KEY_ALL,
   overlapsReadSet,
+  parseWireHash,
   wireHash,
   writeChanges,
   type FunctionQuery,
@@ -243,12 +244,19 @@ export class TripleClient {
       // server may have migrated data or changed rules, so what we keep is
       // unconfirmed: show it, clear cursors and covered keys, and let the
       // next full resync replace or remove it.
-      for (const entry of saved.outbox) {
-        if (this.#carriable(entry)) {
+      for (const queued of saved.outbox) {
+        if (this.#carriable(queued)) {
+          // A function call names the schema it was made under. Replayed with
+          // that name, the server refuses it as a mismatch and the client
+          // freezes with it stuck. Carried, it names this schema: the server
+          // runs the function as built now, or answers why not.
+          const entry = queued.call
+            ? { ...queued, call: { ...queued.call, hash: wireHash(parseWireHash(queued.call.hash).ast, this.#schemaHash) } }
+            : queued;
           this.#outbox.push(entry);
           this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta });
         } else {
-          this.#surfaceUndelivered(entry.mutationId, "Unsent change could not be carried across a schema update.");
+          this.#surfaceUndelivered(queued.mutationId, "Unsent change could not be carried across a schema update.");
         }
       }
       const kept = saved.triples.filter((triple) => this.#stillValid(triple));
