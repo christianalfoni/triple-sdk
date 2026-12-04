@@ -13,11 +13,11 @@
  *       owner: true,                 // depth 1 — field comparison
  *       team: { member: true },      // depth 2 — traversal along the ref
  *     },
- *     read:   (ctx) => ctx.fields.owner?.id === ctx.actor.id ||
+ *     read:   (ctx) => ctx.fields.owner?._id === ctx.actor._id ||
  *                      (ctx.fields.shared === true && ctx.actor.role === "member"),
- *     create: (ctx) => ctx.fields.owner?.id === ctx.actor.id,  // fields = ONCE IT LANDS
- *     update: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
- *     delete: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
+ *     create: (ctx) => ctx.fields.owner?._id === ctx.actor._id,  // fields = ONCE IT LANDS
+ *     update: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
+ *     delete: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
  *     overrides: { notes: { read: … } },            // per-field override (read only)
  *   })
  *
@@ -71,7 +71,7 @@ import type { Delta, Id, Readable, Triple, Value } from "../shared/types.ts";
  * undefined — and undefined denies. Write rules POSITIVELY (`role === "member"`),
  * never by exclusion (`role !== "appUser"` would admit the unknown).
  */
-export type ActorRecord<A extends EntityDef> = { id: Id } & EntityResult<
+export type ActorRecord<A extends EntityDef> = { readonly _id: Id } & EntityResult<
   A,
   { [K in keyof A]: true },
   false
@@ -534,7 +534,7 @@ function fieldsLoader(store: Readable, schema: Schema) {
       const bulk = preloaded.get(subject);
       if (bulk) {
         // Assemble depth-1 fields from the bulk load; recurse only into refs.
-        entity = { id: subject } as Record<string, unknown>;
+        entity = { _id: subject } as Record<string, unknown>;
         for (const [predicate, sub] of Object.entries(selection)) {
           const field = schema[predicate];
           const values = bulk.get(predicate) ?? [];
@@ -543,8 +543,8 @@ function fieldsLoader(store: Readable, schema: Schema) {
             entity[key] = field?.multiple ? values : values[0];
           } else {
             const nested = values
-              .filter((v): v is { id: Id } => typeof v === "object" && v !== null && "id" in v)
-              .map((ref) => materializeEntity(store, schema, ref.id, sub));
+              .filter((v): v is { _id: Id } => typeof v === "object" && v !== null && "_id" in v)
+              .map((ref) => materializeEntity(store, schema, ref._id, sub));
             entity[key] = field?.multiple ? nested : nested[0];
           }
         }

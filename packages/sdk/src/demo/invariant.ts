@@ -51,7 +51,7 @@ function run(label: string, storage: StorageAdapter, retainLog?: number): void {
       const id = `todo_inv${created++}`;
       tx.edit(Todo, id).text = `t${i}`;
       tx.edit(Todo, id).completed = false;
-      tx.edit(Todo, id).owner = { id: actor };
+      tx.edit(Todo, id).owner = { _id: actor };
       alive.push(id);
     } else if (roll < 0.55) {
       tx.edit(Todo, pick(alive)).text = `renamed ${i}`;
@@ -152,8 +152,8 @@ for (const ext of ["", "-wal", "-shm"]) rmSync(dbPath + ext, { force: true });
   const tx = new Transaction(server.schema, server.storage);
   tx.edit(Person, "person_ada").name = "Ada";
   tx.edit(Dog, "dog_rex").called = "Rex";
-  tx.edit(Dog, "dog_rex").human = { id: "person_ada" };
-  tx.edit(Person, "person_ada").dog = { id: "dog_rex" };
+  tx.edit(Dog, "dog_rex").human = { _id: "person_ada" };
+  tx.edit(Person, "person_ada").dog = { _id: "dog_rex" };
   server.commit(tx);
   const [row] = runQuery(
     server.storage,
@@ -170,8 +170,8 @@ for (const ext of ["", "-wal", "-shm"]) rmSync(dbPath + ext, { force: true });
 
 // §7.7 — an invisible commit still moves every subscriber's cursor, as an
 // empty envelope — but the envelope names no author: who wrote something you
-// cannot see is not yours to know either.
-{
+// cannot see is not yours to know either. The push is the turn after the commit.
+await new Promise<void>((resolve) => {
   const server = new TripleServer({ schema: appSchema, policy });
   const received: DeltaMessage[] = [];
   server.subscribe("user_outsider", (message) => {
@@ -180,21 +180,24 @@ for (const ext of ["", "-wal", "-shm"]) rmSync(dbPath + ext, { force: true });
   const secret = server.transaction();
   secret.edit(Todo, "todo_secret").text = "mine alone";
   secret.edit(Todo, "todo_secret").completed = false;
-  secret.edit(Todo, "todo_secret").owner = { id: "user_owner" };
+  secret.edit(Todo, "todo_secret").owner = { _id: "user_owner" };
   server.commit(secret, "user_owner");
-  const envelope = received[0];
-  const versionOnly =
-    envelope !== undefined &&
-    envelope.version === server.storage.version &&
-    envelope.actor === undefined &&
-    envelope.delta.added.length === 0 &&
-    envelope.delta.removed.length === 0;
-  if (!versionOnly) {
-    console.error(`  envelope: expected version-only, got ${JSON.stringify(envelope)}`);
-    process.exit(1);
-  }
-  console.log(`  envelope an invisible commit arrives as v${envelope.version} with no triples and no author ✓`);
-}
+  setImmediate(() => {
+    const envelope = received[0];
+    const versionOnly =
+      envelope !== undefined &&
+      envelope.version === server.storage.version &&
+      envelope.actor === undefined &&
+      envelope.delta.added.length === 0 &&
+      envelope.delta.removed.length === 0;
+    if (!versionOnly) {
+      console.error(`  envelope: expected version-only, got ${JSON.stringify(envelope)}`);
+      process.exit(1);
+    }
+    console.log(`  envelope an invisible commit arrives as v${envelope.version} with no triples and no author ✓`);
+    resolve();
+  });
+});
 
 // §7.6 — a root must be WHOLE for what the query reads. A partial cache holding
 // one stray triple of a todo (a pushed `completed` for an entity never queried)
@@ -223,12 +226,12 @@ for (const ext of ["", "-wal", "-shm"]) rmSync(dbPath + ext, { force: true });
   seedTx.edit(User, "user_owner").name = "Owner";
   seedTx.edit(User, "user_mate").name = "Mate";
   seedTx.edit(Team, "team_t").name = "T";
-  seedTx.edit(Team, "team_t").member.push({ id: "user_owner" });
-  seedTx.edit(Team, "team_t").member.push({ id: "user_mate" });
+  seedTx.edit(Team, "team_t").member.push({ _id: "user_owner" });
+  seedTx.edit(Team, "team_t").member.push({ _id: "user_mate" });
   seedTx.edit(Todo, "todo_shared").text = "shared work";
   seedTx.edit(Todo, "todo_shared").completed = false;
-  seedTx.edit(Todo, "todo_shared").owner = { id: "user_owner" };
-  seedTx.edit(Todo, "todo_shared").team = { id: "team_t" };
+  seedTx.edit(Todo, "todo_shared").owner = { _id: "user_owner" };
+  seedTx.edit(Todo, "todo_shared").team = { _id: "team_t" };
   server.commit(seedTx);
 
   const asMate = (mutationId: string, build: (tx: Transaction) => void) => {
@@ -256,12 +259,12 @@ await (async () => {
   seedTx.edit(User, "user_owner2").name = "Owner";
   seedTx.edit(User, "user_mate2").name = "Mate";
   seedTx.edit(Team, "team_r").name = "R";
-  seedTx.edit(Team, "team_r").member.push({ id: "user_owner2" });
-  seedTx.edit(Team, "team_r").member.push({ id: "user_mate2" });
+  seedTx.edit(Team, "team_r").member.push({ _id: "user_owner2" });
+  seedTx.edit(Team, "team_r").member.push({ _id: "user_mate2" });
   seedTx.edit(Todo, "todo_secret").text = "the roadmap";
   seedTx.edit(Todo, "todo_secret").completed = false;
-  seedTx.edit(Todo, "todo_secret").owner = { id: "user_owner2" };
-  seedTx.edit(Todo, "todo_secret").team = { id: "team_r" };
+  seedTx.edit(Todo, "todo_secret").owner = { _id: "user_owner2" };
+  seedTx.edit(Todo, "todo_secret").team = { _id: "team_r" };
   server.commit(seedTx);
 
   const inProcess = (actor: string): Transport => ({
@@ -275,7 +278,7 @@ await (async () => {
   const mate = new TripleClient({ schema: appSchema, transport: inProcess("user_mate2") });
   mate.connect();
   const live = mate.watch(
-    Query.from(Todo).where("team", { id: "team_r" }).select({ text: true }),
+    Query.from(Todo).where("team", { _id: "team_r" }).select({ text: true }),
   );
   await live.ready;
   if (live.data.length !== 1) {
@@ -285,7 +288,7 @@ await (async () => {
 
   mate.disconnect(); // offline…
   const revoke = new Transaction(server.schema, server.storage);
-  revoke.edit(Team, "team_r").member.remove({ id: "user_mate2" });
+  revoke.edit(Team, "team_r").member.remove({ _id: "user_mate2" });
   server.commit(revoke, "user_owner2");
   mate.connect(); // …and back, with a cursor from before the revocation
 

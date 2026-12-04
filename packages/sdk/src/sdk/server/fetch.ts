@@ -10,7 +10,17 @@
 
 import type { TripleServer } from "./server.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type {
+  BroadcastMessage,
+  CollabMessage,
+  FnRequestMessage,
+  FnUnwatchMessage,
+  MutateMessage,
+  QueryMessage,
+  RoomMessage,
+  TransactMessage,
+} from "../shared/protocol.ts";
+import { FnQueryError } from "../shared/fnquery.ts";
 import type { Id } from "../shared/types.ts";
 
 export type ResolveFetchActor = (request: Request) => Id | null;
@@ -23,6 +33,29 @@ export function createFetchHandler(server: TripleServer, resolveActor: ResolveFe
     if (actor === null) return json(401, { error: "Who are you?" });
 
     try {
+      if (request.method === "POST" && route === "/fn/unwatch") {
+        server.functions.unwatch((await request.json()) as FnUnwatchMessage, actor);
+        return json(200, { ok: true });
+      }
+      if (request.method === "POST" && route === "/fn") {
+        const message = (await request.json()) as FnRequestMessage;
+        return json(
+          200,
+          message.watch
+            ? await server.functions.watch(message, actor)
+            : await server.functions.run(message, actor),
+        );
+      }
+      if (request.method === "POST" && route === "/collab") {
+        return json(200, server.collab((await request.json()) as CollabMessage, actor));
+      }
+      if (request.method === "POST" && route === "/presence") {
+        const message = (await request.json()) as RoomMessage;
+        return json(200, { peers: server.presence(actor, message) });
+      }
+      if (request.method === "POST" && route === "/mutate") {
+        return json(200, await server.mutations.run((await request.json()) as MutateMessage, actor));
+      }
       if (request.method === "POST" && route === "/query") {
         return json(200, server.query((await request.json()) as QueryMessage, actor));
       }
@@ -42,6 +75,9 @@ export function createFetchHandler(server: TripleServer, resolveActor: ResolveFe
     } catch (cause) {
       if (cause instanceof SchemaMismatchError) {
         return json(409, { error: cause.message });
+      }
+      if (cause instanceof FnQueryError) {
+        return json(400, { error: cause.message, code: cause.code });
       }
       throw cause;
     }

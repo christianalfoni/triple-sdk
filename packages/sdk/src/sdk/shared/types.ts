@@ -8,8 +8,12 @@
 /** An entity id. Globally meaningful, minted by whoever creates the entity (§0.4, §8.4). */
 export type Id = string;
 
-/** A pointer from one subject to another. */
-export type Ref = { id: Id };
+/**
+ * A pointer from one subject to another. `E` is a type-level brand so
+ * `db.get(issueId)` can return that entity's row. It is not stored.
+ */
+declare const refEntity: unique symbol;
+export type Ref<E = unknown> = { readonly _id: Id; readonly [refEntity]?: E };
 
 /**
  * §4.7 — a structured value WITHOUT identity: replaced whole, never addressed,
@@ -20,14 +24,15 @@ export type ObjectValue = { [member: string]: string | number | boolean | Object
 
 /** The object position of a triple: a scalar, a pointer, or an object value.
  * NOTE: ref-ness is decided by the SCHEMA (the field's declared type), never by
- * a value's shape — an object value may legitimately contain an `id` member. */
+ * a value's shape — an object value may legitimately contain an `id` member.
+ * A ref's own identity is `_id`, and it is the only key stored. */
 export type Value = string | number | boolean | Ref | ObjectValue;
 
 /**
  * The atom of the system.
  *
  *   ["user_1", "user/name", "Christian"]
- *   ["todo_9", "todo/owner", { id: "user_1" }]
+ *   ["todo_9", "todo/owner", { _id: "user_1" }]
  *
  * A predicate is a namespaced string. There is no IRI resolution (§11).
  */

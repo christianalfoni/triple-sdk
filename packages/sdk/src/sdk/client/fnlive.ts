@@ -1,0 +1,329 @@
+/**
+ * SPEC §6.11 — one watched function on the client.
+ *
+ * Run locally against the triples already synced for this read set. If every
+ * key is covered, the result is `local` until the server agrees (`confirmed`).
+ * A key that was never synced is provisional: keep the previous result rather
+ * than flash an empty one. Local writes re-run immediately; ack and reject rebase.
+ */
+
+import {
+  argsKey,
+  canonicalJson,
+  executeFunctionQuery,
+  overlapsReadSet,
+  resolveFnLimits,
+  wireHash,
+  type ExecutedQuery,
+  type FunctionQuery,
+  type SealedReadSet,
+} from "../shared/fnquery.ts";
+import type { AppSchema } from "../shared/schema.ts";
+import type { Readable, Triple } from "../shared/types.ts";
+import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
+import { SchemaMismatchError } from "./transport.ts";
+import { encodeValue } from "../shared/value.ts";
+
+export type FnSyncPatch = {
+  cursor: number;
+  reset?: boolean;
+  triples?: Triple[];
+  added?: Triple[];
+  removed?: Triple[];
+  covered?: string[];
+};
+
+export type FnLiveHost = {
+  schema: AppSchema;
+  schemaHash: string;
+  actor?: string;
+  /** False until the persisted cache has been read. */
+  booted(): boolean;
+  whenReady(): Promise<void>;
+  view(): Readable;
+  /** Nothing synced and nothing pending: a local run cannot be covered. */
+  empty(): boolean;
+  pendingCount(): number;
+  connect(): void;
+  request(message: FnRequestMessage): Promise<FnResultMessage>;
+  unwatch(message: FnUnwatchMessage): Promise<void>;
+  applySync(live: FunctionLive<any>, patch: FnSyncPatch): void;
+  covers(read: SealedReadSet): boolean;
+  /** Schema change kept triples that the server has not reaffirmed yet. */
+  unconfirmed(): boolean;
+  noteCovered(): void;
+  cursorFor(hash: string, argsKey: string): number | undefined;
+  rememberCursor(hash: string, argsKey: string, cursor: number): void;
+  reindex(live: FunctionLive<any>, read: SealedReadSet | undefined): void;
+  release(live: FunctionLive<any>): void;
+};
+
+export type FnStatus = "loading" | "local" | "confirmed" | "provisional" | "error" | "outdated";
+
+export class FunctionLive<Result> {
+  readonly query: FunctionQuery<object, Result>;
+  readonly args: object;
+  /** Triples this watch is holding. Refcounted by the client. */
+  facts: Triple[] = [];
+  /** Keys the server said this sync covers. */
+  syncedKeys: string[] = [];
+  /** Point keys currently indexed for local invalidation. */
+  indexedKeys: string[] = [];
+  cursor: number | undefined;
+  status: FnStatus = "loading";
+  error?: Error;
+  data: Result | undefined;
+  readonly ready: Promise<void>;
+
+  #host: FnLiveHost;
+  #argsKey = "";
+  #read: SealedReadSet | undefined;
+  #json = "";
+  #serverJson: string | undefined;
+  #serverResult: Result | undefined;
+  #listeners = new Set<(data: Result | undefined) => void>();
+  #registered = false;
+  #closed = false;
+  #settled = false;
+  #generation = 0;
+  #ready!: () => void;
+
+  constructor(host: FnLiveHost, query: FunctionQuery<object, Result>, args: object) {
+    this.#host = host;
+    this.query = query;
+    this.args = args;
+    this.ready = new Promise((resolve) => {
+      this.#ready = resolve;
+    });
+    void this.#load();
+  }
+
+  readSet(): SealedReadSet | undefined {
+    return this.#read;
+  }
+
+  subscribe(listener: (data: Result | undefined) => void): () => void {
+    this.#listeners.add(listener);
+    if (this.status === "local" || this.status === "confirmed") listener(this.data);
+    return () => this.#listeners.delete(listener);
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#listeners.clear();
+    if (this.#registered) {
+      this.#registered = false;
+      void this.#host.unwatch({
+        kind: "fnUnwatch",
+        schema: this.#host.schemaHash,
+        hash: wireHash(this.query.hash, this.#host.schemaHash),
+        args: this.args as Record<string, unknown>,
+      });
+    }
+    this.#host.reindex(this, undefined);
+    this.#host.release(this);
+  }
+
+  markOutdated(): void {
+    this.status = "outdated";
+    this.#emit();
+  }
+
+  /** Re-ask with the cursor. The server diffs, or resets if the cursor aged out. */
+  async refresh(): Promise<void> {
+    if (this.#closed || this.status === "outdated") return;
+    await this.#load();
+  }
+
+  onLocal(delta: { added: Triple[]; removed: Triple[] }, remote = false): void {
+    if (this.#closed || !this.#read) return;
+    // A remote commit is followed by the function result. Re-running here walks
+    // the whole read set on the subscriber's event loop, ahead of that result.
+    if (remote) return;
+    if (
+      !overlapsReadSet(this.#read, delta, (entity, predicate) =>
+        this.#host.view().match([entity, predicate, undefined]).map((triple) => encodeValue(triple[2])),
+      )
+    ) {
+      return;
+    }
+    void this.#rerun("local");
+  }
+
+  onServer(message: FnUpdateMessage): void {
+    if (this.#closed) return;
+    if (message.hash !== this.query.hash || message.argsKey !== this.#argsKey) return;
+    if (this.cursor !== undefined && message.cursor < this.cursor) return;
+    const coveredBefore = this.syncedKeys;
+    this.#takeSync(message);
+    if (message.result !== undefined) {
+      this.#serverResult = message.result as Result;
+      try {
+        this.#serverJson = canonicalJson(message.result);
+      } catch {
+        this.#serverJson = undefined;
+      }
+    }
+    // Same read set and no optimistic write: the server already computed the
+    // result. Painting it skips another walk of every row in the list.
+    const coveredNow = this.syncedKeys;
+    const sameCover =
+      this.#read !== undefined &&
+      coveredBefore.length === coveredNow.length &&
+      coveredBefore.every((key, index) => key === coveredNow[index]);
+    if (sameCover && this.#host.pendingCount() === 0) {
+      if (message.result !== undefined) {
+        this.status = "confirmed";
+        this.error = undefined;
+        this.#assign(message.result as Result, true);
+      }
+      return;
+    }
+    void this.#rerun("server");
+  }
+
+  async #load(): Promise<void> {
+    if (!this.#host.booted()) await this.#host.whenReady();
+    if (this.#closed) return;
+    this.#host.connect();
+    const local = this.#host.empty() ? undefined : await this.#execute();
+    const covered = local !== undefined && this.#host.covers(local.read);
+    // Unconfirmed triples from a schema change paint now. Covered keys were
+    // cleared, so this watch still asks the server, and that answer replaces them.
+    if (!this.#closed && local && (covered || this.#host.unconfirmed())) {
+      this.#read = local.read;
+      this.#host.reindex(this, local.read);
+      this.#assign(local.result as Result, false);
+      this.status = covered ? "local" : "provisional";
+      this.#emit();
+      if (covered) this.#settle();
+    } else if (!this.#serverJson) {
+      this.status = "provisional";
+    }
+    const since = this.cursor ?? this.#host.cursorFor(this.query.hash, argsKey(this.args));
+    try {
+      const response = await this.#host.request({
+        kind: "fn",
+        schema: this.#host.schemaHash,
+        hash: wireHash(this.query.hash, this.#host.schemaHash),
+        args: this.args as Record<string, unknown>,
+        watch: true,
+        ...(since !== undefined ? { since } : {}),
+        ...(this.#registered ? { resume: true } : {}),
+      });
+      if (this.#closed) {
+        if (!this.#registered) {
+          await this.#host.unwatch({
+            kind: "fnUnwatch",
+            schema: this.#host.schemaHash,
+            hash: wireHash(this.query.hash, this.#host.schemaHash),
+            args: this.args as Record<string, unknown>,
+          });
+        }
+        return;
+      }
+      this.#registered = true;
+      this.#argsKey = response.argsKey;
+      this.#takeSync(response);
+      this.#serverResult = response.result as Result;
+      this.#serverJson = canonicalJson(response.result);
+      await this.#rerun("server");
+      if (this.#closed || this.status === "error") {
+        this.#settle();
+        return;
+      }
+      if (this.#host.pendingCount() === 0) this.status = "confirmed";
+      this.error = undefined;
+    } catch (cause) {
+      if (this.#closed) return;
+      this.status = cause instanceof SchemaMismatchError ? "outdated" : "error";
+      this.error = cause instanceof Error ? cause : new Error(String(cause));
+    }
+    this.#emit();
+    this.#settle();
+  }
+
+  async #rerun(reason: "local" | "server"): Promise<void> {
+    const generation = ++this.#generation;
+    const out = await this.#execute();
+    if (generation !== this.#generation || this.#closed || !out) return;
+    this.#read = out.read;
+    this.#host.reindex(this, out.read);
+    const covered = this.#host.covers(out.read);
+    const pending = this.#host.pendingCount() > 0;
+    const matchesServer = this.#serverJson !== undefined && out.resultJson === this.#serverJson;
+    if (!covered) {
+      if (reason === "server" && this.#serverResult !== undefined) {
+        this.status = "confirmed";
+        this.error = undefined;
+        this.#assign(this.#serverResult as Result, true);
+        return;
+      }
+      this.status = "provisional";
+      return;
+    }
+    if (reason === "server" && !pending && !matchesServer) {
+      this.status = "confirmed";
+      this.error = undefined;
+      this.#assign(this.#serverResult as Result, true);
+      return;
+    }
+    this.status = pending || !matchesServer ? "local" : "confirmed";
+    this.error = undefined;
+    this.#assign(out.result as Result, true);
+  }
+
+  async #execute(): Promise<ExecutedQuery | undefined> {
+    try {
+      return await executeFunctionQuery({
+        query: this.query as FunctionQuery<object, unknown>,
+        args: this.args,
+        store: this.#host.view(),
+        schema: this.#host.schema,
+        actor: this.#host.actor,
+        limits: resolveFnLimits({ maxKeys: Number.MAX_SAFE_INTEGER }),
+        widen: false,
+      });
+    } catch (cause) {
+      if (this.#closed) return undefined;
+      this.status = "error";
+      this.error = cause instanceof Error ? cause : new Error(String(cause));
+      this.#emit();
+      return undefined;
+    }
+  }
+
+  #takeSync(message: FnSyncPatch & { argsKey?: string }): void {
+    this.#host.applySync(this, message);
+    this.cursor = message.cursor;
+    if (message.covered) {
+      this.syncedKeys = message.covered;
+      this.#host.noteCovered();
+    }
+    this.#host.rememberCursor(this.query.hash, argsKey(this.args), message.cursor);
+  }
+
+  #assign(result: Result, emit: boolean): void {
+    let json: string;
+    try {
+      json = canonicalJson(result);
+    } catch {
+      json = "";
+    }
+    const changed = json !== this.#json;
+    this.data = result;
+    this.#json = json;
+    if (emit && changed && (this.status === "local" || this.status === "confirmed")) this.#emit();
+  }
+
+  #settle(): void {
+    if (this.#settled) return;
+    this.#settled = true;
+    this.#ready();
+  }
+
+  #emit(): void {
+    for (const listener of this.#listeners) listener(this.data);
+  }
+}

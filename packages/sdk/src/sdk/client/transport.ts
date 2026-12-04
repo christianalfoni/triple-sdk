@@ -7,6 +7,13 @@ import {
   SchemaMismatchError,
   type AckMessage,
   type BroadcastMessage,
+  type CollabMessage,
+  type CollabResultMessage,
+  type FnRequestMessage,
+  type FnResultMessage,
+  type FnUnwatchMessage,
+  type MutateMessage,
+  type RoomMessage,
   type QueryMessage,
   type QueryResultMessage,
   type RejectMessage,
@@ -16,10 +23,26 @@ import {
 
 export { SchemaMismatchError } from "../shared/protocol.ts";
 
+/**
+ * Reconnect wait. Exponential, capped at 30s, with jitter so a blip doesn't
+ * wake every client in the same millisecond. `attempt` starts at 0.
+ */
+export function reconnectDelay(attempt: number, random = Math.random()): number {
+  const exp = Math.min(30_000, 200 * 2 ** Math.max(0, attempt));
+  return Math.round(exp * (0.5 + random * 0.5));
+}
+
 export interface Transport {
   query(message: QueryMessage): Promise<QueryResultMessage>;
   transact(message: TransactMessage): Promise<AckMessage | RejectMessage>;
   broadcast(message: BroadcastMessage): Promise<void>;
+  /** §6.11 — run or watch a registered function. Optional so older transports still typecheck. */
+  fn?(message: FnRequestMessage): Promise<FnResultMessage>;
+  fnUnwatch?(message: FnUnwatchMessage): Promise<void>;
+  /** Run a registered mutation. Optional so older transports still typecheck. */
+  mutate?(message: MutateMessage): Promise<AckMessage | RejectMessage>;
+  collab?(message: CollabMessage): Promise<CollabResultMessage | RejectMessage>;
+  presence?(message: RoomMessage): Promise<{ peers: { actor: string; state: unknown }[] }>;
   /**
    * Open a live delta stream (SPEC §7.7). `getSince` is consulted on every
    * (re)connect so a reconnect resumes from the client's current version (§7.3);
@@ -29,6 +52,7 @@ export interface Transport {
   deltas(
     getSince: () => number,
     onMessage: (message: StreamMessage) => void,
+    onStatus?: (status: "live" | "reconnecting") => void,
   ): () => void;
 }
 
@@ -49,6 +73,62 @@ export class HttpTransport implements Transport {
     if (res.status === 409) throw new SchemaMismatchError();
     if (!res.ok) throw new Error(`query failed: ${res.status}`);
     return (await res.json()) as QueryResultMessage;
+  }
+
+  async fn(message: FnRequestMessage): Promise<FnResultMessage> {
+    const res = await fetch(`${this.baseUrl}/fn`, {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
+    if (res.status === 409) throw new SchemaMismatchError();
+    if (!res.ok) {
+      const detail = (await res.json().catch(() => undefined)) as { error?: string; code?: string } | undefined;
+      const error = new Error(detail?.error ?? `function query failed: ${res.status}`);
+      (error as Error & { code?: string }).code = detail?.code;
+      throw error;
+    }
+    return (await res.json()) as FnResultMessage;
+  }
+
+  async mutate(message: MutateMessage): Promise<AckMessage | RejectMessage> {
+    const res = await fetch(`${this.baseUrl}/mutate`, {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
+    if (res.status === 409) throw new SchemaMismatchError();
+    if (!res.ok) throw new Error(`mutate failed: ${res.status}`);
+    return (await res.json()) as AckMessage | RejectMessage;
+  }
+
+  async collab(message: CollabMessage): Promise<CollabResultMessage | RejectMessage> {
+    const res = await fetch(`${this.baseUrl}/collab`, {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
+    if (res.status === 409) throw new SchemaMismatchError();
+    if (!res.ok) throw new Error(`collab failed: ${res.status}`);
+    return (await res.json()) as CollabResultMessage | RejectMessage;
+  }
+
+  async presence(message: RoomMessage): Promise<{ peers: { actor: string; state: unknown }[] }> {
+    const res = await fetch(`${this.baseUrl}/presence`, {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
+    if (!res.ok) throw new Error(`presence failed: ${res.status}`);
+    return (await res.json()) as { peers: { actor: string; state: unknown }[] };
+  }
+
+  async fnUnwatch(message: FnUnwatchMessage): Promise<void> {
+    await fetch(`${this.baseUrl}/fn/unwatch`, {
+      method: "POST",
+      headers: { ...this.headers, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
   }
 
   async broadcast(message: BroadcastMessage): Promise<void> {
@@ -73,9 +153,11 @@ export class HttpTransport implements Transport {
   deltas(
     getSince: () => number,
     onMessage: (message: StreamMessage) => void,
+    onStatus?: (status: "live" | "reconnecting") => void,
   ): () => void {
     let stopped = false;
     let controller = new AbortController();
+    let attempt = 0;
 
     const run = async (): Promise<void> => {
       while (!stopped) {
@@ -88,6 +170,8 @@ export class HttpTransport implements Transport {
             signal: controller.signal,
           });
           if (!res.ok || !res.body) throw new Error(`subscribe failed: ${res.status}`);
+          attempt = 0;
+          onStatus?.("live");
 
           // Parse the SSE stream by hand: events are separated by a blank line,
           // payloads are `data: ` lines. ~15 lines beats a dependency.
@@ -112,7 +196,12 @@ export class HttpTransport implements Transport {
         } catch {
           // Connection lost or aborted — fall through to the retry loop.
         }
-        if (!stopped) await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (!stopped) {
+          onStatus?.("reconnecting");
+          const delay = reconnectDelay(attempt);
+          attempt++;
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
       }
     };
     void run();
@@ -121,5 +210,128 @@ export class HttpTransport implements Transport {
       stopped = true;
       controller.abort();
     };
+  }
+}
+
+/**
+ * One WebSocket per client. Requests are `{op,id,body}`. Pushes are the same
+ * stream messages the SSE binding carries, including a function update that
+ * was encoded once on the server.
+ */
+export class WebSocketTransport implements Transport {
+  #socket?: WebSocket;
+  #opening?: Promise<WebSocket>;
+  #next = 1;
+  #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  #onMessage?: (message: StreamMessage) => void;
+  #stopped = false;
+
+  constructor(private readonly url: string) {}
+
+  async query(): Promise<QueryResultMessage> {
+    throw new Error("WebSocket transport answers function watches, not declarative queries");
+  }
+
+  async transact(message: TransactMessage): Promise<AckMessage | RejectMessage> {
+    return (await this.#rpc("transact", message)) as AckMessage | RejectMessage;
+  }
+
+  async broadcast(): Promise<void> {}
+
+  async fn(message: FnRequestMessage): Promise<FnResultMessage> {
+    return (await this.#rpc("fn", message)) as FnResultMessage;
+  }
+
+  async fnUnwatch(message: FnUnwatchMessage): Promise<void> {
+    const socket = await this.#open();
+    socket.send(JSON.stringify({ op: "unwatch", body: message }));
+  }
+
+  mutate(message: MutateMessage): Promise<AckMessage | RejectMessage> {
+    // Send before yielding when the socket is already open, so a caller that
+    // does not wait for the ack can put the next mutation on the wire.
+    return this.#rpc("mutate", message) as Promise<AckMessage | RejectMessage>;
+  }
+
+  deltas(
+    getSince: () => number,
+    onMessage: (message: StreamMessage) => void,
+    onStatus?: (status: "live" | "reconnecting") => void,
+  ): () => void {
+    this.#onMessage = onMessage;
+    this.#stopped = false;
+    void this.#open().then((socket) => {
+      onStatus?.("live");
+      const since = getSince();
+      socket.send(JSON.stringify({ op: "subscribe", ...(since > 0 ? { since } : {}) }));
+    });
+    return () => {
+      this.#stopped = true;
+      this.#socket?.close();
+    };
+  }
+
+  #rpc(op: string, body: unknown): Promise<unknown> {
+    const open = this.#socket;
+    if (open && open.readyState === WebSocket.OPEN) return this.#sendNow(open, op, body);
+    return this.#open().then((socket) => this.#sendNow(socket, op, body));
+  }
+
+  #sendNow(socket: WebSocket, op: string, body: unknown): Promise<unknown> {
+    const id = this.#next++;
+    const result = new Promise((resolve, reject) => {
+      this.#pending.set(id, { resolve, reject });
+    });
+    socket.send(JSON.stringify({ op, id, body }));
+    return result;
+  }
+
+  #open(): Promise<WebSocket> {
+    if (this.#socket && this.#socket.readyState === WebSocket.OPEN) return Promise.resolve(this.#socket);
+    if (this.#opening) return this.#opening;
+    this.#opening = new Promise((resolve, reject) => {
+      const socket = new WebSocket(this.url);
+      socket.addEventListener("open", () => {
+        this.#socket = socket;
+        resolve(socket);
+      });
+      socket.addEventListener("error", () => reject(new Error(`WebSocket failed: ${this.url}`)));
+      socket.addEventListener("message", (event) => {
+        const data = typeof event.data === "string" ? event.data : "";
+        let message: { op?: string; id?: number; message?: string; code?: string; body?: unknown; kind?: string };
+        try {
+          message = JSON.parse(data) as typeof message;
+        } catch {
+          return;
+        }
+        if (message.op === "reply" && message.id !== undefined) {
+          this.#pending.get(message.id)?.resolve(message.body);
+          this.#pending.delete(message.id);
+          return;
+        }
+        if (message.op === "error" && message.id !== undefined) {
+          const error = new Error(message.message ?? "WebSocket request failed");
+          (error as Error & { code?: string }).code = message.code;
+          if (message.code === "schema-mismatch") {
+            this.#pending.get(message.id)?.reject(new SchemaMismatchError());
+          } else {
+            this.#pending.get(message.id)?.reject(error);
+          }
+          this.#pending.delete(message.id);
+          return;
+        }
+        if (message.kind) {
+          // The ack is a reply on this same turn. Apply the stream on the
+          // next turn so a writer is not stuck behind a local re-run of the
+          // list it just changed.
+          const stream = message as StreamMessage;
+          setImmediate(() => this.#onMessage?.(stream));
+        }
+      });
+      socket.addEventListener("close", () => {
+        if (!this.#stopped) this.#onMessage = this.#onMessage;
+      });
+    });
+    return this.#opening;
   }
 }

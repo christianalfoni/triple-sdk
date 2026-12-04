@@ -34,7 +34,7 @@ each time; and setting a field to its current value used to burn a log version
 | G16 | Broadcast safety                | unbounded → **16KB cap (413)** + coalescing: 60 calls/tick → 1 send      |
 | G17 | Ephemeral visibility            | leaked to all → **`about:` filters by read policy** — private-drag withheld, team-drag delivered |
 | G18 | Presence churn                  | O(online²) rosters → **roster once on hello, O(1) join/left diffs**      |
-| G19 | Persistence bounds              | unmeasured → **345KB per 10k triples, dirty-check: 0 saves when unchanged** (localStorage fits ~100k triples) |
+| G19 | Persistence bounds              | full-store stringify replaced by incremental IndexedDB puts and deletes; a flush is skipped when nothing changed |
 | G20 | `transact` outcome              | `void` → **`"committed" \| "queued"`**, verified both paths              |
 | G21 | Hygiene + coverage              | timers `unref`'d · **smoke 26/26 on both adapters** · invariant green    |
 

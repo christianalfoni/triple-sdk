@@ -45,6 +45,20 @@ export type TransactMessage = {
   operations: Operation[];
 };
 
+/**
+ * Run a registered mutation. The body is a hash and args, never code.
+ * `seed` makes `db.now()` and `db.id()` agree on both sides when the
+ * function takes the same path.
+ */
+export type MutateMessage = {
+  kind: "mutate";
+  schema: string;
+  hash: string;
+  args: Record<string, unknown>;
+  seed: { now: number; nonce: string };
+  mutationId: string;
+};
+
 // --- Server -> Client --------------------------------------------------------
 
 /**
@@ -60,6 +74,72 @@ export type QueryResultMessage = {
   triples: Triple[];
 };
 
+/**
+ * §6.11 — run or watch a registered function. The body is a hash, never code.
+ * `watch` registers the caller for re-runs; a one-off omits it.
+ */
+export type FnRequestMessage = {
+  kind: "fn";
+  schema: string;
+  hash: string;
+  args: Record<string, unknown>;
+  watch?: boolean;
+  /**
+   * Version of the triple set this client already holds for the watch.
+   * Absent on the first sync. Too old for the server's retained window → reset.
+   */
+  since?: number;
+  /** Re-sync an existing watch without counting another subscriber. */
+  resume?: boolean;
+};
+
+export type FnResultMessage = {
+  kind: "fnResult";
+  hash: string;
+  argsKey: string;
+  version: number;
+  /** Same number as `version`: the cursor to send next time. */
+  cursor: number;
+  result: unknown;
+  resultHash: string;
+  /** Read-set keys this payload covers. A local run inside them is `local`. */
+  covered?: string[];
+  /** Replace the watch's triples. `added`/`removed` are ignored. */
+  reset?: boolean;
+  triples?: Triple[];
+  added?: Triple[];
+  removed?: Triple[];
+  /** The read set was widened to attribute keys (§6.11). */
+  widened?: boolean;
+};
+
+/** Stop a watch. The same `{ hash, args }` the client subscribed with. */
+export type FnUnwatchMessage = {
+  kind: "fnUnwatch";
+  schema: string;
+  hash: string;
+  args: Record<string, unknown>;
+};
+
+/**
+ * A watched function's read set overlapped a commit. `result` is present only
+ * when it changed. `triples` is present when the facts the function holds changed.
+ */
+export type FnUpdateMessage = {
+  kind: "fn";
+  hash: string;
+  argsKey: string;
+  version: number;
+  cursor: number;
+  resultHash: string;
+  result?: unknown;
+  covered?: string[];
+  reset?: boolean;
+  triples?: Triple[];
+  added?: Triple[];
+  removed?: Triple[];
+};
+
 /** The proposed delta was committed. The client drops it from `pending` (§8.2). */
 export type AckMessage = {
   kind: "ack";
@@ -67,6 +147,16 @@ export type AckMessage = {
   version: number;
   /** The EFFECTIVE delta — may be smaller than proposed if some triples existed. */
   delta: Delta;
+  /** Present for a function mutation: what the function returned. */
+  result?: unknown;
+  /**
+   * Present for a function mutation: every subject the function read, wrote,
+   * or minted. `subjects` is their post-commit triples (empty when deleted).
+   * The client replaces those subjects, so a server no-op still rebases a
+   * stale optimistic row and a delete clears it.
+   */
+  touched?: Id[];
+  subjects?: Triple[];
 };
 
 /** The proposed delta was refused. The client drops it from `pending` (§8.2). */
@@ -74,6 +164,8 @@ export type RejectMessage = {
   kind: "reject";
   mutationId: string;
   reason: string;
+  /** Set by function mutations. Absent on an ordinary `transact` reject. */
+  code?: "access" | "failed" | "invalid" | "unknown_mutation" | "schema_mismatch";
 };
 
 /**
@@ -157,13 +249,66 @@ export type BroadcastMessage = {
 };
 
 /** Everything the server can push down a stream. */
+/**
+ * C → S: one Yjs update for a collabText field. The server merges it into the
+ * stored document. The incremental bytes are also broadcast; they are not a
+ * separate log entry. The merged document is the triple.
+ */
+export type CollabMessage = {
+  kind: "collab";
+  schema: string;
+  subject: Id;
+  field: string;
+  /** Base64 Yjs update. */
+  update: string;
+};
+
+export type CollabResultMessage = {
+  kind: "collabResult";
+  subject: Id;
+  field: string;
+  text: string;
+  version: number;
+};
+
+/** S → C: the update, so other editors can merge it. Not logged. */
+export type CollabStreamMessage = {
+  kind: "collab";
+  actor: Id;
+  subject: Id;
+  field: string;
+  update: string;
+  version: number;
+};
+
+/**
+ * C → S: ephemeral room presence. `state: null` leaves. Never written to the log.
+ * `watch: true` subscribes this connection's actor to the roster.
+ */
+export type RoomMessage = {
+  kind: "room";
+  room: string;
+  state?: unknown;
+  watch?: boolean;
+};
+
+/** S → C: the whole roster. Small on purpose; cursors don't need a diff protocol. */
+export type RoomStreamMessage = {
+  kind: "room";
+  room: string;
+  peers: { actor: Id; state: unknown }[];
+};
+
 export type StreamMessage =
   | HelloMessage
   | DeltaMessage
   | ResyncMessage
   | RepairMessage
   | EphemeralMessage
-  | PresenceMessage;
+  | PresenceMessage
+  | FnUpdateMessage
+  | CollabStreamMessage
+  | RoomStreamMessage;
 
 /**
  * §10.6 — visibility repair on CATCH-UP. Backlog replay cannot reconstruct

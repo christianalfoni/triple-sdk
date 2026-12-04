@@ -1,0 +1,844 @@
+/**
+ * SPEC §6.11 — server side of function queries.
+ *
+ * The registry is the only thing that can run. A request is `{ hash, args }`;
+ * an unknown hash is an error. There is no path that evaluates a string.
+ *
+ * Watches with the same hash, the same args, and the same access class share
+ * one execution. The class is what the policy reads: `where({ field: me })`
+ * binds the actor, a `pick` binds the link keys — the teams they belong to.
+ * A function that reads `me` from its context is also keyed by the caller.
+ * A closure `Policy` is the escape hatch: unshared, and it wins when it is installed.
+ *
+ * A commit probes the topic index by hash: (E), (E, A), (A, V), (Model, A),
+ * and — only for that attribute — the sorted ranges. One write re-runs each
+ * matching execution once. The new result is sent only when it changed.
+ */
+
+import { createReadFilter, canSeeSubject, type Policy } from "./policy.ts";
+import { accessAllows, accessGrants } from "../shared/access.ts";
+import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
+import { subjectEntityName, type AppSchema } from "../shared/schema.ts";
+import type { StorageAdapter } from "../shared/storage.ts";
+import { SchemaMismatchError } from "../shared/protocol.ts";
+import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
+import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
+import { encodeValue, tripleKey } from "../shared/value.ts";
+import { profileAdd, profileCount, profileOn } from "../shared/profile.ts";
+import { tracePhase } from "./writetrace.ts";
+import {
+  FnQueryError,
+  KEY_ALL,
+  argsKey,
+  assertJsonArgs,
+  coveredKeys,
+  defaultFnLimits,
+  encodedInRange,
+  executeFunctionQuery,
+  executionKey,
+  hashResult,
+  overlapsReadSet,
+  parseWireHash,
+  keyAV,
+  keyAVA,
+  keyE,
+  keyEA,
+  keyMA,
+  type FindCache,
+  recordingReadable,
+  writeChanges,
+  type EncodedRange,
+  type ExecutedQuery,
+  type FnLimits,
+  type AnyFunctionQuery,
+  type QueryRegistry,
+  type SealedReadSet,
+} from "../shared/fnquery.ts";
+
+export type FnServer = {
+  readonly storage: StorageAdapter;
+  readonly policy?: Policy;
+  readonly app: AppSchema;
+  readonly acceptedSchemas: ReadonlySet<string>;
+  /** Commit any writes that arrived while a re-run was in progress. */
+  flushPending?: () => void;
+  readonly auth: {
+    actors(authId: string): readonly string[];
+    reload(authId: string): void;
+  };
+};
+
+type Send = (message: FnUpdateMessage, encoded?: string) => void;
+
+type Exec = {
+  id: string;
+  hash: string;
+  args: Record<string, unknown>;
+  argsKey: string;
+  accessKey: string;
+  query: AnyFunctionQuery;
+  pointKeys: string[];
+  ranges: SealedReadSet["ranges"];
+  result: unknown;
+  resultJson: string;
+  triples: Triple[];
+  factsKey: string;
+  version: number;
+  /** Recent triple sets, oldest first, so a cursor still in the window diffs. */
+  history: { version: number; triples: Triple[] }[];
+  widened: boolean;
+  cache: FindCache;
+  actors: Map<Id, number>;
+  /** Full reset for a fresh watch. Reused until the execution changes. */
+  snapshot?: { message: FnResultMessage; bytes: number };
+};
+
+const emptyRegistry: QueryRegistry = { get: () => undefined };
+
+export class FunctionQueryHost {
+  readonly stats = { runs: 0, matched: 0, delivered: 0, bytes: 0 };
+  readonly #limits: FnLimits;
+  readonly #registry: QueryRegistry;
+  readonly #execs = new Map<string, Exec>();
+  /** One in-flight run per execution. Later watchers attach to it instead of starting another. */
+  readonly #starting = new Map<string, Promise<Exec>>();
+  readonly #byKey = new Map<string, Set<Exec>>();
+  readonly #ranges = new Map<string, { exec: Exec; range: EncodedRange }[]>();
+  readonly #sends = new Map<Id, Set<Send>>();
+  readonly #latest = new Map<string, FnUpdateMessage>();
+  #inflight = 0;
+  #idleResolve: (() => void) | undefined;
+  /** actor → the grants last computed for them, and the reads that grant depends on. */
+  readonly #grants = new Map<Id, { key: string; deps: SealedReadSet }>();
+  /** Grant deps indexed like executions, so a status write does not scan every actor. */
+  readonly #grantByKey = new Map<string, Set<Id>>();
+  /** Grants with a range dep. Access classes don't use ranges; this is the fallback. */
+  readonly #grantRanges = new Set<Id>();
+  /** Executions built while reseating an actor. The write that moved them must not run them twice. */
+  readonly #fresh = new Set<Exec>();
+  readonly #subs = new Map<Id, Map<string, { query: AnyFunctionQuery; args: Record<string, unknown>; argsKey: string; count: number }>>();
+
+  constructor(
+    private readonly server: FnServer,
+    registry?: QueryRegistry,
+    limits?: Partial<FnLimits>,
+  ) {
+    this.#registry = registry ?? emptyRegistry;
+    this.#limits = { ...defaultFnLimits, ...limits };
+  }
+
+  resetStats(): void {
+    this.stats.runs = 0;
+    this.stats.matched = 0;
+    this.stats.delivered = 0;
+    this.stats.bytes = 0;
+  }
+
+  /** Resolves when every re-run scheduled by the writes so far has finished. */
+  idle(): Promise<void> {
+    if (this.#inflight === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const previous = this.#idleResolve;
+      this.#idleResolve = () => {
+        previous?.();
+        resolve();
+      };
+    });
+  }
+
+  attach(actor: Id, send: Send): void {
+    let sends = this.#sends.get(actor);
+    if (!sends) this.#sends.set(actor, (sends = new Set()));
+    sends.add(send);
+    const prefix = `${actor}\u0000`;
+    for (const [key, message] of this.#latest) {
+      if (!key.startsWith(prefix)) continue;
+      send(message);
+      this.#latest.delete(key);
+    }
+  }
+
+  detach(actor: Id, send: Send): void {
+    const sends = this.#sends.get(actor);
+    if (!sends) return;
+    sends.delete(send);
+    if (sends.size === 0) this.#sends.delete(actor);
+  }
+
+  async run(message: FnRequestMessage, actor: Id): Promise<FnResultMessage> {
+    const { query, args, id } = this.#parse(message, actor);
+    const existing = this.#execs.get(id);
+    if (existing) return this.#result(existing);
+    const out = await this.#execute(query, args, actor);
+    return this.#resultFrom(query.hash, argsKey(args), this.server.storage.version, out);
+  }
+
+  async watch(message: FnRequestMessage, actor: Id): Promise<FnResultMessage> {
+    const { query, args, accessKey } = this.#parse(message, actor);
+    const argsKeyValue = argsKey(args);
+    let subs = this.#subs.get(actor);
+    if (!subs) this.#subs.set(actor, (subs = new Map()));
+    const subKey = `${query.hash}\u0000${argsKeyValue}`;
+    const sub = subs.get(subKey);
+    const resuming = message.resume === true && sub !== undefined;
+    if (resuming) {
+      const existing = this.#execs.get(executionKey(query, argsKeyValue, accessKey, actor));
+      if (existing) return this.#account(this.#syncReply(existing, message.since));
+    }
+    if (!resuming) {
+      if (sub) sub.count++;
+      else subs.set(subKey, { query, args, argsKey: argsKeyValue, count: 1 });
+    }
+    const exec = await this.#ensure(query, args, accessKey, actor, resuming ? sub!.count : 1);
+    const reply = this.#syncReply(exec, message.since);
+    const known = reply === exec.snapshot?.message ? exec.snapshot.bytes : undefined;
+    return this.#account(reply, known);
+  }
+
+  unwatch(message: FnUnwatchMessage, actor: Id): void {
+    this.#checkSchema(message.schema);
+    const parsed = parseWireHash(message.hash);
+    if (parsed.schema && !this.server.acceptedSchemas.has(parsed.schema)) return;
+    const args = assertJsonArgs(message.args);
+    const query = this.#registry.get(parsed.ast);
+    if (!query) return;
+    const accessKey = this.#grants.get(actor)?.key ?? this.#computeGrants(actor).key;
+    const subKey = `${query.hash}\u0000${argsKey(args)}`;
+    const subs = this.#subs.get(actor);
+    const sub = subs?.get(subKey);
+    if (!sub) return;
+    sub.count--;
+    if (sub.count <= 0) subs!.delete(subKey);
+    this.#release(actor, sub, accessKey, 1);
+    if (subs && subs.size === 0) {
+      this.#subs.delete(actor);
+      this.#dropGrant(actor);
+    }
+  }
+
+  /**
+   * After a commit. No-op replaces (old value == new value) match nothing.
+   * Each overlapping execution re-runs once, shared across its subscribers.
+   *
+   * `deferAfterWrite` runs that after the commit ack has been written. `idle()`
+   * still waits for it. The hold is taken now so a caller that awaits `idle()`
+   * on the ack does not observe an empty in-flight set before the turn runs.
+   */
+  /** Count a re-run that has not been started yet, so `idle()` waits for it. */
+  hold(): void {
+    this.#inflight++;
+  }
+
+  /** Drop a hold taken before the re-run was queued. Does not finish `idle()`. */
+  unhold(): void {
+    this.#inflight--;
+  }
+
+  deferAfterWrite(delta: Delta, version: number): void {
+    this.hold();
+    setImmediate(() => {
+      this.unhold();
+      this.afterWrite(delta, version);
+    });
+  }
+
+  afterWrite(delta: Delta, version: number): void {
+    this.#inflight++;
+    void this.#afterWrite(delta, version).finally(() => {
+      this.#inflight--;
+      if (this.#inflight === 0) {
+        const resolve = this.#idleResolve;
+        this.#idleResolve = undefined;
+        resolve?.();
+      }
+    });
+  }
+
+  async #afterWrite(delta: Delta, version: number): Promise<void> {
+    const profiling = profileOn();
+    const authIds = new Set<string>();
+    for (const triple of [...delta.added, ...delta.removed]) {
+      if (isAuthSubject(triple[0]) || isAuthPredicate(triple[1])) authIds.add(triple[0]);
+    }
+    if (authIds.size > 0) {
+      for (const id of authIds) this.server.auth.reload(id);
+      await this.#refreshAuth([...authIds]);
+    }
+    const movedAt = profiling ? performance.now() : 0;
+    await this.#moveClasses(delta);
+    if (profiling) profileAdd("moveClasses", performance.now() - movedAt);
+    const affectedAt = profiling ? performance.now() : 0;
+    const execs = [...this.#affected(delta)].filter((exec) => !this.#fresh.delete(exec));
+    if (profiling) {
+      profileAdd("affected", performance.now() - affectedAt);
+      profileCount("affectedN", execs.length);
+    }
+    this.#fresh.clear();
+    this.stats.matched += execs.length;
+    tracePhase("rerunN", execs.length);
+    // Acks already left, and the next poll already ran. Walk every affected
+    // query once for the whole burst. Yielding per query made each subscriber
+    // wait out the queries ahead of it.
+    this.server.flushPending?.();
+    for (const exec of execs) {
+      const started = performance.now();
+      await this.#rerun(exec, version, delta);
+      tracePhase("rerun", performance.now() - started);
+    }
+  }
+
+  /** An auth write changes what `auth` is. Re-run every query on those connections. */
+  async #refreshAuth(ids: readonly string[]): Promise<void> {
+    const actors = new Set<string>();
+    for (const id of ids) for (const actor of this.server.auth.actors(id)) actors.add(actor);
+    for (const actor of actors) {
+      const previous = this.#grants.get(actor);
+      if (!previous) continue;
+      const next = this.#computeGrants(actor);
+      if (next.key === previous.key) {
+        this.#setGrant(actor, next);
+        const subs = this.#subs.get(actor);
+        if (!subs) continue;
+        for (const sub of subs.values()) {
+          const exec = this.#execs.get(executionKey(sub.query, sub.argsKey, next.key, actor));
+          if (exec) await this.#rerun(exec, this.server.storage.version, { added: [], removed: [] });
+        }
+        continue;
+      }
+      this.#setGrant(actor, next);
+      await this.#reseat(actor, previous.key, next.key);
+    }
+  }
+
+  /** A membership write changes who an actor is. Move their watches onto the new class. */
+  async #moveClasses(delta: Delta): Promise<void> {
+    const moved: { actor: Id; next: { key: string; deps: SealedReadSet } }[] = [];
+    for (const actor of this.#grantCandidates(delta)) {
+      const grant = this.#grants.get(actor);
+      if (!grant) continue;
+      if (grant.deps.keys.size === 0 && grant.deps.ranges.length === 0) continue;
+      if (!overlapsReadSet(grant.deps, delta)) continue;
+      const next = this.#computeGrants(actor);
+      if (next.key === grant.key) {
+        this.#setGrant(actor, next);
+        continue;
+      }
+      moved.push({ actor, next });
+    }
+    for (const { actor, next } of moved) {
+      const previous = this.#grants.get(actor);
+      this.#setGrant(actor, next);
+      if (previous) await this.#reseat(actor, previous.key, next.key);
+    }
+  }
+
+  /** Actors whose grant deps share a key with this write. */
+  #grantCandidates(delta: Delta): Set<Id> {
+    const out = new Set<Id>(this.#grantRanges);
+    const add = (key: string) => {
+      const actors = this.#grantByKey.get(key);
+      if (!actors) return;
+      for (const actor of actors) out.add(actor);
+    };
+    for (const change of writeChanges(delta)) {
+      add(KEY_ALL);
+      add(keyE(change.entity));
+      add(keyEA(change.entity, change.attribute));
+      add(keyMA(change.attribute));
+      for (const value of change.values) add(keyAV(change.attribute, value));
+    }
+    return out;
+  }
+
+  #setGrant(actor: Id, grant: { key: string; deps: SealedReadSet }): void {
+    this.#dropGrant(actor);
+    this.#grants.set(actor, grant);
+    for (const key of grant.deps.keys) {
+      let actors = this.#grantByKey.get(key);
+      if (!actors) this.#grantByKey.set(key, (actors = new Set()));
+      actors.add(actor);
+    }
+    if (grant.deps.ranges.length > 0) this.#grantRanges.add(actor);
+  }
+
+  #dropGrant(actor: Id): void {
+    const grant = this.#grants.get(actor);
+    if (!grant) return;
+    for (const key of grant.deps.keys) {
+      const actors = this.#grantByKey.get(key);
+      if (!actors) continue;
+      actors.delete(actor);
+      if (actors.size === 0) this.#grantByKey.delete(key);
+    }
+    this.#grantRanges.delete(actor);
+    this.#grants.delete(actor);
+  }
+
+  async #reseat(actor: Id, from: string, to: string): Promise<void> {
+    const subs = this.#subs.get(actor);
+    if (!subs) return;
+    for (const sub of subs.values()) {
+      this.#release(actor, sub, from, sub.count);
+      const id = `${sub.query.hash}\u0000${sub.argsKey}\u0000${to}`;
+      const existed = this.#execs.has(id);
+      const exec = await this.#ensure(sub.query, sub.args, to, actor, sub.count);
+      if (!existed) this.#fresh.add(exec);
+      this.#deliver(actor, exec, {
+        kind: "fn",
+        hash: exec.hash,
+        argsKey: exec.argsKey,
+        version: exec.version,
+        cursor: exec.version,
+        resultHash: hashResult(exec.resultJson),
+        result: exec.result,
+        reset: true,
+        triples: exec.triples,
+        covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
+      });
+    }
+  }
+
+  async #rerun(exec: Exec, version: number, delta: Delta): Promise<void> {
+    this.stats.runs++;
+    const profiling = profileOn();
+    const actor = actorFrom(exec);
+    const written = new Map<string, Set<string>>();
+    for (const change of writeChanges(delta)) {
+      let predicates = written.get(change.entity);
+      if (!predicates) written.set(change.entity, (predicates = new Set()));
+      predicates.add(change.attribute);
+    }
+    const executedAt = profiling ? performance.now() : 0;
+    const out = await this.#execute(exec.query, exec.args, actor, exec.cache, written);
+    if (profiling) profileAdd("execute", performance.now() - executedAt);
+    const diffedAt = profiling ? performance.now() : 0;
+    this.#unindex(exec);
+    exec.pointKeys = [...out.read.keys];
+    exec.ranges = out.read.ranges;
+    exec.widened = out.read.widened;
+    const resultChanged = out.resultJson !== exec.resultJson;
+    const facts = factKey(out.triples);
+    const factsChanged = facts !== exec.factsKey;
+    const previous = exec.triples;
+    exec.result = out.result;
+    exec.resultJson = out.resultJson;
+    exec.triples = out.triples;
+    exec.factsKey = facts;
+    exec.version = version;
+    exec.snapshot = undefined;
+    if (factsChanged) {
+      exec.history.push({ version, triples: out.triples });
+      if (exec.history.length > FACT_HISTORY) exec.history.shift();
+    }
+    this.#index(exec);
+    if (!resultChanged && !factsChanged) {
+      if (profiling) profileAdd("diffHash", performance.now() - diffedAt);
+      return;
+    }
+    if (resultChanged) this.stats.delivered++;
+    const diff = diffTriples(previous, out.triples);
+    if (profiling) profileAdd("diffHash", performance.now() - diffedAt);
+    const message: FnUpdateMessage = {
+      kind: "fn",
+      hash: exec.hash,
+      argsKey: exec.argsKey,
+      version,
+      cursor: version,
+      resultHash: hashResult(out.resultJson),
+      covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
+      reset: false,
+      ...(resultChanged ? { result: out.result } : {}),
+      ...(factsChanged ? { added: diff.added, removed: diff.removed } : {}),
+    };
+    this.#deliverAll(exec, message);
+  }
+
+  #affected(delta: Delta): Set<Exec> {
+    const out = new Set<Exec>();
+    // Nothing is watching. A seed still walks every triple through the store,
+    // and that scan holds the event loop until it finishes.
+    if (this.#byKey.size === 0 && this.#ranges.size === 0) return out;
+    for (const change of writeChanges(delta)) {
+      this.#collect(out, KEY_ALL);
+      this.#collect(out, keyE(change.entity));
+      this.#collect(out, keyEA(change.entity, change.attribute));
+      this.#collect(out, keyMA(change.attribute));
+      for (const value of change.values) this.#collect(out, keyAV(change.attribute, value));
+      for (const [, predicate, value] of this.server.storage.match([change.entity, undefined, undefined])) {
+        this.#collect(out, keyAVA(predicate, encodeValue(value), change.attribute));
+      }
+      for (const triple of [...delta.added, ...delta.removed]) {
+        if (triple[0] !== change.entity) continue;
+        this.#collect(out, keyAVA(triple[1], encodeValue(triple[2]), change.attribute));
+      }
+      const ranges = this.#ranges.get(change.attribute);
+      if (!ranges) continue;
+      for (const entry of ranges) {
+        if (change.values.some((value) => encodedInRange(value, entry.range))) out.add(entry.exec);
+      }
+    }
+    return out;
+  }
+
+  #collect(out: Set<Exec>, key: string): void {
+    const set = this.#byKey.get(key);
+    if (!set) return;
+    for (const exec of set) out.add(exec);
+  }
+
+  #index(exec: Exec): void {
+    for (const key of exec.pointKeys) {
+      let set = this.#byKey.get(key);
+      if (!set) this.#byKey.set(key, (set = new Set()));
+      set.add(exec);
+    }
+    for (const range of exec.ranges) {
+      let list = this.#ranges.get(range.predicate);
+      if (!list) this.#ranges.set(range.predicate, (list = []));
+      list.push({ exec, range });
+    }
+  }
+
+  #unindex(exec: Exec): void {
+    for (const key of exec.pointKeys) {
+      const set = this.#byKey.get(key);
+      if (!set) continue;
+      set.delete(exec);
+      if (set.size === 0) this.#byKey.delete(key);
+    }
+    for (const range of exec.ranges) {
+      const list = this.#ranges.get(range.predicate);
+      if (!list) continue;
+      const next = list.filter((entry) => entry.exec !== exec);
+      if (next.length === 0) this.#ranges.delete(range.predicate);
+      else this.#ranges.set(range.predicate, next);
+    }
+  }
+
+  async #ensure(
+    query: AnyFunctionQuery,
+    args: Record<string, unknown>,
+    accessKey: string,
+    actor: Id,
+    add: number,
+  ): Promise<Exec> {
+    const id = executionKey(query, argsKey(args), accessKey, actor);
+    const existing = this.#execs.get(id);
+    if (existing) {
+      existing.actors.set(actor, (existing.actors.get(actor) ?? 0) + add);
+      return existing;
+    }
+    const flight = this.#starting.get(id);
+    if (flight) {
+      const exec = await flight;
+      exec.actors.set(actor, (exec.actors.get(actor) ?? 0) + add);
+      return exec;
+    }
+    const started = this.#start(id, query, args, accessKey, actor, add, { lists: new Map(), rows: new Map() });
+    this.#starting.set(id, started);
+    return started;
+  }
+
+  async #start(
+    id: string,
+    query: AnyFunctionQuery,
+    args: Record<string, unknown>,
+    accessKey: string,
+    actor: Id,
+    add: number,
+    cache: FindCache,
+  ): Promise<Exec> {
+    try {
+      const out = await this.#execute(query, args, actor, cache);
+      const raced = this.#execs.get(id);
+      if (raced) {
+        raced.actors.set(actor, (raced.actors.get(actor) ?? 0) + add);
+        return raced;
+      }
+      const exec = this.#adopt(id, query, args, accessKey, actor, out, add, cache);
+      this.#index(exec);
+      return exec;
+    } finally {
+      this.#starting.delete(id);
+    }
+  }
+
+  #release(
+    actor: Id,
+    sub: { query: AnyFunctionQuery; argsKey: string },
+    accessKey: string,
+    count: number,
+  ): void {
+    const id = executionKey(sub.query, sub.argsKey, accessKey, actor);
+    const exec = this.#execs.get(id);
+    if (!exec) return;
+    const next = (exec.actors.get(actor) ?? 0) - count;
+    if (next > 0) {
+      exec.actors.set(actor, next);
+      return;
+    }
+    exec.actors.delete(actor);
+    this.#latest.delete(`${actor}\u0000${exec.id}`);
+    if (exec.actors.size === 0) {
+      this.#unindex(exec);
+      this.#execs.delete(id);
+    }
+  }
+
+  #adopt(
+    id: string,
+    query: AnyFunctionQuery,
+    args: Record<string, unknown>,
+    accessKey: string,
+    actor: Id,
+    out: ExecutedQuery,
+    count = 1,
+    cache: FindCache = { lists: new Map(), rows: new Map() },
+  ): Exec {
+    const exec: Exec = {
+      id,
+      hash: query.hash,
+      args,
+      argsKey: argsKey(args),
+      accessKey,
+      query,
+      pointKeys: [...out.read.keys],
+      ranges: out.read.ranges,
+      result: out.result,
+      resultJson: out.resultJson,
+      triples: out.triples,
+      factsKey: factKey(out.triples),
+      version: this.server.storage.version,
+      history: [{ version: this.server.storage.version, triples: out.triples }],
+      widened: out.read.widened,
+      cache,
+      actors: new Map([[actor, count]]),
+    };
+    this.#execs.set(id, exec);
+    return exec;
+  }
+
+  async #execute(
+    query: AnyFunctionQuery,
+    args: Record<string, unknown>,
+    actor: Id,
+    cache?: FindCache,
+    written?: ReadonlyMap<string, ReadonlySet<string>>,
+  ): Promise<ExecutedQuery> {
+    let out: ExecutedQuery | undefined;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const version = this.server.storage.version;
+      out = await executeFunctionQuery({
+        query,
+        args,
+        store: this.server.storage,
+        schema: this.server.app,
+        limits: this.#limits,
+        widen: true,
+        access: (log) => this.#access(log, actor),
+        actor,
+        cache,
+        written,
+      });
+      if (this.server.storage.version === version) return out;
+    }
+    throw new FnQueryError(
+      "failed",
+      `Function query "${query.hash}" did not settle; writes landed while it ran.`,
+    );
+  }
+
+  #access(log: Parameters<typeof recordingReadable>[1], actor: Id) {
+    const policy = this.server.policy;
+    const recording: Readable = recordingReadable(this.server.storage, log);
+    if (policy) {
+      const filter = createReadFilter(recording, policy, actor);
+      return {
+        canSee: (subject: Id) => canSeeSubject(recording, policy, actor, subject),
+        allow: (triple: Triple) => filter(triple),
+      };
+    }
+    return {
+      actor,
+      canSee: (subject: Id) => {
+        const entity = this.server.app.entities[subjectEntityName(subject)];
+        if (!entity) return false;
+        return accessAllows(recording, entity, actor, subject);
+      },
+    };
+  }
+
+  #parse(message: FnRequestMessage, actor: Id) {
+    this.#checkSchema(message.schema);
+    const args = assertJsonArgs(message.args);
+    const query = this.#require(message.hash);
+    const accessKey = this.#accessKey(actor);
+    return { query, args, accessKey, id: executionKey(query, argsKey(args), accessKey, actor) };
+  }
+
+  #accessKey(actor: Id): string {
+    const previous = this.#grants.get(actor);
+    if (previous) return previous.key;
+    const grant = this.#computeGrants(actor);
+    this.#setGrant(actor, grant);
+    return grant.key;
+  }
+
+  #computeGrants(actor: Id): { key: string; deps: SealedReadSet } {
+    // A closure policy can branch on anything it reads. It is not a class.
+    if (this.server.policy) {
+      return { key: `closure:${actor}`, deps: { keys: new Set(), ranges: [], widened: false } };
+    }
+    return accessGrants(this.server.storage, this.server.app, actor);
+  }
+
+  #require(hash: string): AnyFunctionQuery {
+    const parsed = parseWireHash(hash);
+    if (parsed.schema && !this.server.acceptedSchemas.has(parsed.schema)) {
+      throw new SchemaMismatchError();
+    }
+    const query = this.#registry.get(parsed.ast);
+    if (!query) {
+      throw new FnQueryError(
+        "unknown_query",
+        `Unknown function query "${parsed.ast}". The server only runs queries registered at build time.`,
+      );
+    }
+    return query;
+  }
+
+  #checkSchema(schema: string): void {
+    if (!this.server.acceptedSchemas.has(schema)) throw new SchemaMismatchError();
+  }
+
+  #deliver(actor: Id, exec: Exec, message: FnUpdateMessage): void {
+    this.#deliverAll(exec, message, actor);
+  }
+
+  /**
+   * One JSON string for every subscriber of this execution. The transport
+   * writes that string; it does not encode the message again per socket.
+   */
+  #deliverAll(exec: Exec, message: FnUpdateMessage, only?: Id): void {
+    const profiling = profileOn();
+    const targets: Id[] = only ? [only] : [...exec.actors.keys()];
+    let encoded: string | undefined;
+    let encodeMs = 0;
+    const frame = (): string => {
+      if (encoded !== undefined) return encoded;
+      const started = performance.now();
+      encoded = JSON.stringify(message);
+      encodeMs += performance.now() - started;
+      tracePhase("fnEncode", encodeMs);
+      return encoded;
+    };
+    let callbackMs = 0;
+    let callbacks = 0;
+    for (const actor of targets) {
+      const sends = this.#sends.get(actor);
+      if (!sends || sends.size === 0) {
+        this.#latest.set(`${actor}\u0000${exec.id}`, message);
+        continue;
+      }
+      const bytes = frame();
+      this.stats.bytes += bytes.length * sends.size;
+      for (const send of sends) {
+        if (profiling) {
+          const started = performance.now();
+          send(message, bytes);
+          callbackMs += performance.now() - started;
+        } else {
+          send(message, bytes);
+        }
+        callbacks++;
+      }
+    }
+    if (profiling) {
+      profileAdd("fnEncode", encodeMs);
+      profileAdd("fnCallbacks", callbackMs);
+      profileCount("fnCallbackN", callbacks);
+    }
+  }
+
+  #result(exec: Exec): FnResultMessage {
+    return this.#syncReply(exec);
+  }
+
+  #syncReply(exec: Exec, since?: number): FnResultMessage {
+    const read = { keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened };
+    const covered = coveredKeys(read);
+    const base = {
+      kind: "fnResult" as const,
+      hash: exec.hash,
+      argsKey: exec.argsKey,
+      version: exec.version,
+      cursor: exec.version,
+      result: exec.result,
+      resultHash: hashResult(exec.resultJson),
+      covered,
+      ...(exec.widened ? { widened: true } : {}),
+    };
+    if (since === exec.version) return { ...base, reset: false, added: [], removed: [] };
+    const from = since === undefined ? undefined : exec.history.find((snap) => snap.version === since);
+    if (!from) {
+      if (exec.snapshot && exec.snapshot.message.version === exec.version) return exec.snapshot.message;
+      const message = { ...base, reset: true as const, triples: exec.triples };
+      exec.snapshot = { message, bytes: JSON.stringify(message).length };
+      return message;
+    }
+    const diff = diffTriples(from.triples, exec.triples);
+    return { ...base, reset: false, added: diff.added, removed: diff.removed };
+  }
+
+  #account(message: FnResultMessage, knownBytes?: number): FnResultMessage {
+    this.stats.bytes += knownBytes ?? JSON.stringify(message).length;
+    return message;
+  }
+
+  #resultFrom(
+    hash: string,
+    key: string,
+    version: number,
+    out: Pick<ExecutedQuery, "result" | "resultJson" | "triples" | "read">,
+  ): FnResultMessage {
+    return {
+      kind: "fnResult",
+      hash,
+      argsKey: key,
+      version,
+      cursor: version,
+      result: out.result,
+      resultHash: hashResult(out.resultJson),
+      covered: coveredKeys(out.read),
+      reset: true,
+      triples: out.triples,
+      ...(out.read.widened ? { widened: true } : {}),
+    };
+  }
+}
+
+function actorFrom(exec: Exec): Id {
+  if (exec.accessKey.startsWith("closure:")) return exec.accessKey.slice("closure:".length);
+  const me = exec.accessKey.split("|").find((part) => part.startsWith("me:"));
+  if (me) {
+    const actor = me.slice(me.lastIndexOf(":") + 1);
+    if (actor) return actor;
+  }
+  return exec.actors.keys().next().value ?? "system";
+}
+
+const FACT_HISTORY = 8;
+
+function factKey(triples: Triple[]): string {
+  return triples.map(tripleKey).sort().join("\n");
+}
+
+function diffTriples(prev: Triple[], next: Triple[]): { added: Triple[]; removed: Triple[] } {
+  const before = new Map(prev.map((triple) => [tripleKey(triple), triple]));
+  const after = new Map(next.map((triple) => [tripleKey(triple), triple]));
+  const removed: Triple[] = [];
+  const added: Triple[] = [];
+  for (const [key, triple] of before) if (!after.has(key)) removed.push(triple);
+  for (const [key, triple] of after) if (!before.has(key)) added.push(triple);
+  return { added, removed };
+}

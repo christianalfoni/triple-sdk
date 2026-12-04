@@ -1,0 +1,84 @@
+# Schema and access
+
+`Schema.from` checks that every value is a field builder. `Schema.build` stamps each entity with the key you gave it. That key is the id prefix and the predicate namespace: field `title` on `issue` is the predicate `issue/title`.
+
+```ts
+title: Schema.string()                 // required string
+note: Schema.string().optional()       // string | undefined
+tags: Schema.string().multiple()       // string[]
+owner: Schema.ref(User)                // { _id }
+members: Schema.ref(User).multiple()
+updatedAt: Schema.number()
+done: Schema.boolean()
+```
+
+A value that does not match the field is rejected at the write, on the client draft and again when the server compiles the operation.
+
+## Roles and rules
+
+```ts
+const schema = Schema.withAuth({ isAdmin: Schema.boolean() });
+
+const User = schema.from({
+  name: Schema.string(),
+  auth: Schema.ref("$Auth"),
+});
+
+const Issue = schema.from({
+  title: Schema.string(),
+  status: Schema.oneOf("draft", "open", "done"),
+  notes: Schema.string(),
+  owner: Schema.ref(User),
+  team: Schema.ref(Team),
+})
+  .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .rules({
+    read: ["owner", "admin", { roles: ["teammate"], where: { status: Query.not("draft") } }],
+    update: ["owner", "admin"],
+    fields: {
+      notes: { read: ["owner", "admin"] },
+      status: { write: ["owner", "teammate", "admin"] },
+    },
+  });
+
+const app = schema.define({ User, Issue });
+```
+
+`Schema.withAuth` takes primitives only: string, number, boolean, `oneOf`. A ref there is a type error and a runtime error. It creates the `$Auth` entity. Every row has `_id`, assigned by the system and not writable. `auth` in a query is that row, or null when the connection has no caller. `auth._id` is the caller. The `$` prefix is only the role string `"$auth.isAdmin"`. A User is ordinary app data whose `auth` ref points at `$Auth`.
+
+A role is a path of field names that ends on a `$Auth` ref, or `"$auth.<field>"` for a boolean on the auth row. `"owner.auth"` walks the user and then `auth`, and holds when that id is `auth._id`. `"team.members.user.auth"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, then the user, then `auth`. `"$auth.isAdmin"` holds when that boolean is true. A path that stops earlier, such as `"owner"`, is a type error. So is an unknown field or a field that is not boolean. The server throws the same errors when it starts. The path is not extended past its last segment.
+
+`.rules({ read: ["owner", "admin"], update: ["owner"] })` allows a verb when any listed entry holds. An entry is a role name, or `{ roles: ["teammate"], where: { status: Query.not("draft") } }`. The `roles` inside one entry all have to hold (`{ roles: ["owner", "teammate"] }` is both), and the `where` uses the same operators as a query, including `Query.not` and a nested ref (`where: { owner: { name: "Ada" } }`). An omitted verb denies. `update` covers create and delete when those are omitted. A field read list that does not match hides the triple and types the value as `T | undefined`. A field with no read list stays visible once the row is readable. A field write list falls back to `update` when it is omitted. Field read and write lists take the same entries, so a teammate can read `notes` on an open row and not on a draft. A field with a read rule is typed `T | undefined` even when the schema field is required. `optional()` is a different fact: the writer may omit the value. The sharing key is the roles. A where filters the rows inside the shared run, and the engine does not try it against an empty row.
+
+No `.rules()` means anyone can read and write. That is the right default for a fixture and the wrong default for a user table.
+
+A create or update is checked per field on the row the write leaves behind. A delete uses `delete` when the rule lists it, and `update` otherwise.
+
+Every path is an index lookup. The sharing key is the auth fields, the team ids for a many-path, and the caller id when a direct role is what grants the read. Callers with the same inputs share one execution. An auth write refreshes the in-memory row for each connection on that id and re-runs their queries, including removals. See [Live queries and sharing](live-queries.md).
+
+Clients cannot write `$Auth`. `mutate` and `transact` reject it, and the mutation `db` has no `auths` collection. `server.auth.upsert(id, fields)` and `server.auth.delete(id)` commit through the normal path, which is how a verified token creates the row on connect.
+
+`Schema.object({ x: Schema.number(), y: Schema.number() })` is one triple. Members are primitives. A mutation replaces the whole value. A partial object is a type error and a rejected write.
+
+`Schema.many(() => Member, "team")` stores nothing. It is the rows of Member whose `team` is this row, which is the index that field already has. It can appear in a role path, in `where({ members: { user: { _id } } })` as a semi-join, and in `select`.
+
+Rules are part of the schema fingerprint. Changing who may read or write is a new generation. See [Build step and versioning](build-and-versioning.md).
+
+## Select
+
+```ts
+db.issues.get(id).select({
+  title: true,
+  notes: true,
+  owner: { name: true },
+  comments: { body: true, author: { name: true } },
+})
+```
+
+`true` reads one triple. A nested object follows a ref or a many-relation. The result type is that shape. A field with its own read rule is `T | undefined`. Fields you leave out are not in the read set, so a write to one of them does not re-run the query.
+
+## Closure policies
+
+`Policy.build` is the escape hatch for a rule a path cannot say. It is a function, so two actors cannot be proved equivalent, and executions are not shared across them. When a policy is installed it wins: the roles are not consulted.
+
+The cost is in [Performance](performance.md): at 1,000 subscribers a shared role re-ran once, and the same write behind a closure re-ran once per subscriber.

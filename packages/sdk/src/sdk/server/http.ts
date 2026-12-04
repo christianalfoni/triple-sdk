@@ -16,7 +16,18 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { SchemaMismatchError } from "../shared/protocol.ts";
-import type { BroadcastMessage, QueryMessage, TransactMessage } from "../shared/protocol.ts";
+import type {
+  BroadcastMessage,
+  CollabMessage,
+  FnRequestMessage,
+  FnUnwatchMessage,
+  MutateMessage,
+  QueryMessage,
+  RoomMessage,
+  StreamMessage,
+  TransactMessage,
+} from "../shared/protocol.ts";
+import { FnQueryError } from "../shared/fnquery.ts";
 import type { Id } from "../shared/types.ts";
 import type { TripleServer } from "./server.ts";
 
@@ -51,7 +62,7 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
 
       const unsubscribe = server.subscribe(
         actor,
-        (message) => {
+        (message: StreamMessage, encoded?: string) => {
           // Backpressure (§11.4): a reader that cannot keep up gets DROPPED, not
           // buffered without bound — reconnecting replays the log, so dropping is
           // safe by construction. The log makes the cheap option the correct one.
@@ -59,7 +70,8 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
             res.destroy();
             return;
           }
-          res.write(`data: ${JSON.stringify(message)}\n\n`);
+          // Shared function updates arrive already encoded, once per execution.
+          res.write(`data: ${encoded ?? JSON.stringify(message)}\n\n`);
         },
         since,
       );
@@ -95,6 +107,80 @@ export function createHttpHandler(server: TripleServer, resolveActor: ResolveAct
       } catch {
         return json(res, 400, { error: "Malformed JSON body" });
       }
+    }
+
+    if (req.method === "POST" && (url.pathname === "/api/fn" || url.pathname === "/api/fn/unwatch")) {
+      const actor = resolveActor(req);
+      if (actor === null) return json(res, 401, { error: "Not authenticated" });
+      let body: unknown;
+      try {
+        body = JSON.parse(await readBody(req)) as unknown;
+      } catch {
+        return json(res, 400, { error: "Malformed JSON body" });
+      }
+      try {
+        if (url.pathname === "/api/fn/unwatch") {
+          server.functions.unwatch(body as FnUnwatchMessage, actor);
+          return json(res, 200, { ok: true });
+        }
+        const message = body as FnRequestMessage;
+        const result = message.watch
+          ? await server.functions.watch(message, actor)
+          : await server.functions.run(message, actor);
+        return json(res, 200, result);
+      } catch (cause) {
+        if (cause instanceof SchemaMismatchError) {
+          return json(res, 409, { error: cause.message, code: "schema-mismatch" });
+        }
+        if (cause instanceof FnQueryError) {
+          return json(res, 400, { error: cause.message, code: cause.code });
+        }
+        throw cause;
+      }
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/collab") {
+      const actor = resolveActor(req);
+      if (actor === null) return json(res, 401, { error: "Not authenticated" });
+      let message: CollabMessage;
+      try {
+        message = JSON.parse(await readBody(req)) as CollabMessage;
+      } catch {
+        return json(res, 400, { error: "Malformed JSON body" });
+      }
+      const result = server.collab(message, actor);
+      if (result.kind === "reject" && result.code === "schema_mismatch") {
+        return json(res, 409, { error: result.reason, code: "schema-mismatch" });
+      }
+      return json(res, result.kind === "reject" ? 400 : 200, result);
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/presence") {
+      const actor = resolveActor(req);
+      if (actor === null) return json(res, 401, { error: "Not authenticated" });
+      let message: RoomMessage;
+      try {
+        message = JSON.parse(await readBody(req)) as RoomMessage;
+      } catch {
+        return json(res, 400, { error: "Malformed JSON body" });
+      }
+      return json(res, 200, { peers: server.presence(actor, message) });
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/mutate") {
+      const actor = resolveActor(req);
+      if (actor === null) return json(res, 401, { error: "Not authenticated" });
+      let message: MutateMessage;
+      try {
+        message = JSON.parse(await readBody(req)) as MutateMessage;
+      } catch {
+        return json(res, 400, { error: "Malformed JSON body" });
+      }
+      const result = await server.mutations.run(message, actor);
+      if (result.kind === "reject" && result.code === "schema_mismatch") {
+        return json(res, 409, { error: result.reason, code: "schema-mismatch" });
+      }
+      return json(res, 200, result);
     }
 
     if (req.method === "POST" && url.pathname === "/api/query") {

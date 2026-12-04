@@ -1,4 +1,7 @@
 node_modules/
+bench/compare/results/
+bench/compare/.env.local
+bench/compare/convex/_generated/
 dist/
 .wrangler/
 .data/

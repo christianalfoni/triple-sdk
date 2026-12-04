@@ -1,0 +1,73 @@
+# Mutations
+
+A mutation is an async function, hashed and registered like a query. The client runs it for the optimistic paint. The server runs it again, inside one transaction, and that run is the one that is stored.
+
+```ts
+export const closeIssue = app.mutation(async (db, _ctx, { issueId }: { issueId: string }) => {
+  const issue = await db.issues.get(issueId);
+  if (!issue || issue.status === "done") return;
+  await db.issues.update(issueId, { status: "done", closedAt: db.now() });
+});
+
+await client.mutate(closeIssue, { issueId });
+```
+
+`client.mutate` returns the function's return value. Online, that is the server's return value. Offline, it is the local one, and the call is queued.
+
+## What db can do
+
+| Call | Effect |
+| --- | --- |
+| `db.get(id)` | The row, or null. Sees this run's earlier writes. |
+| `db.set(id, patch)` | Sets fields. A list field replaces the list. |
+| `db.remove(id)` | Deletes the subject and inbound refs. |
+| `db.now()` | The seed's timestamp. Every call in the run returns the same number. |
+| `db.id(Issue)` | An id derived from the seed and a counter: `issue_<nonce>_0`, then `_1`. |
+
+The client picks the seed (`now`, and a 12-character hex `nonce` from `crypto.getRandomValues`) and sends it with the hash and the args. A ref field accepts a string id or any object with `_id`, and the stored triple is `{ _id }` only. The server uses that seed. A function that takes the same branches mints the same ids and the same timestamps, so the optimistic rows and the committed rows are the same rows.
+
+If the server's reads differ — the issue was already closed, the owner changed — the branches differ. The server's delta is the one that commits. The ack also carries the post-commit triples of every subject the function read or wrote. The client replaces those subjects and drops the optimistic overlay in one step, so a server no-op does not flash the stale local value back and then forward again.
+
+## One writer
+
+Mutations on a cell run one at a time. The function is async, so two calls could otherwise interleave at an `await`. The server queues them. A Durable Object is already single-threaded; the queue is what gives a Node cell the same shape.
+
+There is no multi-writer optimistic concurrency control. The server does not compare a version the client read and reject on mismatch. It re-runs the function on the committed store. That is the authority. Two offline clients that both close an issue both replay; the second run sees the first run's commit and returns without writing.
+
+## Authorization
+
+With no closure policy, each field in the delta is checked against that field's write list, or against the model's write list when the field has none. The check sees the row after the write, except for a delete, which uses the model write list on the row before it. A failure is `MutationRejected` with `code: "access"`. The optimistic delta is removed and watches re-run on the previous rows.
+
+With a closure policy installed, that policy's `checkWrite` is the check, and the model rules are not consulted. The same rule as queries.
+
+The client does not enforce write rules itself. Its cache is partial, so a missing membership triple would look like a denial. The server decides, and a denial rolls the paint back.
+
+## Errors
+
+`MutationRejected` carries a `code`:
+
+| Code | When |
+| --- | --- |
+| `access` | A write rule or the policy refused the delta. |
+| `unknown_mutation` | The hash is not in this build's registry. |
+| `schema_mismatch` | The schema fingerprint is not accepted. The client freezes. |
+| `invalid` | The seed, the arguments, or the return value is not usable. |
+| `failed` | The function threw. |
+
+## Retries
+
+The seed is the idempotency key. The server keeps the last 128 successful calls per actor, keyed by `nonce:now`. A retry of the same seed does not run the function again. The ack is the original one: same return value, and the log does not grow. A different seed is a different call, even if the arguments match.
+
+That is what a shaky connection needs. The outbox replays the same seed. A lost response followed by a retry cannot close an issue twice or mint a second row.
+
+`client.pendingMutations` lists calls the server has not acknowledged. `queued` means the call is in the outbox. `client.syncStatus` is `connecting`, `live`, `reconnecting`, or `offline`. The stream reconnects with exponential backoff and jitter (from 200ms, capped at 30s) and sends each watch's cursor, so the resume is a diff when the cursor is still in the last 8 snapshots.
+
+## Offline
+
+A network failure keeps the optimistic rows and queues `{ hash, args, seed }` plus the local delta. It does not queue a patch the client invented independently of the function. On reconnect the queue replays in order, same seed. The server runs each call it has not seen. The ack rebases, as above.
+
+This is not offline-first. The queue exists so a blip does not lose a click. Reads of keys that were never synced stay provisional. Two clients offline for a long time do not merge; the second replay sees the first commit.
+
+The queue lives in IndexedDB, next to the triples and the cursors. `await client.ready` on the next boot restores the call, and the replay sends the same seed. If the schema generation changed underneath it, the cache is dropped and an entry that still compiles is kept. One that does not is reported through `onRejected`. A hash the server rejects takes the optimistic rows off.
+
+Ordinary `client.transact((tx) => { ... })` is still there for a draft that is not a function. A function mutation is the one that round-trips as code identity instead of as a list of operations.

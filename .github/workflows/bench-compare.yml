@@ -1,0 +1,44 @@
+name: bench-compare
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+jobs:
+  compare:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'bench-compare'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install the workspace
+        run: pnpm install --frozen-lockfile
+      - name: Install compare clients
+        working-directory: bench/compare
+        run: npm ci
+      - name: Run the shared workload
+        timeout-minutes: 40
+        run: ulimit -n 65535 && pnpm bench:compare
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-compare
+          path: bench/compare/results/
+          if-no-files-found: warn
+      - name: Write the job summary
+        if: always()
+        run: |
+          if [ -f bench/compare/results/summary.md ]; then
+            cat bench/compare/results/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The compare harness did not write a summary." >> "$GITHUB_STEP_SUMMARY"
+          fi

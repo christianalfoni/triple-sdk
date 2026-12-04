@@ -31,6 +31,12 @@ export interface StorageAdapter {
   /** Commit a delta. Returns the log entry, or null if nothing actually changed. */
   apply(delta: Delta, actor: Id): LogEntry | null;
   /**
+   * Commit several deltas in order, in one storage transaction when the adapter
+   * can. Each entry is still its own log version. Null means that delta changed
+   * nothing. Absent adapters fall back to `apply` once per delta.
+   */
+  applyMany?(items: readonly { delta: Delta; actor: Id }[]): (LogEntry | null)[];
+  /**
    * Every entry with `version > since` — the catch-up primitive (SPEC §7.3).
    *
    * Returns NULL when `since` predates what the log still retains: how much
@@ -65,6 +71,14 @@ export class MemoryStorage implements StorageAdapter {
 
   match(pattern: Pattern): Triple[] {
     return this.store.match(pattern);
+  }
+
+  /** §6.11 — delegate to the store's sorted AVE view. */
+  matchRange(
+    predicate: Id,
+    range: { gt?: string; gte?: string; lt?: string; lte?: string },
+  ): Triple[] {
+    return this.store.matchRange(predicate, range);
   }
 
   matchSubjects(subjects: Id[], predicate: Id): Triple[] {
@@ -115,6 +129,10 @@ export class MemoryStorage implements StorageAdapter {
       }
     }
     return top.map((entry) => entry.triple);
+  }
+
+  applyMany(items: readonly { delta: Delta; actor: Id }[]): (LogEntry | null)[] {
+    return items.map((item) => this.apply(item.delta, item.actor));
   }
 
   apply(delta: Delta, actor: Id): LogEntry | null {

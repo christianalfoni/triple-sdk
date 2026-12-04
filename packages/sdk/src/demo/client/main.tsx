@@ -1,6 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { HttpTransport, TripleClient } from "../../sdk/client/index.ts";
+import { HttpTransport, TripleClient, indexedDbPersistence } from "../../sdk/client/index.ts";
 import { createHooks } from "../../sdk/client/react.ts";
 import { Query, type ResultOf } from "../../sdk/shared/query.ts";
 import { isRef } from "../../sdk/shared/value.ts";
@@ -9,16 +9,13 @@ import { DEMO_TEAM, DEMO_USER, schema, Todo } from "../shared/schema.ts";
 
 // The client holds two layers, never merged: CONFIRMED (only what the server
 // said) + PENDING (optimistic previews). Reads see both; an ack or reject just
-// drops a layer — no undo code exists anywhere. `persistence` makes cache, cursor
-// and write-queue survive reloads (~345KB per 10k triples): cold boots render
-// from disk before the network answers.
+// drops a layer — no undo code exists anywhere. IndexedDB keeps the confirmed
+// triples, the outbox, and the cursors. Await `client.ready` before the first
+// paint so those rows are already in memory.
 const client = new TripleClient({
   schema,
   transport: new HttpTransport("/api"),
-  persistence: {
-    load: () => localStorage.getItem("rdf-demo"),
-    save: (state) => localStorage.setItem("rdf-demo", state),
-  },
+  persistence: indexedDbPersistence({ name: "rdf-demo" }),
 });
 
 client.connect(); // SSE push + reconnect + epoch/schema handshakes, one stream
@@ -40,12 +37,12 @@ const { useQuery, useTransaction, usePresence } = createHooks(client);
 // queries whose predicates it touches (0.01ms per re-run, stable row identity —
 // unchanged rows keep === across runs, so a keyed UI re-renders one row).
 const myTodos = Query.from(Todo)
-  .where("owner", { id: DEMO_USER })
+  .where("owner", { _id: DEMO_USER })
   .orderBy("text")
   .select({ text: true, completed: true, tags: true, owner: { name: true } });
 
 const teamTodos = Query.from(Todo)
-  .where("team", { id: DEMO_TEAM })
+  .where("team", { _id: DEMO_TEAM })
   .select({ text: true, completed: true, owner: { name: true } });
 
 type MyTodo = ResultOf<typeof myTodos>;
@@ -65,11 +62,11 @@ type MyTodo = ResultOf<typeof myTodos>;
 function MyTodos() {
   const todos = useQuery(myTodos);
   const [toggleTodo] = useTransaction((tx, todo: MyTodo) => {
-    tx.edit(Todo, todo.id).completed = !todo.completed;
+    tx.edit(Todo, todo._id).completed = !todo.completed;
   });
-  const [deleteTodo] = useTransaction((tx, todo: MyTodo) => tx.delete(todo.id));
+  const [deleteTodo] = useTransaction((tx, todo: MyTodo) => tx.delete(todo._id));
   const [addTag] = useTransaction((tx, todo: MyTodo, tag: string) => {
-    tx.edit(Todo, todo.id).tags.push(tag);
+    tx.edit(Todo, todo._id).tags.push(tag);
   });
   const name = todos.data[0]?.owner.name;
   return (
@@ -83,7 +80,7 @@ function MyTodos() {
         {todos.data.map((todo) => (
           // Stable row identity (§11.4): an unchanged row keeps === across
           // re-runs, so React's reconciliation skips it by key.
-          <li key={todo.id} className={todo.completed ? "done" : undefined}>
+          <li key={todo._id} className={todo.completed ? "done" : undefined}>
             <input
               type="checkbox"
               checked={todo.completed}
@@ -111,7 +108,7 @@ function NewTodoForm() {
   // `create` mints the id and REQUIRES the required fields — forget `completed`
   // and this does not compile (§4.5, moved to the compiler).
   const [addTodo, adding] = useTransaction((tx, text: string) => {
-    tx.create(Todo, { text, completed: false, owner: { id: DEMO_USER } });
+    tx.create(Todo, { text, completed: false, owner: { _id: DEMO_USER } });
   });
   return (
     <form
@@ -137,7 +134,7 @@ function TeamTodos() {
       <h1 className="section">Team Platform</h1>
       <ul>
         {todos.data.map((todo) => (
-          <li key={todo.id} className={todo.completed ? "done" : undefined}>
+          <li key={todo._id} className={todo.completed ? "done" : undefined}>
             <span className="text">{todo.text}</span>
             <span className="owner">{todo.owner.name}</span>
           </li>
@@ -184,7 +181,7 @@ function StoreInspector() {
               <td className="subject">{subject}</td>
               <td className="predicate">{predicate}</td>
               <td className={isRef(object) ? "object ref" : "object"}>
-                {isRef(object) ? `→ ${object.id}` : JSON.stringify(object)}
+                {isRef(object) ? `→ ${object._id}` : JSON.stringify(object)}
               </td>
             </tr>
           ))}
@@ -208,8 +205,10 @@ function App() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+void client.ready.then(() => {
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
+});

@@ -32,7 +32,8 @@ export const Todo = Schema.from({
 });
 
 // an entity is just its fields — the KEY here is its name (and its id prefix)
-export const schema = Schema.build({ user: User, team: Team, todo: Todo });
+export const app = Schema.define({ user: User, team: Team, todo: Todo });
+export const schema = app.schema;
 
 export const DEMO_USER = "user_christian";
 export const OTHER_USER = "user_ada";

@@ -24,12 +24,12 @@ const SUBSCRIBERS = 500;
 const seedTriples: Triple[] = [];
 for (let u = 0; u < USERS; u++) seedTriples.push([`user_${u}`, "user/name", `User ${u}`]);
 seedTriples.push(["team_big", "team/name", "Big"]);
-for (let u = 0; u < USERS; u++) seedTriples.push(["team_big", "team/member", { id: `user_${u}` }]);
+for (let u = 0; u < USERS; u++) seedTriples.push(["team_big", "team/member", { _id: `user_${u}` }]);
 for (let i = 0; i < TODOS; i++) {
   seedTriples.push([`todo_${i}`, "todo/text", `todo number ${i}`]);
   seedTriples.push([`todo_${i}`, "todo/completed", i % 3 === 0]);
-  seedTriples.push([`todo_${i}`, "todo/owner", { id: `user_${i % USERS}` }]);
-  if (i < TEAM_TODOS) seedTriples.push([`todo_${i}`, "todo/team", { id: "team_big" }]);
+  seedTriples.push([`todo_${i}`, "todo/owner", { _id: `user_${i % USERS}` }]);
+  if (i < TEAM_TODOS) seedTriples.push([`todo_${i}`, "todo/team", { _id: "team_big" }]);
 }
 
 const time = (fn: () => void, n: number) => {
@@ -45,7 +45,7 @@ function bench(label: string, storage: StorageAdapter) {
   const seedMs = performance.now() - t0;
   const server = new TripleServer({ schema: appSchema, policy, storage });
 
-  const q = Query.from(Todo).where("owner", { id: "user_3" }).select({ text: true, completed: true });
+  const q = Query.from(Todo).where("owner", { _id: "user_3" }).select({ text: true, completed: true });
   const query = time(
     () => server.query({ kind: "query", schema: server.schemaHash, payload: toPayload(q) }, "user_3"),
     5,
@@ -56,12 +56,12 @@ function bench(label: string, storage: StorageAdapter) {
     const tx = new Transaction(server.schema, server.storage);
     tx.edit(Todo, `todo_w${label}${n}`).text = "x";
     tx.edit(Todo, `todo_w${label}${n}`).completed = false;
-    tx.edit(Todo, `todo_w${label}${n++}`).owner = { id: "user_1" };
+    tx.edit(Todo, `todo_w${label}${n++}`).owner = { _id: "user_1" };
     server.transact({ kind: "transact", schema: server.schemaHash, mutationId: "m", operations: tx.build().operations }, "user_1");
   }, 50);
 
   const qw = Query.from(Todo)
-    .where("owner", { id: "user_3" })
+    .where("owner", { _id: "user_3" })
     .orderBy("text")
     .limit(50)
     .select({ text: true, completed: true });
@@ -102,17 +102,17 @@ const fanout = time(() => {
   const tx = new Transaction(memory.schema, memory.storage);
   tx.edit(Todo, `todo_f${n}`).text = "x";
   tx.edit(Todo, `todo_f${n}`).completed = false;
-  tx.edit(Todo, `todo_f${n++}`).owner = { id: "user_1" };
+  tx.edit(Todo, `todo_f${n++}`).owner = { _id: "user_1" };
   memory.transact({ kind: "transact", schema: memory.schemaHash, mutationId: "m", operations: tx.build().operations }, "user_1");
 }, 10);
 row("write pushed to all subscribers", `${fanout.toFixed(1)}ms`);
 
 const revoke = time(() => {
   const leave = new Transaction(memory.schema, memory.storage);
-  leave.edit(Team, "team_big").member.remove({ id: "user_9" });
+  leave.edit(Team, "team_big").member.remove({ _id: "user_9" });
   memory.transact({ kind: "transact", schema: memory.schemaHash, mutationId: "r", operations: leave.build().operations }, "user_9");
   const rejoin = new Transaction(memory.schema, memory.storage);
-  rejoin.edit(Team, "team_big").member.push({ id: "user_9" });
+  rejoin.edit(Team, "team_big").member.push({ _id: "user_9" });
   memory.commit(rejoin);
 }, 1) / 2;
 row(`revocation: ${TEAM_TODOS}-todo team, per event`, `${revoke.toFixed(0)}ms (was 2552ms — shared+memoized fan-out)`);
@@ -126,7 +126,7 @@ const direct: Transport = {
   broadcast: async (m) => memory.broadcast("user_3", m.payload),
 };
 const client = new TripleClient({ schema: appSchema, transport: direct });
-const live = client.watch(Query.from(Todo).where("owner", { id: "user_3" }).select({ text: true, completed: true }));
+const live = client.watch(Query.from(Todo).where("owner", { _id: "user_3" }).select({ text: true, completed: true }));
 await live.ready;
 const rerun = time(() => {
   const tx = new Transaction(memory.schema, memory.storage);

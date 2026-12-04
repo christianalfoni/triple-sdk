@@ -4,6 +4,7 @@
  * The same four-method contract as MemoryStorage, made durable: a `triples` table
  * (the STORE), a `log` table (the LOG), and `apply()` as ONE SQL transaction across
  * both — the atomicity the interface demands, now enforced by the database.
+ * `synchronous = FULL` makes a commit wait for the WAL to be flushed.
  *
  * `node:sqlite` is synchronous, which is why this adapter exists before Postgres:
  * it slots into the synchronous StorageAdapter contract untouched. Postgres forces
@@ -20,6 +21,7 @@ import type { StorageAdapter } from "../shared/storage.ts";
 import { isEmptyDelta } from "../shared/types.ts";
 import type { Delta, Id, LogEntry, Pattern, Triple } from "../shared/types.ts";
 import { decodeValue, encodeValue } from "../shared/value.ts";
+import { tracePhase } from "./writetrace.ts";
 
 export class SqliteStorage implements StorageAdapter {
   readonly #db: DatabaseSync;
@@ -31,6 +33,7 @@ export class SqliteStorage implements StorageAdapter {
     this.#db = new DatabaseSync(path);
     this.#db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
       CREATE TABLE IF NOT EXISTS triples (
         subject TEXT NOT NULL, predicate TEXT NOT NULL, object TEXT NOT NULL,
         PRIMARY KEY (subject, predicate, object)
@@ -139,33 +142,47 @@ export class SqliteStorage implements StorageAdapter {
   }
 
   apply(delta: Delta, actor: Id): LogEntry | null {
+    const [entry] = this.applyMany([{ delta, actor }]);
+    return entry ?? null;
+  }
+
+  /**
+   * One BEGIN/COMMIT for every delta in the batch, so callers that arrived
+   * together share a single WAL flush. Each delta still gets its own version.
+   */
+  applyMany(items: readonly { delta: Delta; actor: Id }[]): (LogEntry | null)[] {
+    const began = performance.now();
     this.#db.exec("BEGIN");
     try {
-      const removed: Triple[] = [];
-      const added: Triple[] = [];
-      // `changes` tells us what ACTUALLY happened — the effective delta (§2.1).
-      for (const t of delta.removed) {
-        if (this.#stmt.remove!.run(t[0], t[1], encodeValue(t[2])).changes > 0) removed.push(t);
+      const out: (LogEntry | null)[] = [];
+      for (const item of items) {
+        const removed: Triple[] = [];
+        const added: Triple[] = [];
+        for (const triple of item.delta.removed) {
+          if (this.#stmt.remove!.run(triple[0], triple[1], encodeValue(triple[2])).changes > 0) removed.push(triple);
+        }
+        for (const triple of item.delta.added) {
+          if (this.#stmt.insert!.run(triple[0], triple[1], encodeValue(triple[2])).changes > 0) added.push(triple);
+        }
+        const effective = { added, removed };
+        if (isEmptyDelta(effective)) {
+          out.push(null);
+          continue;
+        }
+        const entry: LogEntry = {
+          version: this.version + 1,
+          delta: effective,
+          actor: item.actor,
+          at: Date.now(),
+        };
+        this.#stmt.appendLog!.run(entry.version, item.actor, entry.at, JSON.stringify(effective));
+        out.push(entry);
       }
-      for (const t of delta.added) {
-        if (this.#stmt.insert!.run(t[0], t[1], encodeValue(t[2])).changes > 0) added.push(t);
-      }
-
-      const effective = { added, removed };
-      if (isEmptyDelta(effective)) {
-        this.#db.exec("COMMIT");
-        return null;
-      }
-
-      const entry: LogEntry = {
-        version: this.version + 1,
-        delta: effective,
-        actor,
-        at: Date.now(),
-      };
-      this.#stmt.appendLog!.run(entry.version, actor, entry.at, JSON.stringify(effective));
+      const wrote = performance.now();
       this.#db.exec("COMMIT");
-      return entry;
+      tracePhase("wal", performance.now() - wrote);
+      tracePhase("sql", wrote - began);
+      return out;
     } catch (cause) {
       this.#db.exec("ROLLBACK");
       throw cause;

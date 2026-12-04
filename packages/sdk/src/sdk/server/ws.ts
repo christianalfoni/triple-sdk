@@ -1,0 +1,257 @@
+/**
+ * WebSocket binding for TripleServer.
+ *
+ * Same messages as http.ts. A shared function update is already one JSON
+ * string; this writes that string inside one WebSocket frame buffer and
+ * reuses the buffer for every socket on the execution.
+ */
+
+import { createHash } from "node:crypto";
+import { createServer, type IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+import type { FnRequestMessage, FnUnwatchMessage, MutateMessage, StreamMessage, TransactMessage } from "../shared/protocol.ts";
+import { FnQueryError } from "../shared/fnquery.ts";
+import { SchemaMismatchError } from "../shared/protocol.ts";
+import type { Id } from "../shared/types.ts";
+import type { TripleServer } from "./server.ts";
+import { resetWriteTrace, writeTraceSummary } from "./writetrace.ts";
+
+const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+type SocketSend = (message: StreamMessage, encoded?: string) => void;
+
+export type TripleSocket = {
+  actor: Id;
+  send: SocketSend;
+  close: () => void;
+};
+
+function acceptKey(key: string): string {
+  return createHash("sha1").update(key + GUID).digest("base64");
+}
+
+/** One server-to-client text frame. The buffer is safe to write to many sockets. */
+export function encodeServerText(text: string): Buffer {
+  const payload = Buffer.from(text);
+  const length = payload.length;
+  let header: Buffer;
+  if (length < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x81;
+    header[1] = length;
+  } else if (length < 65536) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(length, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x81;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(length), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+/**
+ * Listen on `port`. Each connection is `GET /api/ws?actor=...` upgraded to a
+ * WebSocket. The actor query is the bench's stand-in for the header the HTTP
+ * binding uses: the transport authenticated the socket. After that check,
+ * `server.auth.upsert(actor, fields)` writes the auth row from the verified
+ * token. A client transact or mutate that touches `$Auth` is rejected.
+ *
+ * Client text frames:
+ *   {"op":"subscribe","since"?:number}
+ *   {"op":"fn","id":number,"body":FnRequestMessage}
+ *   {"op":"unwatch","body":FnUnwatchMessage}
+ *   {"op":"transact","id":number,"body":TransactMessage}
+ * Server text frames are StreamMessages, plus {"op":"reply","id","body"} and
+ * {"op":"error","id","message","code"?}.
+ */
+export function listenTripleSockets(
+  server: TripleServer,
+  port: number,
+): Promise<{ close: () => Promise<void> }> {
+  const sockets = new Set<Duplex>();
+  let sharedJson: string | undefined;
+  let sharedFrame: Buffer | undefined;
+
+  const http = createServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+      return;
+    }
+    if (req.url === "/stat" || req.url === "/stat?take=1") {
+      const usage = process.memoryUsage();
+      const cpu = process.cpuUsage();
+      const trace = writeTraceSummary();
+      if (req.url === "/stat?take=1") resetWriteTrace();
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          heapMb: usage.heapUsed / 1024 / 1024,
+          rssMb: usage.rss / 1024 / 1024,
+          cpuMs: (cpu.user + cpu.system) / 1000,
+          trace,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  http.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    const url = new URL(req.url ?? "/", "http://localhost");
+    if (url.pathname !== "/api/ws") {
+      socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+      return;
+    }
+    const actor = url.searchParams.get("actor");
+    const key = req.headers["sec-websocket-key"];
+    if (!actor || typeof key !== "string") {
+      socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      return;
+    }
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n`,
+    );
+    sockets.add(socket);
+    let unsubscribe: (() => void) | undefined;
+    const parser = createParser((text) => {
+      void onClient(server, actor, text, (message, encoded) => write(socket, message, encoded), (stop) => {
+        unsubscribe = stop;
+      });
+    });
+    if (head.length > 0) parser(head);
+    socket.on("data", parser);
+    socket.on("close", () => {
+      sockets.delete(socket);
+      unsubscribe?.();
+    });
+    socket.on("error", () => {
+      sockets.delete(socket);
+      unsubscribe?.();
+    });
+  });
+
+  function write(socket: Duplex, message: StreamMessage, encoded?: string): void {
+    if (encoded) {
+      if (sharedJson !== encoded) {
+        sharedJson = encoded;
+        sharedFrame = encodeServerText(encoded);
+      }
+      socket.write(sharedFrame!);
+      return;
+    }
+    socket.write(encodeServerText(JSON.stringify(message)));
+  }
+
+  return new Promise((resolve, reject) => {
+    http.once("error", reject);
+    http.listen(port, "0.0.0.0", () => {
+      resolve({
+        close: () =>
+          new Promise((done) => {
+            for (const socket of sockets) socket.destroy();
+            http.close(() => done());
+          }),
+      });
+    });
+  });
+}
+
+async function onClient(
+  server: TripleServer,
+  actor: Id,
+  text: string,
+  send: SocketSend,
+  setStop: (stop: () => void) => void,
+): Promise<void> {
+  let message: { op?: string; id?: number; since?: number; body?: unknown };
+  try {
+    message = JSON.parse(text) as typeof message;
+  } catch {
+    return;
+  }
+  try {
+    if (message.op === "subscribe") {
+      const stop = server.subscribe(actor, send, message.since);
+      setStop(stop);
+      return;
+    }
+    if (message.op === "fn") {
+      const body = message.body as FnRequestMessage;
+      const result = body.watch ? await server.functions.watch(body, actor) : await server.functions.run(body, actor);
+      send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
+      return;
+    }
+    if (message.op === "unwatch") {
+      server.functions.unwatch(message.body as FnUnwatchMessage, actor);
+      return;
+    }
+    if (message.op === "transact") {
+      const result = await server.transactJoined(message.body as TransactMessage, actor);
+      send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
+      return;
+    }
+    if (message.op === "mutate") {
+      const result = await server.mutations.run(message.body as MutateMessage, actor);
+      send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
+    }
+  } catch (cause) {
+    const code = cause instanceof SchemaMismatchError ? "schema-mismatch" : cause instanceof FnQueryError ? cause.code : undefined;
+    send({
+      op: "error",
+      id: message.id,
+      message: cause instanceof Error ? cause.message : String(cause),
+      ...(code ? { code } : {}),
+    } as unknown as StreamMessage);
+  }
+}
+
+function createParser(onText: (text: string) => void): (chunk: Buffer) => void {
+  let buffer = Buffer.alloc(0);
+  let fragments = "";
+  return (chunk) => {
+    buffer = Buffer.from(buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]));
+    for (;;) {
+      if (buffer.length < 2) return;
+      const opcode = buffer[0]! & 0x0f;
+      const fin = (buffer[0]! & 0x80) !== 0;
+      let length = buffer[1]! & 0x7f;
+      let offset = 2;
+      if (length === 126) {
+        if (buffer.length < 4) return;
+        length = buffer.readUInt16BE(2);
+        offset = 4;
+      } else if (length === 127) {
+        if (buffer.length < 10) return;
+        length = Number(buffer.readBigUInt64BE(2));
+        offset = 10;
+      }
+      const masked = (buffer[1]! & 0x80) !== 0;
+      const maskLength = masked ? 4 : 0;
+      if (buffer.length < offset + maskLength + length) return;
+      const mask = masked ? buffer.subarray(offset, offset + 4) : undefined;
+      offset += maskLength;
+      const payload = Buffer.from(buffer.subarray(offset, offset + length));
+      buffer = Buffer.from(buffer.subarray(offset + length));
+      if (mask) {
+        for (let i = 0; i < payload.length; i++) payload[i] = (payload[i] ?? 0) ^ (mask[i % 4] ?? 0);
+      }
+      if (opcode === 0x8) return;
+      if (opcode === 0x9) continue;
+      if (opcode === 0x1 || opcode === 0x0) {
+        fragments += payload.toString("utf8");
+        if (fin) {
+          const text = fragments;
+          fragments = "";
+          onText(text);
+        }
+      }
+    }
+  };
+}
+

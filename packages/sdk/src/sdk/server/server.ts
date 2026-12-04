@@ -6,7 +6,11 @@
  * its problem — see ./http.ts for the Node HTTP binding.
  */
 
-import type { AppSchema, Schema } from "../shared/schema.ts";
+import { assertRolePaths, fieldsWriteAllowed } from "../shared/access.ts";
+import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
+import { ConnectionAuth } from "./auth.ts";
+import { mergeCollabUpdate, collabPlainText } from "../shared/collab.ts";
+import { FieldBuilder, predicateOf, subjectEntityName, type AppSchema, type Schema } from "../shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples } from "../shared/query.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
@@ -23,15 +27,24 @@ import {
 } from "../shared/protocol.ts";
 import type {
   AckMessage,
+  CollabMessage,
+  CollabResultMessage,
   QueryMessage,
   QueryResultMessage,
   RejectMessage,
+  RoomMessage,
   StreamMessage,
   TransactMessage,
 } from "../shared/protocol.ts";
 import { withDelta } from "../shared/store.ts";
-import { isEmptyDelta, type Delta, type Readable, type Triple } from "../shared/types.ts";
+import { isEmptyDelta, type Delta, type LogEntry, type Readable, type Triple } from "../shared/types.ts";
 import { tripleKey } from "../shared/value.ts";
+import { profileAdd, profileCount, profileOn } from "../shared/profile.ts";
+import { tracePhase } from "./writetrace.ts";
+import type { MutationRegistry } from "../shared/fnmutate.ts";
+import { MutationHost } from "./fnmutate.ts";
+import { FunctionQueryHost } from "./fnquery.ts";
+import type { QueryRegistry, FnLimits } from "../shared/fnquery.ts";
 
 export type TripleServerOptions = {
   /** The app's schema — `Schema.build({...})`, the same object clients hold. */
@@ -68,17 +81,39 @@ export type TripleServerOptions = {
    * Omit to retain the full log. Meaningless without an adapter `compact`.
    */
   retainLog?: number;
+  /**
+   * §6.11 — functions this build may run, keyed by source hash. Omit and every
+   * function-query request is an unknown hash. The client never sends code.
+   */
+  queries?: QueryRegistry;
+  /** Registered mutations, keyed by source hash. Omit and every mutate is unknown. */
+  mutations?: MutationRegistry;
+  /** Per-run caps for function queries. Defaults are in `defaultFnLimits`. */
+  fnLimits?: Partial<FnLimits>;
 };
 
 type Subscriber = {
   actor: Id;
-  send: (message: StreamMessage) => void;
+  /**
+   * `encoded` is set when this message was JSON-encoded once for every
+   * subscriber of a shared function execution. Write those bytes. Do not
+   * stringify `message` again.
+   */
+  send: (message: StreamMessage, encoded?: string) => void;
 };
 
 export class TripleServer {
   /** The flat predicate map (`"todo/text" → Field`) the runtime layers consume. */
   schema!: Schema;
+  /** The entity registry function queries read rows through (§6.11). */
+  app!: AppSchema;
   readonly storage: StorageAdapter;
+  /** §6.11 — registered function queries. Always present; empty unless `queries` was passed. */
+  readonly functions: FunctionQueryHost;
+  /** Registered function mutations. Always present; empty unless `mutations` was passed. */
+  readonly mutations: MutationHost;
+  /** Auth rows for live connections, and `upsert` / `delete` from a verified token. */
+  readonly auth: ConnectionAuth;
   policy?: Policy;
 
   readonly epoch: number;
@@ -88,6 +123,11 @@ export class TripleServer {
   acceptedSchemas!: ReadonlySet<string>;
 
   readonly #subscribers = new Set<Subscriber>();
+  /** How many streams each actor has. Join and leave are O(1); they do not walk the set. */
+  readonly #actorStreams = new Map<Id, number>();
+  /** Ephemeral room presence. Not stored, not logged. */
+  readonly #roomState = new Map<string, Map<Id, unknown>>();
+  readonly #roomWatch = new Map<string, Set<Id>>();
   /** Per entity name, the predicates of its required fields (§4.5). */
   readonly #required = new Map<string, string[]>();
   readonly #retainLog: number | undefined;
@@ -97,6 +137,9 @@ export class TripleServer {
     this.#retainLog = options.retainLog;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
+    this.auth = new ConnectionAuth(this);
+    this.functions = new FunctionQueryHost(this, options.queries, options.fnLimits);
+    this.mutations = new MutationHost(this, options.mutations);
   }
 
   /**
@@ -121,6 +164,7 @@ export class TripleServer {
 
   #adopt(options: Pick<TripleServerOptions, "schema" | "policy" | "compatibleSchemas">): void {
     const app = options.schema;
+    this.app = app;
     if (options.policy && options.policy.app !== app) {
       throw new Error(
         "This policy was built from a DIFFERENT schema — Policy.build(schema, …) " +
@@ -130,10 +174,12 @@ export class TripleServer {
     this.schema = app.flat;
     this.policy = options.policy;
     this.schemaHash = app.hash;
+    assertRolePaths(app.entities);
     this.acceptedSchemas = new Set([this.schemaHash, ...(options.compatibleSchemas ?? [])]);
     this.#required.clear();
     for (const [name, entity] of Object.entries(app.entities)) {
       const required = Object.entries(entity)
+        .filter((entry): entry is [string, FieldBuilder<never, boolean, boolean>] => entry[1] instanceof FieldBuilder)
         .filter(([, builder]) => !builder.field.multiple && !builder.field.optional)
         .map(([field]) => `${name}/${field}`);
       this.#required.set(name, required);
@@ -186,6 +232,14 @@ export class TripleServer {
       };
     }
 
+    if ([...delta.added, ...delta.removed].some((triple) => isAuthSubject(triple[0]) || isAuthPredicate(triple[1]))) {
+      return {
+        kind: "reject",
+        mutationId: message.mutationId,
+        reason: "Clients cannot write $Auth.",
+      };
+    }
+
     if (this.policy) {
       // Checked AFTER §9.1 normalization, so the server-derived removes are
       // authorized too. Per subject, per verb, all-or-nothing (§10.4).
@@ -206,7 +260,7 @@ export class TripleServer {
 
     const fanOut = this.#prepareFanOut(delta, actor);
 
-    const entry = this.storage.apply(delta, actor);
+    const entry = this.#applyNow(delta, actor);
     if (entry) this.#compactIfDue(entry.version);
 
     if (!entry) {
@@ -221,7 +275,10 @@ export class TripleServer {
       };
     }
 
-    this.#send(fanOut.subscribers, entry.version, actor);
+    // The ack is the commit. Subscribers are pushed on the next turn, and
+    // several commits in this turn share one frame per subscriber.
+    this.functions.afterWrite(entry.delta, entry.version);
+    this.#enqueueSend(fanOut.subscribers, entry.version, actor, entry.delta);
 
     // The ack's delta is the AUTHOR's visible view, including any visibility diffs
     // their own write caused (§10.6) — give an entity away and the ack carries the
@@ -235,6 +292,196 @@ export class TripleServer {
   }
 
   /**
+   * Same authority as `transact`, but commits that arrive before the next turn
+   * share one storage transaction and one query re-run. Each caller still waits
+   * until that flush has landed, and each mutation still has its own version.
+   */
+  /** Committed store plus writes already queued for the next flush. */
+  pendingReadable(): Readable {
+    return this.#pendingView();
+  }
+
+  transactJoined(message: TransactMessage, actor: Id): Promise<AckMessage | RejectMessage> {
+    const prepareStarted = performance.now();
+    const prepared = this.#prepareTransact(message, actor);
+    const prepareMs = performance.now() - prepareStarted;
+    if (prepared.kind === "reject") return Promise.resolve(prepared);
+    return new Promise((resolve) => {
+      this.#group.push({
+        mutationId: message.mutationId,
+        actor,
+        delta: prepared.delta,
+        fanOut: prepared.fanOut,
+        resolve,
+        enqueuedAt: performance.now(),
+        prepareMs,
+      });
+      // Hold the flush a short moment so the other writers in this 50ms tick
+      // share one fsync and one re-run. A single writer was its own batch
+      // because the next write was not on the socket yet.
+      this.#armWalk();
+    });
+  }
+
+  #group: {
+    mutationId: string;
+    actor: Id;
+    delta: Delta;
+    fanOut: { subscribers: [Subscriber, Delta][]; ackDelta?: Delta };
+    resolve: (message: AckMessage | RejectMessage) => void;
+    enqueuedAt: number;
+    prepareMs: number;
+  }[] = [];
+  /** One re-run for every flush that landed before the walk starts. */
+  #deliver: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] } | undefined;
+  #walkArmed = false;
+  /**
+   * Delta fan-out waiting for the next turn. Commits that land before it
+   * runs collapse to one frame per subscriber at the latest version.
+   */
+  #outbound: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] } | undefined;
+  #outboundArmed = false;
+
+  #pendingView(): Readable {
+    return this.#group.reduce((view, item) => withDelta(view, item.delta), this.storage as Readable);
+  }
+
+  #prepareTransact(
+    message: TransactMessage,
+    actor: Id,
+  ): { kind: "ok"; delta: Delta; fanOut: { subscribers: [Subscriber, Delta][]; ackDelta?: Delta } } | RejectMessage {
+    if (!this.acceptedSchemas.has(message.schema)) {
+      return {
+        kind: "reject",
+        mutationId: message.mutationId,
+        reason: new SchemaMismatchError().message,
+      };
+    }
+    const view = this.#pendingView();
+    let delta, deleted;
+    try {
+      ({ delta, deleted } = compileOperations(view, this.schema, message.operations));
+    } catch (cause) {
+      return {
+        kind: "reject",
+        mutationId: message.mutationId,
+        reason: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+    if (this.policy) {
+      const reason = checkWrite(view, this.policy, actor, delta, deleted);
+      if (reason) return { kind: "reject", mutationId: message.mutationId, reason };
+    }
+    const required = this.#checkRequired(delta, view);
+    if (required) return { kind: "reject", mutationId: message.mutationId, reason: required };
+    return { kind: "ok", delta, fanOut: this.#prepareFanOut(delta, actor) };
+  }
+
+  #applyNow(delta: Delta, actor: Id): LogEntry | null {
+    return this.storage.apply(delta, actor);
+  }
+
+  #flushGroup(): void {
+    const batch = this.#group.splice(0);
+    if (batch.length === 0) return;
+    const started = performance.now();
+    const queueMs = batch.reduce((max, item) => Math.max(max, started - item.enqueuedAt), 0);
+    const prepareMs = batch.reduce((sum, item) => sum + item.prepareMs, 0);
+    tracePhase("queue", queueMs);
+    tracePhase("prepare", prepareMs);
+    tracePhase("batch", batch.length);
+    let applied: (LogEntry | null)[];
+    try {
+      applied = this.storage.applyMany
+        ? this.storage.applyMany(batch.map((item) => ({ delta: item.delta, actor: item.actor })))
+        : batch.map((item) => this.storage.apply(item.delta, item.actor));
+    } catch (cause) {
+      const reason = cause instanceof Error ? cause.message : String(cause);
+      for (const item of batch) {
+        item.resolve({ kind: "reject", mutationId: item.mutationId, reason });
+      }
+      return;
+    }
+    const committed = applied.filter((entry): entry is LogEntry => entry !== null);
+    for (const entry of committed) this.#compactIfDue(entry.version);
+    if (committed.length > 0) {
+      const merged = mergeDeltas(committed.map((entry) => entry.delta));
+      const last = committed[committed.length - 1]!;
+      const fan = this.#batchFanOut(batch, applied);
+      if (fan && !isEmptyDelta(merged)) {
+        // Acks below are the WAL flush. The walk waits until after the next
+        // poll, so writes that arrive on the ack join this re-run instead of
+        // each forcing their own.
+        this.#queueDeliver({
+          version: last.version,
+          actor: fan.actor,
+          delta: merged,
+          subscribers: fan.subscribers,
+        });
+      } else if (fan) {
+        // Nothing changed, but every subscriber's cursor still moves. That
+        // frame joins any real push already waiting for this turn.
+        this.#enqueueSend(fan.subscribers, last.version, fan.actor, merged);
+      }
+    }
+    for (let index = 0; index < batch.length; index++) {
+      const entry = applied[index];
+      const item = batch[index]!;
+      if (!entry) {
+        item.resolve({
+          kind: "ack",
+          mutationId: item.mutationId,
+          version: this.storage.version,
+          delta: { added: [], removed: [] },
+        });
+        continue;
+      }
+      item.resolve({
+        kind: "ack",
+        mutationId: item.mutationId,
+        version: entry.version,
+        delta: item.fanOut.ackDelta ?? entry.delta,
+      });
+    }
+  }
+
+  #queueDeliver(part: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] }): void {
+    if (this.#deliver) {
+      this.#deliver = mergeDeliver(this.#deliver, part);
+      return;
+    }
+    this.#deliver = part;
+    this.functions.hold();
+  }
+
+  /**
+   * Schedule the walk on the far side of a poll. `setTimeout(0)` lands in the
+   * next timers phase, and the `setImmediate` it queues runs in the check
+   * phase after that iteration's poll has read the writes the acks unblocked.
+   */
+  #armWalk(): void {
+    if (this.#walkArmed) return;
+    this.#walkArmed = true;
+    setTimeout(() => {
+      setImmediate(() => this.#walk());
+    }, 10);
+  }
+
+  #walk(): void {
+    this.#walkArmed = false;
+    while (this.#group.length > 0) this.#flushGroup();
+    const queued = this.#deliver;
+    this.#deliver = undefined;
+    if (!queued) return;
+    // Queries first, then one push. A commit that landed during the walk
+    // joins that push instead of going out ahead of it.
+    this.functions.afterWrite(queued.delta, queued.version);
+    this.#enqueueSend(queued.subscribers, queued.version, queued.actor, queued.delta);
+    this.functions.unhold();
+    if (this.#deliver) this.#armWalk();
+  }
+
+  /**
    * SPEC §7.7 — register a live subscriber. Every committed delta is pushed to it,
    * filtered to what its actor may read. With `since` set, the log backlog after
    * that version is replayed first (§7.3) — filtered against the CURRENT state,
@@ -242,12 +489,13 @@ export class TripleServer {
    */
   subscribe(
     actor: Id,
-    send: (message: StreamMessage) => void,
+    send: (message: StreamMessage, encoded?: string) => void,
     since?: number,
   ): () => void {
     const subscriber: Subscriber = { actor, send };
-    const firstOfActor = ![...this.#subscribers].some((s) => s.actor === actor);
     this.#subscribers.add(subscriber);
+    this.auth.attach(subscriber);
+    this.#actorStreams.set(actor, (this.#actorStreams.get(actor) ?? 0) + 1);
 
     // §7.3 — HELLO IS ALWAYS FIRST on a stream: the epoch/schema handshake must be
     // settled before anything else is interpreted.
@@ -258,14 +506,13 @@ export class TripleServer {
       schema: this.schemaHash,
       compatible: [...this.acceptedSchemas],
     });
+    // §6.11 — function-query updates ride this stream, after hello.
+    this.functions.attach(actor, send);
 
-    // §13 — the newcomer gets the roster once; everyone else gets an O(1) diff.
-    send({ kind: "presence", online: this.#online() });
-    if (firstOfActor) {
-      for (const other of this.#subscribers) {
-        if (other !== subscriber) other.send({ kind: "presence", joined: actor });
-      }
-    }
+    // A connection join is not broadcast. Telling every existing subscriber
+    // about every join is O(N²), and it is not presence: room presence notifies
+    // only the people in that room. The newcomer can read `online` if it asks;
+    // nobody else is woken.
 
     if (since !== undefined) {
       const entries = this.storage.entriesSince(since);
@@ -273,7 +520,10 @@ export class TripleServer {
         // §7.3 — the cursor predates the retention floor. The gap cannot be
         // replayed, so the client must rebuild from state.
         send({ kind: "resync" });
-        return () => this.#unsubscribe(subscriber);
+        return () => {
+          this.functions.detach(actor, send);
+          this.#unsubscribe(subscriber);
+        };
       }
       const canRead = this.policy
         ? createReadFilter(this.storage, this.policy, actor)
@@ -322,20 +572,121 @@ export class TripleServer {
       }
     }
 
-    return () => this.#unsubscribe(subscriber);
-  }
-
-  #online(): Id[] {
-    return [...new Set([...this.#subscribers].map((s) => s.actor))];
+    return () => {
+      this.functions.detach(actor, send);
+      this.#unsubscribe(subscriber);
+    };
   }
 
   #unsubscribe(subscriber: Subscriber): void {
+    this.auth.detach(subscriber);
     this.#subscribers.delete(subscriber);
-    const lastOfActor = ![...this.#subscribers].some((s) => s.actor === subscriber.actor);
-    if (lastOfActor) {
-      for (const other of this.#subscribers) {
-        other.send({ kind: "presence", left: subscriber.actor });
-      }
+    const left = (this.#actorStreams.get(subscriber.actor) ?? 1) - 1;
+    if (left > 0) {
+      this.#actorStreams.set(subscriber.actor, left);
+      return;
+    }
+    this.#actorStreams.delete(subscriber.actor);
+    this.#dropRooms(subscriber.actor);
+  }
+
+  /**
+   * Merge one collaborative-text update. The Yjs bytes are not a log entry;
+   * the merged document replaces the field's triple, so a watch of that one
+   * field wakes and every other field stays last-write-wins.
+   */
+  collab(message: CollabMessage, actor: Id): CollabResultMessage | RejectMessage {
+    if (!this.acceptedSchemas.has(message.schema)) {
+      return { kind: "reject", mutationId: "collab", reason: new SchemaMismatchError().message, code: "schema_mismatch" };
+    }
+    const name = subjectEntityName(message.subject);
+    const entity = this.app.entities[name];
+    const builder = entity?.[message.field];
+    if (!entity || !(builder instanceof FieldBuilder) || builder.field.type !== "collab") {
+      return { kind: "reject", mutationId: "collab", reason: `${message.field} is not collaborative text.`, code: "invalid" };
+    }
+    if (!this.policy && !fieldsWriteAllowed(this.storage, entity, actor, message.subject, [message.field])) {
+      return { kind: "reject", mutationId: "collab", reason: `Not allowed to write ${message.subject}.`, code: "access" };
+    }
+    const predicate = predicateOf(entity, message.field);
+    const current = this.storage.match([message.subject, predicate, undefined])[0]?.[2];
+    const stored = typeof current === "string" ? current : undefined;
+    let next: string;
+    try {
+      next = mergeCollabUpdate(stored, message.update);
+    } catch (cause) {
+      return { kind: "reject", mutationId: "collab", reason: cause instanceof Error ? cause.message : String(cause), code: "invalid" };
+    }
+    const committed = this.transact(
+      {
+        kind: "transact",
+        schema: message.schema,
+        mutationId: `collab:${message.subject}:${message.field}`,
+        operations: [{ op: "set", subject: message.subject, predicate, value: next }],
+      },
+      actor,
+    );
+    if (committed.kind === "reject") return committed;
+    const notice: StreamMessage = {
+      kind: "collab",
+      actor,
+      subject: message.subject,
+      field: message.field,
+      update: message.update,
+      version: committed.version,
+    };
+    for (const subscriber of this.#subscribers) {
+      if (this.policy && !canSeeSubject(this.storage, this.policy, subscriber.actor, message.subject)) continue;
+      subscriber.send(notice);
+    }
+    return {
+      kind: "collabResult",
+      subject: message.subject,
+      field: message.field,
+      text: collabPlainText(next),
+      version: committed.version,
+    };
+  }
+
+  /**
+   * Ephemeral presence for a room (cursors, who's viewing). Memory only.
+   * A disconnect drops the actor from every room.
+   */
+  presence(actor: Id, message: RoomMessage): { actor: Id; state: unknown }[] {
+    let watchers = this.#roomWatch.get(message.room);
+    if (!watchers) this.#roomWatch.set(message.room, (watchers = new Set()));
+    let states = this.#roomState.get(message.room);
+    if (!states) this.#roomState.set(message.room, (states = new Map()));
+    if (message.watch) watchers.add(actor);
+    if (message.state === null) {
+      states.delete(actor);
+      watchers.delete(actor);
+    } else if (message.state !== undefined) {
+      states.set(actor, message.state);
+      watchers.add(actor);
+    }
+    const peers = [...states].map(([id, state]) => ({ actor: id, state }));
+    this.#sendRoom(message.room, peers);
+    return peers;
+  }
+
+  #sendRoom(room: string, peers: { actor: Id; state: unknown }[]): void {
+    const watchers = this.#roomWatch.get(room);
+    if (!watchers || watchers.size === 0) return;
+    const message: StreamMessage = { kind: "room", room, peers };
+    for (const subscriber of this.#subscribers) {
+      if (watchers.has(subscriber.actor)) subscriber.send(message);
+    }
+  }
+
+  #dropRooms(actor: Id): void {
+    for (const [room, watchers] of this.#roomWatch) {
+      const states = this.#roomState.get(room);
+      const watched = watchers.delete(actor);
+      const stated = states?.delete(actor) ?? false;
+      if (!watched && !stated) continue;
+      const peers = [...(states ?? [])].map(([id, state]) => ({ actor: id, state }));
+      this.#sendRoom(room, peers);
     }
   }
 
@@ -367,8 +718,8 @@ export class TripleServer {
    * delete the todos first). A fully deleted subject is exempt. `commit()` bypasses
    * this like everything else — migrations need to write transitional states.
    */
-  #checkRequired(delta: Delta): string | null {
-    const after = withDelta(this.storage, delta);
+  #checkRequired(delta: Delta, base: Readable = this.storage): string | null {
+    const after = withDelta(base, delta);
     const seen = new Set<string>();
 
     for (const [subject, predicate] of [...delta.removed, ...delta.added]) {
@@ -490,9 +841,9 @@ export class TripleServer {
           const refPredicate = path[i]!;
           const next = new Set<Id>();
           for (const mid of level) {
-            for (const [s] of this.storage.match([undefined, refPredicate, { id: mid }]))
+            for (const [s] of this.storage.match([undefined, refPredicate, { _id: mid }]))
               next.add(s);
-            for (const [s] of post.match([undefined, refPredicate, { id: mid }]))
+            for (const [s] of post.match([undefined, refPredicate, { _id: mid }]))
               next.add(s);
           }
           level = next;
@@ -527,11 +878,19 @@ export class TripleServer {
     // is not (§7.7): a migration or seed reaches every subscriber, each seeing only
     // what they may. This is what makes a data migration land live on connected
     // clients instead of waiting for their next reconnect.
+    const profiling = profileOn();
+    const preparedAt = profiling ? performance.now() : 0;
     const fanOut = this.#prepareFanOut(delta);
+    if (profiling) profileAdd("prepareFanOut", performance.now() - preparedAt);
+    const appliedAt = profiling ? performance.now() : 0;
     const entry = this.storage.apply(delta, actor);
+    if (profiling) profileAdd("storageApply", performance.now() - appliedAt);
     if (entry) {
       this.#compactIfDue(entry.version);
-      this.#send(fanOut.subscribers, entry.version, actor);
+      const kickedAt = profiling ? performance.now() : 0;
+      this.functions.afterWrite(entry.delta, entry.version);
+      if (profiling) profileAdd("afterWriteKick", performance.now() - kickedAt);
+      this.#enqueueSend(fanOut.subscribers, entry.version, actor, entry.delta);
     }
     return entry;
   }
@@ -541,22 +900,167 @@ export class TripleServer {
    * everything older than the last `retainLog` entries. Deterministic (a pure
    * function of version), so restarts change nothing.
    */
+  /** Commit writes that queued while queries were re-running. */
+  flushPending(): void {
+    if (this.#group.length > 0) this.#flushGroup();
+  }
+
   #compactIfDue(version: number): void {
     const retain = this.#retainLog;
     if (retain === undefined || !this.storage.compact) return;
     if (version % retain === 0) this.storage.compact(version - retain);
   }
 
-  #send(outgoing: [Subscriber, Delta][], version: number, actor: Id): void {
+  /**
+   * One frame for the whole batch. Per-commit deltas to the same subscriber
+   * collapse to their net effect at the batch's last version. With no policy
+   * every subscriber gets that same delta, encoded once.
+   */
+  #batchFanOut(
+    batch: { actor: Id; delta: Delta; fanOut: { subscribers: [Subscriber, Delta][] } }[],
+    applied: (LogEntry | null)[],
+  ): { subscribers: [Subscriber, Delta][]; actor?: Id } | undefined {
+    const items: { actor: Id; delta: Delta; fanOut: { subscribers: [Subscriber, Delta][] } }[] = [];
+    for (let index = 0; index < batch.length; index++) {
+      if (!applied[index]) continue;
+      items.push(batch[index]!);
+    }
+    if (items.length === 0) return undefined;
+    const actors = new Set(items.map((item) => item.actor));
+    const actor = actors.size === 1 ? items[0]!.actor : undefined;
+    if (!this.policy) {
+      const merged = mergeDeltas(items.map((item) => item.delta));
+      return { subscribers: [...this.#subscribers].map((subscriber) => [subscriber, merged]), actor };
+    }
+    const lists = new Map<Subscriber, Delta[]>();
+    for (const item of items) {
+      for (const [subscriber, delta] of item.fanOut.subscribers) {
+        const list = lists.get(subscriber);
+        if (list) list.push(delta);
+        else lists.set(subscriber, [delta]);
+      }
+    }
+    return {
+      subscribers: [...lists].map(([subscriber, deltas]) => [subscriber, mergeDeltas(deltas)]),
+      actor,
+    };
+  }
+
+  /**
+   * Push after the commit returns. `setImmediate` is the check phase, so the
+   * function re-run's microtasks (the watch update) finish before any subscriber
+   * applies the raw delta. Permission filtering already happened in
+   * `#prepareFanOut`: each pair is that subscriber's own visible delta.
+   */
+  #enqueueSend(
+    subscribers: [Subscriber, Delta][],
+    version: number,
+    actor: Id | undefined,
+    delta: Delta,
+  ): void {
+    const part = { version, actor, delta, subscribers };
+    this.#outbound = this.#outbound ? mergeDeliver(this.#outbound, part) : part;
+    if (this.#outboundArmed) return;
+    this.#outboundArmed = true;
+    setImmediate(() => this.#flushOutbound());
+  }
+
+  #flushOutbound(): void {
+    const queued = this.#outbound;
+    this.#outbound = undefined;
+    this.#outboundArmed = false;
+    if (!queued) return;
+    const live: [Subscriber, Delta][] = [];
+    for (const pair of queued.subscribers) {
+      if (this.#subscribers.has(pair[0])) live.push(pair);
+    }
+    this.#send(live, queued.version, queued.actor);
+    if (this.#outbound) this.#armOutbound();
+  }
+
+  #armOutbound(): void {
+    if (this.#outboundArmed) return;
+    this.#outboundArmed = true;
+    setImmediate(() => this.#flushOutbound());
+  }
+
+  #send(outgoing: [Subscriber, Delta][], version: number, actor?: Id): void {
+    const started = performance.now();
+    const profiling = profileOn();
+    let encoded: string | undefined;
+    let encodedDelta: Delta | undefined;
+    let encodeMs = 0;
+    let callbackMs = 0;
+    let encodes = 0;
     for (const [subscriber, visible] of outgoing) {
       // An invisible commit still moves the cursor — but names no author: who
       // wrote something you cannot see is not yours to know either.
-      subscriber.send({
-        kind: "delta",
+      const message = {
+        kind: "delta" as const,
         version,
-        ...(isEmptyDelta(visible) ? {} : { actor }),
+        ...(isEmptyDelta(visible) || actor === undefined ? {} : { actor }),
         delta: visible,
-      });
+      };
+      if (encodedDelta !== visible || encoded === undefined) {
+        encodedDelta = visible;
+        const encodeStarted = performance.now();
+        encoded = JSON.stringify(message);
+        encodeMs += performance.now() - encodeStarted;
+        encodes++;
+      }
+      if (profiling) {
+        const callbackStarted = performance.now();
+        subscriber.send(message, encoded);
+        callbackMs += performance.now() - callbackStarted;
+      } else {
+        subscriber.send(message, encoded);
+      }
+    }
+    tracePhase("encode", encodeMs);
+    tracePhase("send", performance.now() - started - encodeMs);
+    tracePhase("sendN", outgoing.length);
+    if (profiling) {
+      profileAdd("deltaEncode", encodeMs);
+      profileAdd("deltaCallbacks", callbackMs);
+      profileCount("deltaEncodeN", encodes);
+      profileCount("deltaCallbackN", outgoing.length);
     }
   }
+}
+
+function mergeDeliver(
+  previous: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] },
+  next: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] },
+): { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] } {
+  const bySubscriber = new Map<Subscriber, Delta[]>();
+  for (const [subscriber, delta] of [...previous.subscribers, ...next.subscribers]) {
+    const list = bySubscriber.get(subscriber);
+    if (list) list.push(delta);
+    else bySubscriber.set(subscriber, [delta]);
+  }
+  return {
+    version: next.version,
+    actor: previous.actor !== undefined && previous.actor === next.actor ? next.actor : undefined,
+    delta: mergeDeltas([previous.delta, next.delta]),
+    subscribers: [...bySubscriber].map(([subscriber, deltas]) => [subscriber, mergeDeltas(deltas)]),
+  };
+}
+
+/** Net effect of several ordered commits, so one re-run sees the batch. */
+function mergeDeltas(deltas: Delta[]): Delta {
+  const removed = new Map<string, Triple>();
+  const added = new Map<string, Triple>();
+  for (const delta of deltas) {
+    for (const triple of delta.removed) {
+      const key = tripleKey(triple);
+      if (added.has(key)) added.delete(key);
+      else removed.set(key, triple);
+    }
+    for (const triple of delta.added) {
+      const key = tripleKey(triple);
+      if (removed.has(key)) removed.delete(key);
+      else added.set(key, triple);
+    }
+  }
+  return { added: [...added.values()], removed: [...removed.values()] };
 }

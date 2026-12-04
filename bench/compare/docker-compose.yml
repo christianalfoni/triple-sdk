@@ -1,0 +1,56 @@
+# Convex and Triplit only. Electric, Zero, and Instant are not started.
+# triple-sdk's server is a Node process on the host (SQLite on disk).
+# The delay service is the ~30ms RTT profile: tc netem on its egress, then socat.
+
+name: triple-compare
+
+services:
+  delay:
+    image: alpine:3.21
+    profiles: ["netem"]
+    cap_add:
+      - NET_ADMIN
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8790:8790"
+      - "3212:3212"
+      - "6544:6544"
+    volumes:
+      - ./delay.sh:/delay.sh:ro
+    command: ["sh", "/delay.sh"]
+
+  convex:
+    image: ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4
+    profiles: ["convex"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    stop_grace_period: 10s
+    stop_signal: SIGINT
+    ports:
+      - "3210:3210"
+      - "3211:3211"
+    environment:
+      INSTANCE_NAME: bench
+      INSTANCE_SECRET: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      CONVEX_CLOUD_ORIGIN: http://127.0.0.1:3210
+      CONVEX_SITE_ORIGIN: http://127.0.0.1:3211
+      DISABLE_BEACON: "1"
+      DISABLE_METRICS_ENDPOINT: "true"
+      APPLICATION_MAX_CONCURRENT_QUERIES: "2048"
+      APPLICATION_MAX_CONCURRENT_MUTATIONS: "128"
+      RUST_LOG: info
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3210/version"]
+      interval: 2s
+      timeout: 5s
+      retries: 40
+
+  triplit:
+    image: aspencloud/triplit-server@sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992
+    profiles: ["triplit"]
+    environment:
+      JWT_SECRET: bench-compare-triplit-hs256-secret-32b
+      LOCAL_DATABASE_URL: /tmp/triplit.db
+    ports:
+      - "6543:8080"

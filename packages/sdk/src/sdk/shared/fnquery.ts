@@ -1,0 +1,1837 @@
+/**
+ * SPEC §6.11 — Function queries.
+ *
+ * A query is an ordinary async function. The client and the server run the same
+ * function. The client sends `{ hash, args }` only; the server looks the hash up
+ * in a build-time registry and never evaluates client-sent code.
+ *
+ * While the function runs, `db` records a triple-native read set. The keys are
+ * the prefixes of the store's indexes:
+ *
+ *   E        one entity — any attribute of it changed
+ *   (E, A)   one attribute of one entity — a title write does not wake a reader
+ *            that only touched status
+ *   (A, V)   an equality scan (AVE point)
+ *   (A, V, A2)  attribute A2 of the rows that match (A, V). A find by equality
+ *            records this once, so a 500-row read does not become 500 keys
+ *            and then widen into "every row of A2".
+ *   (Model, A)  every value of one attribute — the full-scan key, and the
+ *            safe widening of a read set that grew past its budget
+ *   range on A  a sorted interval of one attribute, checked only against writes
+ *            of that attribute
+ *
+ * A write of one triple `(e, a, v_old → v_new)` is a handful of hash lookups of
+ * those keys, plus an interval test for ranges subscribed on `a`. Identical old
+ * and new values are not a write.
+ *
+ * Rows are loaded with one EAV lookup per entity (every attribute in one call).
+ * Which of those attributes enters the read set is decided by what the function
+ * actually touches on the returned row.
+ */
+
+import { collabPlainText } from "./collab.ts";
+import {
+  FieldBuilder,
+  ManyBuilder,
+  collectionName,
+  isMany,
+  isNotCmp,
+  manyTarget,
+  type AppSchema,
+  type AnyFieldBuilder,
+  type Collection,
+  type EntityDef,
+  type ReadGuarded,
+} from "./schema.ts";
+import { fieldReadable, uniformAccess } from "./access.ts";
+import { callerAuth } from "./auth.ts";
+import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
+import type { EntityResult, ValueOfField } from "./query.ts";
+import type { Delta, Id, Pattern, Readable, Ref, Triple, Value } from "./types.ts";
+import { isRef, encodeValue, tripleKey } from "./value.ts";
+
+// -----------------------------------------------------------------------------
+// Errors, limits, hashing
+// -----------------------------------------------------------------------------
+
+export type FnErrorCode =
+  | "unknown_query"
+  | "read_limit"
+  | "time_limit"
+  | "invalid_args"
+  | "invalid_result"
+  | "failed";
+
+export class FnQueryError extends Error {
+  readonly code: FnErrorCode;
+  constructor(code: FnErrorCode, message: string) {
+    super(message);
+    this.name = "FnQueryError";
+    this.code = code;
+  }
+}
+
+/** Per-run caps. `maxKeys` is the read-set budget; past it, fine keys widen. */
+export type FnLimits = {
+  maxReads: number;
+  maxMs: number;
+  maxKeys: number;
+};
+
+export const defaultFnLimits: FnLimits = {
+  maxReads: 20_000,
+  maxMs: 100,
+  maxKeys: 256,
+};
+
+export function resolveFnLimits(partial?: Partial<FnLimits>): FnLimits {
+  return { ...defaultFnLimits, ...partial };
+}
+
+/**
+ * Wire identity: the function's AST hash plus the schema fingerprint it was
+ * built against. A schema the server does not accept is `schema_mismatch`,
+ * not a run against the wrong shape.
+ */
+export function wireHash(astHash: string, schemaHash: string): string {
+  return `${astHash}@${schemaHash}`;
+}
+
+export function parseWireHash(hash: string): { ast: string; schema?: string } {
+  const at = hash.lastIndexOf("@");
+  if (at <= 0) return { ast: hash };
+  const schema = hash.slice(at + 1);
+  if (!/^[0-9a-f]{8}$/.test(schema)) return { ast: hash };
+  return { ast: hash.slice(0, at), schema };
+}
+
+/**
+ * 64-bit FNV-1a in two 32-bit lanes. For result payloads, which can be a whole
+ * list: the bigint hash walks every character through a heap allocation.
+ */
+export function hashResult(text: string): string {
+  let hi = 0x811c9dc5;
+  let lo = 0x811c9dc5 ^ 0x01000193;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    hi = Math.imul(hi ^ code, 0x01000193);
+    lo = Math.imul(lo ^ code, 0x01000193);
+  }
+  return (hi >>> 0).toString(16).padStart(8, "0") + (lo >>> 0).toString(16).padStart(8, "0");
+}
+
+/** 128-bit FNV-1a, 32 hex chars. Stable for source text and canonical JSON. */
+export function hashText(text: string): string {
+  const normalized = text.replace(/\r\n/g, "\n").trim();
+  const hi = fnv1a64(normalized, 0xcbf29ce484222325n);
+  const lo = fnv1a64(normalized, 0x84222325cbf29ce4n);
+  return hi.toString(16).padStart(16, "0") + lo.toString(16).padStart(16, "0");
+}
+
+function fnv1a64(text: string, seed: bigint): bigint {
+  let hash = seed;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= BigInt(text.charCodeAt(i));
+    hash = (hash * prime) & mask;
+  }
+  return hash;
+}
+
+/**
+ * Key-sorted JSON. Object keys are sorted; `undefined` object fields are
+ * dropped; `undefined` array holes become null. Throws on values JSON cannot
+ * hold (functions, bigint, symbols, cycles via a seen-set is not attempted —
+ * a cycle throws when the stack overflows, and the caller reports invalid_result).
+ */
+export function canonicalJson(value: unknown): string {
+  const encoded = encodeCanonical(value, true);
+  if (encoded === undefined) {
+    throw new Error("undefined");
+  }
+  return encoded;
+}
+
+function encodeCanonical(value: unknown, top: boolean): string | undefined {
+  if (value === undefined) return top ? undefined : undefined;
+  if (value === null) return "null";
+  if (typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error("non-finite number");
+    return JSON.stringify(value === 0 ? 0 : value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => encodeCanonical(entry, false) ?? "null").join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    const body: string[] = [];
+    for (const key of keys) {
+      const encoded = encodeCanonical(record[key], false);
+      if (encoded === undefined) continue;
+      body.push(`${JSON.stringify(key)}:${encoded}`);
+    }
+    return `{${body.join(",")}}`;
+  }
+  throw new Error(`cannot encode ${typeof value}`);
+}
+
+export function assertJsonArgs(value: unknown): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new FnQueryError("invalid_args", "Function query args must be a JSON object.");
+  }
+  walkJson(value, "args");
+  return value as Record<string, unknown>;
+}
+
+function walkJson(value: unknown, path: string): void {
+  if (value === null) return;
+  const kind = typeof value;
+  if (kind === "string" || kind === "boolean") return;
+  if (kind === "number") {
+    if (!Number.isFinite(value as number)) {
+      throw new FnQueryError("invalid_args", `${path} is not a finite number.`);
+    }
+    return;
+  }
+  if (kind !== "object") {
+    throw new FnQueryError("invalid_args", `${path} is not JSON (${kind}).`);
+  }
+  if (Array.isArray(value)) {
+    value.forEach((entry, index) => {
+      if (entry === undefined) {
+        throw new FnQueryError("invalid_args", `${path}[${index}] is undefined.`);
+      }
+      walkJson(entry, `${path}[${index}]`);
+    });
+    return;
+  }
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (entry === undefined) {
+      throw new FnQueryError("invalid_args", `${path}.${key} is undefined.`);
+    }
+    walkJson(entry, `${path}.${key}`);
+  }
+}
+
+export function argsKey(args: object): string {
+  return canonicalJson(args);
+}
+
+// -----------------------------------------------------------------------------
+// Read-set keys
+// -----------------------------------------------------------------------------
+
+/** Whole store. Only an unbounded scan (no entity, no attribute) records this. */
+export const KEY_ALL = "*";
+
+export function keyE(id: string): string {
+  return `e\u0000${id}`;
+}
+export function keyEA(id: string, predicate: string): string {
+  return `ea\u0000${id}\u0000${predicate}`;
+}
+export function keyAV(predicate: string, encoded: string): string {
+  return `av\u0000${predicate}\u0000${encoded}`;
+}
+export function keyMA(predicate: string): string {
+  return `ma\u0000${predicate}`;
+}
+/**
+ * Attribute `read` of whatever currently matches `(filter, value)`.
+ * A find by equality records this once, instead of one `(E, A)` per row.
+ * A write of `read` on an entity wakes it only when that entity has the filter value.
+ */
+export function keyAVA(filter: string, encoded: string, read: string): string {
+  return `ava\u0000${filter}\u0000${encoded}\u0000${read}`;
+}
+
+export type EncodedRange = { gt?: string; gte?: string; lt?: string; lte?: string };
+
+export type SealedReadSet = {
+  keys: ReadonlySet<string>;
+  ranges: readonly (EncodedRange & { predicate: string })[];
+  widened: boolean;
+};
+
+export type WriteChange = {
+  entity: string;
+  attribute: string;
+  /** Encoded old and new values, deduped. Empty when the write was a no-op. */
+  values: string[];
+};
+
+/**
+ * One triple write, grouped by (entity, attribute). A replace whose removed
+ * values and added values are the same multiset is dropped — old == new.
+ */
+export function writeChanges(delta: Delta): WriteChange[] {
+  const grouped = new Map<string, { entity: string; attribute: string; removed: string[]; added: string[] }>();
+  const slot = (entity: string, attribute: string) => {
+    const id = `${entity}\u0000${attribute}`;
+    let row = grouped.get(id);
+    if (!row) {
+      grouped.set(id, (row = { entity, attribute, removed: [], added: [] }));
+    }
+    return row;
+  };
+  for (const [entity, attribute, value] of delta.removed) {
+    slot(entity, attribute).removed.push(encodeValue(value));
+  }
+  for (const [entity, attribute, value] of delta.added) {
+    slot(entity, attribute).added.push(encodeValue(value));
+  }
+  const changes: WriteChange[] = [];
+  for (const row of grouped.values()) {
+    if (sameMultiset(row.removed, row.added)) continue;
+    changes.push({
+      entity: row.entity,
+      attribute: row.attribute,
+      values: [...new Set([...row.removed, ...row.added])],
+    });
+  }
+  return changes;
+}
+
+function avaOverlaps(
+  read: SealedReadSet,
+  change: WriteChange,
+  delta: Delta,
+  lookup: (entity: string, predicate: string) => readonly string[],
+): boolean {
+  for (const key of read.keys) {
+    if (!key.startsWith("ava\u0000")) continue;
+    const parts = key.split("\u0000");
+    const filter = parts[1];
+    const encoded = parts[2];
+    const attribute = parts[3];
+    if (!filter || encoded === undefined || attribute !== change.attribute) continue;
+    const values = new Set<string>(lookup(change.entity, filter));
+    for (const triple of delta.added) {
+      if (triple[0] === change.entity && triple[1] === filter) values.add(encodeValue(triple[2]));
+    }
+    for (const triple of delta.removed) {
+      if (triple[0] === change.entity && triple[1] === filter) values.add(encodeValue(triple[2]));
+    }
+    if (values.has(encoded)) return true;
+  }
+  return false;
+}
+
+function sameMultiset(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) return false;
+  const a = [...left].sort();
+  const b = [...right].sort();
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+export function encodedInRange(encoded: string, range: EncodedRange): boolean {
+  if (range.gt !== undefined && !(encoded > range.gt)) return false;
+  if (range.gte !== undefined && !(encoded >= range.gte)) return false;
+  if (range.lt !== undefined && !(encoded < range.lt)) return false;
+  if (range.lte !== undefined && !(encoded <= range.lte)) return false;
+  return true;
+}
+
+/** Stable strings for the keys a run covered. Local runs compare against these. */
+export function coveredKeys(read: SealedReadSet): string[] {
+  const keys = [...read.keys];
+  for (const range of read.ranges) {
+    keys.push(
+      ["rg", range.predicate, range.gt ?? "", range.gte ?? "", range.lt ?? "", range.lte ?? ""].join("\u0000"),
+    );
+  }
+  keys.sort();
+  return keys;
+}
+
+/** Does this delta touch any key in the read set? No-op replaces do not. */
+export function overlapsReadSet(
+  read: SealedReadSet,
+  delta: Delta,
+  lookup?: (entity: string, predicate: string) => readonly string[],
+): boolean {
+  const changes = writeChanges(delta);
+  if (changes.length === 0) return false;
+  if (read.keys.has(KEY_ALL)) return true;
+  for (const change of changes) {
+    if (read.keys.has(keyE(change.entity))) return true;
+    if (read.keys.has(keyEA(change.entity, change.attribute))) return true;
+    if (read.keys.has(keyMA(change.attribute))) return true;
+    for (const value of change.values) {
+      if (read.keys.has(keyAV(change.attribute, value))) return true;
+    }
+    if (lookup && avaOverlaps(read, change, delta, lookup)) return true;
+    for (const range of read.ranges) {
+      if (range.predicate !== change.attribute) continue;
+      if (change.values.some((value) => encodedInRange(value, range))) return true;
+    }
+  }
+  return false;
+}
+
+type Point =
+  | { kind: "e"; id: string }
+  | { kind: "ea"; id: string; predicate: string }
+  | { kind: "av"; predicate: string; value: string }
+  | { kind: "ma"; predicate: string }
+  | { kind: "ava"; filter: string; value: string; predicate: string }
+  | { kind: "all" };
+
+/**
+ * What one run read. Policy checks and `db` calls share it, so a permission
+ * read (owner, team membership) invalidates too — but only the attributes the
+ * check actually loaded, not every field of the entity.
+ */
+export class ReadCapture {
+  readonly points = new Map<string, Point>();
+  ranges: (EncodedRange & { predicate: string })[] = [];
+  readonly shipped = new Map<string, Triple>();
+  /** Entities whose row was enumerated (`ownKeys`), so (E) covers every attribute. */
+  readonly fullEntities = new Set<string>();
+  /** Entities on which at least one attribute was touched. */
+  readonly touched = new Set<string>();
+  /** Point `get`s that returned a row. If no attribute was touched, record (E). */
+  readonly pointReads = new Set<string>();
+  readonly #loaded = new Map<string, Triple[]>();
+  readonly #candidates = new Map<string, Triple[]>();
+  widened = false;
+  /** Rows reached by an equality find. Later field reads record one key per filter, not per row. */
+  readonly scoped = new Map<string, { predicate: string; encoded: string }[]>();
+  reads = 0;
+  /** Time spent inside db calls. Time waiting for a turn on the event loop does not count. */
+  #elapsed = 0;
+  #slice = 0;
+  #depth = 0;
+
+  constructor(
+    readonly hash: string,
+    readonly limits: FnLimits,
+    readonly startedAt: number,
+  ) {}
+
+  /** Bracket one synchronous db call. Queue time outside the bracket is ignored. */
+  enter(): void {
+    if (this.#depth++ === 0) this.#slice = performance.now();
+  }
+
+  leave(): void {
+    if (this.#depth === 0) return;
+    if (--this.#depth === 0) this.#closeSlice();
+  }
+
+  check(): void {
+    if (this.#slice !== 0) {
+      const now = performance.now();
+      this.#elapsed += now - this.#slice;
+      this.#slice = now;
+    }
+    if (this.#elapsed >= this.limits.maxMs) {
+      throw new FnQueryError(
+        "time_limit",
+        `Function query "${this.hash}" exceeded ${this.limits.maxMs}ms of work. Time spent waiting behind other queries is not counted.`,
+      );
+    }
+  }
+
+  #closeSlice(): void {
+    if (this.#slice === 0) return;
+    this.#elapsed += performance.now() - this.#slice;
+    this.#slice = 0;
+    if (this.#elapsed >= this.limits.maxMs) {
+      throw new FnQueryError(
+        "time_limit",
+        `Function query "${this.hash}" exceeded ${this.limits.maxMs}ms of work. Time spent waiting behind other queries is not counted.`,
+      );
+    }
+  }
+
+  charge(count: number): void {
+    this.reads += count;
+    if (this.reads > this.limits.maxReads) {
+      throw new FnQueryError(
+        "read_limit",
+        `Function query "${this.hash}" read ${this.reads} triples, over the limit of ${this.limits.maxReads}.`,
+      );
+    }
+  }
+
+  /** A pattern the policy (or any recording store) actually matched. */
+  record(pattern: Pattern): void {
+    const [subject, predicate, object] = pattern;
+    if (subject !== undefined && predicate !== undefined) {
+      this.#ea(subject, predicate);
+      if (object !== undefined) this.#av(predicate, encodeValue(object));
+      return;
+    }
+    if (subject !== undefined) {
+      this.#e(subject);
+      return;
+    }
+    if (predicate !== undefined && object !== undefined) {
+      this.#av(predicate, encodeValue(object));
+      return;
+    }
+    if (predicate !== undefined) {
+      this.#ma(predicate);
+      return;
+    }
+    this.points.set(KEY_ALL, { kind: "all" });
+  }
+
+  recordRange(predicate: string, range: EncodedRange): void {
+    if (this.#covered(predicate)) return;
+    this.ranges.push({ predicate, ...range });
+  }
+
+  noteField(id: string, predicate: string, triples: Triple[]): void {
+    this.touched.add(id);
+    const scope = this.scoped.get(id);
+    if (scope && scope.length > 0) {
+      for (const equality of scope) {
+        this.points.set(keyAVA(equality.predicate, equality.encoded, predicate), {
+          kind: "ava",
+          filter: equality.predicate,
+          value: equality.encoded,
+          predicate,
+        });
+      }
+    } else if (!this.fullEntities.has(id) && !this.#covered(predicate)) {
+      this.#ea(id, predicate);
+    }
+    for (const triple of triples) this.#ship(triple);
+  }
+
+  noteEntity(id: string, triples: Triple[]): void {
+    this.fullEntities.add(id);
+    this.#e(id);
+    for (const [key, point] of this.points) {
+      if (point.kind === "ea" && point.id === id) this.points.delete(key);
+    }
+    for (const triple of triples) this.#ship(triple);
+  }
+
+  noteEquality(predicate: string, encoded: string): void {
+    this.#av(predicate, encoded);
+  }
+
+  noteAttribute(predicate: string): void {
+    this.#ma(predicate);
+  }
+
+  rememberCandidate(triple: Triple): void {
+    const list = this.#candidates.get(triple[0]) ?? [];
+    list.push(triple);
+    this.#candidates.set(triple[0], list);
+  }
+
+  rememberLoaded(id: string, triples: Triple[]): void {
+    this.#loaded.set(id, triples);
+  }
+
+  shipCandidates(ids: readonly string[]): void {
+    for (const id of ids) {
+      for (const triple of this.#candidates.get(id) ?? []) this.#ship(triple);
+    }
+  }
+
+  seal(schema: AppSchema, widen: boolean): SealedReadSet {
+    for (const id of this.pointReads) {
+      if (!this.touched.has(id) && !this.fullEntities.has(id)) {
+        this.#e(id);
+        for (const triple of this.#loaded.get(id) ?? []) this.#ship(triple);
+      }
+    }
+    this.#compact();
+    if (widen) this.#widen(schema);
+    return {
+      keys: new Set(this.points.keys()),
+      ranges: this.ranges.map((range) => ({ ...range })),
+      widened: this.widened,
+    };
+  }
+
+  #ship(triple: Triple): void {
+    this.shipped.set(tripleKey(triple), triple);
+  }
+
+  #covered(predicate: string): boolean {
+    return this.points.has(keyMA(predicate));
+  }
+
+  #e(id: string): void {
+    this.points.set(keyE(id), { kind: "e", id });
+  }
+
+  #ea(id: string, predicate: string): void {
+    if (this.fullEntities.has(id) || this.#covered(predicate)) return;
+    this.points.set(keyEA(id, predicate), { kind: "ea", id, predicate });
+  }
+
+  #av(predicate: string, encoded: string): void {
+    if (this.#covered(predicate)) return;
+    this.points.set(keyAV(predicate, encoded), { kind: "av", predicate, value: encoded });
+  }
+
+  #ma(predicate: string): void {
+    this.points.set(keyMA(predicate), { kind: "ma", predicate });
+    for (const [key, point] of this.points) {
+      if ((point.kind === "ea" || point.kind === "av" || point.kind === "ava") && point.predicate === predicate) {
+        this.points.delete(key);
+      }
+    }
+    this.ranges = this.ranges.filter((range) => range.predicate !== predicate);
+  }
+
+  #compact(): void {
+    const covered = new Set<string>();
+    const entities = new Set<string>();
+    for (const point of this.points.values()) {
+      if (point.kind === "ma") covered.add(point.predicate);
+      if (point.kind === "e") entities.add(point.id);
+    }
+    for (const [key, point] of this.points) {
+      if ((point.kind === "ea" || point.kind === "av" || point.kind === "ava") && covered.has(point.predicate)) {
+        this.points.delete(key);
+      } else if (point.kind === "ea" && entities.has(point.id)) {
+        this.points.delete(key);
+      }
+    }
+    if (covered.size > 0) {
+      this.ranges = this.ranges.filter((range) => !covered.has(range.predicate));
+    }
+  }
+
+  /**
+   * Past the key budget, collapse the noisiest attribute to one (Model, A) key.
+   * That wakes on any write of the attribute — a false positive, never a miss.
+   * (E) keys of one model collapse to that model's attributes the same way.
+   */
+  #widen(schema: AppSchema): void {
+    const size = () => this.points.size + this.ranges.length;
+    if (size() <= this.limits.maxKeys) return;
+    this.widened = true;
+    while (size() > this.limits.maxKeys) {
+      const scores = new Map<string, number>();
+      for (const point of this.points.values()) {
+        if (point.kind === "ea" || point.kind === "av" || point.kind === "ava") {
+          scores.set(point.predicate, (scores.get(point.predicate) ?? 0) + 1);
+        }
+      }
+      for (const range of this.ranges) {
+        scores.set(range.predicate, (scores.get(range.predicate) ?? 0) + 1);
+      }
+      let bestPredicate: string | undefined;
+      let best = 1;
+      for (const [predicate, count] of scores) {
+        if (count > best) {
+          best = count;
+          bestPredicate = predicate;
+        }
+      }
+      if (bestPredicate !== undefined) {
+        this.#ma(bestPredicate);
+        continue;
+      }
+      let collapsed = false;
+      const byModel = new Map<string, string[]>();
+      for (const point of this.points.values()) {
+        if (point.kind !== "e") continue;
+        const model = subjectEntityName(point.id);
+        const list = byModel.get(model) ?? [];
+        list.push(point.id);
+        byModel.set(model, list);
+      }
+      for (const [model, ids] of byModel) {
+        const entity = schema.entities[model];
+        if (!entity) continue;
+        const fields = fieldNames(entity);
+        if (ids.length <= fields.length) continue;
+        for (const id of ids) this.points.delete(keyE(id));
+        for (const field of fields) this.#ma(predicateOf(entity, field));
+        collapsed = true;
+      }
+      if (!collapsed) break;
+    }
+  }
+}
+
+/** A store view that records every pattern it is asked for. Policy reads go through this. */
+export function recordingReadable(base: Readable, log: ReadCapture): Readable {
+  const view: Readable & { version: number } = {
+    get version(): number {
+      const version = (base as { version?: number }).version;
+      return typeof version === "number" ? version : 0;
+    },
+    match(pattern: Pattern): Triple[] {
+      log.check();
+      const triples = base.match(pattern);
+      log.charge(triples.length);
+      log.record(pattern);
+      return triples;
+    },
+    matchRange(predicate, range) {
+      log.check();
+      const triples = readRange(base, predicate, range);
+      log.charge(triples.length);
+      log.recordRange(predicate, range);
+      return triples;
+    },
+    matchSubjects(subjects, predicate) {
+      log.check();
+      const triples = base.matchSubjects
+        ? base.matchSubjects(subjects, predicate)
+        : subjects.flatMap((subject) => base.match([subject, predicate, undefined]));
+      log.charge(triples.length);
+      for (const subject of subjects) log.record([subject, predicate, undefined]);
+      return triples;
+    },
+  };
+  return view;
+}
+
+export function readRange(store: Readable, predicate: string, range: EncodedRange): Triple[] {
+  if (store.matchRange) return store.matchRange(predicate, range);
+  return store
+    .match([undefined, predicate, undefined])
+    .filter((triple) => encodedInRange(encodeValue(triple[2]), range));
+}
+
+// -----------------------------------------------------------------------------
+// db
+// -----------------------------------------------------------------------------
+
+type SelectAll<E extends EntityDef> = { [K in keyof E]: true };
+
+type WithGuards<E, Row> = {
+  [K in keyof Row]: K extends keyof E ? (ReadGuarded<E, K> extends true ? Row[K] | undefined : Row[K]) : Row[K];
+};
+
+/** One entity, every stored field. A field with its own read rule is `T | undefined`. */
+export type EntityRow<E extends EntityDef> = WithGuards<E, EntityResult<E, SelectAll<E>>>;
+
+type Bound<V> = { gt?: V; gte?: V; lt?: V; lte?: V };
+type WhereValue<V> = V | readonly V[] | Bound<V>;
+
+export type Where<E extends EntityDef> = {
+  [K in keyof E]?: WhereValue<ValueOfField<E[K]>>;
+};
+
+export type RefKeys<E extends EntityDef> = {
+  [K in keyof E]: E[K] extends FieldBuilderRef<EntityDef> ? K : never;
+}[keyof E] &
+  string;
+
+type FieldBuilderRef<R> = FieldBuilder<"ref", boolean, boolean, R>;
+
+type RefTargetOf<B> = B extends FieldBuilderRef<infer R> ? (R extends EntityDef ? R : never) : never;
+
+export type FollowOne<E extends EntityDef, K extends RefKeys<E>> = E[K] extends FieldBuilderRef<
+  infer R
+>
+  ? R extends EntityDef
+    ? E[K] extends { field: { multiple: true } }
+      ? EntityRow<R>[]
+      : EntityRow<R> | null
+    : never
+  : never;
+
+/**
+ * The caller, supplied by the server from the connection (and by the client
+ * for a local run). It is not a query argument. Reading `auth` puts the
+ * caller in the sharing key, so two people do not share that execution.
+ * With `Schema.withAuth`, `auth` is the auth row, or null when it has not
+ * been upserted. Without one, it is `{ _id }` of the connection.
+ * `_id` is assigned by the system and is not writable.
+ */
+export type QueryCtx = {
+  readonly auth: { readonly _id: string; readonly [field: string]: unknown } | null;
+};
+
+type NotOf<V> = { readonly not: V | readonly V[] };
+
+type ManyOf<B> = B extends ManyBuilder<infer R, any> ? (R extends EntityDef ? R : never) : never;
+
+type RefModel<B> = B extends FieldBuilder<"ref", boolean, boolean, infer R>
+  ? R extends EntityDef
+    ? R
+    : never
+  : never;
+
+type QueryCmp<B> = B extends AnyFieldBuilder
+  ? ValueOfField<B> | readonly ValueOfField<B>[] | Bound<ValueOfField<B>> | NotOf<ValueOfField<B>> | (B extends FieldBuilder<"ref", boolean, boolean, unknown> ? Id | { readonly _id: string } | null : never) | (RefModel<B> extends never ? never : QueryWhere<RefModel<B>>)
+  : ManyOf<B> extends never
+    ? never
+    : QueryWhere<ManyOf<B>>;
+
+/**
+ * Equalities, `Query.not`, an indexed range, a many-relation used as a
+ * semi-join (`where({ members: { user: me } })`), or a ref followed by a
+ * where on the target (`where({ owner: { auth } })`). An object with `_id`
+ * compares as that ref.
+ */
+export type QueryWhere<E extends EntityDef> = {
+  [K in keyof E]?: QueryCmp<E[K]>;
+};
+
+type SelectSpec<E> = {
+  [K in keyof E]?: ManyOf<E[K]> extends never
+    ? E[K] extends FieldBuilder<"ref", boolean, boolean, infer R>
+      ? R extends EntityDef
+        ? boolean | SelectSpec<R>
+        : boolean
+      : boolean
+    : boolean | SelectSpec<ManyOf<E[K]>>;
+};
+
+type SelectedValue<E, K extends keyof E, Spec> = ManyOf<E[K]> extends never
+  ? E[K] extends FieldBuilder<"ref", boolean, boolean, infer R>
+    ? Spec extends true
+      ? ReadGuarded<E, K> extends true
+        ? Ref | undefined
+        : Ref
+      : Spec extends object
+        ? R extends EntityDef
+          ? (ReadGuarded<E, K> extends true ? Selected<R, Spec> | null | undefined : Selected<R, Spec> | null)
+          : never
+        : never
+    : Spec extends true
+      ? Guarded<E, K, StoredValue<E[K]>>
+      : never
+  : Spec extends true
+    ? EntityRow<ManyOf<E[K]>>[]
+    : Spec extends object
+      ? Selected<ManyOf<E[K]>, Spec>[]
+      : never;
+
+type StoredValue<B> = B extends FieldBuilder<never, true, boolean, unknown>
+  ? ValueOfField<B>[]
+  : B extends FieldBuilder<never, false, true, unknown>
+    ? ValueOfField<B> | undefined
+    : ValueOfField<B>;
+
+type Guarded<E, K, T> = ReadGuarded<E, K> extends true ? T | undefined : T;
+
+/** The result of `.select`. Only the keys you named, with field read rules as `| undefined`. */
+export type Selected<E, S> = {
+  [K in keyof S & keyof E as S[K] extends false | undefined ? never : K]: SelectedValue<E, K, S[K]>;
+};
+
+/**
+ * One model's rows inside a function query. `where` is an indexed read.
+ * A many-relation in `where` is a semi-join. `select` reads only the fields
+ * it names, including through refs and many-relations.
+ */
+export type QueryModel<E extends EntityDef> = {
+  where(where: QueryWhere<E>): Promise<EntityRow<E>[]> & {
+    select<const S extends SelectSpec<E>>(shape: S): Promise<Selected<E, S>[]>;
+  };
+  get(id: Id | Ref): Promise<EntityRow<E> | null> & {
+    select<const S extends SelectSpec<E>>(shape: S): Promise<Selected<E, S> | null>;
+  };
+  follow<K extends RefKeys<E>>(row: EntityRow<E>, field: K): Promise<FollowOne<E, K>>;
+  follow<K extends RefKeys<E>>(rows: readonly EntityRow<E>[], field: K): Promise<EntityRow<RefTargetOf<E[K]>>[]>;
+};
+
+type ModelsOf<Es> = {
+  [K in keyof Es as string extends K ? never : number extends K ? never : K & string]: Es[K] extends EntityDef
+    ? Es[K]
+    : never;
+};
+
+export type QuerySets<Es> = {
+  [K in keyof ModelsOf<Es> as Collection<K & string>]: QueryModel<ModelsOf<Es>[K]>;
+};
+
+/**
+ * The handle a function query receives. `get` / `find` load a whole entity in
+ * one EAV read; the read set records the attributes the function then touches.
+ */
+export interface Db {
+  get<E extends EntityDef>(entity: E, id: Id | Ref): Promise<EntityRow<E> | null>;
+  find<E extends EntityDef>(entity: E, where?: Where<E>): Promise<EntityRow<E>[]>;
+  follow<E extends EntityDef, K extends RefKeys<E>>(
+    entity: E,
+    row: EntityRow<E>,
+    field: K,
+  ): Promise<FollowOne<E, K>>;
+  follow<E extends EntityDef, K extends RefKeys<E>>(
+    entity: E,
+    rows: readonly EntityRow<E>[],
+    field: K,
+  ): Promise<EntityRow<RefTargetOf<E[K]>>[]>;
+}
+
+export type FnAccess = {
+  canSee?(subject: Id): boolean;
+  allow?(triple: Triple): boolean;
+  /** Set on the server, where the store still holds every row. */
+  actor?: Id;
+};
+
+const fullScans = new Set<string>();
+
+/** A find with no equality reads every row of the model. Say so, once. */
+function warnFullScan(entity: EntityDef): void {
+  let name = "model";
+  try {
+    name = entityName(entity);
+  } catch {
+    // The entity is not registered yet. The warning still fires once.
+  }
+  if (fullScans.has(name)) return;
+  fullScans.add(name);
+  console.warn(
+    `${name}.where() with no equality reads every ${name}. Pass an equality so the read stays on an index. A policy cannot scan: where() and pick() are its only forms.`,
+  );
+}
+
+class QueryDb {
+  readonly #visible = new Map<string, boolean>();
+  /** Equality triples from this run, so a reused find can still ship them. */
+  readonly #probed = new Map<string, Triple[]>();
+
+  constructor(
+    private readonly base: Readable,
+    private readonly log: ReadCapture,
+    private readonly access: FnAccess,
+    private readonly cache?: FindCache,
+    private readonly written?: ReadonlyMap<string, ReadonlySet<string>>,
+  ) {}
+
+  async get<E extends EntityDef>(entity: E, id: Id | Ref): Promise<EntityRow<E> | null> {
+    return this.#timed(() => this.#get(entity, typeof id === "string" ? id : id._id, true));
+  }
+
+  async find<E extends EntityDef>(entity: E, where?: Where<E> | Record<string, unknown>): Promise<EntityRow<E>[]> {
+    return this.#timed(() => this.#find(entity, where));
+  }
+
+  #timed<T>(body: () => T): T {
+    this.log.enter();
+    try {
+      this.log.check();
+      return body();
+    } finally {
+      this.log.leave();
+    }
+  }
+
+  async follow<E extends EntityDef, K extends RefKeys<E>>(
+    entity: E,
+    rowOrRows: EntityRow<E> | readonly EntityRow<E>[],
+    field: K,
+  ): Promise<FollowOne<E, K> | EntityRow<RefTargetOf<E[K]>>[]> {
+    return this.#timed(() => this.#follow(entity, rowOrRows, field));
+  }
+
+  #follow<E extends EntityDef, K extends RefKeys<E>>(
+    entity: E,
+    rowOrRows: EntityRow<E> | readonly EntityRow<E>[],
+    field: K,
+  ): FollowOne<E, K> | EntityRow<RefTargetOf<E[K]>>[] {
+    const builder = entity[field] as AnyFieldBuilder;
+    const target = refTarget(builder);
+    if (!target || builder.field.type !== "ref") {
+      throw new FnQueryError(
+        "invalid_args",
+        `follow: "${String(field)}" on ${entityName(entity)} is not a ref.`,
+      );
+    }
+    const many = Array.isArray(rowOrRows);
+    const rows = many ? (rowOrRows as readonly EntityRow<E>[]) : [rowOrRows as EntityRow<E>];
+    const out: EntityRow<EntityDef>[] = [];
+    for (const row of rows) {
+      const value = (row as Record<string, unknown>)[field as string];
+      const refs = builder.field.multiple
+        ? ((value as Ref[] | undefined) ?? [])
+        : value
+          ? [value as Ref]
+          : [];
+      for (const ref of refs) {
+        if (!isRef(ref)) continue;
+        const loaded = this.#get(target, ref._id, true);
+        if (loaded) out.push(loaded as EntityRow<EntityDef>);
+      }
+    }
+    if (many || builder.field.multiple) return out as EntityRow<RefTargetOf<E[K]>>[];
+    return (out[0] ?? null) as FollowOne<E, K>;
+  }
+
+  #visibleTo(subject: string): boolean {
+    const hit = this.#visible.get(subject);
+    if (hit !== undefined) return hit;
+    const ok = this.access.canSee ? this.access.canSee(subject) : true;
+    this.#visible.set(subject, ok);
+    return ok;
+  }
+
+  #get<E extends EntityDef>(entity: E, subject: string, point: boolean): EntityRow<E> | null {
+    if (subjectEntityName(subject) !== entityName(entity)) {
+      throw new FnQueryError(
+        "invalid_args",
+        `Expected a ${entityName(entity)} id, got "${subject}".`,
+      );
+    }
+    if (!this.#visibleTo(subject)) {
+      if (point) this.log.noteEntity(subject, []);
+      // A hidden or missing point read must wake when a fact about this id appears.
+      // noteEntity on an empty triple list still records (E). For a hidden entity,
+      // policy reads are already recorded; (E) covers a later write to this id
+      // that the policy fields did not name. Keep it — a point get named the id.
+      return null;
+    }
+    const grouped = this.#load(subject);
+    let count = 0;
+    for (const list of grouped.values()) count += list.length;
+    if (count === 0) {
+      if (point) this.log.noteEntity(subject, []);
+      return null;
+    }
+    if (point) this.log.pointReads.add(subject);
+    const flat: Triple[] = [];
+    for (const list of grouped.values()) flat.push(...list);
+    this.log.rememberLoaded(subject, flat);
+    return this.#proxy(entity, subject, grouped);
+  }
+
+  #load(subject: string): Map<string, Triple[]> {
+    const triples = this.base.match([subject, undefined, undefined]);
+    this.log.charge(triples.length);
+    const grouped = new Map<string, Triple[]>();
+    for (const triple of triples) {
+      if (this.access.allow && !this.access.allow(triple)) continue;
+      const list = grouped.get(triple[1]) ?? [];
+      list.push(triple);
+      grouped.set(triple[1], list);
+    }
+    return grouped;
+  }
+
+  #find<E extends EntityDef>(entity: E, where: Where<E> | Record<string, unknown> | undefined): EntityRow<E>[] {
+    const selected = this.#selectIds(entity, where);
+    return this.#filterNot(
+      this.#materialize(entity, selected.idList, selected.equalities, selected.fromCache, selected.prefetched),
+      selected.negative,
+    );
+  }
+
+  /**
+   * The ids a where matches, without loading the rows. A nested ref where uses
+   * this so the target contributes its equality keys and not the whole entity.
+   */
+  #selectIds<E extends EntityDef>(
+    entity: E,
+    where: Where<E> | Record<string, unknown> | undefined,
+  ): {
+    idList: string[];
+    equalities: { predicate: string; encoded: string }[];
+    negative: [string, unknown][];
+    fromCache: boolean;
+    prefetched?: Map<string, Map<string, Triple[]>>;
+  } {
+    const entries = Object.entries(where ?? {});
+    const positive: [string, unknown][] = [];
+    const negative: [string, unknown][] = [];
+    const semis: [string, Record<string, unknown>][] = [];
+    const nests: [string, Record<string, unknown>][] = [];
+    for (const [field, expected] of entries) {
+      const builder = entity[field];
+      if (!isMany(builder) && !(builder instanceof FieldBuilder)) {
+        throw new FnQueryError("invalid_args", `${entityName(entity)} has no field "${field}".`);
+      }
+      if (isMany(builder)) {
+        if (!isPlainRecord(expected)) {
+          throw new FnQueryError("invalid_args", `${entityName(entity)}.${field} is a relation. Filter it with a where, for example { user: me }.`);
+        }
+        semis.push([field, expected]);
+        continue;
+      }
+      if (builder instanceof FieldBuilder && builder.field.type === "ref") {
+        const identity = identityOf(expected);
+        if (identity !== undefined) {
+          positive.push([field, { _id: identity }]);
+          continue;
+        }
+      }
+      if (isRefNest(builder, expected)) {
+        nests.push([field, expected]);
+        continue;
+      }
+      if (isNotCmp(expected)) negative.push([field, expected.not]);
+      else positive.push([field, expected]);
+    }
+    if (positive.length === 0 && semis.length === 0 && nests.length === 0) warnFullScan(entity);
+
+    const equalities: { predicate: string; encoded: string }[] = [];
+    for (const [field, expected] of positive) {
+      if (!Array.isArray(expected) && !isBound(expected)) {
+        equalities.push({ predicate: predicateOf(entity, field), encoded: encodeValue(expected as Value) });
+      }
+    }
+    const cacheKey = `${entityName(entity)}\u0000${canonicalJson(plainWhere(where ?? {}))}`;
+    const reuseAlso = negative.map(([field]) => predicateOf(entity, field));
+    for (const [field, nested] of nests) reuseAlso.push(...refNestPredicates(entity, field, nested));
+    const reused = this.#reuse(cacheKey, equalities, reuseAlso);
+    if (reused) return { idList: reused, equalities, negative, fromCache: true };
+
+    let ids: Set<string> | undefined;
+    if (positive.length === 0 && semis.length === 0 && nests.length === 0) {
+      ids = this.#scanAll(entity);
+    } else {
+      for (const [field, expected] of positive) {
+        const matched = this.#constrain(predicateOf(entity, field), expected);
+        ids = ids === undefined ? matched : intersect(ids, matched);
+      }
+      for (const [field, nested] of semis) {
+        const matched = this.#semi(entity, field, nested);
+        ids = ids === undefined ? matched : intersect(ids, matched);
+      }
+      for (const [field, nested] of nests) {
+        const matched = this.#refNest(entity, field, nested);
+        ids = ids === undefined ? matched : intersect(ids, matched);
+      }
+    }
+    const idList = [...(ids ?? [])].sort();
+    const prefetched = this.#prefetch(entity, idList);
+    if (this.cache && equalities.length > 0) {
+      this.cache.lists.set(cacheKey, idList);
+      if (prefetched) {
+        for (const [id, grouped] of prefetched) this.cache.rows.set(id, grouped);
+      } else {
+        for (const equality of equalities) {
+          const triples = this.#probed.get(`${equality.predicate}\u0000${equality.encoded}`) ?? [];
+          const byId = new Map<string, Triple[]>();
+          for (const triple of triples) {
+            const list = byId.get(triple[0]) ?? [];
+            list.push(triple);
+            byId.set(triple[0], list);
+          }
+          for (const [id, list] of byId) {
+            let row = this.cache.rows.get(id);
+            if (!row) this.cache.rows.set(id, (row = new Map()));
+            row.set(equality.predicate, list);
+          }
+        }
+      }
+    }
+    return { idList, equalities, negative, fromCache: false, prefetched };
+  }
+
+  /**
+   * A `not` is applied to the rows the equalities already selected. Reading the
+   * field through the row records one key for that equality, not one per row.
+   */
+  #filterNot<E extends EntityDef>(rows: EntityRow<E>[], negative: [string, unknown][]): EntityRow<E>[] {
+    if (negative.length === 0) return rows;
+    return rows.filter((row) =>
+      negative.every(([field, excluded]) => !holds((row as Record<string, unknown>)[field] as Value, excluded)),
+    );
+  }
+
+  /**
+   * `where({ owner: { auth: me } })` — ids whose ref points at a target row
+   * matching the nested where. The target where is an index lookup, then the
+   * ref predicate is an index lookup on those ids.
+   */
+  #refNest<E extends EntityDef>(entity: E, field: string, nested: Record<string, unknown>): Set<string> {
+    const builder = entity[field];
+    if (!(builder instanceof FieldBuilder)) return new Set();
+    const target = refTarget(builder);
+    if (!target) return new Set();
+    if (Object.values(nested).some((value) => isNotCmp(value))) {
+      const rows = this.#find(target, nested);
+      if (rows.length === 0) return new Set();
+      return this.#constrain(
+        predicateOf(entity, field),
+        rows.map((row) => ({ _id: row._id })),
+      );
+    }
+    const selected = this.#selectIds(target, nested);
+    for (const equality of selected.equalities) this.log.noteEquality(equality.predicate, equality.encoded);
+    if (selected.fromCache) {
+      for (const id of selected.idList) {
+        const stored = this.cache?.rows.get(id);
+        for (const equality of selected.equalities) {
+          for (const triple of stored?.get(equality.predicate) ?? []) this.log.rememberCandidate(triple);
+        }
+      }
+    }
+    this.log.shipCandidates(selected.idList);
+    if (selected.idList.length === 0) return new Set();
+    return this.#constrain(
+      predicateOf(entity, field),
+      selected.idList.map((id) => ({ _id: id })),
+    );
+  }
+
+  /**
+   * `where({ members: { user: me } })` — the parent ids that have a related
+   * row matching the nested where. The nested where is an index lookup.
+   */
+  #semi<E extends EntityDef>(entity: E, field: string, nested: Record<string, unknown>): Set<string> {
+    const many = entity[field];
+    if (!isMany(many)) return new Set();
+    const target = manyTarget(many);
+    const rows = this.#find(target, nested);
+    const ids = new Set<string>();
+    for (const row of rows) {
+      const value = (row as Record<string, unknown>)[many.field];
+      if (isRef(value as Value)) ids.add((value as Ref)._id);
+      else if (typeof value === "string") ids.add(value);
+    }
+    return ids;
+  }
+
+  /** True when the write cannot change which rows match the equalities. */
+  #reuse(
+    cacheKey: string,
+    equalities: { predicate: string; encoded: string }[],
+    also: string[] = [],
+  ): string[] | undefined {
+    if (!this.cache || !this.written || equalities.length === 0) return undefined;
+    const idList = this.cache.lists.get(cacheKey);
+    if (!idList) return undefined;
+    const filters = new Set([...equalities.map((equality) => equality.predicate), ...also]);
+    for (const predicates of this.written.values()) {
+      for (const predicate of predicates) {
+        if (filters.has(predicate)) return undefined;
+      }
+    }
+    const inList = new Set(idList);
+    for (const id of this.written.keys()) {
+      if (!inList.has(id)) continue;
+      this.cache.rows.set(id, this.#load(id));
+    }
+    return idList;
+  }
+
+  #materialize<E extends EntityDef>(
+    entity: E,
+    idList: string[],
+    equalities: { predicate: string; encoded: string }[],
+    fromCache: boolean,
+    prefetched?: Map<string, Map<string, Triple[]>>,
+  ): EntityRow<E>[] {
+    for (const equality of equalities) this.log.noteEquality(equality.predicate, equality.encoded);
+    const rows: EntityRow<E>[] = [];
+    const returned: string[] = [];
+    const uniform = this.#uniformGrant(entity, equalities, idList);
+    if (uniform === false) return [];
+    for (const id of idList) this.log.scoped.set(id, equalities);
+    for (const id of idList) {
+      const grouped = fromCache ? this.cache?.rows.get(id) : prefetched?.get(id);
+      // A team-scoped find has one grant answer for every row. Cached rows
+      // already passed it, and membership did not change.
+      const row = grouped
+        ? fromCache || uniform === true
+          ? this.#proxy(entity, id, grouped)
+          : this.#fromGrouped(entity, id, grouped)
+        : this.#get(entity, id, false);
+      if (!row) continue;
+      rows.push(row);
+      if (fromCache && this.cache) {
+        const stored = this.cache.rows.get(id);
+        for (const equality of equalities) {
+          for (const triple of stored?.get(equality.predicate) ?? []) this.log.rememberCandidate(triple);
+        }
+      }
+      returned.push(id);
+    }
+    this.log.shipCandidates(returned);
+    return rows;
+  }
+
+  /**
+   * True when every row of this equality find is visible, false when none are,
+   * and undefined when each row still has to be asked. A team membership
+   * policy with `find({ team })` is one answer, not one per row.
+   */
+  #uniformGrant<E extends EntityDef>(
+    entity: E,
+    equalities: { predicate: string; encoded: string }[],
+    ids: string[],
+  ): boolean | undefined {
+    if (!this.access.canSee) return ids.length > 0 && equalities.length > 0 ? true : undefined;
+    const actor = this.access.actor;
+    if (!actor || ids.length === 0 || equalities.length === 0) return undefined;
+    return uniformAccess(this.base, entity, actor, equalities);
+  }
+
+  /** One query per attribute for the whole id list, instead of one query per row. */
+  #prefetch<E extends EntityDef>(entity: E, ids: string[]): Map<string, Map<string, Triple[]>> | undefined {
+    if (!this.base.matchSubjects || ids.length < 2) return undefined;
+    const grouped = new Map<string, Map<string, Triple[]>>();
+    for (const field of fieldNames(entity)) {
+      const predicate = predicateOf(entity, field);
+      const triples = this.base.matchSubjects(ids, predicate);
+      this.log.charge(triples.length);
+      for (const triple of triples) {
+        if (this.access.allow && !this.access.allow(triple)) continue;
+        let row = grouped.get(triple[0]);
+        if (!row) grouped.set(triple[0], (row = new Map()));
+        const list = row.get(predicate) ?? [];
+        list.push(triple);
+        row.set(predicate, list);
+      }
+    }
+    return grouped;
+  }
+
+  #fromGrouped<E extends EntityDef>(
+    entity: E,
+    subject: string,
+    grouped: Map<string, Triple[]> | undefined,
+  ): EntityRow<E> | null {
+    if (!this.#visibleTo(subject)) return null;
+    if (!grouped || grouped.size === 0) return null;
+    return this.#proxy(entity, subject, grouped);
+  }
+
+  #scanAll(entity: EntityDef): Set<string> {
+    const fields = Object.entries(entity).filter(
+      (entry): entry is [string, FieldBuilder<never, boolean, boolean>] => entry[1] instanceof FieldBuilder,
+    );
+    const seed =
+      fields.find(([, builder]) => !builder.field.optional && !builder.field.multiple) ?? fields[0];
+    if (!seed) return new Set();
+    const predicate = predicateOf(entity, seed[0]);
+    this.log.noteAttribute(predicate);
+    const triples = this.base.match([undefined, predicate, undefined]);
+    this.log.charge(triples.length);
+    const ids = new Set<string>();
+    for (const triple of triples) {
+      if (this.access.allow && !this.access.allow(triple)) continue;
+      ids.add(triple[0]);
+      this.log.rememberCandidate(triple);
+    }
+    return ids;
+  }
+
+  #constrain(predicate: string, expected: unknown): Set<string> {
+    if (Array.isArray(expected)) {
+      const ids = new Set<string>();
+      for (const value of expected) {
+        for (const id of this.#equality(predicate, value as Value)) ids.add(id);
+      }
+      return ids;
+    }
+    if (isBound(expected)) return this.#range(predicate, expected);
+    return this.#equality(predicate, expected as Value);
+  }
+
+  #equality(predicate: string, value: Value): Set<string> {
+    if (value === undefined || value === null) return new Set();
+    const encoded = encodeValue(value);
+    this.log.noteEquality(predicate, encoded);
+    const triples = this.base.match([undefined, predicate, value]);
+    this.log.charge(triples.length);
+    const ids = new Set<string>();
+    const kept: Triple[] = [];
+    for (const triple of triples) {
+      if (this.access.allow && !this.access.allow(triple)) continue;
+      ids.add(triple[0]);
+      kept.push(triple);
+      this.log.rememberCandidate(triple);
+    }
+    this.#probed.set(`${predicate}\u0000${encoded}`, kept);
+    return ids;
+  }
+
+  #range(predicate: string, bound: Bound<unknown>): Set<string> {
+    const range: EncodedRange = {};
+    if (bound.gt !== undefined) range.gt = encodeValue(bound.gt as Value);
+    if (bound.gte !== undefined) range.gte = encodeValue(bound.gte as Value);
+    if (bound.lt !== undefined) range.lt = encodeValue(bound.lt as Value);
+    if (bound.lte !== undefined) range.lte = encodeValue(bound.lte as Value);
+    this.log.recordRange(predicate, range);
+    const triples = readRange(this.base, predicate, range);
+    this.log.charge(triples.length);
+    const ids = new Set<string>();
+    for (const triple of triples) {
+      if (this.access.allow && !this.access.allow(triple)) continue;
+      ids.add(triple[0]);
+      this.log.rememberCandidate(triple);
+    }
+    return ids;
+  }
+
+  #proxy<E extends EntityDef>(
+    entity: E,
+    subject: string,
+    grouped: Map<string, Triple[]>,
+  ): EntityRow<E> {
+    const cache = new Map<string, unknown>();
+    const readField = (field: string): unknown => {
+      const hit = cache.get(field);
+      if (hit !== undefined || cache.has(field)) return hit;
+      const builder = entity[field];
+      if (!(builder instanceof FieldBuilder)) return undefined;
+      const actor = this.access.actor;
+      if (actor && !fieldReadable(this.base, entity, actor, subject, field)) {
+        cache.set(field, undefined);
+        return undefined;
+      }
+      const predicate = predicateOf(entity, field);
+      const triples = grouped.get(predicate) ?? [];
+      this.log.noteField(subject, predicate, triples);
+      const value = shapeField(builder, triples);
+      cache.set(field, value);
+      return value;
+    };
+    const log = this.log;
+    const row: Record<string, unknown> = { _id: subject };
+    return new Proxy(row, {
+      get(_target, prop) {
+        if (prop === "_id") return subject;
+        if (typeof prop !== "string") return undefined;
+        return readField(prop);
+      },
+      has(_target, prop) {
+        if (prop === "_id") return true;
+        if (typeof prop !== "string" || !(prop in entity)) return false;
+        readField(prop);
+        return true;
+      },
+      ownKeys() {
+        const triples: Triple[] = [];
+        for (const list of grouped.values()) triples.push(...list);
+        log.noteEntity(subject, triples);
+        return ["_id", ...fieldNames(entity)];
+      },
+      getOwnPropertyDescriptor(_target, prop) {
+        if (prop === "_id") {
+          return { configurable: true, enumerable: true, writable: false, value: subject };
+        }
+        if (typeof prop !== "string" || !(prop in entity)) return undefined;
+        return {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: readField(prop),
+        };
+      },
+    }) as EntityRow<E>;
+  }
+}
+
+function shapeField(builder: AnyFieldBuilder, triples: Triple[]): unknown {
+  if (builder.field.type === "collab") {
+    const stored = triples[0]?.[2];
+    return collabPlainText(typeof stored === "string" ? stored : undefined);
+  }
+  const values = [...triples]
+    .sort((a, b) => {
+      const left = encodeValue(a[2]);
+      const right = encodeValue(b[2]);
+      return left < right ? -1 : left > right ? 1 : 0;
+    })
+    .map((triple) => cloneOut(triple[2]));
+  if (builder.field.multiple) return values;
+  return values[0];
+}
+
+function cloneOut(value: Value): unknown {
+  if (isRef(value)) return { _id: value._id };
+  if (typeof value === "object") return JSON.parse(canonicalJson(value)) as unknown;
+  return value;
+}
+
+function holds(actual: Value | undefined, expected: unknown): boolean {
+  if (Array.isArray(expected)) return expected.some((item) => holds(actual, item));
+  if (actual === undefined || expected === undefined) return false;
+  if (isRef(actual) && isRef(expected as Value)) return actual._id === (expected as Ref)._id;
+  return actual === expected;
+}
+
+function plainWhere(where: object): unknown {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(where)) out[key] = plainValue(value);
+  return out;
+}
+
+function plainValue(value: unknown): unknown {
+  if (isNotCmp(value)) return { not: plainValue(value.not) };
+  if (Array.isArray(value)) return value.map((item) => plainValue(item));
+  return value;
+}
+
+function querySets(db: QueryDb, schema: AppSchema, me: Id): QuerySets<Record<string, EntityDef>> {
+  const sets: Record<string, QueryModel<EntityDef>> = {};
+  for (const [name, entity] of Object.entries(schema.entities)) {
+    sets[collectionName(name)] = queryModel(db, entity, me);
+  }
+  return sets;
+}
+
+function queryModel<E extends EntityDef>(db: QueryDb, entity: E, me: Id): QueryModel<E> {
+  return {
+    where(where: QueryWhere<E>) {
+      const spec = coerceWhere(entity, where as Record<string, unknown>, me);
+      const promise = Promise.resolve().then(() => db.find(entity, spec));
+      return Object.assign(promise, {
+        select(shape: Record<string, unknown>) {
+          return promise.then((rows) => Promise.all(rows.map((row) => projectRow(db, entity, row as { _id: string }, shape))));
+        },
+      });
+    },
+    get(id: Id | Ref) {
+      const promise = Promise.resolve().then(() => db.get(entity, id));
+      return Object.assign(promise, {
+        select(shape: Record<string, unknown>) {
+          return promise.then((row) => (row ? projectRow(db, entity, row as { _id: string }, shape) : null));
+        },
+      });
+    },
+    follow(row: EntityRow<E> | readonly EntityRow<E>[], field: string) {
+      return Promise.resolve(db.follow(entity, row as EntityRow<E>, field as never));
+    },
+  } as QueryModel<E>;
+}
+
+function coerceWhere(entity: EntityDef, where: Record<string, unknown>, me: Id): Record<string, unknown> {
+  const spec: Record<string, unknown> = {};
+  for (const [field, value] of Object.entries(where)) {
+    const builder = entity[field];
+    if (isMany(builder) && isPlainRecord(value)) {
+      spec[field] = coerceWhere(manyTarget(builder), value, me);
+      continue;
+    }
+    if (builder instanceof FieldBuilder && builder.field.type === "ref") {
+      const identity = identityOf(value);
+      if (identity !== undefined) {
+        spec[field] = { _id: identity };
+        continue;
+      }
+    }
+    if (isRefNest(builder, value)) {
+      const target = refTarget(builder as AnyFieldBuilder);
+      if (!target) {
+        throw new FnQueryError("invalid_args", `${entityName(entity)}.${field} is a ref without a target.`);
+      }
+      spec[field] = coerceWhere(target, value, me);
+      continue;
+    }
+    spec[field] = coerceCmp(entity, field, value, me);
+  }
+  return spec;
+}
+
+/**
+ * Build the select shape. Reading a field on the row records that triple.
+ * A nested object follows a ref or a many-relation, and only those fields.
+ */
+async function projectRow(
+  db: QueryDb,
+  entity: EntityDef,
+  row: { _id: string },
+  shape: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = {};
+  const record = row as Record<string, unknown>;
+  for (const [key, spec] of Object.entries(shape)) {
+    if (spec === false || spec === undefined) continue;
+    const builder = entity[key];
+    if (isMany(builder)) {
+      const target = manyTarget(builder);
+      const related = await db.find(target, { [builder.field]: { _id: record._id } });
+      out[key] =
+        spec === true
+          ? related
+          : await Promise.all(related.map((child) => projectRow(db, target, child, spec as Record<string, unknown>)));
+      continue;
+    }
+    if (builder instanceof FieldBuilder && builder.field.type === "ref" && isPlainRecord(spec)) {
+      const value = record[key];
+      if (!isRef(value as Value)) {
+        out[key] = null;
+        continue;
+      }
+      const target = refTarget(builder);
+      if (!target) {
+        out[key] = null;
+        continue;
+      }
+      const child = await db.get(target, value as Ref);
+      out[key] = child ? await projectRow(db, target, child, spec) : null;
+      continue;
+    }
+    out[key] = record[key];
+  }
+  return out;
+}
+
+function coerceCmp(entity: EntityDef, field: string, value: unknown, me: Id): unknown {
+  if (isNotCmp(value)) return { not: coerceCmp(entity, field, value.not, me) };
+  if (isBound(value) || Array.isArray(value)) return value;
+  const builder = entity[field];
+  if (builder instanceof FieldBuilder && builder.field.type === "ref" && value === me) {
+    return { _id: me };
+  }
+  const identity = identityOf(value);
+  if (builder instanceof FieldBuilder && builder.field.type === "ref" && identity !== undefined) {
+    return { _id: identity };
+  }
+  return value;
+}
+
+/** An entity or a ref compares by `_id`. A where-object has no `_id`. */
+function identityOf(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  if (!("_id" in value)) return undefined;
+  const id = (value as { _id?: unknown })._id;
+  return typeof id === "string" ? id : undefined;
+}
+
+/** A ref filtered by the target's fields. `{ _id }` stays a ref equality. */
+function isRefNest(builder: unknown, expected: unknown): expected is Record<string, unknown> {
+  return (
+    builder instanceof FieldBuilder &&
+    builder.field.type === "ref" &&
+    isPlainRecord(expected) &&
+    !isRef(expected as Value)
+  );
+}
+
+/** Predicates a nested ref where reads, so a later write of one of them misses the cache. */
+function refNestPredicates(entity: EntityDef, field: string, nested: Record<string, unknown>): string[] {
+  const out = [predicateOf(entity, field)];
+  const builder = entity[field];
+  if (!(builder instanceof FieldBuilder)) return out;
+  const target = refTarget(builder);
+  if (!target) return out;
+  for (const [key, value] of Object.entries(nested)) {
+    const child = target[key];
+    if (isMany(child) && isPlainRecord(value)) {
+      out.push(predicateOf(manyTarget(child), child.field));
+      continue;
+    }
+    if (isRefNest(child, value)) out.push(...refNestPredicates(target, key, value));
+    else if (child instanceof FieldBuilder) out.push(predicateOf(target, key));
+  }
+  return out;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value) && !isNotCmp(value) && !isBound(value);
+}
+
+function isBound(value: unknown): value is Bound<unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  return (
+    keys.length > 0 && keys.every((key) => key === "gt" || key === "gte" || key === "lt" || key === "lte")
+  );
+}
+
+function fieldNames(entity: EntityDef): string[] {
+  return Object.entries(entity)
+    .filter((entry) => entry[1] instanceof FieldBuilder)
+    .map(([name]) => name);
+}
+
+function intersect(left: Set<string>, right: Set<string>): Set<string> {
+  const out = new Set<string>();
+  for (const id of left) if (right.has(id)) out.add(id);
+  return out;
+}
+
+// -----------------------------------------------------------------------------
+// query()
+// -----------------------------------------------------------------------------
+
+// `any` so a registry can hold queries whose args differ. The function
+// parameter is checked at each call site, not through the registry.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type AnyFunctionQuery = FunctionQuery<any, any>;
+
+export type FunctionQueryResult<Q> = Q extends FunctionQuery<any, infer R> ? R : never;
+
+export class FunctionQuery<Args extends object, Result> {
+  readonly kind = "function-query" as const;
+  readonly fn: (sets: QuerySets<Record<string, EntityDef>>, ctx: QueryCtx, args: Args) => Result | Promise<Result>;
+  /** True when the function reads `auth`. Those executions are not shared across callers. */
+  readonly readsMe: boolean;
+  hash: string;
+
+  constructor(
+    fn: (sets: QuerySets<Record<string, EntityDef>>, ctx: QueryCtx, args: Args) => Result | Promise<Result>,
+    hash?: string,
+  ) {
+    this.fn = fn;
+    this.readsMe = readsCaller(fn);
+    this.hash = hash ?? hashText(fn.toString());
+  }
+
+  /** The build stamps the source hash so client and server agree after bundling. */
+  stamp(hash: string): void {
+    this.hash = hash;
+  }
+}
+
+/**
+ * `Query.not("done")` keeps the literal, so a `oneOf` rejects `Query.not("dne")`.
+ * A function query is `app.query`, on the value `Schema.define` returns.
+ */
+export const Query = {
+  not<const T extends string | number | boolean>(value: T | readonly T[]): { readonly not: T | readonly T[] } {
+    return { not: value };
+  },
+};
+
+/** Sharing key. A function that reads `auth` is keyed by the caller as well as the role inputs. */
+export function executionKey(
+  query: { hash: string; readsMe: boolean },
+  args: string,
+  accessKey: string,
+  actor: string,
+): string {
+  const base = `${query.hash}\u0000${args}\u0000${accessKey}`;
+  return query.readsMe ? `${base}\u0000${actor}` : base;
+}
+
+function readsCaller(fn: Function): boolean {
+  const source = fn.toString();
+  return /,\s*\{[^}]*\bauth\b/.test(source) || /\bctx\.auth\b/.test(source);
+}
+
+export function isFunctionQuery(value: unknown): value is FunctionQuery<object, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { kind?: string }).kind === "function-query"
+  );
+}
+
+export type QueryRegistry = {
+  get(hash: string): AnyFunctionQuery | undefined;
+};
+
+/**
+ * The server registry: hash → the function this build compiled. Stamps each
+ * current hash. `previous` keeps last deploy's hashes runnable for one grace
+ * period; they are not stamped onto the function, so new callers still send
+ * the current hash.
+ */
+export function defineRegistry(
+  entries: Record<string, AnyFunctionQuery>,
+  options?: { previous?: Record<string, AnyFunctionQuery> },
+): QueryRegistry {
+  const map = new Map<string, AnyFunctionQuery>();
+  const add = (hash: string, fn: AnyFunctionQuery, stamp: boolean) => {
+    if (!isFunctionQuery(fn)) {
+      throw new Error(`Registry entry "${hash}" is not an app.query() function.`);
+    }
+    if (stamp) fn.stamp(hash);
+    if (map.has(hash)) throw new Error(`Duplicate function query hash "${hash}".`);
+    map.set(hash, fn);
+  };
+  for (const [hash, fn] of Object.entries(entries)) add(hash, fn, true);
+  for (const [hash, fn] of Object.entries(options?.previous ?? {})) {
+    if (!map.has(hash)) add(hash, fn, false);
+  }
+  return {
+    get(hash: string) {
+      return map.get(hash);
+    },
+  };
+}
+
+export type ExecutedQuery = {
+  result: unknown;
+  resultJson: string;
+  triples: Triple[];
+  read: SealedReadSet;
+};
+
+/**
+ * Ids and rows from the last equality `find` in this execution.
+ * A later write that does not change who matches reloads only the entities it touched.
+ */
+export type FindCache = {
+  lists: Map<string, string[]>;
+  rows: Map<string, Map<string, Triple[]>>;
+};
+
+/**
+ * Run one function against `store`. `access` is how the server installs the
+ * caller's policy: the hooks see a recording view of the store, so permission
+ * reads join the read set. The client passes no access — its store is already
+ * filtered to what it was allowed to hold.
+ */
+export async function executeFunctionQuery(options: {
+  query: AnyFunctionQuery;
+  args: object;
+  store: Readable;
+  schema: AppSchema;
+  limits?: Partial<FnLimits>;
+  /** When false, keep every fine key. The client does; the server widens. */
+  widen?: boolean;
+  access?: (log: ReadCapture) => FnAccess;
+  /** The connection's caller. Local runs pass the client's actor. Not a query argument. */
+  actor?: Id;
+  /** Reused across re-runs of the same execution. */
+  cache?: FindCache;
+  /** Predicates this re-run's write changed, per entity. Absent on the first run. */
+  written?: ReadonlyMap<string, ReadonlySet<string>>;
+}): Promise<ExecutedQuery> {
+  const limits = resolveFnLimits(options.limits);
+  const log = new ReadCapture(options.query.hash, limits, performance.now());
+  const access = options.access?.(log) ?? {};
+  const db = new QueryDb(options.store, log, access, options.cache, options.written);
+  const sets = querySets(db, options.schema, options.actor ?? "");
+  let returned: unknown;
+  try {
+    returned = await options.query.fn(
+      sets,
+      { auth: callerAuth(options.store, options.schema.entities, options.actor) },
+      options.args as never,
+    );
+  } catch (cause) {
+    if (cause instanceof FnQueryError) throw cause;
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new FnQueryError("failed", `Function query "${options.query.hash}" threw: ${detail}`);
+  }
+  log.check();
+  let resultJson: string;
+  try {
+    resultJson = canonicalJson(returned);
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new FnQueryError(
+      "invalid_result",
+      `Function query "${options.query.hash}" must return JSON (${detail}).`,
+    );
+  }
+  const read = log.seal(options.schema, options.widen !== false);
+  return {
+    result: JSON.parse(resultJson) as unknown,
+    resultJson,
+    triples: [...log.shipped.values()],
+    read,
+  };
+}
+
+import { FunctionMutation } from "./fnmutate.ts";
+import { registerFunctionBuilders } from "./schema.ts";
+
+registerFunctionBuilders({
+  query: (fn, hash) => new FunctionQuery(fn as never, hash),
+  mutation: (fn, hash) => new FunctionMutation(fn as never, hash),
+});
+
+export {
+  MutationRejected,
+  defineMutations,
+  executeMutation,
+  isFunctionMutation,
+  type AnyFunctionMutation,
+  type FunctionMutation,
+  type MutDb,
+  type MutationRegistry,
+  type MutationRow,
+  type MutationSeed,
+} from "./fnmutate.ts";

@@ -2,7 +2,7 @@
  * SPEC §6 — Query.
  *
  *   const myTodos = Query.from(Todo)
- *     .where("owner", { id: userId })       // ordered — you control the plan
+ *     .where("owner", { _id: userId })       // ordered — you control the plan
  *     .where("completed", false)
  *     .select({
  *       text: true,
@@ -51,7 +51,9 @@ export type ValueOfType<T extends FieldType> = T extends "string"
         ? Ref
         : T extends "object"
           ? ObjectValue // untyped fallback; ValueOfField derives the real shape
-          : never;
+          : T extends "collab"
+            ? string
+            : never;
 
 /** §4.7 — the TS type an object field's declared shape produces. */
 export type ObjectValueOf<S> = {
@@ -117,7 +119,7 @@ export type EntityResult<
   E extends EntityDef,
   Sel,
   Strict extends boolean = true,
-> = { id: Id } & {
+> = { readonly _id: Id } & {
   [K in keyof Sel & keyof E & string]: FieldResult<
     E[K],
     Sel[K],
@@ -313,14 +315,14 @@ export type QueryWindow = {
 /**
  * §6.8 — the handle a `.select((row) => …)` callback receives — at ANY ref
  * level: nested ref selections may be callbacks too, each receiving the handle
- * of ITS row. A handle IS a ref value (`{ id }`), so it slots straight into a
- * subquery's `.where("team", row)` — refs are `{ id }` objects, and the
+ * of ITS row. A handle IS a ref value (`{ _id }`), so it slots straight into a
+ * subquery's `.where("team", row)` — refs are `{ _id }` objects, and the
  * correlation is "this field points at the row being built at this level".
  * Fresh and frozen per callback; `toPayload` recognizes handles by identity, so
  * pass them as-is (spreading one makes an ordinary — and bogus — ref).
  */
 function makeRowHandle(): Ref {
-  return Object.freeze({ id: "(the row being built)" });
+  return Object.freeze({ _id: "(the row being built)" });
 }
 
 /** A selection value may be a nested selection or a correlated subquery. */
@@ -771,7 +773,7 @@ function bindParent(payload: QueryPayload, parent: Id): QueryPayload {
     "either" in constraint
       ? { either: constraint.either.map((branch) => branch.map(bind)) }
       : isCorrelated(constraint)
-        ? { predicate: constraint.predicate, value: { id: parent } }
+        ? { predicate: constraint.predicate, value: { _id: parent } }
         : constraint;
   return { ...payload, constraints: payload.constraints.map(bind) };
 }
@@ -864,8 +866,8 @@ function compareOrderValues(a: Value | undefined, b: Value | undefined): number 
   if (typeof a === "number" && typeof b === "number") return a - b;
   if (typeof a === "boolean" && typeof b === "boolean") return a === b ? 0 : a ? 1 : -1;
   if (typeof a === "string" && typeof b === "string") return a < b ? -1 : a > b ? 1 : 0;
-  const ia = (a as Ref).id;
-  const ib = (b as Ref).id;
+  const ia = (a as Ref)._id;
+  const ib = (b as Ref)._id;
   return ia < ib ? -1 : ia > ib ? 1 : 0;
 }
 
@@ -964,10 +966,10 @@ export function runPayload(
       // own order/limit apply per row; without an order, sort by id so the
       // array is deterministic across adapters (the store is a set, §0.1).
       for (const target of rowsAtPath(row, subquery.path ?? [])) {
-        const bound = bindParent(subquery.payload, target.id as Id);
+        const bound = bindParent(subquery.payload, target._id as Id);
         const rows = runPayload(store, schema, bound);
         if (bound.order === undefined) {
-          rows.sort((a, b) => (String(a.id) < String(b.id) ? -1 : a.id === b.id ? 0 : 1));
+          rows.sort((a, b) => (String(a._id) < String(b._id) ? -1 : a._id === b._id ? 0 : 1));
         }
         target[subquery.key] = rows;
       }
@@ -1162,7 +1164,7 @@ export function collectPayloadTriples(
     for (const predicate of subquery.path ?? []) {
       const next = new Set<Id>();
       for (const triple of matchAll(store, attach, predicate)) {
-        if (canRead(triple) && isRef(triple[2])) next.add(triple[2].id);
+        if (canRead(triple) && isRef(triple[2])) next.add(triple[2]._id);
       }
       attach = [...next];
     }
@@ -1183,7 +1185,7 @@ export function collectPayloadTriples(
     if (batchable) {
       const sources = new Set<Id>();
       for (const parent of attach) {
-        for (const triple of store.match([undefined, sole.predicate, { id: parent }])) {
+        for (const triple of store.match([undefined, sole.predicate, { _id: parent }])) {
           if (!canRead(triple)) continue;
           keep(triple);
           sources.add(triple[0]);
@@ -1220,7 +1222,7 @@ export function collectPayloadTriples(
         let bucket = next.get(sub);
         if (!bucket) next.set(sub, (bucket = new Set()));
         for (const [, , object] of triples) {
-          if (isRef(object)) bucket.add(object.id);
+          if (isRef(object)) bucket.add(object._id);
         }
       }
     }
@@ -1569,7 +1571,7 @@ function materialize(
   subject: Id,
   selection: RuntimeSelection,
 ): Record<string, unknown> {
-  const entity: Record<string, unknown> = { id: subject };
+  const entity: Record<string, unknown> = { _id: subject };
 
   for (const [predicate, sub] of Object.entries(selection)) {
     const field = fieldOf(schema, predicate);
@@ -1583,7 +1585,7 @@ function materialize(
 
     const nested = values
       .filter(isRef)
-      .map((ref) => materialize(store, schema, ref.id, sub));
+      .map((ref) => materialize(store, schema, ref._id, sub));
     entity[key] = field.multiple ? nested : nested[0];
   }
 

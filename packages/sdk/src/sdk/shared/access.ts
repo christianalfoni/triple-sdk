@@ -1,0 +1,518 @@
+/**
+ * Roles and rules.
+ *
+ * A role is an explicit path that ends on a `$Auth` ref (`"author.auth"`,
+ * `"team.members.user.auth"`), compared with `auth._id`, or `"$auth.isAdmin"`
+ * when that auth field is boolean. There is no search past the last segment.
+ * Callers with the same auth fields and the same resolved many-paths share
+ * one execution. A direct path adds the caller id only when the auth booleans
+ * alone do not grant the read. A `where` on a rule entry is not part of that
+ * key: it filters the real row, and it is never tried against a blank one.
+ */
+
+import { callerAuth, type AuthSnap } from "./auth.ts";
+import { keyAV, keyEA, type SealedReadSet } from "./fnquery.ts";
+import {
+  FieldBuilder,
+  entityModels,
+  entityName,
+  isMany,
+  manyTarget,
+  isNotCmp,
+  modelRoles,
+  modelRules,
+  predicateOf,
+  refTarget,
+  ruleList,
+  type EntityDef,
+  type RuleDecision,
+  type RuleFn,
+  type RuleListInput,
+  type RuleTermInput,
+} from "./schema.ts";
+import type { Id, Readable, Value } from "./types.ts";
+import { encodeValue, isRef } from "./value.ts";
+
+const emptyDeps = (): SealedReadSet => ({ keys: new Set(), ranges: [], widened: false });
+
+type Step = { kind: "ref"; predicate: string } | { kind: "many"; predicate: string };
+
+type CompiledPath = { kind: "path"; steps: Step[]; authPredicate: string };
+
+type CompiledRole = CompiledPath | { kind: "flag"; field: string };
+
+const compiledRoles = new WeakMap<EntityDef, Map<string, CompiledRole>>();
+
+/** Inputs that decide whether two callers see the same rows. */
+export function accessGrants(
+  store: Readable,
+  schema: { entities: Record<string, EntityDef> },
+  actor: Id,
+): { key: string; deps: SealedReadSet } {
+  const auth = callerAuth(store, schema.entities, actor);
+  const parts: string[] = [];
+  const keys = new Set<string>();
+  if (!schema.entities["$Auth"]) {
+    return { key: "*", deps: emptyDeps() };
+  }
+  parts.push(authFields(auth));
+  let direct = false;
+  let universal = true;
+  let anyRules = false;
+  for (const [name, entity] of Object.entries(schema.entities)) {
+    if (name === "$Auth") continue;
+    const fn = modelRules(entity);
+    const roles = modelRoles(entity);
+    if (!fn) continue;
+    anyRules = true;
+    const role: Record<string, boolean> = {};
+    for (const [roleName, path] of Object.entries(roles ?? {})) {
+      const compiled = compileRole(entity, path);
+      role[roleName] = compiled.kind === "flag" ? auth?.[compiled.field] === true : false;
+    }
+    // Role names only. A where is applied later, to the row the query found.
+    const open = grantedByFlags(ruleList(fn)?.read, role);
+    if (!open) universal = false;
+    for (const [roleName, path] of Object.entries(roles ?? {})) {
+      const compiled = compileRole(entity, path);
+      if (compiled.kind === "flag") continue;
+      if (compiled.steps.some((step) => step.kind === "many")) {
+        const ids = [...anchorIds(store, compiled, actor, keys)].sort();
+        parts.push(`pick:${name}:${roleName}:${ids.join(",")}`);
+      } else if (!open) {
+        direct = true;
+      }
+    }
+  }
+  if (!anyRules) return { key: "*", deps: emptyDeps() };
+  if (direct && !universal) parts.push(`id:${actor}`);
+  parts.sort();
+  return { key: parts.join("|"), deps: { keys, ranges: [], widened: false } };
+}
+
+/** No rules means the model is public. A rule function that omits `read` denies. */
+export function accessAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id): boolean {
+  const decision = decide(store, entity, actor, subject);
+  if (!decision) return true;
+  return decision.read === true;
+}
+
+/**
+ * May this caller remove the row? `delete` wins when the function returns it,
+ * and `update` covers it otherwise. No rules means open.
+ */
+export function writeAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id): boolean {
+  const decision = decide(store, entity, actor, subject);
+  if (!decision) return true;
+  return decision.delete ?? decision.update ?? false;
+}
+
+/**
+ * Each field uses its own write bit when the function returns one, and the
+ * model `update` (or `create`) otherwise.
+ */
+export function fieldsWriteAllowed(
+  store: Readable,
+  entity: EntityDef,
+  actor: Id,
+  subject: Id,
+  fields: readonly string[],
+): boolean {
+  const decision = decide(store, entity, actor, subject);
+  if (!decision) return true;
+  const fallback = decision.update ?? decision.create ?? false;
+  for (const field of fields) {
+    const bit = decision.fields?.[field]?.write;
+    if (!(bit ?? fallback)) return false;
+  }
+  return true;
+}
+
+/** A field the function names is absent unless its read bit is true. */
+export function fieldReadable(
+  store: Readable,
+  entity: EntityDef,
+  actor: Id,
+  subject: Id,
+  field: string,
+): boolean {
+  const decision = decide(store, entity, actor, subject);
+  if (!decision) return true;
+  const bit = decision.fields?.[field]?.read;
+  if (bit === undefined) return true;
+  return bit;
+}
+
+/**
+ * One answer for a whole equality find, when every row is allowed for the
+ * same reason. A where on a rule is per row, so each row is asked.
+ */
+export function uniformAccess(
+  _store: Readable,
+  entity: EntityDef,
+  _actor: Id,
+  _equalities: readonly { predicate: string; encoded: string }[],
+): boolean | undefined {
+  if (!modelRules(entity)) return true;
+  return undefined;
+}
+
+function authFields(auth: AuthSnap): string {
+  if (!auth) return "auth:none";
+  const fields = Object.keys(auth)
+    .filter((key) => key !== "_id")
+    .sort()
+    .map((key) => `${key}=${JSON.stringify(auth[key])}`);
+  return `auth:${fields.join(",")}`;
+}
+
+const decisions = new Map<string, RuleDecision>();
+const storeIds = new WeakMap<object, number>();
+let nextStoreId = 1;
+
+function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id): RuleDecision | undefined {
+  const fn = modelRules(entity);
+  if (!fn) return undefined;
+  const auth = callerAuth(store, entityModels(entity) ?? {}, actor);
+  const version = (store as unknown as { version?: number }).version ?? 0;
+  let storeId = storeIds.get(store);
+  if (!storeId) storeIds.set(store, (storeId = nextStoreId++));
+  const key = `${storeId}\u0000${version}\u0000${authFields(auth)}\u0000${actor}\u0000${subject}\u0000${entityName(entity)}`;
+  const hit = decisions.get(key);
+  if (hit) return hit;
+  const roles = modelRoles(entity) ?? {};
+  const role: Record<string, boolean> = {};
+  for (const [name, path] of Object.entries(roles)) {
+    const compiled = compileRole(entity, path);
+    role[name] =
+      compiled.kind === "flag"
+        ? auth?.[compiled.field] === true
+        : auth?._id
+          ? holds(store, compiled, auth._id, subject)
+          : false;
+  }
+  const list = ruleList(fn);
+  const decision = list
+    ? decideList(store, entity, list, role, subject)
+    : fn({ auth, role, row: rowOf(store, entity, subject) }) ?? {};
+  if (decisions.size > 4096) decisions.clear();
+  decisions.set(key, decision);
+  return decision;
+}
+
+function rowOf(store: Readable, entity: EntityDef, subject: Id): { _id: string; [field: string]: unknown } {
+  return new Proxy({ _id: subject } as { _id: string; [field: string]: unknown }, {
+    get(target, key) {
+      if (key === "_id") return subject;
+      if (typeof key !== "string" || key === "then") return undefined;
+      const builder = entity[key];
+      if (!(builder instanceof FieldBuilder)) return target[key];
+      const values = store.match([subject, predicateOf(entity, key), undefined]).map((triple) => triple[2]);
+      return builder.field.multiple ? values : values[0];
+    },
+  });
+}
+
+function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): boolean {
+  let ids = new Set<string>([subject]);
+  for (const step of path.steps) {
+    const next = new Set<string>();
+    if (step.kind === "ref") {
+      for (const id of ids) {
+        const value = refId(point(store, id, step.predicate));
+        if (value) next.add(value);
+      }
+    } else {
+      for (const id of ids) {
+        for (const [child] of store.match([undefined, step.predicate, { _id: id }])) next.add(child);
+      }
+    }
+    ids = next;
+    if (ids.size === 0) return false;
+  }
+  for (const id of ids) {
+    if (refId(point(store, id, path.authPredicate)) === authId) return true;
+  }
+  return false;
+}
+
+/** The ids just above the many-hop: the teams a caller belongs to, not every row. */
+function anchorIds(store: Readable, path: CompiledPath, authId: Id, deps?: Set<string>): Set<string> {
+  const manyAt = path.steps.findIndex((step) => step.kind === "many");
+  const encoded = encodeValue({ _id: authId });
+  deps?.add(keyAV(path.authPredicate, encoded));
+  let ids = new Set<string>();
+  for (const [subject] of store.match([undefined, path.authPredicate, { _id: authId }])) ids.add(subject);
+  for (let index = path.steps.length - 1; index > manyAt; index--) {
+    const step = path.steps[index]!;
+    const next = new Set<string>();
+    if (step.kind !== "ref") continue;
+    for (const id of ids) {
+      deps?.add(keyAV(step.predicate, encodeValue({ _id: id })));
+      for (const [parent] of store.match([undefined, step.predicate, { _id: id }])) next.add(parent);
+    }
+    ids = next;
+  }
+  const many = path.steps[manyAt];
+  if (!many || many.kind !== "many") return ids;
+  const parents = new Set<string>();
+  for (const id of ids) {
+    deps?.add(keyEA(id, many.predicate));
+    const value = refId(point(store, id, many.predicate));
+    if (value) parents.add(value);
+  }
+  return parents;
+}
+
+function compileRole(root: EntityDef, path: string): CompiledRole {
+  let cache = compiledRoles.get(root);
+  if (!cache) compiledRoles.set(root, (cache = new Map()));
+  const hit = cache.get(path);
+  if (hit) return hit;
+  const compiled = path.startsWith("$auth.") ? compileFlag(root, path) : compilePath(root, path);
+  cache.set(path, compiled);
+  return compiled;
+}
+
+function compileFlag(root: EntityDef, path: string): CompiledRole {
+  const field = path.slice("$auth.".length);
+  const auth = entityModels(root)?.["$Auth"];
+  const builder = auth?.[field];
+  const types = builder instanceof FieldBuilder ? typesOf(builder) : [];
+  if (!/^\$auth\.[A-Za-z_][A-Za-z0-9_]*$/.test(path) || types.length !== 1 || types[0] !== "boolean") {
+    throw new Error(`Role "${path}" is not a boolean on $Auth.`);
+  }
+  return { kind: "flag", field };
+}
+
+/** The path is taken literally. The last segment must be a ref to `$Auth`. */
+function compilePath(root: EntityDef, path: string): CompiledPath {
+  const parts = path.split(".");
+  let cursor: EntityDef = root;
+  const steps: Step[] = [];
+  for (const part of parts) {
+    const value = cursor[part];
+    if (isMany(value)) {
+      const target = manyTarget(value);
+      steps.push({ kind: "many", predicate: predicateOf(target, value.field) });
+      cursor = target;
+      continue;
+    }
+    if (!(value instanceof FieldBuilder) || !typesOf(value).includes("ref")) {
+      throw new Error(`Role path "${path}" cannot walk through "${part}" on ${safeName(cursor)}.`);
+    }
+    const target = refTarget(value);
+    if (!target) throw new Error(`Role path "${path}" has a ref without a target.`);
+    steps.push({ kind: "ref", predicate: predicateOf(cursor, part) });
+    cursor = target;
+  }
+  if (safeName(cursor) !== "$Auth") {
+    throw new Error(`Role path "${path}" must end on a $Auth ref.`);
+  }
+  const last = steps.pop();
+  if (!last || last.kind !== "ref") throw new Error(`Role path "${path}" must end on a $Auth ref.`);
+  return { kind: "path", steps, authPredicate: last.predicate };
+}
+
+function point(store: Readable, subject: Id, predicate: string): Value | undefined {
+  return store.match([subject, predicate, undefined])[0]?.[2];
+}
+
+function refId(value: Value | undefined): string | undefined {
+  if (typeof value === "string") return value;
+  if (value !== undefined && isRef(value)) return value._id;
+  return undefined;
+}
+
+function typesOf(builder: { field: { type: string | readonly string[] } }): string[] {
+  const type = builder.field.type;
+  return typeof type === "string" ? [type] : [...type];
+}
+
+function safeName(entity: EntityDef): string {
+  try {
+    return entityName(entity);
+  } catch {
+    return "model";
+  }
+}
+
+export function assertRolePaths(entities: Record<string, EntityDef>): void {
+  for (const entity of Object.values(entities)) {
+    for (const path of Object.values(modelRoles(entity) ?? {})) compileRole(entity, path);
+    const list = modelRules(entity) ? ruleList(modelRules(entity)!) : undefined;
+    if (list) assertWhereFields(entity, list);
+  }
+}
+
+/** A clause grants from auth booleans alone when every role it names is a flag that holds. A where is ignored here. */
+function grantedByFlags(
+  terms: readonly RuleTermInput[] | undefined,
+  role: Readonly<Record<string, boolean>>,
+): boolean {
+  if (!terms) return false;
+  return terms.some((term) => {
+    const names = typeof term === "string" ? [term] : term.roles;
+    if (!names || names.length === 0) return false;
+    return names.every((name) => role[name] === true);
+  });
+}
+
+/** Any entry allows. A string is that one role. A clause requires every named role, then the where. */
+function decideList(
+  store: Readable,
+  entity: EntityDef,
+  list: RuleListInput,
+  role: Readonly<Record<string, boolean>>,
+  subject: Id,
+): RuleDecision {
+  const allow = (terms: readonly RuleTermInput[] | undefined) =>
+    terms?.some((term) => termAllows(store, entity, subject, term, role)) ?? false;
+  const decision: RuleDecision = {};
+  if (list.read) decision.read = allow(list.read);
+  if (list.create) decision.create = allow(list.create);
+  if (list.update) decision.update = allow(list.update);
+  if (list.delete) decision.delete = allow(list.delete);
+  if (list.fields) {
+    const fields: NonNullable<RuleDecision["fields"]> = {};
+    for (const [field, bits] of Object.entries(list.fields)) {
+      const out: { read?: boolean; write?: boolean } = {};
+      if (bits?.read) out.read = allow(bits.read);
+      if (bits?.write) out.write = allow(bits.write);
+      fields[field] = out;
+    }
+    decision.fields = fields;
+  }
+  return decision;
+}
+
+function termAllows(
+  store: Readable,
+  entity: EntityDef,
+  subject: Id,
+  term: RuleTermInput,
+  role: Readonly<Record<string, boolean>>,
+): boolean {
+  if (typeof term === "string") return role[term] === true;
+  const names = term.roles;
+  if (names && names.length > 0 && !names.every((name) => role[name] === true)) return false;
+  if (!term.where) return names !== undefined && names.length > 0;
+  return rowWhere(store, entity, subject, term.where);
+}
+
+function rowWhere(store: Readable, entity: EntityDef, subject: Id, where: Readonly<Record<string, unknown>>): boolean {
+  for (const [field, expected] of Object.entries(where)) {
+    if (!fieldHolds(store, entity, subject, field, expected)) return false;
+  }
+  return true;
+}
+
+function fieldHolds(store: Readable, entity: EntityDef, subject: Id, field: string, expected: unknown): boolean {
+  const builder = entity[field];
+  if (isMany(builder)) {
+    if (!isPlainRecord(expected)) return false;
+    const target = manyTarget(builder);
+    const predicate = predicateOf(target, builder.field);
+    return store
+      .match([undefined, predicate, { _id: subject }])
+      .some(([child]) => rowWhere(store, target, child, expected));
+  }
+  if (!(builder instanceof FieldBuilder)) return false;
+  if (isRefNest(builder, expected)) {
+    const id = refId(point(store, subject, predicateOf(entity, field)));
+    const target = refTarget(builder);
+    if (!id || !target) return false;
+    return rowWhere(store, target, id, expected);
+  }
+  const values = store.match([subject, predicateOf(entity, field), undefined]).map((triple) => triple[2]);
+  if (builder.field.multiple) return values.some((value) => valueHolds(value, expected));
+  return valueHolds(values[0], expected);
+}
+
+function valueHolds(actual: Value | undefined, expected: unknown): boolean {
+  if (isNotCmp(expected)) return !listed(actual, expected.not);
+  if (Array.isArray(expected)) return expected.some((item) => valueHolds(actual, item));
+  if (isBound(expected)) return boundHolds(actual, expected);
+  return sameValue(actual, expected);
+}
+
+function listed(actual: Value | undefined, expected: string | number | boolean | readonly (string | number | boolean)[]): boolean {
+  if (Array.isArray(expected)) return expected.some((item) => sameValue(actual, item));
+  return sameValue(actual, expected);
+}
+
+function sameValue(actual: Value | undefined, expected: unknown): boolean {
+  const identity = identityOf(expected);
+  if (identity !== undefined) {
+    const actualId = typeof actual === "string" ? actual : refId(actual);
+    return actualId === identity;
+  }
+  if (typeof expected === "string" && actual !== undefined && isRef(actual)) return actual._id === expected;
+  return actual === expected;
+}
+
+function boundHolds(actual: Value | undefined, bound: { gt?: unknown; gte?: unknown; lt?: unknown; lte?: unknown }): boolean {
+  if (typeof actual !== "number" && typeof actual !== "string") return false;
+  if (bound.gt !== undefined && !(actual > (bound.gt as number | string))) return false;
+  if (bound.gte !== undefined && !(actual >= (bound.gte as number | string))) return false;
+  if (bound.lt !== undefined && !(actual < (bound.lt as number | string))) return false;
+  if (bound.lte !== undefined && !(actual <= (bound.lte as number | string))) return false;
+  return true;
+}
+
+function identityOf(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  if (!("_id" in value)) return undefined;
+  const id = (value as { _id?: unknown })._id;
+  return typeof id === "string" ? id : undefined;
+}
+
+function isRefNest(
+  builder: { field: { type: string | readonly string[] } },
+  expected: unknown,
+): expected is Record<string, unknown> {
+  return builder.field.type === "ref" && isPlainRecord(expected) && identityOf(expected) === undefined && !isNotCmp(expected) && !isBound(expected);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value) && !isNotCmp(value) && !isBound(value);
+}
+
+function isBound(value: unknown): value is { gt?: unknown; gte?: unknown; lt?: unknown; lte?: unknown } {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  return keys.length > 0 && keys.every((key) => key === "gt" || key === "gte" || key === "lt" || key === "lte");
+}
+
+function assertWhereFields(entity: EntityDef, list: RuleListInput): void {
+  const groups: (readonly RuleTermInput[] | undefined)[] = [list.read, list.create, list.update, list.delete];
+  for (const bits of Object.values(list.fields ?? {})) {
+    groups.push(bits?.read, bits?.write);
+  }
+  for (const terms of groups) {
+    for (const term of terms ?? []) {
+      if (typeof term !== "string" && term.where) assertWhereShape(entity, term.where);
+    }
+  }
+}
+
+function assertWhereShape(entity: EntityDef, where: Readonly<Record<string, unknown>>): void {
+  for (const [field, expected] of Object.entries(where)) {
+    const builder = entity[field];
+    if (isMany(builder)) {
+      if (!isPlainRecord(expected)) throw new Error(`rules() where on "${field}" is a where of the related rows.`);
+      assertWhereShape(manyTarget(builder), expected);
+      continue;
+    }
+    if (!(builder instanceof FieldBuilder)) {
+      throw new Error(`rules() where names "${field}", which is not a field of ${safeName(entity)}.`);
+    }
+    if (isRefNest(builder, expected)) {
+      const target = refTarget(builder);
+      if (!target) throw new Error(`rules() where on "${field}" follows a ref with no target.`);
+      assertWhereShape(target, expected);
+    }
+  }
+}
+
+export type { RuleFn };

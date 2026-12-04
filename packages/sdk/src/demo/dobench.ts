@@ -35,7 +35,7 @@ async function seedHeavy(): Promise<void> {
       operations.push(
         { op: "set", subject: id, predicate: "todo/text", value: `task ${String(i).padStart(5, "0")}` },
         { op: "set", subject: id, predicate: "todo/completed", value: i % 2 === 0 },
-        { op: "set", subject: id, predicate: "todo/owner", value: { id: DEMO_USER } },
+        { op: "set", subject: id, predicate: "todo/owner", value: { _id: DEMO_USER } },
       );
     }
     await transact(`seed-${start}`, operations);
@@ -92,9 +92,9 @@ console.log(`  seed ${TODOS} todos (${TODOS / 250} transacts)          ${(perfor
 await timed("whereId (1 of 20k)", 20, () =>
   q(toPayload(Query.from(Todo).whereId("todo_b7").select({ text: true }) as never)));
 await timed("ordered window, 50 of 20k", 20, () =>
-  q(toPayload(Query.from(Todo).where("owner", { id: DEMO_USER }).orderBy("text").limit(50).select({ text: true }) as never)));
+  q(toPayload(Query.from(Todo).where("owner", { _id: DEMO_USER }).orderBy("text").limit(50).select({ text: true }) as never)));
 await timed("1k rows, policy-filtered", 10, () =>
-  q(toPayload(Query.from(Todo).where("owner", { id: DEMO_USER }).whereGreater("text", "task 19000").select({ text: true, completed: true }) as never)));
+  q(toPayload(Query.from(Todo).where("owner", { _id: DEMO_USER }).whereGreater("text", "task 19000").select({ text: true, completed: true }) as never)));
 await timed("write round-trip (3 triples, ack)", 20, () =>
   transact(`w${Math.random()}`, [
     { op: "set", subject: "todo_b9", predicate: "todo/text", value: `t${Math.random()}` },

@@ -1,4 +1,5 @@
 import { defineConfig } from "vite";
+import { functionQueries } from "./src/sdk/fn/extract.ts";
 
 /**
  * The client is served by Vite on :5173.
@@ -6,6 +7,7 @@ import { defineConfig } from "vite";
  * Everything under /api is proxied there so the browser sees a single origin.
  */
 export default defineConfig({
+  plugins: [functionQueries()],
   root: "src/demo/client",
   server: {
     port: 5173,
