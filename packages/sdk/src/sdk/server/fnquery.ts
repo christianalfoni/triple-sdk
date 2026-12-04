@@ -24,7 +24,7 @@ import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessa
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
 import { encodeValue, tripleKey } from "../shared/value.ts";
 import { profileAdd, profileCount, profileOn } from "../shared/profile.ts";
-import { tracePhase } from "./writetrace.ts";
+import { tracePhase, tracing } from "./writetrace.ts";
 import {
   FnQueryError,
   KEY_ALL,
@@ -770,11 +770,13 @@ export class FunctionQueryHost {
       while (this.#barrier) await this.#barrier;
       await this.#slice();
       const began = performance.now();
+      const cpu = tracing() ? process.cpuUsage() : undefined;
       try {
         return await run();
       } finally {
         // A run never waits on I/O, so this is one uninterrupted block.
-        tracePhase("run", performance.now() - began);
+        const used = cpu ? process.cpuUsage(cpu) : undefined;
+        tracePhase("run", performance.now() - began, used ? (used.user + used.system) / 1000 : undefined);
       }
     } finally {
       release();

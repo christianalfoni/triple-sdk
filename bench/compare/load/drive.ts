@@ -108,8 +108,9 @@ function stallPhases(file: string, run: number): StallPhases {
     } else if (event === "go" && inRun) {
       go = Number(at);
     } else if (event === "block" && inRun) {
-      const [name, ms] = (value ?? "").split(":");
-      blocks.push({ at: Number(at), label: `${name} ${Math.round(Number(ms))} ms` });
+      const [name, ms, cpu] = (value ?? "").split(":");
+      const cpuNote = cpu === undefined ? "" : `, cpu ${Math.round(Number(cpu))}`;
+      blocks.push({ at: Number(at), label: `${name} ${Math.round(Number(ms))} ms${cpuNote}` });
     } else if (event === "stall" && inRun) {
       const ms = Number(value);
       const since = go === undefined ? -1 : Number(at) - go;
@@ -773,7 +774,7 @@ function markdown(rows: RunRow[]): string {
     "",
     "### What the stalls were",
     "",
-    "Each stall over 50 ms, with every single block of 20 ms or more that ended inside it: a query run (`run`), the synchronous handling of a socket's messages (`socket`), the write walk (`walk`), the step after a flush (`finish`), a fan-out send (`send`), or garbage collection (`gc`). None listed means the stall was many smaller pieces.",
+    "Each stall over 50 ms, with every single block of 20 ms or more that ended inside it: a query run (`run`), the synchronous handling of a socket's messages (`socket`), the write walk (`walk`), the step after a flush (`finish`), a fan-out send (`send`), or garbage collection (`gc`). `cpu` is the CPU time the block used: far less than its length means the server was waiting for a core, which the client processes on the same runner compete for. None listed means the stall was many smaller pieces.",
     "",
   );
   for (const row of rows) {

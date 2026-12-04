@@ -38,7 +38,11 @@ new PerformanceObserver((list) => {
 const stallLog = process.env.STALL_LOG;
 // Every block of 20 ms or more that held the event loop, by name, so the
 // driver can say what each stall was.
-if (stallLog) onLongBlock(20, (name, ms) => appendFileSync(stallLog, `${Date.now()} block ${name}:${ms.toFixed(1)}\n`));
+if (stallLog) {
+  onLongBlock(20, (name, ms, cpuMs) =>
+    appendFileSync(stallLog, `${Date.now()} block ${name}:${ms.toFixed(1)}${cpuMs === undefined ? "" : `:${cpuMs.toFixed(1)}`}\n`),
+  );
+}
 let tickAt = performance.now();
 setInterval(() => {
   const now = performance.now();

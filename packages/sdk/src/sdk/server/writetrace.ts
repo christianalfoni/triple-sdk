@@ -10,19 +10,28 @@ const phases = new Map<string, number[]>();
 
 /** Phases that hold the event loop for their whole duration. */
 const BLOCKING = new Set(["run", "socket", "walk", "finish", "send", "gc"]);
-let longBlock: { ms: number; listener: (name: string, ms: number) => void } | undefined;
+let longBlock: { ms: number; listener: (name: string, ms: number, cpuMs?: number) => void } | undefined;
 
 /**
  * Hear about every blocking phase of at least `ms`, as it ends. The bench logs
  * them next to its event-loop stalls, so each stall names what caused it.
  */
-export function onLongBlock(ms: number, listener: (name: string, ms: number) => void): void {
+export function onLongBlock(ms: number, listener: (name: string, ms: number, cpuMs?: number) => void): void {
   longBlock = { ms, listener };
 }
 
-export function tracePhase(name: string, ms: number): void {
+/** Whether phases are being recorded, so a caller can skip measuring extra detail. */
+export function tracing(): boolean {
+  return on();
+}
+
+/**
+ * `cpuMs`, when given, is the CPU time the block used. Far less than `ms`
+ * means the process was waiting for a core, not working.
+ */
+export function tracePhase(name: string, ms: number, cpuMs?: number): void {
   if (!on()) return;
-  if (longBlock && ms >= longBlock.ms && BLOCKING.has(name)) longBlock.listener(name, ms);
+  if (longBlock && ms >= longBlock.ms && BLOCKING.has(name)) longBlock.listener(name, ms, cpuMs);
   let list = phases.get(name);
   if (!list) phases.set(name, (list = []));
   if (list.length < 20_000) list.push(ms);

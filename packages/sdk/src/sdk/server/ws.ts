@@ -14,7 +14,7 @@ import { FnQueryError } from "../shared/fnquery.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { Id } from "../shared/types.ts";
 import type { TripleServer } from "./server.ts";
-import { resetWriteTrace, tracePhase, writeTraceSummary } from "./writetrace.ts";
+import { resetWriteTrace, tracePhase, tracing, writeTraceSummary } from "./writetrace.ts";
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -132,8 +132,10 @@ export function listenTripleSockets(
       // The synchronous part of every message in this chunk: parsing, and
       // subscribe or watch up to their first wait.
       const began = performance.now();
+      const cpu = tracing() ? process.cpuUsage() : undefined;
       parser(chunk);
-      tracePhase("socket", performance.now() - began);
+      const used = cpu ? process.cpuUsage(cpu) : undefined;
+      tracePhase("socket", performance.now() - began, used ? (used.user + used.system) / 1000 : undefined);
     });
     // A client that goes away closes its side of the TCP connection, and the
     // socket allows half-open connections, so without this the server kept
