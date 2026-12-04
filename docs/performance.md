@@ -39,6 +39,18 @@ These numbers are from `pnpm --filter triple-sdk fn:bench` in this tree, in one 
 
 The function number is shared server executions, not client renders. Main's number is client `rematerialize` calls. A title write re-runs every main query that selected `title`. The function did not read `title`, so it does not re-run.
 
+**Query runs take turns.** A run never waits on I/O (SQLite here is synchronous), so runs started together would finish as one block. Runs go one at a time, and before each one the server yields a full event-loop turn if it has been busy for more than 8 ms, so timers and sockets get in between. With 200 clients connecting, stalls over 50 ms went from two to six per run, up to 215 ms, to one in twelve runs.
+
+**Open screens first.** A re-run after a write, for a watch that is already open, goes ahead of a first run for a new watch. Every 8 re-runs in a row let one first run through.
+
+**Writes flush at the end of the turn.** A write is committed when the current turn ends, not after a fixed window. Writes that arrive while a flush is in progress share the next one, so batches grow with load.
+
+**Durable before visible, off the main thread.** SQLite runs at `synchronous=NORMAL`, and the storage fdatasyncs the WAL itself after each batch on a libuv thread; that is the flush `synchronous=FULL` does on each commit. Until it lands no writer is acked, no update is sent, no query run starts and no new subscriber is greeted. Checkpoints run on a worker thread. A slow disk delays the write but no longer stops the server.
+
+**Slow clients are bounded.** Past 256 KB queued on a socket, its live-query updates are held, newest per query, as whole results, and sent when it drains. Past 8 MB the connection is closed, and the client reconnects with backoff and catches up from its cursor.
+
+What is not built yet, and why it might be, is in [Future optimizations](future-optimizations.md).
+
 ## Access class versus a closure
 
 1,000 subscribers across 20 teams, 50 per team, each watching their team's issues. The write is a title change on one team.

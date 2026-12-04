@@ -247,5 +247,6 @@ Reads stay on the in-memory store. `client.ready` resolves after that one load, 
 - [Deployment](docs/deployment.md)
 - [Performance](docs/performance.md)
 - [Compared with other sync engines](docs/comparison.md)
+- [Future optimizations](docs/future-optimizations.md)
 
 [`SPEC.md`](SPEC.md) is the numbered contract. [`GOALS.md`](GOALS.md) is the measured burn-down behind the storage and fan-out work.
