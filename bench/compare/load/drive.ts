@@ -70,7 +70,10 @@ type RunRow = {
 };
 
 /** Stalls over 50 ms in one run, by phase: how many, and the longest. */
-type StallPhases = Record<"connect" | "warmup" | "measured" | "after", { n: number; max: number }>;
+type StallPhases = Record<"connect" | "warmup" | "measured" | "after", { n: number; max: number }> & {
+  /** Each stall, its phase, and the blocks of 20 ms or more that ended inside it. */
+  details?: { phase: string; ms: number; blocks: string[] }[];
+};
 
 /**
  * The triple-sdk server appends each stall over 50 ms to this file, and the
@@ -95,6 +98,8 @@ function stallPhases(file: string, run: number): StallPhases {
   if (!existsSync(file)) return phases;
   let inRun = false;
   let go: number | undefined;
+  const blocks: { at: number; label: string }[] = [];
+  const stalls: { at: number; ms: number; phase: keyof StallPhases & string }[] = [];
   for (const line of readFileSync(file, "utf8").split("\n")) {
     const [at, event, value] = line.split(" ");
     if (event === "connect") {
@@ -102,14 +107,25 @@ function stallPhases(file: string, run: number): StallPhases {
       go = undefined;
     } else if (event === "go" && inRun) {
       go = Number(at);
+    } else if (event === "block" && inRun) {
+      const [name, ms] = (value ?? "").split(":");
+      blocks.push({ at: Number(at), label: `${name} ${Math.round(Number(ms))} ms` });
     } else if (event === "stall" && inRun) {
       const ms = Number(value);
       const since = go === undefined ? -1 : Number(at) - go;
       const phase = since < 0 ? "connect" : since < WARMUP_MS ? "warmup" : since < WARMUP_MS + DURATION_MS ? "measured" : "after";
       phases[phase].n++;
       phases[phase].max = Math.max(phases[phase].max, ms);
+      stalls.push({ at: Number(at), ms, phase });
     }
   }
+  // A block belongs to a stall when it ended inside it. GC is reported a
+  // little after the pause, hence the slack.
+  phases.details = stalls.map((stall) => ({
+    phase: stall.phase,
+    ms: stall.ms,
+    blocks: blocks.filter((block) => block.at >= stall.at - stall.ms - 5 && block.at <= stall.at + 15).map((block) => block.label),
+  }));
   return phases;
 }
 
@@ -755,6 +771,18 @@ function markdown(rows: RunRow[]): string {
   }
   lines.push(
     "",
+    "### What the stalls were",
+    "",
+    "Each stall over 50 ms, with every single block of 20 ms or more that ended inside it: a query run (`run`), the synchronous handling of a socket's messages (`socket`), the write walk (`walk`), the step after a flush (`finish`), a fan-out send (`send`), or garbage collection (`gc`). None listed means the stall was many smaller pieces.",
+    "",
+  );
+  for (const row of rows) {
+    const details = row.pauses?.stalls?.details ?? [];
+    if (details.length === 0) continue;
+    const parts = details.map((d) => `${d.phase} ${round(d.ms)} ms (${d.blocks.length ? d.blocks.join(", ") : "none over 20 ms"})`);
+    lines.push(`**${row.system} ${row.profile} run ${row.run}.** ${parts.join("; ")}`, "");
+  }
+  lines.push(
     "### Latency by watch shape",
     "",
     "Write-to-visible split by what the subscriber watches: the open count, the 500-row list, or one issue. `n` is how many changes that shape saw.",

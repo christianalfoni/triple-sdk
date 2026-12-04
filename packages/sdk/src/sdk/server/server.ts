@@ -507,6 +507,15 @@ export class TripleServer<A extends AnyApp = AnyApp> {
   #afterSync: (() => void)[] = [];
 
   #walk(): void {
+    const began = performance.now();
+    try {
+      this.#walkOnce();
+    } finally {
+      tracePhase("walk", performance.now() - began);
+    }
+  }
+
+  #walkOnce(): void {
     this.#walkArmed = false;
     if (this.#syncing) return;
     const defer = this.storage.sync !== undefined;
@@ -525,10 +534,12 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     this.functions.waitFor(durable);
     durable.then(
       () => {
+        const began = performance.now();
         this.#syncing = false;
         for (const finish of finishes) finish();
         for (const greet of this.#afterSync.splice(0)) greet();
         this.#release();
+        tracePhase("finish", performance.now() - began);
       },
       (cause: unknown) => {
         // The commits are in SQLite but not known to be on disk. Reject them

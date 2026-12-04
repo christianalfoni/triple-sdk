@@ -769,7 +769,13 @@ export class FunctionQueryHost {
     try {
       while (this.#barrier) await this.#barrier;
       await this.#slice();
-      return await run();
+      const began = performance.now();
+      try {
+        return await run();
+      } finally {
+        // A run never waits on I/O, so this is one uninterrupted block.
+        tracePhase("run", performance.now() - began);
+      }
     } finally {
       release();
     }
