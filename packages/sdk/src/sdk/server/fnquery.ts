@@ -488,18 +488,32 @@ export class FunctionQueryHost {
     // Nothing is watching. A seed still walks every triple through the store,
     // and that scan holds the event loop until it finishes.
     if (this.#byKey.size === 0 && this.#ranges.size === 0) return out;
+    // A row's (attribute, value) pairs, from the store and from this commit,
+    // gathered once per written entity. Asking the store and walking the whole
+    // commit once per changed attribute was quadratic in the commit's size.
+    const pairs = new Map<Id, Set<string>>();
+    const pairsOf = (entity: Id): Set<string> => {
+      let found = pairs.get(entity);
+      if (found) return found;
+      found = new Set();
+      for (const [, predicate, value] of this.server.storage.match([entity, undefined, undefined])) {
+        found.add(`${predicate}\u0000${encodeValue(value)}`);
+      }
+      pairs.set(entity, found);
+      return found;
+    };
+    for (const triple of [...delta.added, ...delta.removed]) {
+      pairsOf(triple[0]).add(`${triple[1]}\u0000${encodeValue(triple[2])}`);
+    }
     for (const change of writeChanges(delta)) {
       this.#collect(out, KEY_ALL);
       this.#collect(out, keyE(change.entity));
       this.#collect(out, keyEA(change.entity, change.attribute));
       this.#collect(out, keyMA(change.attribute));
       for (const value of change.values) this.#collect(out, keyAV(change.attribute, value));
-      for (const [, predicate, value] of this.server.storage.match([change.entity, undefined, undefined])) {
-        this.#collect(out, keyAVA(predicate, encodeValue(value), change.attribute));
-      }
-      for (const triple of [...delta.added, ...delta.removed]) {
-        if (triple[0] !== change.entity) continue;
-        this.#collect(out, keyAVA(triple[1], encodeValue(triple[2]), change.attribute));
+      for (const pair of pairsOf(change.entity)) {
+        const split = pair.indexOf("\u0000");
+        this.#collect(out, keyAVA(pair.slice(0, split), pair.slice(split + 1), change.attribute));
       }
       const ranges = this.#ranges.get(change.attribute);
       if (!ranges) continue;
