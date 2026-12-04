@@ -8,10 +8,10 @@
  * delta and its subject snapshots win and the client rebases.
  */
 
-import { checkRoleWrite } from "./access.ts";
+import { checkRoleWrite, rowMatches } from "./access.ts";
 import { callerAuth, isAuthPredicate, isAuthSubject } from "./auth.ts";
 import { collabPlainText } from "./collab.ts";
-import { hashText, type QueryCtx } from "./fnquery.ts";
+import { hashText, type QueryCtx, type QueryWhere } from "./fnquery.ts";
 import type { ValueOfField } from "./query.ts";
 import type { MutateMessage } from "./protocol.ts";
 import {
@@ -116,6 +116,13 @@ type MutModels<Es> = {
 
 type MutModel<E extends EntityDef> = {
   get(id: RefInput): Promise<MutationRow<E> | null>;
+  /**
+   * The rows that match, as they are in this run: earlier writes included,
+   * rows the caller may not read left out. The same operators as a query's
+   * where. Mutations run one at a time per workspace, so what this counts
+   * cannot change before the run's writes commit.
+   */
+  where(filter: QueryWhere<E>): Promise<MutationRow<E>[]>;
   update(id: RefInput, patch: PatchOf<E>): Promise<void>;
   create(data: PatchOf<E> & Record<string, unknown>): Promise<Ref<E>>;
   remove(id: RefInput): Promise<void>;
@@ -207,6 +214,42 @@ export async function executeMutation(options: {
       const view = withDelta(options.store, tx.build().delta);
       return rowFrom(view, options.schema, subject);
     },
+    async where(entity: EntityDef, name: string, given: Record<string, unknown>) {
+      const view = withDelta(options.store, tx.build().delta);
+      // A ref may be given as its id: the store holds it as { _id }.
+      const filter: Record<string, unknown> = {};
+      for (const [field, expected] of Object.entries(given)) {
+        const builder = entity[field];
+        const isRefField = builder instanceof FieldBuilder && builder.field.type === "ref";
+        filter[field] = isRefField && typeof expected === "string" ? { _id: expected } : expected;
+      }
+      const prefix = `${name}_`;
+      const ids = new Set<Id>();
+      // An equality on a field narrows by its index; otherwise every row of the model.
+      const indexed = Object.entries(filter).find(([field, expected]) => {
+        const builder = entity[field];
+        return builder instanceof FieldBuilder && indexable(expected);
+      });
+      if (indexed) {
+        const [field, expected] = indexed;
+        const value = typeof expected === "object" && expected !== null ? { _id: (expected as { _id: string })._id } : expected;
+        for (const [subject] of view.match([undefined, predicateOf(entity, field), value as never])) ids.add(subject);
+      } else {
+        for (const [field] of eachField(entity)) {
+          for (const [subject] of view.match([undefined, predicateOf(entity, field), undefined])) ids.add(subject);
+        }
+      }
+      const rows: MutationRow<EntityDef>[] = [];
+      for (const subject of [...ids].sort()) {
+        if (!subject.startsWith(prefix)) continue;
+        if (options.visible && !options.visible(subject)) continue;
+        if (!rowMatches(view, entity, subject, filter)) continue;
+        subjects.add(subject);
+        const row = rowFrom(view, options.schema, subject);
+        if (row) rows.push(row);
+      }
+      return rows;
+    },
     async set(id: RefInput, patch: Record<string, unknown>) {
       const subject = subjectOf(id);
       subjects.add(subject);
@@ -276,6 +319,7 @@ export async function executeMutation(options: {
     };
     (db as unknown as Record<string, unknown>)[model] = {
       get: (id: RefInput) => rows.get(own(id)),
+      where: (filter: Record<string, unknown>) => rows.where(entity, name, filter),
       update: (id: RefInput, patch: Record<string, unknown>) => rows.set(own(id), patch),
       create: async (data: Record<string, unknown>) => {
         const id = db.id(entity);
@@ -329,6 +373,14 @@ export async function executeMutation(options: {
 
 function subjectOf(id: Ref | Id | { readonly _id: string }): Id {
   return typeof id === "string" ? id : id._id;
+}
+
+/** A plain value, or a ref given as an id object: something the attribute-value index can look up. */
+function indexable(expected: unknown): boolean {
+  if (typeof expected === "string" || typeof expected === "number" || typeof expected === "boolean") return true;
+  if (typeof expected !== "object" || expected === null || Array.isArray(expected)) return false;
+  const keys = Object.keys(expected);
+  return keys.length === 1 && keys[0] === "_id" && typeof (expected as { _id: unknown })._id === "string";
 }
 
 function rowFrom<E extends EntityDef>(store: Readable, schema: BuiltSchema, subject: Id): MutationRow<E> | null {

@@ -925,6 +925,60 @@ async function testAfterConditions(): Promise<void> {
   check("after in a read list is refused where it is written", refused.includes("after"), refused);
 }
 
+/**
+ * `where` inside a mutation: read-then-write invariants a rule cannot state.
+ * At most two open issues per owner, counted inside the run, and the count
+ * sees the run's own earlier writes and nobody else's hidden rows.
+ */
+async function testMutationWhere(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.oneOf("open", "done"), owner: Schema.ref(User) })
+    .roles({ owner: "owner.auth" })
+    .rules({ read: ["owner"], update: ["owner"], create: ["owner"] });
+  const app = AppSchema.build({ user: User, issue: Issue });
+  const open = app.mutation(async (db, _ctx, args: { owner: string; title: string }) => {
+    const mine = await db.issues.where({ owner: args.owner, status: "open" });
+    if (mine.length >= 2) throw new Error("At most two open issues each.");
+    const id = await db.issues.create({ title: args.title, status: "open", owner: { _id: args.owner } });
+    return { before: mine.length, id: id._id };
+  });
+  const openTwo = app.mutation(async (db, _ctx, args: { owner: string }) => {
+    await db.issues.create({ title: "first", status: "open", owner: { _id: args.owner } });
+    return (await db.issues.where({ owner: { _id: args.owner }, status: "open" })).length;
+  });
+  const countAll = app.mutation(async (db) => (await db.issues.where({ status: "open" })).length);
+  const server = new TripleServer({
+    app,
+    mutations: defineMutations({ [open.hash]: open, [openTwo.hash]: openTwo, [countAll.hash]: countAll }),
+  });
+  server.auth.upsert("ada", { isAdmin: false });
+  server.auth.upsert("bea", { isAdmin: false });
+  const seed = server.transaction();
+  for (const name of ["ada", "bea"]) {
+    seed.edit(User, `user_${name}`).name = name;
+    seed.edit(User, `user_${name}`).auth = { _id: `$Auth_${name}` };
+  }
+  for (const n of [1, 2, 3]) {
+    seed.edit(Issue, `issue_b${n}`).title = `Bea's ${n}`;
+    seed.edit(Issue, `issue_b${n}`).status = "open";
+    seed.edit(Issue, `issue_b${n}`).owner = { _id: "user_bea" };
+  }
+  server.commit(seed);
+  let n = 0;
+  const run = (hash: string, args: Record<string, unknown>, actor = "$Auth_ada") =>
+    server.mutations.run(
+      { kind: "mutate", schema: app.schema.hash, hash, args, seed: { now: ++n, nonce: `00000d${n.toString(16).padStart(2, "0")}` }, mutationId: `w${n}` },
+      actor,
+    );
+  const result = (ack: Awaited<ReturnType<typeof run>>) => (ack as { result?: unknown }).result;
+  check("a mutation counts the caller's open issues", (result(await run(open.hash, { owner: "user_ada", title: "A" })) as { before: number }).before === 0);
+  await run(open.hash, { owner: "user_ada", title: "B" });
+  check("…and refuses the third", (await run(open.hash, { owner: "user_ada", title: "C" })).kind === "reject");
+  check("where sees the run's own earlier writes", result(await run(openTwo.hash, { owner: "user_bea" }, "$Auth_bea")) === 4);
+  check("…and not rows the caller may not read", result(await run(countAll.hash, {})) === 2, String(result(await run(countAll.hash, {}))));
+}
+
 export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
@@ -946,6 +1000,7 @@ export async function testSecurity(): Promise<void> {
   await testRawWritesOff();
   await testCompareRoles();
   await testAfterConditions();
+  await testMutationWhere();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

@@ -21,6 +21,7 @@ A mutation reaches rows through the same model names a query uses.
 | Call | Effect |
 | --- | --- |
 | `db.issues.get(id)` | The row, or null. Sees this run's earlier writes. |
+| `db.issues.where(filter)` | The matching rows, with the same operators as a query's where. Sees this run's earlier writes, and leaves out rows the caller may not read. |
 | `db.issues.update(id, patch)` | Sets fields. A list field replaces the list. |
 | `db.issues.create(fields)` | Mints an id from the seed and writes the row. Refused when that id already names a row. |
 | `db.issues.remove(id)` | Deletes the row and inbound refs. |
@@ -28,6 +29,18 @@ A mutation reaches rows through the same model names a query uses.
 | `db.id(Issue)` | An id derived from the seed and a counter: `issue_<nonce>_0`, then `_1`. |
 
 Each model only takes its own ids: `db.issues.update(userId, …)` is refused.
+
+A mutation is a transaction: it reads, then writes from what it read, and mutations run one at a time per workspace. So a check like "at most five open issues each" holds:
+
+```ts
+export const openIssue = app.mutation(async (db, { auth }, args: { owner: string; title: string }) => {
+  const mine = await db.issues.where({ owner: args.owner, status: "open" });
+  if (mine.length >= 5) throw new Error("At most five open issues each.");
+  await db.issues.create({ title: args.title, status: "open", owner: { _id: args.owner } });
+});
+```
+
+`where` leaves out rows the caller may not read, so a mutation cannot learn that hidden rows exist by counting them. A uniqueness check across rows the caller cannot see is not something a mutation can do.
 
 ## Who may write
 

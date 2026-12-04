@@ -988,6 +988,11 @@ function viewId(view: object): number {
   return id;
 }
 
+/** Does this row match a where? The same operators as a query and a rule: equality, `Query.not`, lists, ranges, a nested ref or relation. */
+export function rowMatches(store: Readable, entity: EntityDef, subject: Id, where: Readonly<Record<string, unknown>>): boolean {
+  return rowWhere(store, entity, subject, where);
+}
+
 function rowWhere(store: Readable, entity: EntityDef, subject: Id, where: Readonly<Record<string, unknown>>): boolean {
   for (const [field, expected] of Object.entries(where)) {
     if (!fieldHolds(store, entity, subject, field, expected)) return false;
