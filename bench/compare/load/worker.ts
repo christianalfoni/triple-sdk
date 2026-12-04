@@ -48,10 +48,15 @@ type Watch = {
   matched: number;
   /**
    * Called by the system's own update callback, right after the new data is
-   * stored. The measurement runs then, so a change is timed when it arrives,
-   * not on the next tick of a polling timer.
+   * stored. It records when the change arrived and schedules the check, which
+   * times the change from that moment, not from when a polling timer fired.
+   * The check itself (stringifying a list, scanning it for tokens) runs after
+   * the messages already waiting, so it does not delay them.
    */
   notify?: () => void;
+  /** When the latest change arrived, until the check has run. */
+  changedAt?: number;
+  checkQueued?: boolean;
 };
 
 function shapeOf(index: number): Watch["kind"] {
@@ -107,6 +112,9 @@ async function main(): Promise<void> {
     watch.baseline = Number.isFinite(initial) ? initial : Number.NaN;
   }
   const check = (watch: Watch) => {
+    const at = watch.changedAt ?? performance.now();
+    watch.changedAt = undefined;
+    watch.checkQueued = false;
     {
       const text = watch.read();
       if (watch.kind === "count") {
@@ -117,7 +125,7 @@ async function main(): Promise<void> {
           const item = pending[watch.matched]!;
           watch.matched++;
           if (item.at >= warmupMs) {
-            latencies.push(performance.now() - started - item.at);
+            latencies.push(at - started - item.at);
             shapes.count++;
           }
         }
@@ -129,13 +137,22 @@ async function main(): Promise<void> {
         if (!text.includes(item.token)) continue;
         watch.seen.add(item.token);
         if (item.at >= warmupMs) {
-          latencies.push(performance.now() - started - item.at);
+          latencies.push(at - started - item.at);
           shapes[watch.kind]++;
         }
       }
     }
   };
-  for (const watch of watches) watch.notify = () => check(watch);
+  for (const watch of watches) {
+    watch.notify = () => {
+      // The latest arrival: a token from a later update is never timed from
+      // an earlier one, so this can only err on the slow side.
+      watch.changedAt = performance.now();
+      if (watch.checkQueued) return;
+      watch.checkQueued = true;
+      setImmediate(() => check(watch));
+    };
+  }
   // A fallback for an update no callback reported; the callbacks are the measurement.
   const timer = setInterval(() => {
     for (const watch of watches) check(watch);
