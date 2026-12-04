@@ -29,8 +29,13 @@ const emptyRegistry: MutationRegistry = { get: () => undefined };
 
 export class MutationHost {
   #registry: MutationRegistry;
-  /** Per actor, so one caller stays ordered and different callers can share a flush. */
-  #tails = new Map<string, Promise<void>>();
+  /**
+   * One queue for the whole workspace. A mutation reads, then writes from
+   * what it read; two running interleaved — from any two callers — lose an
+   * update. The queue moves on as soon as a mutation joins the flush group,
+   * so a burst still shares one fsync.
+   */
+  #tail: Promise<void> = Promise.resolve();
   /** Recent successful calls per actor, keyed by the seed. A retry returns the original ack. */
   #done = new Map<string, Map<string, AckMessage>>();
   /** Calls that have been queued but not acked. A retry of the same seed joins this promise. */
@@ -50,13 +55,13 @@ export class MutationHost {
     const key = message.seed && typeof message.seed.nonce === "string" ? this.#key(message.seed) : undefined;
     const flying = key ? this.#flying.get(actor)?.get(key) : undefined;
     if (flying) return flying;
-    const previous = this.#tails.get(actor) ?? Promise.resolve();
+    const previous = this.#tail;
     let release = () => {};
     const enqueued = new Promise<void>((resolve) => {
       release = resolve;
     });
     // The tail releases once this call is on the flush group, not when the
-    // fsync returns. The next mutation from the same actor can join that flush.
+    // fsync returns. The next mutation, from anyone, can join that flush.
     const finished = previous.then(async () => {
       const again = this.#recall(actor, message.seed);
       if (again) {
@@ -74,12 +79,9 @@ export class MutationHost {
         throw cause;
       }
     });
-    this.#tails.set(
-      actor,
-      enqueued.then(
-        () => undefined,
-        () => undefined,
-      ),
+    this.#tail = enqueued.then(
+      () => undefined,
+      () => undefined,
     );
     if (key) {
       let table = this.#flying.get(actor);

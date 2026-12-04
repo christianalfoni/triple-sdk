@@ -402,6 +402,68 @@ async function testReadsCaller(): Promise<void> {
   check("a shared run that reads auth fails closed", failed);
 }
 
+/**
+ * Mutations run one at a time per workspace. They were queued per caller, so
+ * two callers' read-modify-write mutations interleaved and lost an update.
+ */
+async function testMutationOrder(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const Counter = AppSchema.from({ n: Schema.number() });
+  const app = AppSchema.build({ counter: Counter });
+  const bump = app.mutation(async (db) => {
+    const row = await db.counters.get("counter_1");
+    await db.counters.update("counter_1", { n: (row?.n ?? 0) + 1 });
+  });
+  const server = new TripleServer({ app, mutations: defineMutations({ [bump.hash]: bump }) });
+  const seed = server.transaction();
+  seed.edit(Counter, "counter_1").n = 0;
+  seed.edit(app.$Auth, "$Auth_a").isAdmin = false;
+  seed.edit(app.$Auth, "$Auth_b").isAdmin = false;
+  server.commit(seed);
+  let n = 0;
+  const run = (actor: string) =>
+    server.mutations.run(
+      { kind: "mutate", schema: app.schema.hash, hash: bump.hash, args: {}, seed: { now: ++n, nonce: `00000a${n}` }, mutationId: `c${n}` },
+      actor,
+    );
+  const acks = await Promise.all([run("$Auth_a"), run("$Auth_b"), run("$Auth_a"), run("$Auth_b")]);
+  check("four concurrent increments are acked", acks.every((ack) => ack.kind === "ack"), JSON.stringify(acks.map((a) => a.kind)));
+  const value = server.storage.match(["counter_1", "counter/n", undefined])[0]?.[2];
+  check("…and none is lost across callers", value === 4, String(value));
+}
+
+/**
+ * A create mints its id from the client's seed. A seed chosen to land on an
+ * existing row must not overwrite it, and a model only writes its own rows.
+ */
+async function testCreateIds(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const Note = AppSchema.from({ text: Schema.string() });
+  const User = AppSchema.from({ name: Schema.string() });
+  const app = AppSchema.build({ note: Note, user: User });
+  const add = app.mutation(async (db, _ctx, args: { text: string }) => (await db.notes.create({ text: args.text }))._id);
+  const rename = app.mutation(async (db, _ctx, args: { id: string }) => {
+    await db.notes.update(args.id, { text: "renamed" });
+  });
+  const server = new TripleServer({ app, mutations: defineMutations({ [add.hash]: add, [rename.hash]: rename }) });
+  const seed = server.transaction();
+  seed.edit(app.$Auth, "$Auth_a").isAdmin = false;
+  seed.edit(Note, "note_feedface0000_0").text = "someone else's";
+  seed.edit(User, "user_1").name = "Ada";
+  server.commit(seed);
+  const run = (hash: string, args: Record<string, unknown>, nonce: string, id: string) =>
+    server.mutations.run({ kind: "mutate", schema: app.schema.hash, hash, args, seed: { now: 1, nonce }, mutationId: id }, "$Auth_a");
+
+  const collide = await run(add.hash, { text: "overwrite" }, "feedface0000", "k1");
+  check("a create whose seed names an existing row is refused", collide.kind === "reject", JSON.stringify(collide));
+  const kept = server.storage.match(["note_feedface0000_0", "note/text", undefined])[0]?.[2];
+  check("…and the row is untouched", kept === "someone else's", String(kept));
+  const fresh = await run(add.hash, { text: "mine" }, "0123456789ab", "k2");
+  check("a fresh create still works", fresh.kind === "ack", JSON.stringify(fresh));
+  const cross = await run(rename.hash, { id: "user_1" }, "0123456789ac", "k3");
+  check("db.notes.update refuses a user id", cross.kind === "reject", JSON.stringify(cross));
+}
+
 export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
@@ -412,6 +474,8 @@ export async function testSecurity(): Promise<void> {
   await testAckFields();
   await testSharedRuns();
   await testReadsCaller();
+  await testMutationOrder();
+  await testCreateIds();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

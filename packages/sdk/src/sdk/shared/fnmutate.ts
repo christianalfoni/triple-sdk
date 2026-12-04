@@ -75,13 +75,11 @@ type PatchOf<E extends EntityDef> = Partial<{
 }>;
 
 /**
- * What a mutation is allowed to do. Reads see the store plus this run's own
- * writes. `now` and `id` are pure functions of the seed.
+ * The seed half of a mutation's `db`. Rows are read and written through the
+ * models (`db.issues.get`, `.update`, `.create`, `.remove`), the same names a
+ * query uses. `now` and `id` are pure functions of the seed.
  */
 export type MutDb = {
-  get<E extends EntityDef>(id: RefInput): Promise<MutationRow<E> | null>;
-  set<E extends EntityDef>(id: RefInput, patch: PatchOf<E>): Promise<void>;
-  remove(id: RefInput): Promise<void>;
   now(): number;
   id<E extends EntityDef>(entity: E): Ref<E>;
 };
@@ -201,15 +199,15 @@ export async function executeMutation(options: {
   const subjects = new Set<Id>();
   let minted = 0;
   const tx = new Transaction(options.schema.flat, options.store);
-  const db: MutDb = {
-    async get(id) {
+  const rows = {
+    async get(id: RefInput) {
       const subject = subjectOf(id);
       subjects.add(subject);
       if (options.visible && !options.visible(subject)) return null;
       const view = withDelta(options.store, tx.build().delta);
       return rowFrom(view, options.schema, subject);
     },
-    async set(id, patch) {
+    async set(id: RefInput, patch: Record<string, unknown>) {
       const subject = subjectOf(id);
       subjects.add(subject);
       const name = subjectEntityName(subject);
@@ -248,11 +246,13 @@ export async function executeMutation(options: {
         }
       }
     },
-    async remove(id) {
+    async remove(id: RefInput) {
       const subject = subjectOf(id);
       subjects.add(subject);
       tx.delete(subject);
     },
+  };
+  const db: MutDb = {
     now() {
       return options.seed.now;
     },
@@ -266,15 +266,29 @@ export async function executeMutation(options: {
   for (const [name, entity] of Object.entries(options.schema.entities)) {
     if (name === "$Auth") continue;
     const model = collectionName(name);
+    // `db.issues.update(userId, …)` would write a user. Each model only takes its own ids.
+    const own = (id: RefInput): RefInput => {
+      const subject = subjectOf(id);
+      if (subjectEntityName(subject) !== name) {
+        throw new MutationRejected("invalid", `${subject} is not a ${name}.`);
+      }
+      return id;
+    };
     (db as unknown as Record<string, unknown>)[model] = {
-      get: (id: Ref | Id) => db.get(id as Ref<EntityDef>),
-      update: (id: Ref | Id, patch: PatchOf<EntityDef>) => db.set(id as Ref<EntityDef>, patch),
-      create: async (data: PatchOf<EntityDef>) => {
+      get: (id: RefInput) => rows.get(own(id)),
+      update: (id: RefInput, patch: Record<string, unknown>) => rows.set(own(id), patch),
+      create: async (data: Record<string, unknown>) => {
         const id = db.id(entity);
-        await db.set(id, data);
+        // The id comes from the client's seed. One that already names a row
+        // would turn this create into an overwrite of it.
+        const view = withDelta(options.store, tx.build().delta);
+        if (view.match([id._id, undefined, undefined]).length > 0) {
+          throw new MutationRejected("invalid", `${id._id} already exists. A create mints a new id.`);
+        }
+        await rows.set(id, data);
         return id;
       },
-      remove: (id: Ref | Id) => db.remove(id),
+      remove: (id: RefInput) => rows.remove(own(id)),
     };
   }
 
