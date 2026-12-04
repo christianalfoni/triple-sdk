@@ -8,7 +8,7 @@
 
 import { assertRolePaths } from "../shared/access.ts";
 import { policyGuard, rolesGuard, type Guard } from "./guard.ts";
-import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
+import { isAuthPredicate, isAuthSubject, shareAuthMemory } from "../shared/auth.ts";
 import { ConnectionAuth } from "./auth.ts";
 import { mergeCollabUpdate, collabPlainText } from "../shared/collab.ts";
 import {
@@ -777,6 +777,17 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     ackActor?: Id,
   ): { subscribers: [Subscriber, Delta][]; ackDelta?: Delta } {
     const guard = this.#guard;
+    // Nobody to send to but, maybe, the author: skip the visibility walks.
+    if (guard && this.#subscribers.size === 0) {
+      if (ackActor === undefined) return { subscribers: [] };
+      const post = withDelta(this.storage, delta);
+      const pre = guard.filterFactory(this.storage)(ackActor);
+      const after = guard.filterFactory(post)(ackActor);
+      return {
+        subscribers: [],
+        ackDelta: { added: delta.added.filter(after), removed: delta.removed.filter(pre) },
+      };
+    }
     if (!guard) {
       return {
         subscribers: [...this.#subscribers].map((subscriber) => [subscriber, delta]),
@@ -785,6 +796,11 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     }
 
     const post = withDelta(this.storage, delta);
+    // A write that touches no auth row leaves every caller's auth row as it
+    // is: the state after it shares the connections' remembered rows.
+    if (![...delta.added, ...delta.removed].some((triple) => isAuthSubject(triple[0]))) {
+      shareAuthMemory(post, this.storage);
+    }
     const affected = this.#affectedSubjects(delta, post);
 
     // Shared across every actor: filter factories (one fields cache per state)…

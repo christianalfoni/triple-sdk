@@ -13,6 +13,7 @@
 import {
   accessAllows,
   checkRoleWrite,
+  holdersView,
   roleReadFilter,
   visibilityRoots,
 } from "../shared/access.ts";
@@ -74,7 +75,12 @@ export function rolesGuard(built: BuiltSchema): Guard | undefined {
   if (!Object.values(entities).some((entity) => modelRules(entity))) return undefined;
   return {
     kind: "roles",
-    filterFactory: (store) => (actor) => roleReadFilter(store, entities, actor),
+    // One factory serves every subscriber of a fan-out: the holders view finds
+    // each changed row's role holders once instead of once per caller.
+    filterFactory(store) {
+      const view = holdersView(store);
+      return (actor) => roleReadFilter(view, entities, actor);
+    },
     canSee(store, actor, subject) {
       const entity = entities[subjectEntityName(subject)];
       if (!entity) return false;

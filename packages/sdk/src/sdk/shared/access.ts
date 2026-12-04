@@ -12,7 +12,7 @@
  * key: it filters the real row, and it is never tried against a blank one.
  */
 
-import { callerAuth, type AuthSnap } from "./auth.ts";
+import { callerAuth, shareAuthMemory, type AuthSnap } from "./auth.ts";
 import { keyAV, keyEA, type SealedReadSet } from "./fnquery.ts";
 import {
   FieldBuilder,
@@ -368,8 +368,18 @@ function flagFields(entities: Record<string, EntityDef>): ReadonlySet<string> {
 
 const flagFieldCache = new WeakMap<object, ReadonlySet<string>>();
 
+const authFieldText = new WeakMap<object, string>();
+
 function authFields(auth: AuthSnap, only?: ReadonlySet<string>): string {
   if (!auth) return "auth:none";
+  if (!only) {
+    // An auth row is replaced, not edited, so its text can be kept with it.
+    const known = authFieldText.get(auth);
+    if (known !== undefined) return known;
+    const text = authFields(auth, new Set(Object.keys(auth)));
+    authFieldText.set(auth, text);
+    return text;
+  }
   const fields = Object.keys(auth)
     .filter((key) => key !== "_id" && (!only || only.has(key)))
     .sort()
@@ -430,12 +440,65 @@ function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): bo
   // the indexes. The row holds the role when its walk down to that hop lands
   // in the set. The set is per caller, so every row of the query reuses it.
   if (manyAt === -1) return holdsForward(store, path, authId, subject);
+  // Many callers, few rows (a fan-out): walk the row forward once to every
+  // auth id that holds the role, and ask each caller against that set.
+  if (holderStores.has(store)) return cachedHolders(store, path, subject).has(authId);
   const anchors = cachedAnchors(store, path, authId);
   if (anchors.size === 0) return false;
   for (const id of forwardToMany(store, path, subject, manyAt)) {
     if (anchors.has(id)) return true;
   }
   return false;
+}
+
+/** Views made by `holdersView`: membership roles resolve per row, not per caller. */
+const holderStores = new WeakSet<object>();
+const holderCache = new WeakMap<object, Map<string, Set<string>>>();
+
+/**
+ * A view of `store` for checking many callers against a few rows, as a
+ * fan-out does. Each row's role holders are found once, by walking its role
+ * path forward to `$Auth`, instead of walking every caller's memberships
+ * backwards. Same answers; use a fresh view per batch of checks.
+ */
+export function holdersView(store: Readable): Readable {
+  const view: Readable & { version?: number } = {
+    match: (pattern) => store.match(pattern),
+    ...(store.matchSubjects ? { matchSubjects: (ids: string[], predicate: string) => store.matchSubjects!(ids, predicate) } : {}),
+  };
+  Object.defineProperty(view, "version", { get: () => generation(store) });
+  holderStores.add(view);
+  shareAuthMemory(view, store);
+  return view;
+}
+
+/** Every auth id the path reaches from this row. */
+function cachedHolders(store: Readable, path: CompiledPath, subject: Id): Set<string> {
+  let cache = holderCache.get(store);
+  if (!cache) holderCache.set(store, (cache = new Map()));
+  const key = `${subject}\u0000${pathKey(path)}`;
+  const hit = cache.get(key);
+  if (hit) return hit;
+  let ids = new Set<string>([subject]);
+  for (const step of path.steps) {
+    const next = new Set<string>();
+    for (const id of ids) {
+      if (step.kind === "ref") {
+        const target = refId(point(store, id, step.predicate));
+        if (target) next.add(target);
+      } else {
+        for (const [child] of store.match([undefined, step.predicate, { _id: id }])) next.add(child);
+      }
+    }
+    ids = next;
+  }
+  const holders = new Set<string>();
+  for (const id of ids) {
+    const auth = refId(point(store, id, path.authPredicate));
+    if (auth) holders.add(auth);
+  }
+  cache.set(key, holders);
+  return holders;
 }
 
 /** Per store: the generation the cached team sets were read at, and the sets. */
@@ -672,27 +735,35 @@ function decideList(
 
 /**
  * An object whose keys are known up front and whose values are computed on
- * first read, then kept. A key outside the list reads as undefined.
+ * first read, then kept. A key outside the list reads as undefined. One class
+ * per key list carries the getters, so each object is one small allocation.
  */
 function lazyRecord<T>(keys: readonly string[], compute: (key: string) => T): Record<string, T> {
-  const out: Record<string, T> = {};
-  for (const key of keys) {
-    let done = false;
-    let value: T;
-    Object.defineProperty(out, key, {
-      enumerable: true,
-      configurable: true,
-      get: () => {
-        if (!done) {
-          value = compute(key);
-          done = true;
-        }
-        return value;
-      },
-    });
+  const signature = keys.join("\u0000");
+  let Lazy = lazyClasses.get(signature) as (new (compute: (key: string) => unknown) => Record<string, T>) | undefined;
+  if (!Lazy) {
+    class Record_ {
+      readonly memo = new Map<string, unknown>();
+      constructor(readonly compute: (key: string) => unknown) {}
+    }
+    for (const key of keys) {
+      Object.defineProperty(Record_.prototype, key, {
+        enumerable: true,
+        get(this: Record_) {
+          if (this.memo.has(key)) return this.memo.get(key);
+          const value = this.compute(key);
+          this.memo.set(key, value);
+          return value;
+        },
+      });
+    }
+    Lazy = Record_ as unknown as new (compute: (key: string) => unknown) => Record<string, T>;
+    lazyClasses.set(signature, Lazy as never);
   }
-  return out;
+  return new Lazy(compute);
 }
+
+const lazyClasses = new Map<string, new (compute: (key: string) => unknown) => object>();
 
 function termAllows(
   store: Readable,
