@@ -556,6 +556,15 @@ export class ReadCapture {
     this.touched.add(id);
     const scope = this.scoped.get(id);
     if (scope && scope.length > 0) {
+      // Every row of one find shares its scope list: record each field once
+      // for it, not once per row.
+      let noted = this.#noted.get(scope);
+      if (!noted) this.#noted.set(scope, (noted = new Set()));
+      if (noted.has(predicate)) {
+        for (const triple of triples) this.#ship(triple);
+        return;
+      }
+      noted.add(predicate);
       for (const equality of scope) {
         this.points.set(keyAVA(equality.predicate, equality.encoded, predicate), {
           kind: "ava",
@@ -569,6 +578,8 @@ export class ReadCapture {
     }
     for (const triple of triples) this.#ship(triple);
   }
+
+  readonly #noted = new WeakMap<object, Set<string>>();
 
   noteEntity(id: string, triples: Triple[]): void {
     this.fullEntities.add(id);
@@ -1271,7 +1282,10 @@ class QueryDb {
       }
     }
     const cacheKey = `${entityName(entity)}\u0000${canonicalJson(plainWhere(where ?? {}))}`;
-    const reuseAlso = negative.map(([field]) => predicateOf(entity, field));
+    // Every field the where tests decides whether a row is in the list: a
+    // write to any of them (a range or an IN list too, not only an equality)
+    // means the cached list cannot be reused as it is.
+    const reuseAlso = [...negative, ...positive].map(([field]) => predicateOf(entity, field));
     for (const [field, nested] of nests) reuseAlso.push(...refNestPredicates(entity, field, nested));
     // With two or more plain equalities, look up the one with the fewest rows
     // and check the others on those rows. The read set follows the same shape:
@@ -1350,8 +1364,14 @@ class QueryDb {
           }
           for (const [id, list] of byId) {
             let row = this.cache.rows.get(id);
-            if (!row) this.cache.rows.set(id, (row = new Map()));
+            if (!row) {
+              // Only the probed field is known: mark the row partial, so a read
+              // of any other field loads it instead of finding nothing.
+              this.cache.rows.set(id, (row = new Map()));
+              PARTIAL.set(row, new Set());
+            }
             row.set(equality.predicate, list);
+            PARTIAL.get(row)?.add(equality.predicate);
           }
         }
       }

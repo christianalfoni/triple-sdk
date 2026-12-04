@@ -1038,6 +1038,46 @@ async function testNestFirst(): Promise<void> {
   for (const release of waiting.splice(0)) release();
 }
 
+/**
+ * A re-run reuses a find's cached list only while no field the where tests was
+ * written. A range and an IN list count too, and a row cached from the lookup
+ * alone still loads its other fields.
+ */
+async function testReuseStaleness(): Promise<void> {
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.string(), status: Schema.string(), updatedAt: Schema.number() });
+  const app = AppSchema.build({ issue: Issue });
+  const ranged = app.query(async (db) => (await db.issues.where({ team: "web", updatedAt: { gte: 50 } }).select({ title: true })).map((row) => row.title).sort());
+  const listed = app.query(async (db) => (await db.issues.where({ team: "web", status: ["open", "blocked"] }).select({ title: true })).map((row) => row.title).sort());
+  const server = new TripleServer({ app, queries: defineRegistry({ [ranged.hash]: ranged, [listed.hash]: listed }) });
+  const seed = server.transaction();
+  for (let i = 0; i < 6; i++) {
+    const issue = seed.edit(Issue, `issue_${i}`);
+    issue.title = `Issue ${i}`;
+    issue.team = "web";
+    issue.status = "done";
+    issue.updatedAt = i * 10;
+  }
+  server.commit(seed);
+  const latest = new Map<string, unknown>();
+  server.functions.attach("user_a", (message: StreamMessage) => {
+    const update = message as { kind: string; hash?: string; result?: unknown };
+    if (update.kind === "fn" && update.result !== undefined && update.hash) latest.set(update.hash.split("@")[0]!, update.result);
+  });
+  for (const query of [ranged, listed]) {
+    const out = await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: query.hash, args: {}, watch: true }, "user_a");
+    latest.set(query.hash, out.result);
+  }
+  const write = server.transaction();
+  write.edit(Issue, "issue_1").updatedAt = 99;
+  write.edit(Issue, "issue_2").status = "blocked";
+  server.commit(write);
+  await server.functions.idle();
+  await tick();
+  check("a write into a range shows the row, with its fields", JSON.stringify(latest.get(ranged.hash)) === JSON.stringify(["Issue 1", "Issue 5"]), JSON.stringify(latest.get(ranged.hash)));
+  check("a write into an IN list shows the row", JSON.stringify(latest.get(listed.hash)) === JSON.stringify(["Issue 2"]), JSON.stringify(latest.get(listed.hash)));
+}
+
 /** A range beside an equality is checked on the equality's rows and scoped to it in the read set. */
 async function testScopedRange(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
@@ -1601,6 +1641,7 @@ export async function testSecurity(): Promise<void> {
   await testScopedRange();
   await testStringOrder();
   await testNestFirst();
+  await testReuseStaleness();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
