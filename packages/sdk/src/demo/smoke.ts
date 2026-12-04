@@ -16,7 +16,7 @@ const connect = () =>
   new TripleClient({ schema, transport: new HttpTransport(api) });
 
 const myTodos = Query.from(Todo)
-  .where("owner", { id: DEMO_USER })
+  .where("owner", { _id: DEMO_USER })
   .select({ text: true, completed: true, tags: true });
 
 const client = connect();
@@ -44,11 +44,11 @@ const id = newId("todo");
 const creating = client.transact((tx) => {
   tx.edit(Todo, id).text = "written by the client sdk";
   tx.edit(Todo, id).completed = false;
-  tx.edit(Todo, id).owner = { id: DEMO_USER };
+  tx.edit(Todo, id).owner = { _id: DEMO_USER };
 });
 log(
   "optimistic",
-  `visible before ack: ${todos.data.some((t) => t.id === id)}, pending: ${client.pendingCount}`,
+  `visible before ack: ${todos.data.some((t) => t._id === id)}, pending: ${client.pendingCount}`,
 );
 await creating;
 log(
@@ -56,7 +56,7 @@ log(
   `${todos.data.length} todos, pending: ${client.pendingCount} (ack absorbed, no refetch)`,
 );
 
-const row = () => todos.data.find((todo) => todo.id === id);
+const row = () => todos.data.find((todo) => todo._id === id);
 
 // single-valued → set replaces
 await client.transact((tx) => (tx.edit(Todo, id).text = "renamed once"));
@@ -101,7 +101,7 @@ const partial = await client
   .transact((tx) => {
     const nid = newId("todo");
     tx.edit(Todo, nid).text = "half a todo";
-    tx.edit(Todo, nid).owner = { id: DEMO_USER };
+    tx.edit(Todo, nid).owner = { _id: DEMO_USER };
   })
   .then(() => "ALLOWED")
   .catch((error: Error) => error.message);
@@ -124,16 +124,16 @@ log("write to Ada's", refused);
 // traversal: read via team membership, write still owner-only
 const teamTodos = client.watch(
   Query.from(Todo)
-    .where("team", { id: DEMO_TEAM })
+    .where("team", { _id: DEMO_TEAM })
     .select({ text: true, owner: true }),
 );
 await teamTodos.ready;
 const shared = teamTodos.data[0];
-log("team traversal", `${teamTodos.data.length} team todo visible, owned by ${shared?.owner?.id} (not me)`);
+log("team traversal", `${teamTodos.data.length} team todo visible, owned by ${shared?.owner?._id} (not me)`);
 
-const teamText = () => teamTodos.data.find((t) => t.id === shared!.id)?.text;
+const teamText = () => teamTodos.data.find((t) => t._id === shared!._id)?.text;
 const editing = client
-  .transact((tx) => (tx.edit(Todo, shared!.id).text = "hijacked"))
+  .transact((tx) => (tx.edit(Todo, shared!._id).text = "hijacked"))
   .then(() => "ALLOWED")
   .catch((error: Error) => error.message);
 log("optimistic edit", `text is ${JSON.stringify(teamText())} while pending`);
@@ -159,17 +159,17 @@ log("ref integrity", refInt);
 
 // §11.4: rows keep object identity across re-runs when unchanged
 const [rowA, rowB] = [todos.data[0]!, todos.data[1]!];
-await client.transact((tx) => (tx.edit(Todo, rowB.id).completed = !rowB.completed));
-const rowA2 = todos.data.find((t) => t.id === rowA.id);
+await client.transact((tx) => (tx.edit(Todo, rowB._id).completed = !rowB.completed));
+const rowA2 = todos.data.find((t) => t._id === rowA._id);
 log("row identity", `untouched row kept identity: ${rowA2 === rowA}`);
 
 // §10.6: leaving the team is a permission change — and it arrives as a delta.
 // The synthesized removes clean everything membership granted out of the cache.
-await client.transact((tx) => tx.edit(Team, DEMO_TEAM).member.remove({ id: DEMO_USER }));
+await client.transact((tx) => tx.edit(Team, DEMO_TEAM).member.remove({ _id: DEMO_USER }));
 log("leave team", `${teamTodos.data.length} team todos left — revocation reached the cache live`);
 
 const rejoin = await client
-  .transact((tx) => tx.edit(Team, DEMO_TEAM).member.push({ id: DEMO_USER }))
+  .transact((tx) => tx.edit(Team, DEMO_TEAM).member.push({ _id: DEMO_USER }))
   .then(() => "ALLOWED")
   .catch((error: Error) => error.message);
 log("rejoin", `${rejoin} — you cannot grant yourself back in`);
@@ -190,13 +190,13 @@ const outcome = await client.transact((tx) => {
   const oid = newId("todo");
   tx.edit(Todo, oid).text = "outcome check";
   tx.edit(Todo, oid).completed = false;
-  tx.edit(Todo, oid).owner = { id: DEMO_USER };
+  tx.edit(Todo, oid).owner = { _id: DEMO_USER };
 });
 log("outcome", `online write → "${outcome}"`);
 
 // §6.6: a live window — explicit order, server ships only the window, refills
 const win = client.watch(
-  Query.from(Todo).where("owner", { id: DEMO_USER }).orderBy("text").limit(2).select({ text: true }),
+  Query.from(Todo).where("owner", { _id: DEMO_USER }).orderBy("text").limit(2).select({ text: true }),
 );
 await win.ready;
 log("window", `${win.data.length} rows, first: ${JSON.stringify(win.data[0]?.text)}`);
@@ -204,11 +204,11 @@ await client.transact((tx) => {
   const aid = newId("todo");
   tx.edit(Todo, aid).text = "AAA sorts first";
   tx.edit(Todo, aid).completed = false;
-  tx.edit(Todo, aid).owner = { id: DEMO_USER };
+  tx.edit(Todo, aid).owner = { _id: DEMO_USER };
 });
 await settle();
 log("window shift", `first is now: ${JSON.stringify(win.data[0]?.text)}`);
-await client.transact((tx) => tx.delete(win.data[0]!.id));
+await client.transact((tx) => tx.delete(win.data[0]!._id));
 const deadline = Date.now() + 2000;
 while (win.data.length < 2 && Date.now() < deadline) await settle();
 log("window refill", `${win.data.length} rows after deleting the head — refetched`);
@@ -217,7 +217,7 @@ log("window refill", `${win.data.length} rows after deleting the head — refetc
 // invisible — same thing, §10.5) id yields zero rows, and a wrong id prefix
 // throws before the wire.
 const one = client.watch(
-  Query.from(Todo).whereId(todos.data[0]!.id).select({ text: true }),
+  Query.from(Todo).whereId(todos.data[0]!._id).select({ text: true }),
 );
 await one.ready;
 const ghost = client.watch(Query.from(Todo).whereId("todo_nope").select({ text: true }));
@@ -257,7 +257,7 @@ mine.close();
 // so the subquery correlates to each owner row, not the root.
 const deep = client.watch(
   Query.from(Todo)
-    .whereId(todos.data[0]!.id)
+    .whereId(todos.data[0]!._id)
     .select({
       text: true,
       owner: (owner: Ref) => ({
@@ -278,7 +278,7 @@ deep.close();
 // from the cache is never mistaken for absence in the store.
 const incomplete = client.watch(
   Query.from(Todo)
-    .where("owner", { id: DEMO_USER })
+    .where("owner", { _id: DEMO_USER })
     .whereNot("completed", true)
     .select({ text: true, completed: true }),
 );
@@ -293,8 +293,8 @@ incomplete.close();
 const either = client.watch(
   Query.from(Todo)
     .whereEither(
-      (b) => b.where("owner", { id: DEMO_USER }),
-      (b) => b.where("owner", { id: OTHER_USER }),
+      (b) => b.where("owner", { _id: DEMO_USER }),
+      (b) => b.where("owner", { _id: OTHER_USER }),
     )
     .select({ text: true }),
 );
@@ -305,19 +305,19 @@ either.close();
 // §4.7 — object values: one triple, replaced whole, validated against the shape
 // on BOTH write paths (draft: early throw; server: authoritative reject).
 const positioned = client.watch(
-  Query.from(Todo).whereId(todos.data[0]!.id).select({ position: true }),
+  Query.from(Todo).whereId(todos.data[0]!._id).select({ position: true }),
 );
 await positioned.ready;
 await client.transact((tx) => {
-  tx.edit(Todo, todos.data[0]!.id).position = { x: 10, y: 20 };
+  tx.edit(Todo, todos.data[0]!._id).position = { x: 10, y: 20 };
 });
 await client.transact((tx) => {
-  tx.edit(Todo, todos.data[0]!.id).position = { x: 11, y: 21 }; // replaced WHOLE
+  tx.edit(Todo, todos.data[0]!._id).position = { x: 11, y: 21 }; // replaced WHOLE
 });
 let shapeError = "";
 try {
   await client.transact((tx) => {
-    tx.edit(Todo, todos.data[0]!.id).position = { x: 1 } as never; // y missing
+    tx.edit(Todo, todos.data[0]!._id).position = { x: 1 } as never; // y missing
   });
 } catch (error) {
   shapeError = (error as Error).message;
@@ -354,9 +354,9 @@ const started = performance.now();
 await client.transact((tx) => {
   tx.edit(Todo, liveId).text = "pushed live";
   tx.edit(Todo, liveId).completed = false;
-  tx.edit(Todo, liveId).owner = { id: DEMO_USER };
+  tx.edit(Todo, liveId).owner = { _id: DEMO_USER };
 });
-await until(() => otherTodos.data.some((todo) => todo.id === liveId));
+await until(() => otherTodos.data.some((todo) => todo._id === liveId));
 log(
   "live push",
   `second client saw the write in ${Math.round(performance.now() - started)}ms, ` +

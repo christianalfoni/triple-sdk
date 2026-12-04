@@ -30,10 +30,10 @@ const seed = new Transaction(server.schema, server.storage);
 seed.edit(User, DEMO_USER).name = "Christian";
 seed.edit(Todo, "todo_h1").text = "hook it up";
 seed.edit(Todo, "todo_h1").completed = false;
-seed.edit(Todo, "todo_h1").owner = { id: DEMO_USER };
+seed.edit(Todo, "todo_h1").owner = { _id: DEMO_USER };
 seed.edit(Todo, "todo_h2").text = "already done";
 seed.edit(Todo, "todo_h2").completed = true;
-seed.edit(Todo, "todo_h2").owner = { id: DEMO_USER };
+seed.edit(Todo, "todo_h2").owner = { _id: DEMO_USER };
 server.commit(seed);
 
 const transport: Transport = {
@@ -48,7 +48,7 @@ client.connect();
 const { useQuery } = createHooks(client);
 
 const mine = Query.from(Todo)
-  .where("owner", { id: DEMO_USER })
+  .where("owner", { _id: DEMO_USER })
   .orderBy("text")
   .select({ text: true });
 
@@ -57,7 +57,7 @@ function List() {
   return (
     <ul>
       {todos.data.map((todo) => (
-        <li key={todo.id}>{todo.text}</li>
+        <li key={todo._id}>{todo.text}</li>
       ))}
     </ul>
   );
@@ -98,7 +98,7 @@ function ByCompletion({ completed }: { completed: boolean }) {
   const todos = useQuery(
     () =>
       Query.from(Todo)
-        .where("owner", { id: DEMO_USER })
+        .where("owner", { _id: DEMO_USER })
         .where("completed", completed)
         .orderBy("text")
         .select({ text: true }),
@@ -107,7 +107,7 @@ function ByCompletion({ completed }: { completed: boolean }) {
   return (
     <ul>
       {todos.data.map((todo) => (
-        <li key={todo.id}>{todo.text}</li>
+        <li key={todo._id}>{todo.text}</li>
       ))}
     </ul>
   );

@@ -6,7 +6,9 @@
  * its problem — see ./http.ts for the Node HTTP binding.
  */
 
-import { writeAllows } from "../shared/access.ts";
+import { assertRolePaths, fieldsWriteAllowed } from "../shared/access.ts";
+import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
+import { ConnectionAuth } from "./auth.ts";
 import { mergeCollabUpdate, collabPlainText } from "../shared/collab.ts";
 import { FieldBuilder, predicateOf, subjectEntityName, type AppSchema, type Schema } from "../shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
@@ -37,6 +39,7 @@ import type {
 import { withDelta } from "../shared/store.ts";
 import { isEmptyDelta, type Delta, type LogEntry, type Readable, type Triple } from "../shared/types.ts";
 import { tripleKey } from "../shared/value.ts";
+import { profileAdd, profileCount, profileOn } from "../shared/profile.ts";
 import { tracePhase } from "./writetrace.ts";
 import type { MutationRegistry } from "../shared/fnmutate.ts";
 import { MutationHost } from "./fnmutate.ts";
@@ -109,6 +112,8 @@ export class TripleServer {
   readonly functions: FunctionQueryHost;
   /** Registered function mutations. Always present; empty unless `mutations` was passed. */
   readonly mutations: MutationHost;
+  /** Auth rows for live connections, and `upsert` / `delete` from a verified token. */
+  readonly auth: ConnectionAuth;
   policy?: Policy;
 
   readonly epoch: number;
@@ -132,6 +137,7 @@ export class TripleServer {
     this.#retainLog = options.retainLog;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
+    this.auth = new ConnectionAuth(this);
     this.functions = new FunctionQueryHost(this, options.queries, options.fnLimits);
     this.mutations = new MutationHost(this, options.mutations);
   }
@@ -168,6 +174,7 @@ export class TripleServer {
     this.schema = app.flat;
     this.policy = options.policy;
     this.schemaHash = app.hash;
+    assertRolePaths(app.entities);
     this.acceptedSchemas = new Set([this.schemaHash, ...(options.compatibleSchemas ?? [])]);
     this.#required.clear();
     for (const [name, entity] of Object.entries(app.entities)) {
@@ -225,6 +232,14 @@ export class TripleServer {
       };
     }
 
+    if ([...delta.added, ...delta.removed].some((triple) => isAuthSubject(triple[0]) || isAuthPredicate(triple[1]))) {
+      return {
+        kind: "reject",
+        mutationId: message.mutationId,
+        reason: "Clients cannot write $Auth.",
+      };
+    }
+
     if (this.policy) {
       // Checked AFTER §9.1 normalization, so the server-derived removes are
       // authorized too. Per subject, per verb, all-or-nothing (§10.4).
@@ -260,8 +275,10 @@ export class TripleServer {
       };
     }
 
-    this.#send(fanOut.subscribers, entry.version, actor);
+    // The ack is the commit. Subscribers are pushed on the next turn, and
+    // several commits in this turn share one frame per subscriber.
     this.functions.afterWrite(entry.delta, entry.version);
+    this.#enqueueSend(fanOut.subscribers, entry.version, actor, entry.delta);
 
     // The ack's delta is the AUTHOR's visible view, including any visibility diffs
     // their own write caused (§10.6) — give an entity away and the ack carries the
@@ -318,6 +335,12 @@ export class TripleServer {
   /** One re-run for every flush that landed before the walk starts. */
   #deliver: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] } | undefined;
   #walkArmed = false;
+  /**
+   * Delta fan-out waiting for the next turn. Commits that land before it
+   * runs collapse to one frame per subscriber at the latest version.
+   */
+  #outbound: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] } | undefined;
+  #outboundArmed = false;
 
   #pendingView(): Readable {
     return this.#group.reduce((view, item) => withDelta(view, item.delta), this.storage as Readable);
@@ -396,7 +419,9 @@ export class TripleServer {
           subscribers: fan.subscribers,
         });
       } else if (fan) {
-        this.#send(fan.subscribers, last.version, fan.actor);
+        // Nothing changed, but every subscriber's cursor still moves. That
+        // frame joins any real push already waiting for this turn.
+        this.#enqueueSend(fan.subscribers, last.version, fan.actor, merged);
       }
     }
     for (let index = 0; index < batch.length; index++) {
@@ -448,8 +473,10 @@ export class TripleServer {
     const queued = this.#deliver;
     this.#deliver = undefined;
     if (!queued) return;
-    this.#send(queued.subscribers, queued.version, queued.actor);
+    // Queries first, then one push. A commit that landed during the walk
+    // joins that push instead of going out ahead of it.
     this.functions.afterWrite(queued.delta, queued.version);
+    this.#enqueueSend(queued.subscribers, queued.version, queued.actor, queued.delta);
     this.functions.unhold();
     if (this.#deliver) this.#armWalk();
   }
@@ -467,6 +494,7 @@ export class TripleServer {
   ): () => void {
     const subscriber: Subscriber = { actor, send };
     this.#subscribers.add(subscriber);
+    this.auth.attach(subscriber);
     this.#actorStreams.set(actor, (this.#actorStreams.get(actor) ?? 0) + 1);
 
     // §7.3 — HELLO IS ALWAYS FIRST on a stream: the epoch/schema handshake must be
@@ -551,6 +579,7 @@ export class TripleServer {
   }
 
   #unsubscribe(subscriber: Subscriber): void {
+    this.auth.detach(subscriber);
     this.#subscribers.delete(subscriber);
     const left = (this.#actorStreams.get(subscriber.actor) ?? 1) - 1;
     if (left > 0) {
@@ -576,7 +605,7 @@ export class TripleServer {
     if (!entity || !(builder instanceof FieldBuilder) || builder.field.type !== "collab") {
       return { kind: "reject", mutationId: "collab", reason: `${message.field} is not collaborative text.`, code: "invalid" };
     }
-    if (!this.policy && !writeAllows(this.storage, entity, actor, message.subject)) {
+    if (!this.policy && !fieldsWriteAllowed(this.storage, entity, actor, message.subject, [message.field])) {
       return { kind: "reject", mutationId: "collab", reason: `Not allowed to write ${message.subject}.`, code: "access" };
     }
     const predicate = predicateOf(entity, message.field);
@@ -812,9 +841,9 @@ export class TripleServer {
           const refPredicate = path[i]!;
           const next = new Set<Id>();
           for (const mid of level) {
-            for (const [s] of this.storage.match([undefined, refPredicate, { id: mid }]))
+            for (const [s] of this.storage.match([undefined, refPredicate, { _id: mid }]))
               next.add(s);
-            for (const [s] of post.match([undefined, refPredicate, { id: mid }]))
+            for (const [s] of post.match([undefined, refPredicate, { _id: mid }]))
               next.add(s);
           }
           level = next;
@@ -849,12 +878,19 @@ export class TripleServer {
     // is not (§7.7): a migration or seed reaches every subscriber, each seeing only
     // what they may. This is what makes a data migration land live on connected
     // clients instead of waiting for their next reconnect.
+    const profiling = profileOn();
+    const preparedAt = profiling ? performance.now() : 0;
     const fanOut = this.#prepareFanOut(delta);
+    if (profiling) profileAdd("prepareFanOut", performance.now() - preparedAt);
+    const appliedAt = profiling ? performance.now() : 0;
     const entry = this.storage.apply(delta, actor);
+    if (profiling) profileAdd("storageApply", performance.now() - appliedAt);
     if (entry) {
       this.#compactIfDue(entry.version);
-      this.#send(fanOut.subscribers, entry.version, actor);
+      const kickedAt = profiling ? performance.now() : 0;
       this.functions.afterWrite(entry.delta, entry.version);
+      if (profiling) profileAdd("afterWriteKick", performance.now() - kickedAt);
+      this.#enqueueSend(fanOut.subscribers, entry.version, actor, entry.delta);
     }
     return entry;
   }
@@ -910,11 +946,52 @@ export class TripleServer {
     };
   }
 
+  /**
+   * Push after the commit returns. `setImmediate` is the check phase, so the
+   * function re-run's microtasks (the watch update) finish before any subscriber
+   * applies the raw delta. Permission filtering already happened in
+   * `#prepareFanOut`: each pair is that subscriber's own visible delta.
+   */
+  #enqueueSend(
+    subscribers: [Subscriber, Delta][],
+    version: number,
+    actor: Id | undefined,
+    delta: Delta,
+  ): void {
+    const part = { version, actor, delta, subscribers };
+    this.#outbound = this.#outbound ? mergeDeliver(this.#outbound, part) : part;
+    if (this.#outboundArmed) return;
+    this.#outboundArmed = true;
+    setImmediate(() => this.#flushOutbound());
+  }
+
+  #flushOutbound(): void {
+    const queued = this.#outbound;
+    this.#outbound = undefined;
+    this.#outboundArmed = false;
+    if (!queued) return;
+    const live: [Subscriber, Delta][] = [];
+    for (const pair of queued.subscribers) {
+      if (this.#subscribers.has(pair[0])) live.push(pair);
+    }
+    this.#send(live, queued.version, queued.actor);
+    if (this.#outbound) this.#armOutbound();
+  }
+
+  #armOutbound(): void {
+    if (this.#outboundArmed) return;
+    this.#outboundArmed = true;
+    setImmediate(() => this.#flushOutbound());
+  }
+
   #send(outgoing: [Subscriber, Delta][], version: number, actor?: Id): void {
     const started = performance.now();
+    const profiling = profileOn();
     let encoded: string | undefined;
     let encodedDelta: Delta | undefined;
     let encodeMs = 0;
+    let callbackMs = 0;
+    let encodes = 0;
     for (const [subscriber, visible] of outgoing) {
       // An invisible commit still moves the cursor — but names no author: who
       // wrote something you cannot see is not yours to know either.
@@ -929,12 +1006,25 @@ export class TripleServer {
         const encodeStarted = performance.now();
         encoded = JSON.stringify(message);
         encodeMs += performance.now() - encodeStarted;
+        encodes++;
       }
-      subscriber.send(message, encoded);
+      if (profiling) {
+        const callbackStarted = performance.now();
+        subscriber.send(message, encoded);
+        callbackMs += performance.now() - callbackStarted;
+      } else {
+        subscriber.send(message, encoded);
+      }
     }
     tracePhase("encode", encodeMs);
     tracePhase("send", performance.now() - started - encodeMs);
     tracePhase("sendN", outgoing.length);
+    if (profiling) {
+      profileAdd("deltaEncode", encodeMs);
+      profileAdd("deltaCallbacks", callbackMs);
+      profileCount("deltaEncodeN", encodes);
+      profileCount("deltaCallbackN", outgoing.length);
+    }
   }
 }
 

@@ -183,13 +183,13 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
   for (const index of mine) {
     const team = teamOf(index);
     const claim = process.env.GRANT === "claim";
-    const actor = claim ? `team_${team}` : `user_${index}`;
+    const actor = claim ? `$Auth_team_${team}` : `$Auth_${index}`;
     const transport = new WebSocketTransport(`${base}?actor=${encodeURIComponent(actor)}`);
     const client = new TripleClient({ schema: claim ? claimSchema : schema, transport });
     client.connect();
     const kind = shapeOf(index);
     if (kind === "count") {
-      const live = client.watch(claim ? claimCount : openCount, { team: { id: `team_${team}` } });
+      const live = client.watch(claim ? claimCount : openCount, { team: { _id: `team_${team}` } });
       let ready = false;
       void live.ready.then(() => {
         ready = true;
@@ -203,7 +203,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
         read: () => (ready ? String(live.data ?? "") : ""),
       });
     } else if (kind === "list") {
-      const live = client.watch(claim ? claimList : openList, { team: { id: `team_${team}` } });
+      const live = client.watch(claim ? claimList : openList, { team: { _id: `team_${team}` } });
       let ready = false;
       void live.ready.then(() => {
         ready = true;

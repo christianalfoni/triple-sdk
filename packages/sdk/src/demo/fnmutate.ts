@@ -6,40 +6,43 @@
 import { TripleClient, type Transport } from "../sdk/client/index.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { hashQueryAst } from "../sdk/fn/extract.ts";
-import { MutationRejected, defineMutations, mutation } from "../sdk/shared/fnmutate.ts";
-import { defineRegistry, query, wireHash } from "../sdk/shared/fnquery.ts";
-import { Schema, not } from "../sdk/shared/schema.ts";
+import { MutationRejected, defineMutations } from "../sdk/shared/fnmutate.ts";
+import { Query, defineRegistry, wireHash } from "../sdk/shared/fnquery.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
-const UserM = Schema.from({ name: Schema.string() });
-const issueM = Schema.from({
+const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+const UserM = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+const IssueM = auth.from({
   title: Schema.string(),
   status: Schema.string(),
   owner: Schema.ref(UserM),
   assignee: Schema.ref(UserM).optional(),
   closedAt: Schema.number().optional(),
-});
-const app = Schema.define({ user: UserM, issue: issueM });
-const IssueM = app.issue
-  .query((db, me) => [db.issues.where({ owner: me }), db.issues.where({ assignee: me })])
-  .mutate((db, me) => db.issues.where({ owner: me }));
+})
+  .roles({ owner: "owner.auth", assignee: "assignee.auth" })
+  .rules({ read: ["owner", "assignee"], update: ["owner"] });
+const app = auth.define({ user: UserM, issue: IssueM });
 const schema = app.schema;
 
-const closeIssue = mutation(async (db, args: { id: Ref<typeof IssueM> }) => {
-  const issue = await db.get(args.id);
+const closeIssue = app.mutation(async (db, _ctx, args: { id: Ref<typeof IssueM> }) => {
+  const issue = await db.issues.get(args.id);
   if (!issue || issue.status === "done") return null;
   const closedAt = db.now();
-  await db.set(args.id, { status: "done", closedAt });
+  await db.issues.update(args.id, { status: "done", closedAt });
   return closedAt;
 });
 
-const mintIssue = mutation(async (db, args: { owner: Ref<typeof UserM> }) => {
-  const id = db.id(IssueM);
-  await db.set(id, { title: "minted", status: "open", owner: args.owner });
-  return id.id;
+const mintIssue = app.mutation(async (db, _ctx, args: { owner: Ref<typeof UserM> }) => {
+  const id = await db.issues.create({ title: "minted", status: "open", owner: args.owner });
+  return id._id;
 });
 
-const openCount = query<typeof schema>()(async (db, { me }) => {
-  const open = await db.issues.where({ owner: me, status: not("done") });
+const openCount = app.query(async (db, { auth }) => {
+  if (!auth) return 0;
+  const mine = await db.users.where({ auth: { _id: auth._id } });
+  const me = mine[0];
+  if (!me) return 0;
+  const open = await db.issues.where({ owner: { _id: me._id }, status: Query.not("done") });
   return open.length;
 });
 
@@ -54,13 +57,17 @@ function check(label: string, ok: boolean, detail?: string): void {
 function server(): TripleServer {
   const created = new TripleServer({ schema, queries: registry, mutations });
   const tx = created.transaction();
+  tx.edit(app.$Auth, "$Auth_a").isAdmin = false;
+  tx.edit(app.$Auth, "$Auth_b").isAdmin = false;
   tx.edit(UserM, "user_a").name = "Ada";
+  tx.edit(UserM, "user_a").auth = { _id: "$Auth_a" };
   tx.edit(UserM, "user_b").name = "Bea";
+  tx.edit(UserM, "user_b").auth = { _id: "$Auth_b" };
   const issue = tx.edit(IssueM, "issue_a1");
   issue.title = "Ship it";
   issue.status = "open";
-  issue.owner = { id: "user_a" };
-  issue.assignee = { id: "user_b" };
+  issue.owner = { _id: "user_a" };
+  issue.assignee = { _id: "user_b" };
   created.commit(tx);
   return created;
 }
@@ -77,11 +84,11 @@ export async function testMutations(): Promise<void> {
       kind: "mutate",
       schema: schema.hash,
       hash: closeIssue.hash,
-      args: { id: { id: "issue_a1" } },
+      args: { id: { _id: "issue_a1" } },
       seed: { now: 2, nonce: "ff00ff00" },
       mutationId: "m3",
     },
-    "user_b",
+    "$Auth_b",
   );
   check("a non-owner write is rejected", denied.kind === "reject" && denied.code === "access", JSON.stringify(denied));
 
@@ -94,7 +101,7 @@ export async function testMutations(): Promise<void> {
       seed: { now: 1, nonce: "abc" },
       mutationId: "m0",
     },
-    "user_a",
+    "$Auth_a",
   );
   check("unknown mutation is rejected", unknown.kind === "reject" && unknown.code === "unknown_mutation");
 
@@ -104,11 +111,11 @@ export async function testMutations(): Promise<void> {
       kind: "mutate",
       schema: schema.hash,
       hash: closeIssue.hash,
-      args: { id: { id: "issue_a1" } },
+      args: { id: { _id: "issue_a1" } },
       seed,
       mutationId: "m1",
     },
-    "user_a",
+    "$Auth_a",
   );
   check("the owner closes the issue", once.kind === "ack" && once.result === seed.now, JSON.stringify(once));
   const again = await host.mutations.run(
@@ -116,11 +123,11 @@ export async function testMutations(): Promise<void> {
       kind: "mutate",
       schema: schema.hash,
       hash: closeIssue.hash,
-      args: { id: { id: "issue_a1" } },
+      args: { id: { _id: "issue_a1" } },
       seed: { now: seed.now, nonce: "99999999" },
       mutationId: "m2",
     },
-    "user_a",
+    "$Auth_a",
   );
   check("closing a done issue writes nothing", again.kind === "ack" && again.delta.added.length === 0);
 
@@ -129,14 +136,14 @@ export async function testMutations(): Promise<void> {
       kind: "mutate",
       schema: schema.hash,
       hash: mintIssue.hash,
-      args: { owner: { id: "user_a" } },
+      args: { owner: { _id: "user_a" } },
       seed: { now: seed.now, nonce: "cd34ef56" },
       mutationId: "m4",
     },
-    "user_a",
+    "$Auth_a",
   );
   check(
-    "db.id is the seed",
+    "db._id is the seed",
     minted.kind === "ack" && minted.result === "issue_cd34ef56_0",
     JSON.stringify(minted.kind === "ack" ? minted.result : minted),
   );
@@ -150,19 +157,19 @@ async function testClientRoundTrip(): Promise<void> {
   let fail = false;
   const calls: { hash: string; seed: { now: number; nonce: string } }[] = [];
   const transport: Transport = {
-    query: async (message) => host.query(message, "user_a"),
-    transact: async (message) => host.transact(message, "user_a"),
+    query: async (message) => host.query(message, "$Auth_a"),
+    transact: async (message) => host.transact(message, "$Auth_a"),
     broadcast: async () => {},
     fn: async (message) =>
-      message.watch ? host.functions.watch(message, "user_a") : host.functions.run(message, "user_a"),
+      message.watch ? host.functions.watch(message, "$Auth_a") : host.functions.run(message, "$Auth_a"),
     fnUnwatch: async (message) => {
-      host.functions.unwatch(message, "user_a");
+      host.functions.unwatch(message, "$Auth_a");
     },
     mutate: async (message) => {
       calls.push({ hash: message.hash, seed: message.seed });
       if (fail) throw new Error("offline");
       if (gate) await new Promise<void>((resolve) => (gate = resolve));
-      return host.mutations.run(message, "user_a");
+      return host.mutations.run(message, "$Auth_a");
     },
     deltas: () => () => {},
   };
@@ -173,17 +180,17 @@ async function testClientRoundTrip(): Promise<void> {
     calls.push({ hash: message.hash, seed: message.seed });
     if (fail) throw new Error("offline");
     if (block) await new Promise<void>((resolve) => waiters.push(resolve));
-    return host.mutations.run(message, "user_a");
+    return host.mutations.run(message, "$Auth_a");
   };
 
-  const client = new TripleClient({ schema, transport, actor: "user_a" });
+  const client = new TripleClient({ schema, transport, actor: "$Auth_a" });
   const live = client.watch(openCount);
   await live.ready;
   check("the watch starts at one open issue", live.data === 1, String(live.data));
 
   block = true;
   const started = performance.now();
-  const closing = client.mutate(closeIssue, { id: { id: "issue_a1" } });
+  const closing = client.mutate(closeIssue, { id: { _id: "issue_a1" } });
   for (let i = 0; i < 40 && live.data !== 0; i++) await Promise.resolve();
   const optimisticMs = performance.now() - started;
   check("the optimistic write updates the watch before the server", live.data === 0, String(live.data));
@@ -201,15 +208,15 @@ async function testClientRoundTrip(): Promise<void> {
   await host.functions.idle();
   const reader = new TripleClient({
     schema,
-    actor: "user_a",
+    actor: "$Auth_a",
     transport: {
-      query: async (message) => host.query(message, "user_a"),
-      transact: async (message) => host.transact(message, "user_a"),
+      query: async (message) => host.query(message, "$Auth_a"),
+      transact: async (message) => host.transact(message, "$Auth_a"),
       broadcast: async () => {},
       fn: async (message) =>
-        message.watch ? host.functions.watch(message, "user_a") : host.functions.run(message, "user_a"),
-      fnUnwatch: async (message) => host.functions.unwatch(message, "user_a"),
-      mutate: async (message) => host.mutations.run(message, "user_b"),
+        message.watch ? host.functions.watch(message, "$Auth_a") : host.functions.run(message, "$Auth_a"),
+      fnUnwatch: async (message) => host.functions.unwatch(message, "$Auth_a"),
+      mutate: async (message) => host.mutations.run(message, "$Auth_b"),
       deltas: () => () => {},
     },
   });
@@ -218,7 +225,7 @@ async function testClientRoundTrip(): Promise<void> {
   check("reopened issue is visible to the owner", status.data === 1, String(status.data));
   let thrown: unknown;
   try {
-    await reader.mutate(closeIssue, { id: { id: "issue_a1" } });
+    await reader.mutate(closeIssue, { id: { _id: "issue_a1" } });
   } catch (cause) {
     thrown = cause;
   }
@@ -228,17 +235,24 @@ async function testClientRoundTrip(): Promise<void> {
 
   fail = true;
   block = false;
-  const offlineClient = new TripleClient({ schema, transport, actor: "user_a" });
+  const offlineClient = new TripleClient({ schema, transport, actor: "$Auth_a" });
   const offlineWatch = offlineClient.watch(openCount);
   await offlineWatch.ready;
   // The owner's issue is done from the first close. Mint offline so there is a queued call.
-  const mintedId = await offlineClient.mutate(mintIssue, { owner: { id: "user_a" } });
+  const owner = { _id: "user_a", name: "Ada" };
+  const mintedId = await offlineClient.mutate(mintIssue, { owner });
   check("an offline mutation keeps the local result", typeof mintedId === "string" && mintedId.includes("issue_"));
   check("the queued call is hash and args", calls.at(-1)?.hash === wireHash(mintIssue.hash, schema.hash));
   fail = false;
   await new Promise((resolve) => setTimeout(resolve, 1200));
   const stored = host.storage.match([mintedId as string, undefined, undefined]);
   check("the queued mutation replays on reconnect", stored.length > 0, mintedId as string);
+  const ownerTriple = host.storage.match([mintedId as string, "issue/owner", undefined]);
+  check(
+    "a mutation stores the ref id and nothing else",
+    JSON.stringify(ownerTriple[0]?.[2]) === JSON.stringify({ _id: "user_a" }),
+    JSON.stringify(ownerTriple[0]?.[2]),
+  );
 
   live.close();
   status.close();

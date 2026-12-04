@@ -56,7 +56,7 @@ at creation time, minted on the client (§8.4).
 ```ts
 type Id     = string                          // an entity id, e.g. "user_a1b2"
 type Value  = string | number | boolean | Ref // a literal, or a pointer
-type Ref    = { id: Id }                      // a pointer to another subject
+type Ref    = { readonly _id: Id }           // a pointer. `_id` is the only stored key
 type Triple = [subject: Id, predicate: Id, object: Value]
 ```
 
@@ -413,7 +413,8 @@ data so a restart is the SAME history (§7.3) and clients replay instead of resy
 Measured at 60k triples: ~2× memory's write cost, ~3× its query cost.
 
 `node:sqlite` is synchronous, which is why it fits the contract untouched; Postgres
-requires the async-adapter refactor (§11.1). IndexedDB (client) also pending.
+requires the async-adapter refactor (§11.1). Client reload storage is IndexedDB
+(§13), a different interface from this one.
 
 ```ts
 interface StorageAdapter {
@@ -475,7 +476,7 @@ transport binding; everything above §5 is unchanged — DONE in `src/do/` +
 
 ```ts
 const myTodos = Query.from(Todo)              // rooted at an entity
-  .where("owner", { id: userId })             // ordered constraints, bare keys
+  .where("owner", { _id: userId })             // ordered constraints, bare keys
   .where("completed", false)
   .select({                                   // result shape
     text: true,
@@ -484,10 +485,10 @@ const myTodos = Query.from(Todo)              // rooted at an entity
   })
 
 client.query(myTodos)
-// [{ id: "todo_1",
+// [{ _id: "todo_1",
 //    text: "buy milk",
 //    tags: ["rdf", "basics"],
-//    owner: { id: "user_1", name: "Christian" } }]
+//    owner: { _id: "user_1", name: "Christian" } }]
 ```
 
 Builders are immutable, like `FieldBuilder` (§4): every method returns a new query, so
@@ -651,7 +652,7 @@ needed and no window wanted. Three rules keep it honest:
 
 ```ts
 Query.from(Team)
-  .where("member", { id: me })                    // roots FOUND by the query
+  .where("member", { _id: me })                    // roots FOUND by the query
   .select((team) => ({                            // ← the row being built, AS A REF
     name: true,
     todos: Query.from(Todo)
@@ -660,15 +661,15 @@ Query.from(Team)
       .orderBy("text").limit(5)                   // order it, window it — PER TEAM
       .select({ text: true }),
   }))
-// → { id, name: string, todos: { id, text: string }[] }[]  — one row per team
+// → { _id, name: string, todos: { _id, text: string }[] }[]  — one row per team
 ```
 
 The callback form of `.select()` receives the row being built as a **ref** —
-`{ id }`, exactly what a ref-valued `.where()` accepts — so the correlation is
+`{ _id }`, exactly what a ref-valued `.where()` accepts — so the correlation is
 written down, not implied: `where("team", team)` says "this todo's team IS this
 row". Unknown selection keys hold these subqueries; each yields an array of its
 rows on the result. **When the root is one id you already hold, you do not need
-this** — `Query.from(Todo).where("owner", { id: me })` is the forward spelling.
+this** — `Query.from(Todo).where("owner", { _id: me })` is the forward spelling.
 The join earns its keep when the QUERY finds the roots: "my teams, each with
 their todos" is otherwise N+1 queries stitched client-side — N subscriptions, N
 round trips, no single snapshot version. Here it is one round trip, one
@@ -736,7 +737,7 @@ Query.from(Todo).where("owner", me).whereBetween("text", "a", "m")  // inclusive
 ```ts
 Query.from(Todo).whereEither(
   (todo) => todo.where("owner", me).where("completed", false),
-  (todo) => todo.where("team", { id: teamId }),
+  (todo) => todo.where("team", { _id: teamId }),
 )
 ```
 
@@ -755,8 +756,8 @@ A query may be an ordinary async function instead of a `Query` builder. The
 same function runs on the server and on the client.
 
 ```ts
-export const openForMe = query<typeof schema>()(async (db, { me }) => {
-  const open = await db.issues.where({ owner: me, status: not("done") });
+export const openForMe = query<typeof schema>()(async (db, { auth }) => {
+  const open = await db.issues.where({ owner: auth?._id, status: not("done") });
   return open.map(i => ({ id: i.id, title: i.title }));
 });
 
@@ -829,8 +830,9 @@ Every key the local run read was synced: the result is `local`, then
 provisional — the previous result stays up, and an empty one is not flashed.
 A local write re-runs the functions whose read set it overlaps; the ack or
 the rejection rebases. Cursors and the covered keys are part of the persisted
-cache, so a restart sends the cursor and still answers locally. `keep(fn, args)`
-in `sync` starts that watch at startup, the same idea as `Sync.build`.
+cache, so a restart sends the cursor and still answers locally. A watch
+left open at app level holds those triples across screens. Closing the last
+watch drops them after the grace.
 
 **Caps.** Each run stops at `maxReads` triples fetched (default 20,000) or
 `maxMs` (default 100), checked at every `db` call and when the function
@@ -861,7 +863,7 @@ running the function again.
 
 ### 6.13 Collaborative text and presence
 
-`Field.collabText()` stores a Yjs document in one triple. Clients send
+`Schema.collabText()` stores a Yjs document in one triple. Clients send
 updates. The server merges them into that document, commits the new triple
 (so a watch of that field wakes, and a watch of another field does not), and
 broadcasts the update. The update itself is not a log entry. No other field
@@ -1060,7 +1062,10 @@ names no `actor` — who wrote something you cannot see is not yours to know
 either. The same holds for the backlog on reconnect.
 
 Every committed delta is pushed to every subscriber — filtered to what that
-subscriber's actor may read, and computed BEFORE the delta is applied:
+subscriber's actor may read, and computed BEFORE the delta is applied. The
+ack returns before the push. The push runs on the next turn, and commits that
+landed in that turn share one frame per subscriber at the latest version.
+Each subscriber still receives only the delta computed for their actor:
 
 | Half | Filtered against | Because |
 |---|---|---|
@@ -1153,7 +1158,7 @@ await client.transact((tx) => {
   const fresh = tx.create(Todo, {        // mints the id (§8.4); REQUIRED fields
     text: "ship it",                     // are REQUIRED — forgetting one is a
     completed: false,                    // compile error, not a §4.5 rejection
-    owner: { id: me },
+    owner: { _id: me },
   })
   fresh.tags.push("urgent")              // multiple → `add` intent
   fresh.tags.remove("q3")                // multiple → `remove` intent
@@ -1477,14 +1482,25 @@ last-write-wins (§9.1); character-merging text needs a CRDT value type (§11.1)
 
 **Offline** — three pieces, two of them already existed:
 
-- *Reads*: the cache answers watched queries synchronously; with `persistence`
-  (a sync `load`/`save` string store — `localStorage`, a file) the cache, cursor,
-  epoch and outbox survive reloads. A cold offline boot renders instantly from
-  disk. Saves are dirty-checked and debounced (~345KB per 10k triples; localStorage
-  holds roughly 100k). Across a schema deploy the CACHE is discarded — but the
-  outbox is not: entries whose intent still compiles carry over; the rest surface
-  through `onRejected`, never silently. `transact` reports `"committed"` or
-  `"queued"` so the app can tell the difference.
+- *Reads*: the cache answers watched queries synchronously from memory. With
+  `persistence`, boot is one async `load()` — triples, outbox, cursors, covered
+  keys, version, epoch, schema hash — and `client.ready` resolves when that read
+  is in memory. Await it before the first watch, and `watch(...).data` paints
+  from the saved rows. Flushes are debounced into one transaction of per-triple
+  puts and deletes, plus the outbox, cursors, and meta. The browser adapter is
+  IndexedDB; tests use an in-memory adapter with the same batch. Across a schema
+  deploy a triple is kept when its predicate still exists and its value still
+  validates against the field (enum members, refs, objects). The rest are
+  dropped. Kept triples are unconfirmed: they are in memory immediately, and
+  covered keys and cursors are cleared so every watch resyncs with no `since`.
+  The server's full triple set replaces them. A triple that set does not
+  include is removed, so a row the user can no longer read does not survive
+  the resync. The outbox is unchanged: entries whose intent still compiles
+  carry over; the rest surface through `onRejected`, never silently. A
+  different epoch deletes the stored triples and refetches; the
+  outbox stays. A corrupt read loses only the cache. `mutate` and `transact`
+  wait for `ready`, so a write cannot land ahead of the restored outbox.
+  `transact` reports `"committed"` or `"queued"`.
 - *Writes*: a network failure moves the batch — as INTENT, not deltas — into a
   durable outbox and resolves; the optimistic layer stays visible. On reconnect the
   outbox drains serially ahead of any new writes. Intent is what makes the queue
@@ -1554,7 +1570,7 @@ Additive later, deliberately absent now:
 | ~~Mutually-referencing entities~~ | **Built** (§4.4): `Schema.ref(() => B)` thunks resolve lazily; type aliases break the type cycle. Acyclic schemas keep full inference |
 | ~~Per-field write overrides~~ | **Built** (§10.4): `overrides: { field: { write } }` replaces the entity create/update rule for that field's changes (delete stays entity-level). Precedence: replace, mirroring read overrides |
 | ~~Query by subject id~~ | **Built** (§6.7): `Query.from(Todo).whereId("todo_1")` pins the root set to one known subject; constraints still filter it, prefix mismatches throw eagerly, and an invisible subject is indistinguishable from an absent one |
-| ~~Async storage adapters~~ | **Settled by design** (§5.4): reads never go async — a cell's working set lives in memory/sqlite; Postgres joins as write-through durability behind the log (sync local commit, backpressured flush, boot-time fold). IndexedDB client persistence remains a straightforward `ClientPersistence` impl |
+| ~~Async storage adapters~~ | **Settled by design** (§5.4): reads never go async — a cell's working set lives in memory/sqlite; Postgres joins as write-through durability behind the log (sync local commit, backpressured flush, boot-time fold). Client persistence is IndexedDB (§13): one async load at boot, then incremental flushes. The read path stays the in-memory store |
 | Batched match for SQL adapters | The executor issues one `match()` per subject per predicate — N+1 against SQL. The 3× query gap at 60k triples is mostly this; a set-based `matchMany` would close it |
 | ~~Range-seed pushdown~~ | **Built** (`matchRange`): the encoded `object` column compares in value order, so a range seed is an index range read on `idx_po` — measured 56.7 → 2.0ms at 100k triples. Memory falls back to the scan (23ms — acceptable) |
 | ~~Batched subquery collection~~ | **Built** for the correlate-only shape (one shared level walk over all parents) — and measured HONESTLY: ~neutral at 200 parents (13.8 vs 14.5ms memory, 51 vs 48ms sqlite), because the policy-context cache was already shared across recursions and per-parent lookups are indexed. It will matter for adapters with real per-statement latency; the per-parent path stays for every other shape |

@@ -44,8 +44,8 @@ const me = ((await who.json()) as { actor: string }).actor;
 const client = new TripleClient({ schema, transport: new HttpTransport(`${base}/w/${org}/api`, alice) });
 await client.connect();
 const outcome = await client.transact((tx) => {
-  tx.create(Todo, { text: "private: water the plants", completed: false, shared: false, owner: { id: me }, tags: [] } as never);
-  tx.create(Todo, { text: "shared: plan the offsite", completed: false, shared: true, owner: { id: me }, tags: ["wave"] } as never);
+  tx.create(Todo, { text: "private: water the plants", completed: false, shared: false, owner: { _id: me }, tags: [] } as never);
+  tx.create(Todo, { text: "shared: plan the offsite", completed: false, shared: true, owner: { _id: me }, tags: ["wave"] } as never);
 });
 console.log(`todos: ${outcome}`);
 client.disconnect();

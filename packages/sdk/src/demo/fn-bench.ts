@@ -12,20 +12,20 @@
 import { TripleClient, takeLiveReruns, type Transport } from "../sdk/client/index.ts";
 import { definePolicy } from "../sdk/server/policy.ts";
 import { TripleServer } from "../sdk/server/server.ts";
-import { Query } from "../sdk/shared/query.ts";
-import { defineMutations, mutation } from "../sdk/shared/fnmutate.ts";
-import { defineRegistry, query } from "../sdk/shared/fnquery.ts";
+import { Query as Rows } from "../sdk/shared/query.ts";
+import { defineMutations } from "../sdk/shared/fnmutate.ts";
+import { Query, defineRegistry } from "../sdk/shared/fnquery.ts";
 import type { FnResultMessage } from "../sdk/shared/protocol.ts";
-import { Schema, not } from "../sdk/shared/schema.ts";
+import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
-import { Issue, User, schema } from "./fn/schema.ts";
+import { Issue, User, app, schema } from "./fn/schema.ts";
 
 const OWNERS = 20;
 const PER_OWNER = 25;
 const SUBSCRIBERS = [100, 1000];
 
-const openCount = query<typeof schema>()(async (db, _ctx, args: { owner: Ref }) => {
-  const open = await db.issues.where({ owner: args.owner, status: not("done") });
+const openCount = app.query(async (db, _ctx, args: { owner: Ref }) => {
+  const open = await db.issues.where({ owner: args.owner, status: Query.not("done") });
   return open.length;
 });
 
@@ -39,7 +39,7 @@ function seed(server: TripleServer): void {
       const issue = tx.edit(Issue, `issue_${owner}_${index}`);
       issue.title = `Issue ${owner}.${index}`;
       issue.status = index % 5 === 0 ? "done" : "open";
-      issue.owner = { id: `user_${owner}` };
+      issue.owner = { _id: `user_${owner}` };
       issue.updatedAt = index;
     }
   }
@@ -90,7 +90,7 @@ async function benchMain(subscribers: number): Promise<void> {
     const client = new TripleClient({ schema, transport: mainTransport(server, `sub_${index}`) });
     client.connect();
     const live = client.watch(
-      Query.from(Issue).where("owner", { id: owner }).select({ title: true, status: true }),
+      Rows.from(Issue).where("owner", { _id: owner }).select({ title: true, status: true }),
     );
     clients.push(client);
     ready.push(live.ready);
@@ -143,7 +143,7 @@ async function benchFn(subscribers: number): Promise<void> {
         kind: "fn",
         schema: schema.hash,
         hash: openCount.hash,
-        args: { owner: { id: owner } },
+        args: { owner: { _id: owner } },
         watch: true,
       },
       actor,
@@ -195,28 +195,41 @@ async function timed(fn: () => void | Promise<void>, writes: number): Promise<nu
   return (performance.now() - start) / writes;
 }
 
-const BenchUser = Schema.from({ name: Schema.string() });
-const BenchTeam = Schema.from({ name: Schema.string(), member: Schema.ref(BenchUser).multiple() });
-const BenchMember = Schema.from({
-  team: Schema.ref(BenchTeam),
+const benchAuth = Schema.withAuth({ isAdmin: Schema.boolean() });
+const BenchUser = benchAuth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+type BenchTeamFields = {
+  name: FieldBuilder<"string", false, false>;
+  member: FieldBuilder<"ref", true, false, typeof BenchUser>;
+  members: ManyBuilder<BenchMemberFields, "team">;
+};
+type BenchMemberFields = {
+  team: FieldBuilder<"ref", false, false, BenchTeamFields>;
+  user: FieldBuilder<"ref", false, false, typeof BenchUser>;
+};
+const BenchTeam: BenchTeamFields = benchAuth.from({
+  name: Schema.string(),
+  member: Schema.ref(BenchUser).multiple(),
+  members: Schema.many((): BenchMemberFields => BenchMember, "team"),
+});
+const BenchMember: BenchMemberFields = benchAuth.from({
+  team: Schema.ref((): BenchTeamFields => BenchTeam),
   user: Schema.ref(BenchUser),
 });
-const benchIssue = Schema.from({
+const BenchIssue = benchAuth.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
-});
-const accessApp = Schema.define({
+})
+  .roles({ member: "team.members.user.auth" })
+  .rules({ read: ["member"], update: ["member"] });
+const accessApp = benchAuth.define({
   user: BenchUser,
   team: BenchTeam,
   member: BenchMember,
-  issue: benchIssue,
+  issue: BenchIssue,
 });
-const BenchIssue = accessApp.issue.query((db, me) =>
-  db.issues.where({ team: db.members.where({ user: me }).pick("team") }),
-);
 const accessSchema = accessApp.schema;
-const teamTitles = query<typeof accessSchema>()(async (db, _ctx, args: { team: Ref }) => {
+const teamTitles = accessApp.query(async (db, _ctx, args: { team: Ref }) => {
   const rows = await db.issues.where({ team: args.team });
   return rows.map((issue) => issue.title);
 });
@@ -231,17 +244,19 @@ function seedTeams(server: TripleServer, subscribers: number): void {
       const issue = tx.edit(BenchIssue, `issue_${team}_${index}`);
       issue.title = `Issue ${team}.${index}`;
       issue.status = "open";
-      issue.team = { id: teamId };
+      issue.team = { _id: teamId };
     }
   }
   for (let index = 0; index < subscribers; index++) {
     const team = index % OWNERS;
     const user = `user_${index}`;
+    tx.edit(accessApp.$Auth, `$Auth_${index}`).isAdmin = false;
     tx.edit(BenchUser, user).name = user;
+    tx.edit(BenchUser, user).auth = { _id: `$Auth_${index}` };
     const member = tx.edit(BenchMember, `member_${index}`);
-    member.team = { id: `team_${team}` };
-    member.user = { id: user };
-    tx.edit(BenchTeam, `team_${team}`).member.push({ id: user });
+    member.team = { _id: `team_${team}` };
+    member.user = { _id: user };
+    tx.edit(BenchTeam, `team_${team}`).member.push({ _id: user });
   }
   server.commit(tx);
 }
@@ -254,10 +269,10 @@ async function watchTeams(server: TripleServer, subscribers: number): Promise<vo
         kind: "fn",
         schema: accessSchema.hash,
         hash: teamTitles.hash,
-        args: { team: { id: `team_${team}` } },
+        args: { team: { _id: `team_${team}` } },
         watch: true,
       },
-      `user_${index}`,
+      `$Auth_${index}`,
     );
   }
 }
@@ -286,6 +301,12 @@ async function benchShared(subscribers: number): Promise<void> {
 async function benchPerActor(subscribers: number): Promise<void> {
   const Policy = definePolicy({ actor: BenchUser });
   const closure = Policy.build(accessSchema, {
+    $Auth: Policy.from(accessApp.$Auth, {
+      read: () => true,
+      create: () => false,
+      update: () => false,
+      delete: () => false,
+    }),
     user: Policy.from(BenchUser, {
       read: () => true,
       create: () => true,
@@ -306,7 +327,7 @@ async function benchPerActor(subscribers: number): Promise<void> {
     }),
     issue: Policy.from(BenchIssue, {
       fields: { team: true },
-      read: (ctx) => ctx.fields.team?.id !== undefined,
+      read: (ctx) => ctx.fields.team?._id !== undefined,
       create: () => true,
       update: () => true,
       delete: () => true,
@@ -355,7 +376,7 @@ await benchCoverage();
 async function benchCoverage(): Promise<void> {
   const server = new TripleServer({ schema, queries: registry });
   seed(server);
-  const owner = { owner: { id: "user_0" } };
+  const owner = { owner: { _id: "user_0" } };
   let wireBytes = 0;
   const transportFor = (actor: string): Transport => ({
     query: async (message) => server.query(message, actor),
@@ -424,10 +445,10 @@ async function benchCoverage(): Promise<void> {
 await benchMutations();
 
 async function benchMutations(): Promise<void> {
-  const closeOne = mutation(async (db, args: { id: Ref<typeof Issue> }) => {
-    const issue = await db.get(args.id);
+  const closeOne = app.mutation(async (db, _ctx, args: { id: Ref<typeof Issue> }) => {
+    const issue = await db.issues.get(args.id);
     if (!issue || issue.status === "done") return;
-    await db.set(args.id, { status: "done" });
+    await db.issues.update(args.id, { status: "done" });
   });
   const mutations = defineMutations({ [closeOne.hash]: closeOne });
   const server = new TripleServer({ schema, queries: registry, mutations });
@@ -440,7 +461,7 @@ async function benchMutations(): Promise<void> {
         kind: "fn",
         schema: schema.hash,
         hash: openCount.hash,
-        args: { owner: { id: "user_0" } },
+        args: { owner: { _id: "user_0" } },
         watch: true,
       },
       actor,
@@ -454,7 +475,7 @@ async function benchMutations(): Promise<void> {
       kind: "mutate",
       schema: schema.hash,
       hash: closeOne.hash,
-      args: { id: { id: "issue_0_1" } },
+      args: { id: { _id: "issue_0_1" } },
       seed: { now: 1, nonce: "abc123" },
       mutationId: "bench",
     },
@@ -489,11 +510,11 @@ async function benchMutations(): Promise<void> {
       deltas: () => () => {},
     },
   });
-  const live = client.watch(openCount, { owner: { id: "user_0" } });
+  const live = client.watch(openCount, { owner: { _id: "user_0" } });
   await live.ready;
   const before = live.data;
   const optimisticStart = performance.now();
-  const pending = client.mutate(closeOne, { id: { id: "issue_0_2" } });
+  const pending = client.mutate(closeOne, { id: { _id: "issue_0_2" } });
   for (let i = 0; i < 40 && live.data === before; i++) await Promise.resolve();
   const optimisticMs = performance.now() - optimisticStart;
   release();

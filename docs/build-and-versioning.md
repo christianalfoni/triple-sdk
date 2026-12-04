@@ -23,7 +23,7 @@ The generated file imports the functions and passes them to `defineRegistry` and
 
 ## Schema fingerprint
 
-The fingerprint covers entity names, field names, types, cardinality, optionality, ref targets, and the query grant and mutate grant. Order of fields does not matter. Changing a rule is a new generation, on purpose: the two sides would otherwise disagree about who may see a row. `.access()` and `.write()` are the old names of those grants and hash the same rules.
+The fingerprint covers entity names, field names, types, cardinality, optionality, ref targets, reverse relations, and the roles and rules. Order of fields does not matter. Changing a rule is a new generation, on purpose: the two sides would otherwise disagree about who may see a row.
 
 ## Previous hashes
 
@@ -42,6 +42,6 @@ The list is explicit. There is no clock and no automatic expiry. Something in th
 
 ## Mismatch
 
-A client whose schema hash is not in `acceptedSchemas` (this build, plus `compatibleSchemas`) stops. Watches go `outdated`. Mutations throw `MutationRejected` with `code: "schema_mismatch"`. The cache is disposable. The outbox is not: intents that still compile against the new schema are kept, and the rest are surfaced rather than dropped silently.
+A client whose schema hash is not in `acceptedSchemas` (this build, plus `compatibleSchemas`) stops. Watches go `outdated`. Mutations throw `MutationRejected` with `code: "schema_mismatch"`. A saved cache whose schema hash differs keeps triples whose field still exists and whose value still validates, and drops the rest. Those triples are unconfirmed: cursors and covered keys are cleared, every watch resyncs, and a triple the server does not return is removed. The outbox is not disposable: intents that still compile against the new schema are kept, and the rest are surfaced rather than dropped silently.
 
 `reload` on the server swaps the schema in place and sends a fresh `hello` down open streams, naming the new generation and what it still accepts. A compatible client continues. One that is not freezes.

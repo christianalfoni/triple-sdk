@@ -5,7 +5,7 @@
  * TripleClient, the same policy, the member's own standing.
  */
 import { useMemo, useState, type FormEvent } from "react";
-import { HttpTransport, TripleClient } from "triple-sdk/client";
+import { HttpTransport, TripleClient, indexedDbPersistence } from "triple-sdk/client";
 import { Query } from "triple-sdk/query";
 import { createHooks } from "triple-sdk/react";
 import { App as AppEntity, schema, User } from "app-schema";
@@ -16,10 +16,7 @@ export function Workspace({ me, workspace, onLeave }: { me: Me; workspace: Works
     const client = new TripleClient({
       schema,
       transport: new HttpTransport(`/w/${workspace.id}/api`),
-      persistence: {
-        load: () => localStorage.getItem(`console:${workspace.id}`),
-        save: (state) => localStorage.setItem(`console:${workspace.id}`, state),
-      },
+      persistence: indexedDbPersistence({ name: `console:${workspace.id}` }),
     });
     client.connect();
     return createHooks(client);

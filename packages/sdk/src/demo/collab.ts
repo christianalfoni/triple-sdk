@@ -5,32 +5,33 @@
 
 import { TripleClient, reconnectDelay, type Transport } from "../sdk/client/index.ts";
 import { TripleServer } from "../sdk/server/server.ts";
-import { defineMutations, mutation } from "../sdk/shared/fnmutate.ts";
-import { defineRegistry, query } from "../sdk/shared/fnquery.ts";
-import { Field, Schema } from "../sdk/shared/schema.ts";
+import { defineMutations } from "../sdk/shared/fnmutate.ts";
+import { defineRegistry } from "../sdk/shared/fnquery.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 
 const User = Schema.from({ name: Schema.string() });
 const Doc = Schema.from({
   title: Schema.string(),
-  body: Field.collabText(),
+  body: Schema.collabText(),
   owner: Schema.ref(User),
 });
-const schema = Schema.build({ user: User, doc: Doc });
+const app = Schema.define({ user: User, doc: Doc });
+const schema = app.schema;
 
-const bump = mutation(async (db, args: { id: Ref<typeof Doc> }) => {
-  const doc = await db.get(args.id);
+const bump = app.mutation(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
+  const doc = await db.docs.get(args.id);
   const next = (doc?.title === "one" ? 2 : 1);
-  await db.set(args.id, { title: next === 1 ? "one" : "two" });
+  await db.docs.update(args.id, { title: next === 1 ? "one" : "two" });
   return next;
 });
 
-const titleOf = query<typeof schema>()(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
+const titleOf = app.query(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
   const doc = await db.docs.get(args.id);
   return doc?.title ?? null;
 });
 
-const bodyOf = query<typeof schema>()(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
+const bodyOf = app.query(async (db, _ctx, args: { id: Ref<typeof Doc> }) => {
   const doc = await db.docs.get(args.id);
   return doc?.body ?? "";
 });
@@ -46,7 +47,7 @@ function seed(server: TripleServer): void {
   tx.edit(User, "user_b").name = "Bea";
   const doc = tx.edit(Doc, "doc_1");
   doc.title = "Draft";
-  doc.owner = { id: "user_a" };
+  doc.owner = { _id: "user_a" };
   server.commit(tx);
 }
 
@@ -92,7 +93,7 @@ export async function testCollab(): Promise<void> {
     kind: "mutate" as const,
     schema: schema.hash,
     hash: bump.hash,
-    args: { id: { id: "doc_1" } },
+    args: { id: { _id: "doc_1" } },
     seed: { now: 5, nonce: "abc12345" },
     mutationId: "m-replay",
   };
@@ -104,8 +105,8 @@ export async function testCollab(): Promise<void> {
 
   const ada = clientFor(server, "user_a");
   const bea = clientFor(server, "user_b");
-  const titles = ada.watch(titleOf, { id: { id: "doc_1" } });
-  const bodies = ada.watch(bodyOf, { id: { id: "doc_1" } });
+  const titles = ada.watch(titleOf, { id: { _id: "doc_1" } });
+  const bodies = ada.watch(bodyOf, { id: { _id: "doc_1" } });
   await titles.ready;
   await bodies.ready;
   await server.functions.idle();
@@ -159,7 +160,7 @@ export async function testCollab(): Promise<void> {
       deltas: () => () => {},
     },
   });
-  const pending = waiting.mutate(bump, { id: { id: "doc_1" } });
+  const pending = waiting.mutate(bump, { id: { _id: "doc_1" } });
   for (let i = 0; i < 20 && waiting.pendingMutations.length === 0; i++) await Promise.resolve();
   check("a pending mutation is visible before the ack", waiting.pendingMutations.length === 1 && waiting.pendingMutations[0]?.queued === false);
   release();

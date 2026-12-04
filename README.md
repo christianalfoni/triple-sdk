@@ -3,115 +3,114 @@
 A local-first sync engine on triples. You write a query or a mutation as an ordinary async function. The same function runs on the client, against the rows it has already synced, and on the server, where it is the authority. The wire carries a hash and the arguments, never the source. One workspace is one writer — a SQLite file, or one Cloudflare Durable Object — so a commit is just a transaction.
 
 ```ts
-// No .query(): anyone can read a team.
-const team = Schema.from({ name: Schema.string() });
+const schema = Schema.withAuth({ isAdmin: Schema.boolean() });
 
-const user = Schema.from({
+const User = schema.from({
   name: Schema.string(),
-  role: Schema.oneOf("admin", "member"),
+  email: Schema.string(),
+  auth: Schema.ref("$Auth"),
 });
 
-const member = Schema.from({
-  team: Schema.ref(team),
-  user: Schema.ref(user),
-});
+const Team = schema.from({
+  name: Schema.string(),
+  members: Schema.many(() => Member, "team"), // reverse relation: Member where team = this
+  issues: Schema.many(() => Issue, "team"),
+})
+  .roles({ member: "members.user.auth", admin: "$auth.isAdmin" })
+  .rules({ read: ["member", "admin"], update: ["admin"] });
 
-const issue = Schema.from({
+const Member = schema.from({ team: Schema.ref(Team), user: Schema.ref(User) })
+  .roles({ self: "user.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .rules({ read: ["self", "teammate", "admin"], update: ["admin"] });
+
+const Issue = schema.from({
   title: Schema.string(),
-  status: Schema.string(),
-  owner: Schema.ref(user),
-  assignee: Schema.ref(user).optional(),
-  team: Schema.ref(team),
-  closedAt: Schema.number().optional(),
-});
+  status: Schema.oneOf("draft", "open", "done"),
+  notes: Schema.string(),
+  owner: Schema.ref(User),
+  team: Schema.ref(Team),
+  comments: Schema.many(() => Comment, "issue"),
+})
+  .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .rules({
+    read: ["owner", "admin", { roles: ["teammate"], where: { status: Query.not("draft") } }],
+    update: ["owner", "admin"],
+    fields: {
+      notes: { read: ["owner", "admin"] },
+      status: { write: ["owner", "teammate", "admin"] },
+    },
+  });
 
-const comment = Schema.from({
-  body: Schema.string(),
-  author: Schema.ref(user),
-  issue: Schema.ref(issue),
-});
+const Comment = schema.from({ body: Schema.string(), author: Schema.ref(User), issue: Schema.ref(Issue) })
+  .roles({ author: "author.auth", reader: "issue.team.members.user.auth" })
+  .rules({ read: ["author", "reader"], update: ["author"] });
 
-// Keys are singular. Policies and queries see the plurals on db: issue → db.issues.
-const app = Schema.define({ user, team, member, issue, comment });
-
-app.member
-  // Describes rows. It does not run a query.
-  .query((db, me) => db.members.where({ user: me }))
-  .mutate(() => []); // an empty list denies every client write
-
-app.issue
-  // A list is a union. where() is equalities. pick() is a semi-join.
-  .query((db, me) => [
-    db.issues.where({ owner: me, status: "draft" }), // your drafts
-    db.issues.where({ assignee: me }), // issues assigned to you
-    db.issues.where({
-      team: db.members.where({ user: me }).pick("team"),
-      status: not("draft"), // teammates, once it leaves draft
-    }),
-  ])
-  // Narrower than read: a teammate who can see it still cannot change it.
-  .mutate((db, me) => db.issues.where({ owner: me }));
-
-app.comment
-  .query((db, me) => db.comments.where({ author: me }))
-  .mutate((db, me) => db.comments.where({ author: me }));
-
-export const Issue = app.issue;
+export const app = schema.define({ User, Team, Member, Issue, Comment });
 export const schema = app.schema;
 
-// me is the signed-in caller, from the connection. It is not an argument.
-export const openForMe = query<typeof schema>()(async (db, { me }) => {
-  const open = await db.issues.where({ owner: me, status: not("done") });
-  return open.map((row) => ({ id: row.id, title: row.title }));
+export const openForMe = app.query(async (db, { auth }) =>
+  db.issues
+    .where({ owner: { auth }, status: Query.not("done") })
+    .select({ title: true, status: true }),
+);
+
+export const myTeams = app.query(async (db, { auth }) => {
+  if (!auth) return [];
+  const mine = await db.users.where({ auth: { _id: auth._id } });
+  const me = mine[0];
+  if (!me) return [];
+  return db.teams.where({ members: { user: { _id: me._id } } }).select({ name: true, members: { user: { name: true } } });
 });
 
-export const issueDetail = query<typeof schema>()(async (db, _ctx, args: { id: string }) => {
-  const row = await db.issues.get(args.id);
-  return row ? { id: row.id, title: row.title, status: row.status } : null;
+export const issueDetail = app.query(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) =>
+  db.issues.get(id).select({
+    title: true, status: true, notes: true,
+    owner: { name: true },
+    team: { name: true, members: { user: { name: true } } },
+    comments: { body: true, author: { name: true } },
+  }));
+
+export const closeIssue = app.mutation(async (db, _ctx, { issueId }: { issueId: string }) => {
+  await db.issues.update(issueId, { status: "done" });
 });
 
-export const closeIssue = mutation(async (db, { id }: { id: Ref<typeof Issue> }) => {
-  const row = await db.get(id);
-  if (!row || row.status === "done") return;
-  await db.set(id, { status: "done", closedAt: db.now() });
+export const addComment = app.mutation(async (db, { auth }, args: { issue: Ref<typeof Issue>; body: string; author: Ref<typeof User> }) => {
+  if (!auth) return;
+  await db.comments.create({ issue: args.issue, body: args.body, author: args.author });
 });
 
-const client = new TripleClient({ schema, transport, actor: me });
-const live = client.watch(openForMe);
-const detail = client.watch(issueDetail, { id: issueId });
-await client.mutate(closeIssue, { id: issueId });
+const client = new TripleClient({ schema, transport });
+client.watch(openForMe);
+client.watch(issueDetail, { id });
+await client.mutate(closeIssue, { issueId });
 ```
+
+A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each side. TypeScript cannot infer it. That is the same constraint a mutual `Schema.ref` already has, and the compiling version is `packages/sdk/src/sdk/shared/roles.type-test.ts`. `app.query` and `app.mutation` type `db` from the models passed to `Schema.define`. `Query.not` is the only negation, and it belongs in `where`. A `oneOf` rejects a literal outside the enum. `Query.from(Todo)` is still the declarative query, a different entry point.
 
 | Form | What it allows | Shared execution |
 | --- | --- | --- |
-| `where({ author: me })` | The actor is that field | Yes. Callers with the same id |
-| `db.members.where({ user: me }).pick("team")` | A membership row links the actor to that team | Yes. Callers who pick the same team ids |
-| `where({ status: "draft" })` and `not("draft")` | The row's field must match, or must not | Yes. Literals do not split callers |
-| no `.query()` | Anyone can read | Yes, when the caller's other inputs match |
-| `.mutate(() => [])` | No client writes | |
-| `Policy.from` | A function. Roles, and a write rule for one field | No. One run per actor |
+| `"owner.auth"` | The path ends on a `$Auth` ref. It holds when that id is `auth._id` | Keyed by the caller, unless an auth boolean alone grants the read |
+| `"team.members.user.auth"` | The path ends on `$Auth` through the member rows | Keyed by the team ids |
+| `"$auth.isAdmin"` | A boolean on the auth row. It holds when the field is true | Callers with the same auth fields share one run |
+| `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` | Every named role, and the row matches the where. The same operators as a query, including a nested ref | The key uses the roles. The where filters rows inside that shared run |
+| no `.rules()` | Anyone can read and write | Yes |
+| omitted verb | The verb is denied. `update` covers create and delete when those are omitted | |
+| `fields.notes.read` | Stricter than the row. Absent callers get `string \| undefined`, and the triple is not loaded | |
+| `fields.status.write` | That field's own write bit. A teammate can set status and cannot set title | |
 
-A function query that reads `me` is keyed by that caller too, so two people do not share the run. A closure policy is the escape hatch, for a rule the list above cannot say. It is not shared across users. Installed on the server, it replaces the grants.
+`.rules({ read: ["owner", "admin"] })` allows the verb when any listed entry holds. A string is one role. `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` allows when every named role holds and the row matches the where. The where uses the same operators as a query, including a nested ref and `Query.not`. The sharing key reads the role names. The where is applied to real rows, so a draft stays hidden from a teammate and visible to the owner, and those two do not share an execution. A path that stops before `$Auth`, or a non-boolean `auth` field, is a type error, and the server throws when it starts. No `.rules()` means the model is public. A delete uses `delete` when the rule lists it, and `update` otherwise. A create or update checks each field you set: a field with its own write bit uses that bit, and every other field uses `update`. Clients cannot write `$Auth`. The server writes it from the verified token with `server.auth.upsert(id, fields)`.
 
-```ts
-const Policy = definePolicy({ actor: User });
-
-const issuePolicy = Policy.from(Issue, {
-  fields: { owner: true },
-  read: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
-  create: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
-  update: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
-  delete: (ctx) => ctx.actor.role === "admin", // only an admin deletes the row
-  overrides: {
-    status: {
-      // This field's writes use this rule instead of update.
-      write: (ctx) => ctx.fields.owner?.id === ctx.actor.id || ctx.actor.role === "admin",
-    },
-  },
-});
-```
+`select` names the fields. `true` is one triple. A nested object follows a ref or a `Schema.many`. Only those fields enter the read set, so a change to a field you did not select does not re-run the query. A field read rule applies inside the select. `_id` is on every row and every ref. The system assigns it, and a patch cannot set it. `where({ owner: { auth } })` compares the auth object by that id. A mutation stores a ref as `{ _id }` whether the caller passed a string or an object that has `_id`.
 
 `client.watch` paints from local data when every key that run read is already here (`local`, then `confirmed`). A key that was never synced stays `provisional` instead of flashing an empty list. `client.mutate` applies on the client first, so the watch moves before the server answers. The server runs the mutation once, in one transaction, and its result replaces the optimistic one.
+
+## Best of both
+
+Convex is the use case: queries and mutations are functions, the run records what it read, and that read set is what makes a screen live. Identity comes from the connection (`ctx.auth` there, `auth` here). The client calls a named function by hash. Mutations are deterministic, so a retry is the same write.
+
+Triplit is the approach: a typed schema, relations, and the database doing the work. Triplit's `Select` names attributes and `Include` follows a relationship. Our `select` nests both. `where` and `Schema.many` are index lookups. The same function runs on the client against rows already here, which is the optimistic half Triplit is built around.
+
+What neither gives you is the part in the example above. Convex checks auth in code, once per query, and a query that reads the caller is a run per subscriber. Triplit has collection permissions — a role from the token, and a filter such as `['authorId', '=', '$token.sub']` — and [says attribute-level access control is not supported yet](https://www.triplit.dev/docs/schemas/permissions). Roles here are typed paths that end on `$Auth` (`"team.members.user.auth"`), compared with `auth._id`, or a boolean on that row (`"$auth.isAdmin"`). Callers with the same auth fields and the same resolved paths share one execution. A field you did not select is not in the read set.
 
 ## Benchmark
 
@@ -192,17 +191,18 @@ export default { plugins: [functionQueries()] };
 new TripleServer({ schema, queries: queryRegistry, mutations: mutationRegistry });
 ```
 
-`keep(fn, args)` holds a watch for the life of the client. Put it on screens the user leaves and comes back to. When the screen unmounts, its own watch closes, and the kept one still holds the execution and the synced rows, so the next visit paints immediately. A query with no arguments, like `openForMe`, is just `keep(openForMe)`.
+A watch you leave open holds its triples. A screen that unmounts closes its own watch. Open the same query once when the app starts, and that watch outlives the screen, so the next visit paints from the rows already here.
 
 ```ts
 const client = new TripleClient({
   schema,
   transport,
   actor: me, // local runs only. The server uses the connection.
-  sync: [keep(openForMe)],
 });
 
-// The list screen. Closing it does not drop the kept watch.
+const open = client.watch(openForMe);
+
+// The list screen. Closing it does not close `open`.
 const list = client.watch(openForMe);
 list.close();
 
@@ -214,7 +214,23 @@ detail.close();
 const again = client.watch(openForMe);
 ```
 
-A dropped connection retries with backoff and sends the same mutation seed again, so the server returns the original result instead of applying it twice. `Field.collabText()` is the one Yjs field. `client.presence(room)` is cursors and who's viewing, and it is never written to the log.
+A dropped connection retries with backoff and sends the same mutation seed again, so the server returns the original result instead of applying it twice.
+
+```ts
+import { indexedDbPersistence } from "triple-sdk/client";
+
+const client = new TripleClient({
+  schema,
+  transport,
+  actor: me,
+  persistence: indexedDbPersistence({ name: "app" }),
+});
+await client.ready; // one read, then the cache is in memory
+
+const open = client.watch(openForMe);
+```
+
+Reads stay on the in-memory store. `client.ready` resolves after that one load, so a watch opened next paints from the saved rows. Later flushes are debounced IndexedDB transactions: a put or delete per triple that changed, plus the outbox, cursors, and meta. `mutate` waits for `ready`, then a queued call replays with the same seed. `Schema.collabText()` is the one Yjs field. `client.presence(room)` is cursors and who's viewing, and it is never written to the log.
 
 ## Docs
 

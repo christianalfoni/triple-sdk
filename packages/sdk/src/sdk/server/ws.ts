@@ -56,7 +56,9 @@ export function encodeServerText(text: string): Buffer {
 /**
  * Listen on `port`. Each connection is `GET /api/ws?actor=...` upgraded to a
  * WebSocket. The actor query is the bench's stand-in for the header the HTTP
- * binding uses: the transport authenticated the socket.
+ * binding uses: the transport authenticated the socket. After that check,
+ * `server.auth.upsert(actor, fields)` writes the auth row from the verified
+ * token. A client transact or mutate that touches `$Auth` is rejected.
  *
  * Client text frames:
  *   {"op":"subscribe","since"?:number}

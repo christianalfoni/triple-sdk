@@ -22,7 +22,7 @@ const Todo = Schema.from({
 });
 
 const q = Query.from(Todo)
-  .where("owner", { id: "user_1" })
+  .where("owner", { _id: "user_1" })
   .select({
     text: true,
     note: true,
@@ -43,10 +43,10 @@ type _tags = Expect<Equal<Row["tags"], string[]>>;
 type _priority = Expect<Equal<Row["priority"], string | number>>;
 
 /** A required ref followed → the nested result, present. Optional ref → | undefined. */
-type _owner = Expect<Equal<Flat<Row["owner"]>, { id: string; name: string }>>;
+type _owner = Expect<Equal<Flat<Row["owner"]>, { readonly _id: string; name: string }>>;
 type _reviewer = Expect<Equal<Row["reviewer"], Ref | undefined>>;
 
-type _id = Expect<Equal<Row["id"], string>>;
+type _id = Expect<Equal<Row["_id"], string>>;
 
 /**
  * The LENIENT form (§10.2): policy contexts see every field `| undefined`,
@@ -101,7 +101,7 @@ const withJoin = Query.from(User)
 
 type JoinRow = ResultOf<typeof withJoin>;
 type _jname = Expect<Equal<JoinRow["name"], string>>;
-type _jrows = Expect<Equal<Flat<JoinRow["todos"][number]>, { id: string; text: string }>>;
+type _jrows = Expect<Equal<Flat<JoinRow["todos"][number]>, { readonly _id: string; text: string }>>;
 
 export type _joinAssertions = [_jname, _jrows];
 
@@ -117,13 +117,13 @@ export const refIntoString = Query.from(User).select((user) => ({
 // §6.2/§6.9/§6.10 — the where family
 // -----------------------------------------------------------------------------
 
-Query.from(Todo).where("owner", [{ id: "user_1" }, { id: "user_2" }]); // set form
-Query.from(Todo).where("owner", { id: "u" }).whereNot("text", ["a", "b"]);
-Query.from(Todo).where("owner", { id: "u" }).whereAbsent("reviewer");
-Query.from(Todo).where("owner", { id: "u" }).whereGreaterOrEqual("text", "m");
-Query.from(Todo).where("owner", { id: "u" }).whereLesser("text", "m");
-Query.from(Todo).where("owner", { id: "u" }).whereLesserOrEqual("text", "m");
-Query.from(Todo).where("owner", { id: "u" }).whereBetween("text", "a", "m");
+Query.from(Todo).where("owner", [{ _id: "user_1" }, { _id: "user_2" }]); // set form
+Query.from(Todo).where("owner", { _id: "u" }).whereNot("text", ["a", "b"]);
+Query.from(Todo).where("owner", { _id: "u" }).whereAbsent("reviewer");
+Query.from(Todo).where("owner", { _id: "u" }).whereGreaterOrEqual("text", "m");
+Query.from(Todo).where("owner", { _id: "u" }).whereLesser("text", "m");
+Query.from(Todo).where("owner", { _id: "u" }).whereLesserOrEqual("text", "m");
+Query.from(Todo).where("owner", { _id: "u" }).whereBetween("text", "a", "m");
 Query.from(Todo).whereEither(
   (branch) => branch.where("text", "x"),
   (branch) => branch.whereAbsent("reviewer"),
@@ -133,7 +133,7 @@ Query.from(Todo).whereEither(
 Query.from(Todo).where("text", [1, 2]);
 
 // @ts-expect-error — ranges need an orderable scalar: refs do not rank
-Query.from(Todo).whereGreater("owner", { id: "user_1" });
+Query.from(Todo).whereGreater("owner", { _id: "user_1" });
 
 // @ts-expect-error — nor do .multiple() fields
 Query.from(Todo).whereBetween("tags", "a", "b");
@@ -161,7 +161,7 @@ const deepJoin = Query.from(Todo)
 type DeepRow = ResultOf<typeof deepJoin>;
 type DeepOwner = Flat<DeepRow["owner"]>;
 type _downer = Expect<Equal<DeepOwner["name"], string>>;
-type _dreviews = Expect<Equal<Flat<DeepOwner["reviews"][number]>, { id: string; text: string }>>;
+type _dreviews = Expect<Equal<Flat<DeepOwner["reviews"][number]>, { readonly _id: string; text: string }>>;
 
 export type _depthAssertions = [_downer, _dreviews];
 
@@ -196,5 +196,5 @@ const throughCycle = Query.from(Person)
 type CycleRow = ResultOf<typeof throughCycle>;
 type CycleDog = Flat<NonNullable<CycleRow["dog"]>>;
 type _ccalled = Expect<Equal<CycleDog["called"], string>>;
-type _chuman = Expect<Equal<Flat<CycleDog["human"]>, { id: string; name: string }>>;
+type _chuman = Expect<Equal<Flat<CycleDog["human"]>, { readonly _id: string; name: string }>>;
 export type _cycleAssertions = [_ccalled, _chuman];

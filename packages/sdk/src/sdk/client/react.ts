@@ -18,7 +18,7 @@
  *
  *   function UserTodos({ userId }: { userId: string }) {
  *     const todos = useQuery(
- *       () => Query.from(Todo).where("owner", { id: userId }).select({ text: true }),
+ *       () => Query.from(Todo).where("owner", { _id: userId }).select({ text: true }),
  *       [userId],                                 // deps decide when it is a NEW query
  *     );
  *     ...
@@ -100,7 +100,7 @@ export function createHooks(client: TripleClient) {
    * offline outbox), with "rejected" carrying the server's reason.
    *
    *   const [toggle, toggling] = useTransaction((tx, todo: MyTodo) => {
-   *     tx.edit(Todo, todo.id).completed = !todo.completed;
+   *     tx.edit(Todo, todo._id).completed = !todo.completed;
    *   });
    *   …
    *   <input type="checkbox" onChange={() => void toggle(todo)} />

@@ -8,7 +8,7 @@ These are the techniques in the code. A number below is from a bench in this fil
 
 **No-op writes.** If the new value of a triple is the value already stored, the commit is not a write. The read-set lookup does not run, and no execution is scheduled. The tests cover this as "old value equals new value does not re-run." There is no separate latency number for it.
 
-**Shared executions.** A watched function is keyed by the query hash, the arguments, and the access class. The class is what the policy reads for that caller: the actor id where a field is `me`, and the sorted ids a `pick` yields. Everyone with the same key shares one execution. A write that overlaps that execution re-runs it once, and the new result is delivered to every subscriber. The access-class table is 1,000 subscribers, 20 teams: a membership query grant re-runs once in 2.57 ms, and the same rule written as a closure re-runs 50 times in 24.15 ms. The 50 are the members of the team that was written. The closure cannot share, because the server will not prove two arbitrary functions equivalent.
+**Shared executions.** A watched function is keyed by the query hash, the arguments, and the access class. The class is what the roles resolve for that caller: the actor id for a direct `$Auth` path, and the sorted team ids for `team.members.user.auth`. Everyone with the same key shares one execution. A write that overlaps that execution re-runs it once, and the new result is delivered to every subscriber. The access-class table is 1,000 subscribers, 20 teams: a membership role re-runs once in 2.57 ms, and the same rule written as a closure re-runs 50 times in 24.15 ms. The 50 are the members of the team that was written. The closure cannot share, because the server will not prove two arbitrary functions equivalent.
 
 **Joining does not broadcast.** A new watch looks up that key. If an execution is already there, or one is in flight, the watcher is attached and sent the cached result. No other connection is notified. Presence is separate: `client.presence(room)` tells the members of that room, and it is not written to the log. On the GitHub runner below, commit `2e024c2`, the in-process herd of 1,000 was ready in 246 ms p50, and 5,000 finished. The earlier join path told every existing subscriber about every new connection, and 5,000 did not finish.
 
@@ -18,7 +18,7 @@ These are the techniques in the code. A number below is from a bench in this fil
 
 **The client runs the function too.** `client.watch` executes the same function on the synced triples before the server answers. If every key that run read is already local, the status is `local`, then `confirmed` when the server agrees. A missing key stays `provisional`, and an empty result is not flashed. `client.mutate` applies the same way: the watch moves, the call is still in flight, and the server's transaction replaces the optimistic result. On this page that optimistic paint is 0.56 ms for 100 subscribers on one shared watch, with the server call blocked. The server commit in that bench is 1.48 ms in memory, not an fsync.
 
-**One writer.** A workspace is one SQLite file or one Durable Object. Mutations and commits are serialized there. The server re-runs the mutation inside that transaction. There is no multi-writer merge for an ordinary field. `Field.collabText()` is the exception, and it is one Yjs document, not a second database.
+**One writer.** A workspace is one SQLite file or one Durable Object. Mutations and commits are serialized there. The server re-runs the mutation inside that transaction. There is no multi-writer merge for an ordinary field. `Schema.collabText()` is the exception, and it is one Yjs document, not a second database.
 
 The tables under this section are the measurements. In-process rows are a function call, not a socket. WebSocket rows are a second process. Container rows include that process, and Electric and Zero also include Postgres. Do not add those columns together.
 
@@ -45,7 +45,7 @@ The function number is shared server executions, not client renders. Main's numb
 
 | system | re-runs | ms / write |
 | --- | ---: | ---: |
-| query grant, membership `pick` | 1 | 2.57 |
+| membership role `team.members.user.auth` | 1 | 2.57 |
 | closure policy, per actor | 50 | 24.15 |
 
 The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. The access class turns those 50 into one execution. The closure cannot, because the server will not guess that two functions agree.
@@ -78,14 +78,14 @@ The optimistic number is the local function plus the watch re-run, with the serv
 
 `bench/compare/triple.ts` is the shared issue tracker: 20 teams, 25 issues, N subscribers spread one team each, each watching that team's open-issue count through a membership query grant. One warmup write, then five measured writes. Time to first result is the herd: every subscriber's watch is ready before any write. Write latency is when that subscriber's watch shows the new count. The transport is an in-process function call. There is no socket and no Postgres. Each size below is its own process, so the heap is not leftover from the previous size.
 
-Joining a stream does not message the other streams. Presence notifies only the members of its room. A second subscriber of a query attaches to the execution that is already running, or to the one already in flight, and is handed the cached result. One status update is encoded once and reused. The 100ms cap counts time inside `db` calls. Time spent waiting behind another query is not counted, so the cold herd is not failed by the cap. The default cap was not raised for these numbers.
+Joining a stream does not message the other streams. Presence notifies only the members of its room. A second subscriber of a query attaches to the execution that is already running, or to the one already in flight, and is handed the cached result. One status update is encoded once and reused. The commit ack returns before that push. Commits that land in the same turn share one frame per subscriber, at the latest version, still filtered to what that actor may read. The 100ms cap counts time inside `db` calls. Time spent waiting behind another query is not counted, so the cold herd is not failed by the cap. The default cap was not raised for these numbers. Write latency below is when the watched count changes, which is the shared execution and its subscribers, not the later push of the raw delta to every connection.
 
 | subscribers | TTFR p50 | TTFR p99 | write p50 | write p99 | re-runs / write | CPU ms / write | heap | RSS | samples |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 57.41 ms | 70.98 ms | 3.57 ms | 7.42 ms | 1 | 7.52 | 11.6 MB | 17.8 MB | 25 / 25 |
-| 1,000 | 309.01 ms | 331.91 ms | 29.65 ms | 32.77 ms | 1 | 50.72 | 122.4 MB | 142.7 MB | 250 / 250 |
-| 5,000 | 1,580.37 ms | 1,659.65 ms | 178.65 ms | 209.25 ms | 1 | 268.31 | 625.7 MB | 639 MB | 1,250 / 1,250 |
-| 10,000 | 2,934.87 ms | 3,098.22 ms | 378.73 ms | 495.73 ms | 1 | 689.83 | 942.9 MB | 1,225.2 MB | 2,500 / 2,500 |
+| 100 | 58.83 ms | 61.80 ms | 2.21 ms | 2.73 ms | 1 | 3.11 | 15.0 MB | 21.0 MB | 25 / 25 |
+| 1,000 | 276.16 ms | 292.82 ms | 4.66 ms | 6.52 ms | 1 | 8.98 | 125.1 MB | 121.1 MB | 250 / 250 |
+| 5,000 | 1,164.59 ms | 1,248.03 ms | 4.20 ms | 6.20 ms | 1 | 23.82 | 458.2 MB | 481.5 MB | 1,250 / 1,250 |
+| 10,000 | 2,120.47 ms | 2,238.77 ms | 10.27 ms | 56.65 ms | 1 | 144.98 | 605.2 MB | 609.0 MB | 2,500 / 2,500 |
 
 Node v22.23.5, on the machine that produced this file. `yjs` is installed for collaborative text and is not on this path. Every subscriber became ready. Every team-0 sample updated. Re-runs stay 1 because the 50 members of the written team share one execution. The table below is a different machine: one GitHub-hosted runner.
 

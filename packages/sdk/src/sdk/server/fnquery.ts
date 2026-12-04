@@ -17,12 +17,14 @@
 
 import { createReadFilter, canSeeSubject, type Policy } from "./policy.ts";
 import { accessAllows, accessGrants } from "../shared/access.ts";
+import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
 import { subjectEntityName, type AppSchema } from "../shared/schema.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
 import { encodeValue, tripleKey } from "../shared/value.ts";
+import { profileAdd, profileCount, profileOn } from "../shared/profile.ts";
 import { tracePhase } from "./writetrace.ts";
 import {
   FnQueryError,
@@ -60,6 +62,10 @@ export type FnServer = {
   readonly acceptedSchemas: ReadonlySet<string>;
   /** Commit any writes that arrived while a re-run was in progress. */
   flushPending?: () => void;
+  readonly auth: {
+    actors(authId: string): readonly string[];
+    reload(authId: string): void;
+  };
 };
 
 type Send = (message: FnUpdateMessage, encoded?: string) => void;
@@ -104,6 +110,10 @@ export class FunctionQueryHost {
   #idleResolve: (() => void) | undefined;
   /** actor → the grants last computed for them, and the reads that grant depends on. */
   readonly #grants = new Map<Id, { key: string; deps: SealedReadSet }>();
+  /** Grant deps indexed like executions, so a status write does not scan every actor. */
+  readonly #grantByKey = new Map<string, Set<Id>>();
+  /** Grants with a range dep. Access classes don't use ranges; this is the fallback. */
+  readonly #grantRanges = new Set<Id>();
   /** Executions built while reseating an actor. The write that moved them must not run them twice. */
   readonly #fresh = new Set<Exec>();
   readonly #subs = new Map<Id, Map<string, { query: AnyFunctionQuery; args: Record<string, unknown>; argsKey: string; count: number }>>();
@@ -202,7 +212,7 @@ export class FunctionQueryHost {
     this.#release(actor, sub, accessKey, 1);
     if (subs && subs.size === 0) {
       this.#subs.delete(actor);
-      this.#grants.delete(actor);
+      this.#dropGrant(actor);
     }
   }
 
@@ -245,8 +255,24 @@ export class FunctionQueryHost {
   }
 
   async #afterWrite(delta: Delta, version: number): Promise<void> {
+    const profiling = profileOn();
+    const authIds = new Set<string>();
+    for (const triple of [...delta.added, ...delta.removed]) {
+      if (isAuthSubject(triple[0]) || isAuthPredicate(triple[1])) authIds.add(triple[0]);
+    }
+    if (authIds.size > 0) {
+      for (const id of authIds) this.server.auth.reload(id);
+      await this.#refreshAuth([...authIds]);
+    }
+    const movedAt = profiling ? performance.now() : 0;
     await this.#moveClasses(delta);
+    if (profiling) profileAdd("moveClasses", performance.now() - movedAt);
+    const affectedAt = profiling ? performance.now() : 0;
     const execs = [...this.#affected(delta)].filter((exec) => !this.#fresh.delete(exec));
+    if (profiling) {
+      profileAdd("affected", performance.now() - affectedAt);
+      profileCount("affectedN", execs.length);
+    }
     this.#fresh.clear();
     this.stats.matched += execs.length;
     tracePhase("rerunN", execs.length);
@@ -261,24 +287,91 @@ export class FunctionQueryHost {
     }
   }
 
+  /** An auth write changes what `auth` is. Re-run every query on those connections. */
+  async #refreshAuth(ids: readonly string[]): Promise<void> {
+    const actors = new Set<string>();
+    for (const id of ids) for (const actor of this.server.auth.actors(id)) actors.add(actor);
+    for (const actor of actors) {
+      const previous = this.#grants.get(actor);
+      if (!previous) continue;
+      const next = this.#computeGrants(actor);
+      if (next.key === previous.key) {
+        this.#setGrant(actor, next);
+        const subs = this.#subs.get(actor);
+        if (!subs) continue;
+        for (const sub of subs.values()) {
+          const exec = this.#execs.get(executionKey(sub.query, sub.argsKey, next.key, actor));
+          if (exec) await this.#rerun(exec, this.server.storage.version, { added: [], removed: [] });
+        }
+        continue;
+      }
+      this.#setGrant(actor, next);
+      await this.#reseat(actor, previous.key, next.key);
+    }
+  }
+
   /** A membership write changes who an actor is. Move their watches onto the new class. */
   async #moveClasses(delta: Delta): Promise<void> {
     const moved: { actor: Id; next: { key: string; deps: SealedReadSet } }[] = [];
-    for (const [actor, grant] of this.#grants) {
+    for (const actor of this.#grantCandidates(delta)) {
+      const grant = this.#grants.get(actor);
+      if (!grant) continue;
       if (grant.deps.keys.size === 0 && grant.deps.ranges.length === 0) continue;
       if (!overlapsReadSet(grant.deps, delta)) continue;
       const next = this.#computeGrants(actor);
       if (next.key === grant.key) {
-        this.#grants.set(actor, next);
+        this.#setGrant(actor, next);
         continue;
       }
       moved.push({ actor, next });
     }
     for (const { actor, next } of moved) {
       const previous = this.#grants.get(actor);
-      this.#grants.set(actor, next);
+      this.#setGrant(actor, next);
       if (previous) await this.#reseat(actor, previous.key, next.key);
     }
+  }
+
+  /** Actors whose grant deps share a key with this write. */
+  #grantCandidates(delta: Delta): Set<Id> {
+    const out = new Set<Id>(this.#grantRanges);
+    const add = (key: string) => {
+      const actors = this.#grantByKey.get(key);
+      if (!actors) return;
+      for (const actor of actors) out.add(actor);
+    };
+    for (const change of writeChanges(delta)) {
+      add(KEY_ALL);
+      add(keyE(change.entity));
+      add(keyEA(change.entity, change.attribute));
+      add(keyMA(change.attribute));
+      for (const value of change.values) add(keyAV(change.attribute, value));
+    }
+    return out;
+  }
+
+  #setGrant(actor: Id, grant: { key: string; deps: SealedReadSet }): void {
+    this.#dropGrant(actor);
+    this.#grants.set(actor, grant);
+    for (const key of grant.deps.keys) {
+      let actors = this.#grantByKey.get(key);
+      if (!actors) this.#grantByKey.set(key, (actors = new Set()));
+      actors.add(actor);
+    }
+    if (grant.deps.ranges.length > 0) this.#grantRanges.add(actor);
+  }
+
+  #dropGrant(actor: Id): void {
+    const grant = this.#grants.get(actor);
+    if (!grant) return;
+    for (const key of grant.deps.keys) {
+      const actors = this.#grantByKey.get(key);
+      if (!actors) continue;
+      actors.delete(actor);
+      if (actors.size === 0) this.#grantByKey.delete(key);
+    }
+    this.#grantRanges.delete(actor);
+    this.#grants.delete(actor);
   }
 
   async #reseat(actor: Id, from: string, to: string): Promise<void> {
@@ -307,6 +400,7 @@ export class FunctionQueryHost {
 
   async #rerun(exec: Exec, version: number, delta: Delta): Promise<void> {
     this.stats.runs++;
+    const profiling = profileOn();
     const actor = actorFrom(exec);
     const written = new Map<string, Set<string>>();
     for (const change of writeChanges(delta)) {
@@ -314,7 +408,10 @@ export class FunctionQueryHost {
       if (!predicates) written.set(change.entity, (predicates = new Set()));
       predicates.add(change.attribute);
     }
+    const executedAt = profiling ? performance.now() : 0;
     const out = await this.#execute(exec.query, exec.args, actor, exec.cache, written);
+    if (profiling) profileAdd("execute", performance.now() - executedAt);
+    const diffedAt = profiling ? performance.now() : 0;
     this.#unindex(exec);
     exec.pointKeys = [...out.read.keys];
     exec.ranges = out.read.ranges;
@@ -334,9 +431,13 @@ export class FunctionQueryHost {
       if (exec.history.length > FACT_HISTORY) exec.history.shift();
     }
     this.#index(exec);
-    if (!resultChanged && !factsChanged) return;
+    if (!resultChanged && !factsChanged) {
+      if (profiling) profileAdd("diffHash", performance.now() - diffedAt);
+      return;
+    }
     if (resultChanged) this.stats.delivered++;
     const diff = diffTriples(previous, out.triples);
+    if (profiling) profileAdd("diffHash", performance.now() - diffedAt);
     const message: FnUpdateMessage = {
       kind: "fn",
       hash: exec.hash,
@@ -579,7 +680,7 @@ export class FunctionQueryHost {
     const previous = this.#grants.get(actor);
     if (previous) return previous.key;
     const grant = this.#computeGrants(actor);
-    this.#grants.set(actor, grant);
+    this.#setGrant(actor, grant);
     return grant.key;
   }
 
@@ -619,15 +720,20 @@ export class FunctionQueryHost {
    * writes that string; it does not encode the message again per socket.
    */
   #deliverAll(exec: Exec, message: FnUpdateMessage, only?: Id): void {
+    const profiling = profileOn();
     const targets: Id[] = only ? [only] : [...exec.actors.keys()];
     let encoded: string | undefined;
+    let encodeMs = 0;
     const frame = (): string => {
       if (encoded !== undefined) return encoded;
       const started = performance.now();
       encoded = JSON.stringify(message);
-      tracePhase("fnEncode", performance.now() - started);
+      encodeMs += performance.now() - started;
+      tracePhase("fnEncode", encodeMs);
       return encoded;
     };
+    let callbackMs = 0;
+    let callbacks = 0;
     for (const actor of targets) {
       const sends = this.#sends.get(actor);
       if (!sends || sends.size === 0) {
@@ -636,7 +742,21 @@ export class FunctionQueryHost {
       }
       const bytes = frame();
       this.stats.bytes += bytes.length * sends.size;
-      for (const send of sends) send(message, bytes);
+      for (const send of sends) {
+        if (profiling) {
+          const started = performance.now();
+          send(message, bytes);
+          callbackMs += performance.now() - started;
+        } else {
+          send(message, bytes);
+        }
+        callbacks++;
+      }
+    }
+    if (profiling) {
+      profileAdd("fnEncode", encodeMs);
+      profileAdd("fnCallbacks", callbackMs);
+      profileCount("fnCallbackN", callbacks);
     }
   }
 

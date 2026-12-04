@@ -115,13 +115,13 @@ const boardQuery = Query.from(Todo)
   .where("shared", true)
   .select({ text: true, completed: true, owner: { name: true } });
 const aliceAll = alice.watch(
-  Query.from(Todo).where("owner", { id: "user_alice" }).select({ text: true, shared: true }),
+  Query.from(Todo).where("owner", { _id: "user_alice" }).select({ text: true, shared: true }),
 );
 const bobBoard = bob.watch(boardQuery);
 
 await alice.transact((tx) => {
-  tx.create(Todo, { text: "alice private", completed: false, shared: false, owner: { id: "user_alice" } });
-  tx.create(Todo, { text: "alice shared", completed: false, shared: true, owner: { id: "user_alice" } });
+  tx.create(Todo, { text: "alice private", completed: false, shared: false, owner: { _id: "user_alice" } });
+  tx.create(Todo, { text: "alice shared", completed: false, shared: true, owner: { _id: "user_alice" } });
 });
 await aliceAll.ready;
 await bobBoard.ready;
@@ -328,7 +328,7 @@ const evolved = JSON.parse(await mcp("user_alice", "Alice", "set_schema", { decl
 if (evolved.generation === generation.generation) fail("an added field did not change the generation");
 const before = aliceAll.data.length;
 await alice.transact((tx) => {
-  tx.create(Todo, { text: "written on the old generation", completed: false, shared: false, owner: { id: "user_alice" } });
+  tx.create(Todo, { text: "written on the old generation", completed: false, shared: false, owner: { _id: "user_alice" } });
 });
 const evolveDeadline = Date.now() + 3000;
 while (aliceAll.data.length !== before + 1 && Date.now() < evolveDeadline) await settle();

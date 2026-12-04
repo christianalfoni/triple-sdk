@@ -95,25 +95,27 @@ export function createPlatform(options: {
     const entity = (schema.entities as Record<string, EntityDef>)[subjectEntityName(actor)];
     if (!entity) return { id: actor };
     const [row] = queryAs(actor, Query.from(entity).whereId(actor).select({ role: true, email: true } as never));
-    return (row ?? { id: actor }) as { id: string; role?: string; email?: string };
+    if (!row) return { id: actor };
+    const fields = row as { role?: string; email?: string };
+    return { id: row._id, role: fields.role, email: fields.email };
   }
 
-  const drafts = (actor: string, app: { id: string }) =>
+  const drafts = (actor: string, app: { _id: string }) =>
     queryAs(
       actor,
-      Query.from(DraftFile).where("app", { id: app.id }).orderBy("path").select({ path: true, content: true }),
+      Query.from(DraftFile).where("app", { _id: app._id }).orderBy("path").select({ path: true, content: true }),
     );
 
-  const draft = (actor: string, app: { id: string }, path: string) =>
+  const draft = (actor: string, app: { _id: string }, path: string) =>
     queryAs(
       actor,
-      Query.from(DraftFile).where("app", { id: app.id }).where("path", path).select({ path: true, content: true }),
+      Query.from(DraftFile).where("app", { _id: app._id }).where("path", path).select({ path: true, content: true }),
     )[0];
 
-  const releaseFiles = (actor: string, release: { id: string }) =>
+  const releaseFiles = (actor: string, release: { _id: string }) =>
     queryAs(
       actor,
-      Query.from(ReleaseFile).where("release", { id: release.id }).orderBy("path").select({ path: true, content: true }),
+      Query.from(ReleaseFile).where("release", { _id: release._id }).orderBy("path").select({ path: true, content: true }),
     );
 
   /** Create or replace one draft file. The app row is created on first write. */
@@ -124,9 +126,9 @@ export function createPlatform(options: {
     const current = existing ? draft(actor, existing, path) : undefined;
     transactAs(actor, (tx) => {
       // A new app starts members-only; widening its audience is a separate, deliberate step.
-      const appId = existing?.id ?? tx.create(App, { name: appName, audience: "members" }).id;
-      if (current) tx.edit(DraftFile, current.id).content = content;
-      else tx.create(DraftFile, { app: { id: appId }, path, content });
+      const appId = existing?._id ?? tx.create(App, { name: appName, audience: "members" })._id;
+      if (current) tx.edit(DraftFile, current._id).content = content;
+      else tx.create(DraftFile, { app: { _id: appId }, path, content });
     });
   }
 
@@ -135,7 +137,7 @@ export function createPlatform(options: {
     const app = appByName(actor, appName);
     if (!app) throw new Error(`no app "${appName}"`);
     transactAs(actor, (tx) => {
-      tx.edit(App, app.id).audience = audience;
+      tx.edit(App, app._id).audience = audience;
     });
   }
 
@@ -145,7 +147,7 @@ export function createPlatform(options: {
     if (!app) throw new Error(`no app "${appName}"`);
     if (!app.invited.includes(email)) {
       transactAs(actor, (tx) => {
-        tx.edit(App, app.id).invited.push(email);
+        tx.edit(App, app._id).invited.push(email);
       });
     }
     return { invited: [...app.invited, ...(app.invited.includes(email) ? [] : [email])] };
@@ -161,13 +163,13 @@ export function createPlatform(options: {
     const app = appByName(actor, appName);
     if (!app) throw new Error(`no app "${appName}"`);
     const draftRows = drafts(actor, app);
-    const releases = queryAs(actor, Query.from(Release).where("app", { id: app.id }).select({ version: true }));
+    const releases = queryAs(actor, Query.from(Release).where("app", { _id: app._id }).select({ version: true }));
     const files = releases.flatMap((release) => releaseFiles(actor, release));
     transactAs(actor, (tx) => {
-      for (const file of files) tx.delete(file.id);
-      for (const release of releases) tx.delete(release.id);
-      for (const draft of draftRows) tx.delete(draft.id);
-      tx.delete(app.id);
+      for (const file of files) tx.delete(file._id);
+      for (const release of releases) tx.delete(release._id);
+      for (const draft of draftRows) tx.delete(draft._id);
+      tx.delete(app._id);
     });
     return { drafts: draftRows.length, releases: releases.length, files: files.length };
   }
@@ -177,7 +179,7 @@ export function createPlatform(options: {
     const app = appByName(actor, appName);
     if (!app) throw new Error(`no app "${appName}"`);
     transactAs(actor, (tx) => {
-      tx.edit(App, app.id).live = undefined;
+      tx.edit(App, app._id).live = undefined;
     });
   }
 
@@ -186,7 +188,7 @@ export function createPlatform(options: {
     const current = app ? draft(actor, app, path) : undefined;
     if (!current) return false;
     transactAs(actor, (tx) => {
-      tx.delete(current.id);
+      tx.delete(current._id);
     });
     return true;
   }
@@ -202,20 +204,20 @@ export function createPlatform(options: {
     if (!app) throw new Error(`no app "${appName}" — write a file first`);
     const files = drafts(actor, app);
     if (files.length === 0) throw new Error(`"${appName}" has no draft files to publish`);
-    const previous = queryAs(actor, Query.from(Release).where("app", { id: app.id }).select({ version: true }));
+    const previous = queryAs(actor, Query.from(Release).where("app", { _id: app._id }).select({ version: true }));
     const version = previous.reduce((max, release) => Math.max(max, release.version), 0) + 1;
     transactAs(actor, (tx) => {
       const release = tx.create(Release, {
-        app: { id: app.id },
+        app: { _id: app._id },
         version,
         schemaGeneration: server.schemaHash,
-        publishedBy: { id: actor },
+        publishedBy: { _id: actor },
         publishedAt: Date.now(),
       });
       for (const file of files) {
-        tx.create(ReleaseFile, { release: { id: release.id }, path: file.path, content: file.content });
+        tx.create(ReleaseFile, { release: { _id: release._id }, path: file.path, content: file.content });
       }
-      tx.edit(App, app.id).live = { id: release.id };
+      tx.edit(App, app._id).live = { _id: release._id };
     });
     return { version };
   }

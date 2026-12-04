@@ -192,7 +192,7 @@ export class WorkspaceCell {
       for (const [field, raw] of Object.entries(where)) {
         const builder = entity[field];
         if (!builder) throw new Error(`"${name}" has no field "${field}"`);
-        const value = builder.field.type === "ref" && typeof raw === "string" ? { id: raw } : raw;
+        const value = builder.field.type === "ref" && typeof raw === "string" ? { _id: raw } : raw;
         query = query.where(field as never, value as never);
       }
       const selection = Object.fromEntries(Object.keys(entity).map((field) => [field, true]));

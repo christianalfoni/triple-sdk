@@ -6,11 +6,11 @@ The access class is what the caller's policy reads. `where({ owner: me })` contr
 
 A membership change recomputes the class and moves that caller's watches. Joining a team delivers the rows. Leaving drops them. The people who were already on the destination class do not re-run just because someone joined, unless the write also overlaps the query's own read set.
 
-No query grant and no closure policy means one class for everyone: `*`. Same args, one execution.
+No rules and no closure policy means one class for everyone: `*`. Same args, one execution.
 
 ## What does not share
 
-A closure `Policy` is per actor. The class is `closure:<actor>`. The server cannot see that two closures would have returned the same rows, so it does not try. If a policy is installed, the query grant is not consulted.
+A closure `Policy` is per actor. The class is `closure:<actor>`. The server cannot see that two closures would have returned the same rows, so it does not try. If a policy is installed, the roles are not consulted.
 
 Different args are different executions. A function that reads `me` is keyed by the caller as well, so Ada and Bea do not share it even when their grants match.
 

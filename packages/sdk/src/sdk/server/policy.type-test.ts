@@ -34,8 +34,8 @@ const Policy = definePolicy({ actor: User });
 const anyone = (): boolean => true;
 const owns =
   <K extends string>(field: K) =>
-  (ctx: { actor: { id: string }; fields: { [P in K]: { id: string } | undefined } }): boolean =>
-    ctx.fields[field]?.id === ctx.actor.id;
+  (ctx: { actor: { _id: string }; fields: { [P in K]: { _id: string } | undefined } }): boolean =>
+    ctx.fields[field]?._id === ctx.actor._id;
 
 const open = { read: anyone, create: anyone, update: anyone, delete: anyone };
 const user = Policy.from(User, open);
@@ -47,10 +47,10 @@ const team = Policy.from(Team, open);
 export const todo = Policy.from(Todo, {
   fields: { owner: true, team: { member: true } },
   read: (ctx) =>
-    ctx.fields.owner?.id === ctx.actor.id ||
-    ctx.fields.team?.member.some((m) => m.id === ctx.actor.id) ||
+    ctx.fields.owner?._id === ctx.actor._id ||
+    ctx.fields.team?.member.some((m) => m._id === ctx.actor._id) ||
     ctx.actor.role === "admin",
-  create: (ctx) => ctx.fields.owner?.id === ctx.actor.id, // fields = the landing state
+  create: (ctx) => ctx.fields.owner?._id === ctx.actor._id, // fields = the landing state
   update: owns("owner"),
   delete: owns("owner"),
 });
@@ -100,8 +100,8 @@ export const noAfterOnCreate = Policy.from(Todo, {
   fields: { owner: true },
   read: anyone,
   // @ts-expect-error — create has no `after`: its `fields` IS the landing state
-  create: (ctx) => ctx.after.owner?.id === ctx.actor.id,
-  update: (ctx) => ctx.after.owner?.id === ctx.actor.id, // update HAS both states
+  create: (ctx) => ctx.after.owner?._id === ctx.actor._id,
+  update: (ctx) => ctx.after.owner?._id === ctx.actor._id, // update HAS both states
   delete: anyone,
 });
 

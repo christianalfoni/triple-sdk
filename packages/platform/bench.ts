@@ -27,8 +27,8 @@ const codePolicy = Policy.build(codeSchema, {
   user: userPolicy(User), ...platformPolicies(User, platform),
   todo: Policy.from(TodoCode, {
     fields: { owner: true, shared: true },
-    read: (ctx) => ctx.fields.owner?.id === ctx.actor.id || (ctx.fields.shared === true && isMember(ctx.actor)),
-    create: (ctx) => ctx.fields.owner?.id === ctx.actor.id, update: (ctx) => ctx.fields.owner?.id === ctx.actor.id, delete: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
+    read: (ctx) => ctx.fields.owner?._id === ctx.actor._id || (ctx.fields.shared === true && isMember(ctx.actor)),
+    create: (ctx) => ctx.fields.owner?._id === ctx.actor._id, update: (ctx) => ctx.fields.owner?._id === ctx.actor._id, delete: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
   }),
 } as never);
 
@@ -38,7 +38,7 @@ function seeded(schema: typeof codeSchema, policy: typeof codePolicy, Todo: Enti
   tx.edit(User, "user_a").name = "A"; (tx.edit(User, "user_a") as { role: string }).role = "member";
   tx.edit(User, "user_b").name = "B"; (tx.edit(User, "user_b") as { role: string }).role = "member";
   for (let i = 0; i < n; i++) {
-    tx.create(Todo, { text: `t${i}`, completed: false, shared: i % 2 === 0, owner: { id: i % 3 === 0 ? "user_a" : "user_b" } } as never);
+    tx.create(Todo, { text: `t${i}`, completed: false, shared: i % 2 === 0, owner: { _id: i % 3 === 0 ? "user_a" : "user_b" } } as never);
   }
   server.commit(tx);
   return server;
@@ -57,8 +57,8 @@ time("query 10k shared candidates — lambdas", () => B.query({ kind: "query", s
 time("query 10k shared candidates — declared rules", () => A.query({ kind: "query", schema: A.schemaHash, payload: query(declared.declared.todo!) }, "user_a").triples.length);
 
 // the rule alone, 1M evaluations
-const ctx = { actor: { id: "user_a", role: "member" }, subject: "todo_1", fields: { owner: { id: "user_b" }, shared: true } };
-const lambda = (c: typeof ctx) => c.fields.owner?.id === c.actor.id || (c.fields.shared === true && isMember(c.actor));
+const ctx = { actor: { _id: "user_a", role: "member" }, subject: "todo_1", fields: { owner: { _id: "user_b" }, shared: true } };
+const lambda = (c: typeof ctx) => c.fields.owner?._id === c.actor._id || (c.fields.shared === true && isMember(c.actor));
 const compiled = compileRules("todo", declared.declared.todo!, rules as never, Policy as never).read as unknown as (c: typeof ctx) => boolean;
 for (const [label, fn] of [["rule ×1M — lambda", lambda], ["rule ×1M — declared (interpreted)", compiled], ["rule ×1M — evaluate() raw", (c: typeof ctx) => evaluate(rules.read as never, c as never) === true]] as const) {
   let hits = 0; const t = performance.now();

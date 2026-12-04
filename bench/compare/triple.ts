@@ -10,8 +10,9 @@
 
 import { TripleClient, type Transport } from "../../packages/sdk/src/sdk/client/index.ts";
 import { TripleServer } from "../../packages/sdk/src/sdk/server/server.ts";
-import { defineRegistry, query } from "../../packages/sdk/src/sdk/shared/fnquery.ts";
-import { Schema, not } from "../../packages/sdk/src/sdk/shared/schema.ts";
+import { defineRegistry, Query } from "../../packages/sdk/src/sdk/shared/fnquery.ts";
+import { profileDump, profileOn, profileReset } from "../../packages/sdk/src/sdk/shared/profile.ts";
+import { Schema } from "../../packages/sdk/src/sdk/shared/schema.ts";
 import type { Ref } from "../../packages/sdk/src/sdk/shared/types.ts";
 
 const TEAMS = 20;
@@ -21,23 +22,28 @@ const SIZES = (process.env.SIZES ?? "100,1000,5000").split(",").map((n) => Numbe
 const FRAMES = process.env.FRAMES;
 const RUNS = 5;
 
-const User = Schema.from({ name: Schema.string() });
-const Team = Schema.from({ name: Schema.string() });
-const Member = Schema.from({
+const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+const Team = auth.from({
+  name: Schema.string(),
+  members: Schema.many(() => Member, "team"),
+});
+const Member = auth.from({
   team: Schema.ref(Team),
   user: Schema.ref(User),
 });
-const issue = Schema.from({
+const Issue = auth.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
-});
-const app = Schema.define({ user: User, team: Team, member: Member, issue });
-const Issue = app.issue.query((db, me) => db.issues.where({ team: db.members.where({ user: me }).pick("team") }));
+})
+  .roles({ member: "team.members.user.auth" })
+  .rules({ read: ["member"], update: ["member"] });
+const app = auth.define({ user: User, team: Team, member: Member, issue: Issue });
 const schema = app.schema;
 
-const openCount = query<typeof schema>()(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
-  const open = await db.issues.where({ team: args.team, status: not("done") });
+const openCount = app.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
+  const open = await db.issues.where({ team: args.team, status: Query.not("done") });
   return open.length;
 });
 const registry = defineRegistry({ [openCount.hash]: openCount });
@@ -57,16 +63,18 @@ function seed(server: TripleServer, subscribers: number): void {
       const issue = tx.edit(Issue, `issue_${team}_${index}`);
       issue.title = `Issue ${team}.${index}`;
       issue.status = "open";
-      issue.team = { id: `team_${team}` };
+      issue.team = { _id: `team_${team}` };
     }
   }
   for (let index = 0; index < subscribers; index++) {
     const team = index % TEAMS;
     const user = `user_${index}`;
+    tx.edit(app.$Auth, `$Auth_${index}`).isAdmin = false;
     tx.edit(User, user).name = user;
+    tx.edit(User, user).auth = { _id: `$Auth_${index}` };
     const member = tx.edit(Member, `member_${index}`);
-    member.team = { id: `team_${team}` };
-    member.user = { id: user };
+    member.team = { _id: `team_${team}` };
+    member.user = { _id: user };
   }
   server.commit(tx);
 }
@@ -115,11 +123,11 @@ async function measure(subscribers: number): Promise<void> {
   const first: number[] = [];
   for (let index = 0; index < subscribers; index++) {
     const team = index % TEAMS;
-    const actor = `user_${index}`;
+    const actor = `$Auth_${index}`;
     const client = new TripleClient({ schema, transport: transport(server, actor) });
     client.connect();
     const started = performance.now();
-    const live = client.watch(openCount, { team: { id: `team_${team}` } });
+    const live = client.watch(openCount, { team: { _id: `team_${team}` } });
     void live.ready.then(() => first.push(performance.now() - started));
     clients.push(client);
     lives.push(live);
@@ -132,6 +140,8 @@ async function measure(subscribers: number): Promise<void> {
   const latencies: number[] = [];
   const reruns: number[] = [];
   const cpuMs: number[] = [];
+  const commitMs: number[] = [];
+  const idleMs: number[] = [];
   let updated = 0;
   for (let run = 0; run < RUNS + 1; run++) {
     const status = run % 2 === 0 ? "done" : "open";
@@ -152,11 +162,19 @@ async function measure(subscribers: number): Promise<void> {
     const cpuStart = process.cpuUsage();
     const tx = server.transaction();
     tx.edit(Issue, "issue_0_1").status = status;
+    const commitStarted = performance.now();
     server.commit(tx);
+    const committedMs = performance.now() - commitStarted;
+    const idleStarted = performance.now();
     await server.functions.idle();
+    const idledMs = performance.now() - idleStarted;
     await until(() => pending === 0, 30_000);
     clearInterval(timer);
     const cpu = process.cpuUsage(cpuStart);
+    // The delta push is the next turn. Wait for it so the following write is
+    // not folded into this one, without counting it in the watch latency above.
+    await new Promise((resolve) => setImmediate(resolve));
+    if (profileOn() && run === 0) profileReset();
     if (run === 0) continue;
     for (const time of times) {
       if (time !== undefined) latencies.push(time);
@@ -164,6 +182,13 @@ async function measure(subscribers: number): Promise<void> {
     updated += team0.length - pending;
     reruns.push(server.functions.stats.runs);
     cpuMs.push((cpu.user + cpu.system) / 1000);
+    commitMs.push(committedMs);
+    idleMs.push(idledMs);
+  }
+  if (profileOn()) {
+    profileDump(
+      `${subscribers} commitP50=${percentile(commitMs, 50).toFixed(2)} idleP50=${percentile(idleMs, 50).toFixed(2)}`,
+    );
   }
 
   for (const client of clients) client.disconnect();

@@ -3,14 +3,13 @@
 A query is an async function. The build hashes it. The client sends the hash and the arguments. The server runs the copy it registered under that hash.
 
 ```ts
-export const openForMe = query<typeof schema>()(async (db, { me }) => {
-  return await db.issues.where({ owner: me, status: not("done") });
-});
+export const openForMe = app.query(async (db, { auth }) =>
+  db.issues.where({ owner: { auth }, status: Query.not("done") }).select({ title: true, status: true }));
 ```
 
-The second argument is the context. `me` is the signed-in caller, from the connection on the server and from the client's `actor` on a local run. It is not a query argument, and a function that reads it is not shared across callers. The third argument is the client's arguments.
+`app` is what `Schema.define` returns, and `app.query` types `db` from those models. The second argument is the context. `auth` is the signed-in caller, from the connection on the server and from the client's `actor` on a local run. With `Schema.withAuth` it is the auth row, or null when the connection has no caller. It is not a query argument, and a function that reads it is not shared across callers. The third argument is the client's arguments. `Query.not` is the negative comparison.
 
-`issues.where` is the same shape as a policy (`where`, `not`, `pick`) and it runs: an equality, a semi-join, or a range, by index. A `where` with no equality reads the whole model and warns. Mapping or shaping the rows in JS is fine. Filtering them in JS is the thing `where` replaces.
+`where` runs: an equality, `Query.not`, a range, a many-relation used as a semi-join (`where({ members: { user: { _id } } })`), or a ref followed by a where on its target (`where({ owner: { auth } })`), by index. A `where` with no equality reads the whole model and warns. `.select({ title: true, owner: { name: true } })` reads only those triples. A field you leave out is not in the read set.
 
 The return value has to be JSON. `Date`, `undefined` inside an object, and class instances are errors.
 
@@ -23,8 +22,10 @@ Each entity is loaded with one EAV scan. A proxy records the fields the function
 | Call | What it does |
 | --- | --- |
 | `db.issues.get(id)` | One entity, or null. A point get that then reads no field records the whole entity. |
-| `db.issues.where({ owner: me, status: not("done") })` | Equality, plus an exclusion on the same index. A value may be an array (`IN`) or a bound (`{ gte, lt }`). |
-| `db.issues.where({ team: db.members.where({ user: me }).pick("team") })` | Semi-join. The picked ids are the `IN` list. |
+| `db.issues.where({ owner: auth?._id, status: Query.not("done") })` | Equality, plus an exclusion on the same index. A value may be an array (`IN`) or a bound (`{ gte, lt }`). |
+| `db.teams.where({ members: { user: { _id } } })` | Semi-join through `Schema.many`. The related rows are an index lookup. |
+| `db.issues.where({ owner: { auth } })` | The ref is a where on User. The auth object compares by `_id`: one lookup on `user/auth`, then one on `issue/owner` per matched id. `{ _id }` is the ref itself. |
+| `db.issues.get(id).select({ title: true, notes: true })` | Only those fields. A field read rule makes the value `T \| undefined` and skips the triple. |
 | `db.issues.where({})` | Every entity of that type. This warns, and widens to attribute keys. |
 | `db.issues.follow(issue, "owner")` | The target of a ref. A list of refs follows to a list. |
 

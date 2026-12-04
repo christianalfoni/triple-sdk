@@ -84,7 +84,7 @@ export function transformQueryModule(
     const hash =
       stamped !== undefined && ts.isStringLiteral(stamped) ? stamped.text : hashQueryAst(fn.getText(sourceFile));
     const { line } = sourceFile.getLineAndCharacterOfPosition(call.getStart(sourceFile));
-    const kind = ts.isIdentifier(call.expression) && call.expression.text === "mutation" ? "mutation" : "query";
+    const kind = callKind(call);
     entries.push({ name, hash, line: line + 1, kind });
     if (stamped === undefined || !ts.isStringLiteral(stamped)) {
       edits.push({ pos: call.end - 1, text: `, ${JSON.stringify(hash)}` });
@@ -137,7 +137,9 @@ export function functionQueries(): Plugin {
     transform(code, id) {
       if (id.includes("node_modules")) return null;
       if (!/\.[cm]?tsx?$/.test(id)) return null;
-      if (!code.includes("query(") && !code.includes("mutation(")) return null;
+      if (!code.includes(".query(") && !code.includes(".mutation(") && !code.includes("query(") && !code.includes("mutation(")) {
+        return null;
+      }
       const transformed = transformQueryModule(code, id);
       if (transformed.code === code) return null;
       return { code: transformed.code, map: null };
@@ -149,10 +151,28 @@ function isRegisteredCallee(expression: ts.Expression): boolean {
   return ts.isIdentifier(expression) && (expression.text === "query" || expression.text === "mutation");
 }
 
-/** `query(fn)`, `mutation(fn)`, or `query<typeof schema>()()(fn)`. */
+/** `app.query(fn)`, `app.mutation(fn)`, and the older `query(fn)` / `mutation(fn)` forms. */
 function isRegisteredCall(node: ts.CallExpression): boolean {
+  if (isAppFunction(node.expression)) return true;
   if (isRegisteredCallee(node.expression)) return true;
   return ts.isCallExpression(node.expression) && isRegisteredCallee(node.expression.expression);
+}
+
+function isAppFunction(expression: ts.Expression): boolean {
+  return (
+    ts.isPropertyAccessExpression(expression) &&
+    (expression.name.text === "query" || expression.name.text === "mutation")
+  );
+}
+
+function callKind(call: ts.CallExpression): "query" | "mutation" {
+  const expression = call.expression;
+  if (ts.isIdentifier(expression) && expression.text === "mutation") return "mutation";
+  if (ts.isPropertyAccessExpression(expression) && expression.name.text === "mutation") return "mutation";
+  if (ts.isCallExpression(expression) && isRegisteredCallee(expression.expression) && ts.isIdentifier(expression.expression) && expression.expression.text === "mutation") {
+    return "mutation";
+  }
+  return "query";
 }
 
 function registeredFunction(node: ts.CallExpression): ts.ArrowFunction | ts.FunctionExpression | undefined {

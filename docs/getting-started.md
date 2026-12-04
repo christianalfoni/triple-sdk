@@ -9,54 +9,53 @@ Names come from the keys in `Schema.build`. A ref's id prefix is that name: `iss
 ```ts
 import { Schema } from "triple-sdk/schema";
 
-const user = Schema.from({
+const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+
+const User = auth.from({
   name: Schema.string(),
+  auth: Schema.ref("$Auth"),
 });
 
-const issue = Schema.from({
+const Issue = auth.from({
   title: Schema.string(),
   status: Schema.string(),
-  owner: Schema.ref(user),
+  owner: Schema.ref(User),
   closedAt: Schema.number().optional(),
-});
+})
+  .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
+  .rules({ read: ["owner", "admin"], update: ["owner", "admin"] });
 
-const app = Schema.define({ user, issue });
-app.issue
-  .query((db, me) => db.issues.where({ owner: me }))
-  .mutate((db, me) => db.issues.where({ owner: me }));
-
+const app = auth.define({ User, Issue });
 export const schema = app.schema;
 ```
 
-`.query()` describes the rows a caller may read. It does not run a query. `.mutate()` describes the rows they may write. Omit `.mutate()` and writes use the query grant. An array of descriptions is a union. `where({ owner: me })` is the rows whose `owner` is the signed-in caller. The name `issues` is the plural of the `issue` key. `.access()` and `.write()` are the old names and still work. See [Schema and access](schema-and-access.md).
+`.roles()` names a path that ends on a `$Auth` ref, or a boolean on the auth row. `"owner.auth"` holds when that id is `auth._id`. `"$auth.isAdmin"` holds when the boolean is true. `.rules({ read: ["owner", { roles: ["teammate"], where: { status: Query.not("draft") } }] })` allows the verb when any entry holds. A string is one role. A `{ roles, where }` entry requires every named role and a row that matches the where. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
 
 ## A query
 
 ```ts
-import { query } from "triple-sdk/fn";
+import { Query } from "triple-sdk/fn";
 import type { Ref } from "triple-sdk/types";
 
-export const openForMe = query<typeof schema>()(async (db, { me }) => {
-  const open = await db.issues.where({ owner: me, status: not("done") });
-  return open.map((row) => ({ id: row.id, title: row.title }));
+export const openForMe = app.query(async (db, { auth }) => {
+  const open = await db.issues.where({ owner: { auth }, status: Query.not("done") }).select({ title: true, status: true });
+  return open.map((row) => ({ title: row.title, status: row.status }));
 });
 ```
 
-`issues.where` is an indexed read. `me` is the signed-in caller, taken from the connection, not from the arguments. `not("done")` stays on that index. Mapping the rows in JS is fine. On the server, a row the caller may not see is absent, not an error.
+`where` is an indexed read. `select` reads only those fields. `auth` is the signed-in caller, taken from the connection, and it is null when the connection has no caller. Passing that object compares `User.auth` by `_id`. A null auth matches nothing. `Query.not("done")` stays on that index. On the server, a row the caller may not see is absent. `_id` is assigned by the system.
 
 ## A mutation
 
 ```ts
-import { mutation } from "triple-sdk/fn";
-
-export const closeIssue = mutation(async (db, { id }: { id: Ref<typeof Issue> }) => {
-  const issue = await db.get(id);
+export const closeIssue = app.mutation(async (db, _ctx, { issueId }: { issueId: string }) => {
+  const issue = await db.issues.get(issueId);
   if (!issue || issue.status === "done") return;
-  await db.set(id, { status: "done", closedAt: db.now() });
+  await db.issues.update(issueId, { status: "done", closedAt: db.now() });
 });
 ```
 
-`db.get` takes the ref. `db.now()` is the seed the client sent, so the client and the server write the same `closedAt` when they take the same path. `db.id(Issue)` mints an id from that same seed. See [Mutations](mutations.md).
+`db.issues.get` takes the ref. `db.now()` is the seed the client sent, so the client and the server write the same `closedAt` when they take the same path. `db.id(Issue)` mints an id from that same seed. See [Mutations](mutations.md).
 
 ## Server
 
@@ -72,34 +71,37 @@ const server = new TripleServer({
 });
 
 // createHttpHandler(server, (req) => actorIdFrom(req))
+// The verified token writes the auth row. Clients cannot.
+server.auth.upsert(actorId, { isAdmin });
 ```
 
-Identity comes from the connection. It is not a field of the message. An unknown hash is an error. A schema fingerprint the server does not accept is `schema_mismatch`.
+Identity comes from the connection. It is not a field of the message. `server.auth.upsert` and `server.auth.delete` commit through the normal path, so a connected caller is refreshed and their queries re-run. An unknown hash is an error. A schema fingerprint the server does not accept is `schema_mismatch`.
 
 The registry is generated. See [Build step and versioning](build-and-versioning.md).
 
 ## Client
 
 ```ts
-import { TripleClient, HttpTransport } from "triple-sdk/client";
-import { keep } from "triple-sdk/fn";
+import { TripleClient, HttpTransport, indexedDbPersistence } from "triple-sdk/client";
 
 const client = new TripleClient({
   schema,
   transport: new HttpTransport("/api"),
-  sync: [keep(openForMe)],
+  persistence: indexedDbPersistence({ name: "app" }),
 });
+await client.ready;
 
+const open = client.watch(openForMe);
 const live = client.watch(openForMe);
 await live.ready;
 live.subscribe((rows) => {
   // rows is undefined while the read is provisional
 });
 
-await client.mutate(closeIssue, { id });
+await client.mutate(closeIssue, { issueId });
 ```
 
-`keep` starts the watch at startup, so the triples are local before the first screen asks. `live.status` is `local`, `confirmed`, `provisional`, `loading`, `error`, or `outdated`. See [Local-first and offline](local-first.md).
+`open` stays open for the life of the app, so the triples are local before a screen asks. `live.status` is `local`, `confirmed`, `provisional`, `loading`, `error`, or `outdated`. See [Local-first and offline](local-first.md).
 
 `client.watch` and `client.run` still accept a declarative `Query.from(...)`. Function queries sit next to that, they do not remove it.
 
