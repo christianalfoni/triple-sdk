@@ -104,7 +104,7 @@ async function testRemovedTeammate(): Promise<void> {
  * owner and admins only. Ada owns issue_1, Bea is on Ada's team, Cy is not.
  */
 function issueApp() {
-  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() }, rawWrites: true });
   const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = {
@@ -681,6 +681,61 @@ async function testFlagResync(): Promise<void> {
   check("…and nobody else is", !kinds.includes("cy:resync"), kinds.join(","));
 }
 
+/**
+ * A mutation can refuse a write in code: here, reopening an issue that is
+ * done. With raw writes on, a client could skip the mutation and send the
+ * operation itself, and the rules (which let the owner write status) would
+ * allow it. Raw writes are off unless the app opts in.
+ */
+async function testRawWritesOff(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const Issue = AppSchema.from({ status: Schema.oneOf("open", "done"), owner: Schema.ref(User) })
+    .roles({ owner: "owner.auth" })
+    .rules({ read: ["owner"], update: ["owner"] });
+  const app = AppSchema.build({ user: User, issue: Issue });
+  const reopen = app.mutation(async (db, _ctx, args: { id: string }) => {
+    const issue = await db.issues.get(args.id);
+    if (issue?.status === "done") throw new Error("A done issue stays done.");
+    await db.issues.update(args.id, { status: "open" });
+  });
+  const server = new TripleServer({ app, mutations: defineMutations({ [reopen.hash]: reopen }) });
+  const seed = server.transaction();
+  seed.edit(app.$Auth, "$Auth_ada").isAdmin = false;
+  seed.edit(User, "user_ada").name = "Ada";
+  seed.edit(User, "user_ada").auth = { _id: "$Auth_ada" };
+  seed.edit(Issue, "issue_1").status = "done";
+  seed.edit(Issue, "issue_1").owner = { _id: "user_ada" };
+  server.commit(seed);
+
+  const viaMutation = await server.mutations.run(
+    { kind: "mutate", schema: app.schema.hash, hash: reopen.hash, args: { id: "issue_1" }, seed: { now: 1, nonce: "0123456789ab" }, mutationId: "r1" },
+    "$Auth_ada",
+  );
+  check("the mutation refuses to reopen a done issue", viaMutation.kind === "reject");
+  const raw = server.transact(
+    {
+      kind: "transact",
+      schema: app.schema.hash,
+      mutationId: "r2",
+      operations: [{ op: "set", subject: "issue_1", predicate: "issue/status", value: "open" }],
+    },
+    "$Auth_ada",
+  );
+  check("a raw write cannot skip it: raw writes are off by default", raw.kind === "reject", JSON.stringify(raw));
+  const status = server.storage.match(["issue_1", "issue/status", undefined])[0]?.[2];
+  check("…and the issue stays done", status === "done", String(status));
+
+  const client = new TripleClient({ app, transport: {} as Transport, auth: "$Auth_ada" });
+  let refused = false;
+  try {
+    await client.transact((tx) => (tx.edit(Issue, "issue_1").status = "open"));
+  } catch {
+    refused = true;
+  }
+  check("the client refuses a raw write before painting it", refused);
+}
+
 export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
@@ -699,6 +754,7 @@ export async function testSecurity(): Promise<void> {
   await testCarriedOutbox();
   await testNestedWhereStream();
   await testFlagResync();
+  await testRawWritesOff();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

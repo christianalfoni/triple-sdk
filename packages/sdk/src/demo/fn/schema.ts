@@ -1,7 +1,8 @@
 // Shape shared by the function-query tests. Policy stays in the test file.
 import { Schema } from "../../sdk/shared/schema.ts";
 
-const AppSchema = Schema.configure();
+// These tests write with raw operations too, so the schema opts in.
+const AppSchema = Schema.configure({ rawWrites: true });
 
 export const User = AppSchema.from({
   name: Schema.string(),

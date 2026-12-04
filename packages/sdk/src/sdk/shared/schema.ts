@@ -509,7 +509,16 @@ export class BuiltSchema<Es extends Entities = Entities> {
   /** The schema generation (§7.3). */
   readonly hash: string;
 
-  constructor(readonly entities: Es) {
+  /**
+   * @param rawWrites Whether clients may write with raw operations
+   *   (`client.transact`, `POST /api/transact`). Off by default: then only
+   *   registered mutations write, so an invariant a mutation checks in code
+   *   cannot be skipped by sending the operations directly.
+   */
+  constructor(
+    readonly entities: Es,
+    readonly rawWrites = false,
+  ) {
     // The key IS the name: stamp it onto each entity so standalone call sites
     // (Query.from(Todo), tx.edit(Todo, …)) can resolve predicates later.
     for (const [name, entity] of Object.entries(entities)) {
@@ -683,7 +692,7 @@ export type ConfiguredSchema<A, Extra extends Entities, Auth> = {
   build<Es extends Record<string, EntityDef>>(entities: Es): App<Es & Extra, Auth>;
 };
 
-function configureSchema(auth: AuthShape | undefined) {
+function configureSchema(auth: AuthShape | undefined, rawWrites: boolean) {
   const factory = nextFactory++;
   let authFields: EntityDef | undefined;
   if (auth) {
@@ -740,7 +749,7 @@ function configureSchema(auth: AuthShape | undefined) {
     }
     const all: Entities = authFields ? { ...entities, $Auth: authFields } : { ...entities };
     resolveNamedRefs(all);
-    const built = new BuiltSchema(all);
+    const built = new BuiltSchema(all, rawWrites);
     const api = {
       schema: built,
       query(fn: (...args: never[]) => unknown, hash?: string) {
@@ -758,10 +767,14 @@ function configureSchema(auth: AuthShape | undefined) {
 
 function configure<const A extends AuthShape>(options: {
   auth: A;
+  rawWrites?: boolean;
 }): ConfiguredSchema<A, { $Auth: A }, AuthFieldsOf<A>>;
-function configure(options?: { auth?: undefined }): ConfiguredSchema<{}, {}, { readonly _id: string }>;
-function configure(options: { auth?: AuthShape } = {}): unknown {
-  return configureSchema(options.auth);
+function configure(options?: {
+  auth?: undefined;
+  rawWrites?: boolean;
+}): ConfiguredSchema<{}, {}, { readonly _id: string }>;
+function configure(options: { auth?: AuthShape; rawWrites?: boolean } = {}): unknown {
+  return configureSchema(options.auth, options.rawWrites === true);
 }
 
 export const Schema = {
@@ -775,6 +788,10 @@ export const Schema = {
    *
    * `auth` is optional. Without it there is no `$Auth` entity, and a role
    * cannot name one.
+   *
+   * `rawWrites: true` lets clients write with raw operations
+   * (`client.transact`). Off by default: only registered mutations write,
+   * so what a mutation checks in code holds. The rules apply either way.
    */
   configure,
 

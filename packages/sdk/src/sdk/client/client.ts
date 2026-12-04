@@ -1105,6 +1105,13 @@ export class TripleClient {
    * the wire waits.
    */
   async transact(build: (tx: Transaction) => void): Promise<"committed" | "queued"> {
+    if (!this.#app.rawWrites) {
+      // The server would refuse it after the paint. Say so before anything moves.
+      throw new MutationRejected(
+        "access",
+        "This app does not accept raw writes. Use a registered mutation, or Schema.configure({ rawWrites: true }).",
+      );
+    }
     if (!this.#booted) await this.ready;
     this.#assertCurrent();
     const tx = new Transaction(this.schema, this.#view());

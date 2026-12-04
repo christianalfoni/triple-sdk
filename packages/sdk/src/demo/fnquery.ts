@@ -663,7 +663,7 @@ async function testHashAndSchema(): Promise<void> {
 }
 
 async function testAccessClass(): Promise<void> {
-  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() }, rawWrites: true });
   const AUser = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   type ATeamFields = {
     name: FieldBuilder<"string", false, false>;

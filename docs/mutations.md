@@ -49,6 +49,14 @@ Mutations on a cell run one at a time, whoever sends them. The function is async
 
 There is no multi-writer optimistic concurrency control. The server does not compare a version the client read and reject on mismatch. It re-runs the function on the committed store. That is the authority. Two offline clients that both close an issue both replay; the second run sees the first run's commit and returns without writing.
 
+## Raw writes are off unless you opt in
+
+`client.transact((tx) => …)` sends raw operations (set, add, remove) instead of calling a registered mutation. It is off by default: the server refuses it, and the client refuses before it paints. Then only registered mutations write, so a check a mutation makes in code, such as "a done issue stays done", cannot be skipped by sending the operations directly. The rules apply on both paths.
+
+```ts
+const AppSchema = Schema.configure({ auth: { … }, rawWrites: true }); // allow client.transact
+```
+
 ## Authorization
 
 The server checks every write with the rules in "Who may write" above, through the same guard every other path uses. With a closure policy installed, that policy's `checkWrite` is the check, and the model rules are not consulted. A failure is `MutationRejected` with `code: "access"`, the optimistic delta is removed, and watches re-run on the previous rows.

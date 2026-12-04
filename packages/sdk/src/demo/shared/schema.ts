@@ -11,7 +11,8 @@
 
 import { Schema } from "../../sdk/shared/schema.ts";
 
-const AppSchema = Schema.configure();
+// The demo writes with client.transact (raw operations), so it opts in.
+const AppSchema = Schema.configure({ rawWrites: true });
 
 export const User = AppSchema.from({
   name: Schema.string(),

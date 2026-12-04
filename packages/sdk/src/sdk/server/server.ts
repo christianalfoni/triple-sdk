@@ -223,6 +223,21 @@ export class TripleServer<A extends AnyApp = AnyApp> {
    * is NOT read off the message, because the client controls that (SPEC §7.4).
    */
   transact(message: TransactMessage, actor: Id): AckMessage | RejectMessage {
+    // Only registered mutations write unless the app opted in: an invariant a
+    // mutation checks in code must not be skippable by sending operations.
+    if (!this.built.rawWrites) {
+      return {
+        kind: "reject",
+        mutationId: message.mutationId,
+        code: "access",
+        reason: "This app does not accept raw writes. Use a registered mutation, or Schema.configure({ rawWrites: true }).",
+      };
+    }
+    return this.#transact(message, actor);
+  }
+
+  /** A raw write the server itself makes (collaborative text), whatever `rawWrites` says. */
+  #transact(message: TransactMessage, actor: Id): AckMessage | RejectMessage {
     if (!this.acceptedSchemas.has(message.schema)) {
       return {
         kind: "reject",
@@ -635,7 +650,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     } catch (cause) {
       return { kind: "reject", mutationId: "collab", reason: cause instanceof Error ? cause.message : String(cause), code: "invalid" };
     }
-    const committed = this.transact(
+    const committed = this.#transact(
       {
         kind: "transact",
         schema: message.schema,
