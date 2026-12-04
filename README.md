@@ -114,19 +114,20 @@ What neither gives you is the part in the example above. Convex checks auth in c
 
 ## Benchmark
 
-Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. The middle of three runs, [run 47118224352](https://github.com/christianalfoni/triple-sdk/actions/runs/47118224352).
+Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. The middle of three runs, [run 47335047902](https://github.com/christianalfoni/triple-sdk/actions/runs/47335047902).
 
 | | Typical update | Slowest 1% | With 15 ms delay each way | Burst writes kept up | Server memory |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| triple-sdk, membership | 42.73 ms | 80.13 ms | 77.82 ms | 808 / 808 | 327 MB |
-| Convex | 134.15 ms | 465.72 ms | 151.61 ms | 629 / 807 | 1,517 MB |
-| Triplit | 67.82 ms | 85.51 ms | 83.83 ms | 807 / 807 | 183 MB |
+| triple-sdk, membership | 42.25 ms | 70.00 ms | 79.81 ms | 808 / 808 | 425 MB |
+| triple-sdk, team from the sign-in | 39.86 ms | 73.37 ms | 125.91 ms | 804 / 804 | 410 MB |
+| Convex | 143.00 ms | 221.38 ms | 172.50 ms | 600 / 806 | 1,462 MB |
+| Triplit | 82.25 ms | 98.06 ms | 109.15 ms | 808 / 808 | 219 MB |
 
-Steady load is a write every 500 ms. Typical update and the slowest 1% are how long until another screen shows it. The delay column is that typical time when each message waits about 15 ms going out and again coming back. The slowest 1% on that delay was 218.69 ms, 325.37 ms, and 119.69 ms.
+Steady load is a write every 500 ms. Typical update and the slowest 1% are how long until another screen shows it. The delay column is that typical time when each message waits about 15 ms going out and again coming back. The slowest 1% on that delay was 184.88 ms (membership), 190.91 ms (sign-in), 240.22 ms (Convex), and 137.38 ms (Triplit). Membership compares with Convex, which checks membership the same way. The sign-in row is Triplit's rule, `team = $session.team`: faster without delay, slower with it, and that delay cost is not explained yet.
 
 Burst is 4 users writing every 50 ms without waiting. Kept up is how many of those writes the server finished, out of how many were sent.
 
-Server memory is from the steady test on this same run. Triplit uses less memory than triple-sdk. The speed in the table is update time and keeping up with writes, not memory.
+Server memory is from the steady test on this same run. Triplit uses about half the memory of triple-sdk. Ours rose with the access work (327 MB before) and is not investigated yet.
 
 Triplit's SQLite adapter uses `synchronous=NORMAL`, which fsyncs at checkpoint. Triplit's confirm is a local return. Details are in [Performance](docs/performance.md#sustained-load).
 

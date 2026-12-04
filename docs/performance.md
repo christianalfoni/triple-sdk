@@ -183,28 +183,26 @@ The workflow is `.github/workflows/bench-compare.yml`. `workflow_dispatch` is re
 
 ### Sustained load
 
-> The "claim" rows below were measured when that grant was written as "the connection's caller is the team". It is now the role `["$auth.teamId", "=", "team"]`, the same rule as Triplit's `team = $session.team`. Between the two, the compare harness briefly ran claim on the membership role by mistake. The rows need a new run.
+[Run 47335047902](https://github.com/christianalfoni/triple-sdk/actions/runs/47335047902) on `ubuntu-latest`, commit `fe72f8a`, after the access work and the write-path fixes that followed it. The run before those fixes, [47332057394](https://github.com/christianalfoni/triple-sdk/actions/runs/47332057394), had membership at 55.26 ms. The earlier published run, [47118224352](https://github.com/christianalfoni/triple-sdk/actions/runs/47118224352) at commit `77d6083`, had 42.73 ms with the live stream unfiltered. 20 teams × 500 issues. 200 subscribers in 4 processes, one connection each. Each subscriber watches an open count, a filtered open list, or one issue. Four writers, one write every 500 ms, for 12 s after 4 s of warmup. Three runs. The median below is the middle of the three runs' own percentiles. Spread is the lowest and highest of those three. The delayed profile is a new database for each system, then the same proxy.
 
-[Run 47118224352](https://github.com/christianalfoni/triple-sdk/actions/runs/47118224352) on `ubuntu-latest`, commit `77d6083`. 20 teams × 500 issues. 200 subscribers in 4 processes, one connection each. Each subscriber watches an open count, a filtered open list, or one issue. Four writers, one write every 500 ms, for 12 s after 4 s of warmup. Three runs. The median below is the middle of the three runs' own percentiles. Spread is the lowest and highest of those three. The delayed profile is a new database for each system, then the same proxy.
-
-Two triple-sdk grants ran in this same job. **Membership** is the headline: an issue is visible when its team is in the teams of `members` rows whose user is the caller, one check for a `find({ team })`. **Claim** is the session team, the same shape as Triplit's token: the connection actor is the team, `where({ team: me })`, with no membership read.
+Two triple-sdk grants ran in this same job. **Membership** is the headline: an issue is visible when its team is in the teams of `members` rows whose user is the caller, one check for a `find({ team })`. **Claim** is the team from the sign-in, the same rule as Triplit's token: the role `["$auth.teamId", "=", "team"]`, with no membership read.
 
 Convex verifies an RS256 JWT when the connection authenticates. `ctx.auth.getUserIdentity()` reads that identity. The queries and `setStatus` look up `(user, team)` on `members.by_user_team`. Triplit's user token carries `sub` and `team`, and the issues rule is `team = $session.team`. Triplit's seed still uses a service token. The clients do not.
 
 | system | profile | runs | median p50 | p50 spread | median p95 | median p99 | median samples | server CPU | server RSS |
 | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: |
-| triple-sdk, membership | loopback | 3 | 42.73 ms | 38.09–43.67 | 66.34 ms | 80.13 ms | 656 | 2,313 ms | 327.2 MB |
-| triple-sdk, membership | netem | 3 | 77.82 ms | 74.89–93.32 | 196.35 ms | 218.69 ms | 656 | 1,721 ms | 226.5 MB |
-| triple-sdk, claim | loopback | 3 | 36.95 ms | 36.81–39.75 | 63.08 ms | 69.20 ms | 656 | 1,548 ms | 193.6 MB |
-| triple-sdk, claim | netem | 3 | 157.87 ms | 151.15–173.71 | 201.24 ms | 218.26 ms | 662 | 1,779 ms | 194.3 MB |
-| Convex, pinned digest | loopback | 3 | 134.15 ms | 122.67–144.21 | 226.42 ms | 465.72 ms | 662 | 160.69% peak | 1,516.5 MB |
-| Convex, pinned digest | netem | 3 | 151.61 ms | 143.87–170.03 | 206.71 ms | 325.37 ms | 656 | 150.47% peak | 1,291.3 MB |
-| Triplit 1.0.50, pinned digest | loopback | 3 | 67.82 ms | 60.02–71.93 | 80.69 ms | 85.51 ms | 680 | 100.27% peak | 183.3 MB |
-| Triplit 1.0.50, pinned digest | netem | 3 | 83.83 ms | 83.18–97.62 | 109.04 ms | 119.69 ms | 680 | 98.70% peak | 176.1 MB |
+| triple-sdk, membership | loopback | 3 | 42.25 ms | 41.65–44.3 | 65.12 ms | 70 ms | 656 | 3288.53 ms | 424.89 MB |
+| triple-sdk, membership | netem | 3 | 79.81 ms | 79.29–100.55 | 161.65 ms | 184.88 ms | 662 | 3704.11 ms | 405.46 MB |
+| triple-sdk, claim | loopback | 3 | 39.86 ms | 38.95–44.91 | 68.06 ms | 73.37 ms | 662 | 3057.47 ms | 410.03 MB |
+| triple-sdk, claim | netem | 3 | 125.91 ms | 122.92–141.69 | 176.17 ms | 190.91 ms | 662 | 3255.43 ms | 433.84 MB |
+| Convex, pinned digest | loopback | 3 | 143 ms | 138.81–153.89 | 192.4 ms | 221.38 ms | 662 | 151.76% peak | 1462.27 MB |
+| Convex, pinned digest | netem | 3 | 172.5 ms | 164.68–176.75 | 225.99 ms | 240.22 ms | 668 | 141.41% peak | 1303.55 MB |
+| Triplit 1.0.50, pinned digest | loopback | 3 | 82.25 ms | 82.07–88.38 | 94.68 ms | 98.06 ms | 674 | 62.48% peak | 218.8 MB |
+| Triplit 1.0.50, pinned digest | netem | 3 | 109.15 ms | 104.41–115.65 | 130.97 ms | 137.38 ms | 680 | 96.71% peak | 126.6 MB |
 
-Convex's digest is `sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4`. Triplit's is `sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992`. Every steady run finished 132–136 writes, confirmed all of them, and recorded 0 rejections, so all three kept the 500 ms schedule. Count, list, and detail all contributed samples. The proxy added 35.09 ms to the membership p50, 120.92 ms to the claim p50, 17.46 ms to Convex, and 16.01 ms to Triplit. Membership netem p99 is 218.69 ms against Triplit's 119.69 ms.
+Convex's digest is `sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4`. Triplit's is `sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992`. Every steady run finished 132–136 writes, confirmed all of them, and recorded 0 rejections, so all four kept the 500 ms schedule. The proxy should add about 30 ms to any system: one trip from the writer to the server and one from the server to the reader. It added 29.50 ms to Convex, 26.90 ms to Triplit, 37.56 ms to membership, and 86.05 ms to claim. The claim extra is ours and not explained: locally, with one subscriber behind a 15 ms proxy, claim and membership both add 30 ms. It was there in the earlier run too (120.92 ms). Memory rose with the access work: membership 327 → 425 MB and claim 194 → 410 MB on loopback. That is not investigated yet.
 
-Confirm time is how long the writer's call waited for the server ack. Visible time is when another subscriber saw the write. On membership loopback the median confirm p50 was 20.53 ms and the median confirm p99 was 47.75 ms, against a visible p50 of 42.73 ms. Triplit's writer call returned in 0.17–0.19 ms. That is a local return, not a server ack.
+Confirm time is how long the writer's call waited for the server ack. Visible time is when another subscriber saw the write. On membership loopback the middle run's confirm p50 was 16.14 ms, against a visible p50 of 42.25 ms. Triplit's writer call returned in 0.14–0.15 ms. That is a local return, not a server ack.
 
 triple-sdk's CPU column is `process.cpuUsage` over that run. Convex and Triplit are peak `docker stats` percent. Convex's loopback RSS is 1,517 MB because each signed-in subscriber runs their own copy of the team query.
 
@@ -214,14 +212,14 @@ One loopback probe, 4 writers issuing a write every 50 ms for 8 s after 2 s of w
 
 | system | issued | confirmed | confirm p50 | confirm p99 | visible p50 | visible p99 | samples |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| triple-sdk, membership | 808 | 808 | 31.31 ms | 67.91 ms | 55.94 ms | 92.55 ms | 4,386 |
-| triple-sdk, claim | 806 | 806 | 14.50 ms | 44.73 ms | 40.36 ms | 61.59 ms | 4,384 |
-| Convex | 807 | 629 | 12,136.75 ms | 19,166.79 ms | 12,267.34 ms | 19,150.47 ms | 3,129 |
-| Triplit | 807 | 807 | 0.18 ms | 0.40 ms | 130.35 ms | 192.97 ms | 4,400 |
+| triple-sdk, membership | 808 | 808 | 40.67 ms | 90.37 ms | 69.13 ms | 133.75 ms | 4,406 |
+| triple-sdk, claim | 804 | 804 | 35.59 ms | 97.32 ms | 61.57 ms | 119.08 ms | 4,372 |
+| Convex | 806 | 600 | 12,688.04 ms | 19,426.55 ms | 12,647.47 ms | 19,480.86 ms | 2,941 |
+| Triplit | 808 | 808 | 0.10 ms | 0.17 ms | 157.91 ms | 219.77 ms | 4,396 |
 
-Membership confirms stayed inside the 10 ms flush window: queue wait p50 was 10.15 ms and p99 was 11.11 ms. They did not grow through the run. Visible p99 is 92.55 ms, under Triplit's 192.97 ms. Convex issued 807 and confirmed 629 before the drain ended; its visible p50 was 12.3 s. An earlier probe on the pre-batch server, [run 47116085371](https://github.com/christianalfoni/triple-sdk/actions/runs/47116085371), had the same shape for Convex (806 issued, 428 confirmed, visible p50 15.2 s). That row is recorded here and the harness was left as it is.
+Membership queue wait p50 was 10.19 ms and p99 17.71 ms, so confirms stayed near the 10 ms flush window. Visible p99 is 133.75 ms, under Triplit's 219.77 ms. Convex issued 806 and confirmed 600 before the drain ended; its visible p50 was 12.6 s, the same shape as the earlier runs.
 
-On the membership probe the server recorded 201 flushes, batch p50 of 4 (max 8), WAL commit p50 0.51 ms and p99 3.65 ms, prepare p50 0.39 ms, mutation p50 0.05 ms, grant p50 0.13 ms, 1,734 query re-runs at p50 3.43 ms and p99 8.32 ms (8 queries in a typical walk), function-result encode p99 0.07 ms, and socket send p50 2.24 ms to 200 subscribers. The walk is the cost. The fsync is not. The claim probe was the same shape with a slightly smaller walk (6 queries, re-run p99 7.59 ms) and visible p99 61.59 ms.
+On the membership probe the server recorded 158 flushes, batch p50 of 5 (max 9), WAL commit p50 0.41 ms and p99 3.19 ms, prepare p50 1.82 ms per flush, mutation p50 0.13 ms, 1,418 query re-runs at p50 5.58 ms and p99 15.24 ms (8 queries in a typical walk), and socket send p50 1.63 ms to 200 subscribers. Before the write-path fixes the same probe had prepare at 12.25 ms and re-runs at 9.45 ms (run 47332057394); the cause was a SQL read of the storage version on every access check. The claim probe was the same shape: re-runs p50 5.2 ms, visible p99 119.08 ms.
 
 Durability: triple-sdk uses SQLite, WAL, and `synchronous=FULL`, so every commit fsyncs. Triplit's server adapter sets WAL and `synchronous=NORMAL`, which fsyncs at checkpoint; a power loss can roll back recent commits. Convex's `SqlitePersistence::new` sets neither pragma, so the connection keeps SQLite's default rollback journal and `synchronous=FULL`, which fsyncs the journal on commit. This harness does not change their pragmas. The query cap was the library default, 100 ms. Convex's query cap was 2048 (image default 16) and its mutation cap was 128. The delayed profile is a proxy, about 15 ms ± 5 ms each way. The CPU instruments still differ, and Triplit's seed still uses a service token.
 

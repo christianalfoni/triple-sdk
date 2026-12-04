@@ -169,6 +169,8 @@ p { font-size: 28px; line-height: 1.45; }
 .tbl { font-size: 26px; width: 100%; color: #121826; }
 .dark .tbl { color: #EEF1F6; }
 .tbl .hrow { background: #E1E7F7; }
+.card .tbl .hrow { background: transparent; }
+.card .tbl .hrow th { border-bottom: 2px solid currentColor; }
 .dark .tbl .hrow { background: #26324A; }
 .tbl .win { background: #F8E2D2; }
 .tbl.mono { font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 24px; }
