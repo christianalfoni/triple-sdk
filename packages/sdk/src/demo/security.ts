@@ -10,7 +10,7 @@ import * as Y from "yjs";
 import { TripleServer } from "../sdk/server/server.ts";
 import { rowWriteAllowed } from "../sdk/shared/access.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
-import { Query as Fn } from "../sdk/shared/fnquery.ts";
+import { FunctionQuery, Query as Fn, defineRegistry, executeFunctionQuery, readsCaller } from "../sdk/shared/fnquery.ts";
 import type { StreamMessage } from "../sdk/shared/protocol.ts";
 import { Query, toPayload } from "../sdk/shared/query.ts";
 import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
@@ -303,6 +303,105 @@ async function testAckFields(): Promise<void> {
   check("…without the owner-only notes", !has(subjects, "issue/notes"), JSON.stringify(subjects));
 }
 
+/**
+ * Two admins: the `admin` flag grants the row, but `notes` is the owner's
+ * alone. Their runs must not be shared, or the second admin gets the first
+ * admin's notes from the shared result. The same goes for a query that reads
+ * the caller through a context it named differently, or reached some other way.
+ */
+async function testSharedRuns(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string(), notes: Schema.string(), owner: Schema.ref(User) })
+    .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
+    .rules({ read: ["owner", "admin"], update: ["owner"], fields: { notes: { read: ["owner"] } } });
+  const app = AppSchema.build({ user: User, issue: Issue });
+  const open = app.query(async (db) => db.issues.where({ status: "open" }).select({ title: true, notes: true }));
+  const whoAmI = app.query(async (_db, c) => c.auth?._id ?? null);
+  const viaArgs = app.query(async (_db, ...rest) => (rest[0] as { auth: { _id: string } | null }).auth?._id ?? null);
+  const server = new TripleServer({
+    app,
+    queries: defineRegistry({ [open.hash]: open, [whoAmI.hash]: whoAmI, [viaArgs.hash]: viaArgs }),
+  });
+  const seed = server.transaction();
+  for (const name of ["x", "y"]) {
+    seed.edit(app.$Auth, `$Auth_${name}`).isAdmin = true;
+    seed.edit(User, `user_${name}`).name = name;
+    seed.edit(User, `user_${name}`).auth = { _id: `$Auth_${name}` };
+  }
+  const issue = seed.edit(Issue, "issue_1");
+  issue.title = "Fix login";
+  issue.status = "open";
+  issue.notes = "x's private note";
+  issue.owner = { _id: "user_x" };
+  server.commit(seed);
+
+  const watch = (hash: string, actor: string) =>
+    server.functions.watch({ kind: "fn", schema: app.schema.hash, hash, args: {}, watch: true }, actor);
+  const asX = await watch(open.hash, "$Auth_x");
+  check("the owner admin sees their notes", JSON.stringify(asX.result).includes("private note"));
+  const asY = await watch(open.hash, "$Auth_y");
+  check("another admin does not get them from a shared run", !JSON.stringify(asY.result).includes("private note"), JSON.stringify(asY.result));
+
+  // Flag-only rules: both admins are one access class, so only the function
+  // itself can say it reads the caller.
+  const Flags = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const Doc = Flags.from({ title: Schema.string() }).roles({ admin: "$auth.isAdmin" }).rules({ read: ["admin"], update: ["admin"] });
+  const flagApp = Flags.build({ doc: Doc });
+  const flagWho = flagApp.query(async (_db, c) => c.auth?._id ?? null);
+  const flagArgs = flagApp.query(async (_db, ...rest) => (rest[0] as { auth: { _id: string } | null }).auth?._id ?? null);
+  const flagServer = new TripleServer({
+    app: flagApp,
+    queries: defineRegistry({ [flagWho.hash]: flagWho, [flagArgs.hash]: flagArgs }),
+  });
+  const flagSeed = flagServer.transaction();
+  flagSeed.edit(flagApp.$Auth, "$Auth_x").isAdmin = true;
+  flagSeed.edit(flagApp.$Auth, "$Auth_y").isAdmin = true;
+  flagServer.commit(flagSeed);
+  const flagWatch = (hash: string, actor: string) =>
+    flagServer.functions.watch({ kind: "fn", schema: flagApp.schema.hash, hash, args: {}, watch: true }, actor);
+  void whoAmI;
+  void viaArgs;
+
+  const meX = await flagWatch(flagWho.hash, "$Auth_x");
+  const meY = await flagWatch(flagWho.hash, "$Auth_y");
+  check("a query that reads c.auth is not shared across callers", meX.result === "$Auth_x" && meY.result === "$Auth_y", `${meX.result} / ${meY.result}`);
+  const argX = await flagWatch(flagArgs.hash, "$Auth_x");
+  const argY = await flagWatch(flagArgs.hash, "$Auth_y");
+  check("…nor one that reaches it without naming it", argX.result === "$Auth_x" && argY.result === "$Auth_y", `${argX.result} / ${argY.result}`);
+}
+
+/** Which shapes count as reading the caller. Unsure means yes. */
+async function testReadsCaller(): Promise<void> {
+  const cases: [string, Function, boolean][] = [
+    ["no context", async (db: unknown) => db, false],
+    ["unused _ctx", async (db: unknown, _ctx: unknown, args: unknown) => [db, args], false],
+    ["destructured without auth", async (db: unknown, { now }: { now?: number }) => [db, now], false],
+    ["destructured auth", async (db: unknown, { auth }: { auth: unknown }) => [db, auth], true],
+    ["renamed auth", async (db: unknown, { auth: me }: { auth: unknown }) => [db, me], true],
+    ["destructured rest", async (db: unknown, { ...all }: object) => [db, all], true],
+    ["c.auth", async (db: unknown, c: { auth: unknown }) => [db, c.auth], true],
+    ["context passed along", async (db: unknown, c: unknown) => [db, String(c)], true],
+    ["rest parameters", async (...all: unknown[]) => all, true],
+    ["arguments", async function (this: unknown) { return arguments; }, true],
+  ];
+  for (const [label, fn, expected] of cases) {
+    check(`readsCaller: ${label} → ${expected}`, readsCaller(fn) === expected, fn.toString());
+  }
+
+  // The net: a run marked shared that touches auth fails, rather than answering for everyone.
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const app = AppSchema.build({ doc: AppSchema.from({ title: Schema.string() }) });
+  const sneaky = new FunctionQuery(async (_db, c) => c.auth?._id ?? null);
+  let failed = false;
+  try {
+    await executeFunctionQuery({ query: sneaky, args: {}, store: new TripleServer({ app }).storage, schema: app.schema, actor: "$Auth_x", shared: true });
+  } catch {
+    failed = true;
+  }
+  check("a shared run that reads auth fails closed", failed);
+}
+
 export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
@@ -311,6 +410,8 @@ export async function testSecurity(): Promise<void> {
   await testStream();
   await testWriteStates();
   await testAckFields();
+  await testSharedRuns();
+  await testReadsCaller();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

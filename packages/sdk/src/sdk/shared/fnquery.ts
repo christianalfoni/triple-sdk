@@ -1724,9 +1724,70 @@ export function executionKey(
   return query.readsMe ? `${base}\u0000${actor}` : base;
 }
 
-function readsCaller(fn: Function): boolean {
+/**
+ * May this function read the caller? This decides, before any run, whether
+ * callers can share an execution, so it errs toward "yes": a query is shared
+ * only when its source shows it cannot reach `auth` — no second parameter, a
+ * destructured one that does not name `auth`, or a named one the body never
+ * mentions (`_ctx`). A rest parameter, `arguments`, or anything this reader
+ * does not understand counts as reading it. The run itself enforces the
+ * answer: see `executeFunctionQuery`'s `shared`.
+ */
+export function readsCaller(fn: Function): boolean {
   const source = fn.toString();
-  return /,\s*\{[^}]*\bauth\b/.test(source) || /\bctx\.auth\b/.test(source);
+  const parsed = parameters(source);
+  if (!parsed) return true;
+  const { params, body } = parsed;
+  if (params.slice(0, 2).some((param) => param.startsWith("..."))) return true;
+  if (/\barguments\b/.test(body)) return true;
+  const ctx = params[1]?.replace(/=[\s\S]*$/, "").trim();
+  if (!ctx) return false;
+  if (ctx.startsWith("{")) return ctx.includes("...") || /\bauth\b/.test(ctx);
+  if (!/^[A-Za-z_$][\w$]*$/.test(ctx)) return true;
+  return new RegExp(`(?<![\\w$.])${ctx.replace(/\$/g, "\\$")}(?![\\w$])`).test(body);
+}
+
+/** The parameter list and the rest of a function's source, or undefined when it does not parse. */
+function parameters(source: string): { params: string[]; body: string } | undefined {
+  let text = source.trim().replace(/^async(?=[\s(])\s*/, "");
+  const single = /^([A-Za-z_$][\w$]*)\s*=>/.exec(text);
+  if (single) return { params: [single[1]!], body: text.slice(single[0].length) };
+  text = text.replace(/^function\s*\*?\s*[\w$]*\s*/, "");
+  if (!text.startsWith("(")) return undefined;
+  let depth = 0;
+  let quote: string | undefined;
+  const params: string[] = [];
+  let current = "";
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]!;
+    if (quote) {
+      current += char;
+      if (char === "\\") current += text[++index] ?? "";
+      else if (char === quote) quote = undefined;
+      continue;
+    }
+    if (char === '"' || char === "'" || char === "`") {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === "(" || char === "{" || char === "[") {
+      depth++;
+      if (depth === 1 && char === "(") continue;
+    } else if (char === ")" || char === "}" || char === "]") {
+      depth--;
+      if (depth === 0 && char === ")") {
+        if (current.trim()) params.push(current.trim());
+        return { params, body: text.slice(index + 1) };
+      }
+    } else if (char === "," && depth === 1) {
+      params.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  return undefined;
 }
 
 export function isFunctionQuery(value: unknown): value is FunctionQuery<object, unknown> {
@@ -1808,6 +1869,12 @@ export async function executeFunctionQuery(options: {
   cache?: FindCache;
   /** Predicates this re-run's write changed, per entity. Absent on the first run. */
   written?: ReadonlyMap<string, ReadonlySet<string>>;
+  /**
+   * This run's result goes to every caller in the access class. Reading
+   * `auth` then fails the run instead of handing one caller's answer to the
+   * rest. The server sets it whenever `readsCaller` said the query is safe to share.
+   */
+  shared?: boolean;
 }): Promise<ExecutedQuery> {
   const limits = resolveFnLimits(options.limits);
   const log = new ReadCapture(options.query.hash, limits, performance.now());
@@ -1816,11 +1883,19 @@ export async function executeFunctionQuery(options: {
   const sets = querySets(db, options.schema, options.actor ?? "");
   let returned: unknown;
   try {
-    returned = await options.query.fn(
-      sets,
-      { auth: callerAuth(options.store, options.schema.entities, options.actor) },
-      options.args as never,
-    );
+    const auth = callerAuth(options.store, options.schema.entities, options.actor);
+    const hash = options.query.hash;
+    const ctx = options.shared
+      ? {
+          get auth(): never {
+            throw new FnQueryError(
+              "failed",
+              `Function query "${hash}" read auth in a run shared across callers. Name the context parameter so the build can see it.`,
+            );
+          },
+        }
+      : { auth };
+    returned = await options.query.fn(sets, ctx, options.args as never);
   } catch (cause) {
     if (cause instanceof FnQueryError) throw cause;
     const detail = cause instanceof Error ? cause.message : String(cause);

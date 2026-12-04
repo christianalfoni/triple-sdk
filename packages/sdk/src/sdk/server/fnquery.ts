@@ -670,6 +670,7 @@ export class FunctionQueryHost {
         actor,
         cache,
         written,
+        shared: !query.readsMe,
       });
       if (this.server.storage.version === version) return out;
     }

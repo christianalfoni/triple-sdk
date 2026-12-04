@@ -60,7 +60,6 @@ export function accessGrants(
   }
   parts.push(authFields(auth));
   let direct = false;
-  let universal = true;
   let anyRules = false;
   for (const [name, entity] of Object.entries(schema.entities)) {
     if (name === "$Auth") continue;
@@ -73,22 +72,33 @@ export function accessGrants(
       const compiled = compileRole(entity, path);
       role[roleName] = compiled.kind === "flag" ? auth?.[compiled.field] === true : false;
     }
-    // Role names only. A where is applied later, to the row the query found.
-    const open = grantedByFlags(ruleList(fn)?.read, role);
-    if (!open) universal = false;
+    // Every list a read passes through: the row's, and each field's. A list the
+    // caller's flags already grant reads nothing about the caller. One that is
+    // not granted, and names a direct role (`owner.auth`), answers differently
+    // per caller, so the run is keyed by the caller. A where is applied later,
+    // to the row the query found.
+    const list = ruleList(fn);
+    const reads = [list?.read, ...Object.values(list?.fields ?? {}).map((bits) => bits?.read)];
+    for (const terms of reads) {
+      if (!terms || grantedByFlags(terms, role)) continue;
+      for (const roleName of rolesNamed(terms)) {
+        const path = roles?.[roleName];
+        if (path === undefined) continue;
+        const compiled = compileRole(entity, path);
+        if (compiled.kind === "path" && !compiled.steps.some((step) => step.kind === "many")) direct = true;
+      }
+    }
     for (const [roleName, path] of Object.entries(roles ?? {})) {
       const compiled = compileRole(entity, path);
       if (compiled.kind === "flag") continue;
       if (compiled.steps.some((step) => step.kind === "many")) {
         const ids = [...anchorIds(store, compiled, actor, keys)].sort();
         parts.push(`pick:${name}:${roleName}:${ids.join(",")}`);
-      } else if (!open) {
-        direct = true;
       }
     }
   }
   if (!anyRules) return { key: "*", deps: emptyDeps() };
-  if (direct && !universal) parts.push(`id:${actor}`);
+  if (direct) parts.push(`id:${actor}`);
   parts.sort();
   return { key: parts.join("|"), deps: { keys, ranges: [], widened: false } };
 }
@@ -561,6 +571,11 @@ export function assertRolePaths(entities: Record<string, EntityDef>): void {
 }
 
 /** A clause grants from auth booleans alone when every role it names is a flag that holds. A where is ignored here. */
+/** The role names a verb list mentions, as plain entries or inside a clause. */
+function rolesNamed(terms: readonly RuleTermInput[]): string[] {
+  return terms.flatMap((term) => (typeof term === "string" ? [term] : [...(term.roles ?? [])]));
+}
+
 function grantedByFlags(
   terms: readonly RuleTermInput[] | undefined,
   role: Readonly<Record<string, boolean>>,
