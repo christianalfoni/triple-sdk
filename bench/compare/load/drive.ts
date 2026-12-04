@@ -63,7 +63,7 @@ type RunRow = {
   /** Phase timings from the triple-sdk server, when WRITE_TRACE is on. */
   trace?: Record<string, number>;
   /** The server's longest pauses in this run: garbage collection and event-loop lag, in ms. */
-  pauses?: { gcMax: number; gcP99: number; gcN: number; lagMax: number; lagP99: number; stalls?: StallPhases };
+  pauses?: { gcMax: number; gcP99: number; gcN: number; lagMax: number; lagP99: number; walMax: number; checkpointMax: number; stalls?: StallPhases };
 };
 
 /** Stalls over 50 ms in one run, by phase: how many, and the longest. */
@@ -403,6 +403,8 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
           gcN: t.gcN ?? 0,
           lagMax: t.lagMax ?? 0,
           lagP99: t.lagP99 ?? 0,
+          walMax: t.walMax ?? 0,
+          checkpointMax: t.checkpointMax ?? 0,
           stalls: stallLog ? stallPhases(stallLog, run) : undefined,
         };
       }
@@ -727,14 +729,16 @@ function markdown(rows: RunRow[]): string {
     "",
     "Stalls over 50 ms are also placed on the run's timeline, as count (longest): while the clients connect and register their watches, in the warmup, in the measured window, and after it. Only the measured window feeds the latency columns.",
     "",
-    "| system | profile | run | p99 | confirm p99 | longest gc | gc pauses | longest lag | lag p99 | stalls: connect | warmup | measured | after |",
-    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "`commit` is the longest SQLite COMMIT, on the main thread. `checkpoint` is the longest WAL checkpoint, which runs on a worker thread.",
+    "",
+    "| system | profile | run | p99 | confirm p99 | longest gc | gc pauses | longest lag | lag p99 | longest commit | longest checkpoint | stalls: connect | warmup | measured | after |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
   );
   for (const row of rows) {
     if (!row.pauses) continue;
     const p = row.pauses;
     lines.push(
-      `| ${row.system} | ${row.profile} | ${row.run} | ${row.p99 ?? ""} ms | ${row.confirmP99 ?? ""} ms | ${round(p.gcMax)} ms | ${p.gcN} | ${round(p.lagMax)} ms | ${round(p.lagP99)} ms | ${stallCell(p.stalls?.connect)} | ${stallCell(p.stalls?.warmup)} | ${stallCell(p.stalls?.measured)} | ${stallCell(p.stalls?.after)} |`,
+      `| ${row.system} | ${row.profile} | ${row.run} | ${row.p99 ?? ""} ms | ${row.confirmP99 ?? ""} ms | ${round(p.gcMax)} ms | ${p.gcN} | ${round(p.lagMax)} ms | ${round(p.lagP99)} ms | ${round(p.walMax)} ms | ${round(p.checkpointMax)} ms | ${stallCell(p.stalls?.connect)} | ${stallCell(p.stalls?.warmup)} | ${stallCell(p.stalls?.measured)} | ${stallCell(p.stalls?.after)} |`,
     );
   }
   lines.push(
