@@ -5,23 +5,17 @@
 </div>
 <div class="split">
 <div class="col">
-<p class="code"><span class="cm">// “My open issues”: the answer depends on who asks</span><br><span class="kw">export const</span> openForMe = app.<span class="fn">query</span>(<span class="kw">async</span> (db, { auth }) =&gt;<br>&#160;&#160;db.issues<br>&#160;&#160;&#160;&#160;.<span class="fn">where</span>({ owner: { auth }, status: Query.<span class="fn">not</span>(<span class="st">"done"</span>) })<br>&#160;&#160;&#160;&#160;.<span class="fn">select</span>({ title: <span class="kw">true</span>, status: <span class="kw">true</span> }));<br><br><span class="cm">// “Team issues”: the same answer for every teammate</span><br><span class="kw">export const</span> teamIssues = app.<span class="fn">query</span>(<br>&#160;&#160;<span class="kw">async</span> (db, _ctx, { team }) =&gt;<br>&#160;&#160;&#160;&#160;db.issues.<span class="fn">where</span>({ team, status: <span class="st">"open"</span> })<br>&#160;&#160;&#160;&#160;&#160;&#160;.<span class="fn">select</span>({ title: <span class="kw">true</span>, status: <span class="kw">true</span> }));</p>
-<div class="card" style="padding:24px 32px">
-<p class="cs"><span class="c">auth</span> is the signed-in caller’s $Auth row: from the connection on the server, from the client’s <span class="c">auth</span> option on the device. Never an argument. The same function runs on the device first, then on the server.</p>
-</div>
+<p class="code"><span class="cm">// “My open issues”: the answer depends on who asks</span><br><span class="kw">export const</span> openForMe = app.<span class="fn">query</span>(<span class="kw">async</span> (db, { auth }) =&gt;<br>&#160;&#160;db.issues<br>&#160;&#160;&#160;&#160;.<span class="fn">where</span>({ owner: { auth }, status: Query.<span class="fn">not</span>(<span class="st">"done"</span>) })<br>&#160;&#160;&#160;&#160;.<span class="fn">select</span>({<br>&#160;&#160;&#160;&#160;&#160;&#160;title: <span class="kw">true</span>,<br>&#160;&#160;&#160;&#160;&#160;&#160;status: <span class="kw">true</span>,<br>&#160;&#160;&#160;&#160;&#160;&#160;team: { name: <span class="kw">true</span> },<br>&#160;&#160;&#160;&#160;}));<br><br><span class="cm">// “Team issues”: the same answer for every teammate</span><br><span class="kw">export const</span> teamIssues = app.<span class="fn">query</span>(<br>&#160;&#160;<span class="kw">async</span> (db, _ctx, { team }) =&gt;<br>&#160;&#160;&#160;&#160;db.issues.<span class="fn">where</span>({ team, status: <span class="st">"open"</span> })<br>&#160;&#160;&#160;&#160;&#160;&#160;.<span class="fn">select</span>({ title: <span class="kw">true</span>, status: <span class="kw">true</span> }));</p>
 </div>
 <div class="col">
 <div class="card cool" style="padding:24px 28px">
 <p class="kicker">SHARED</p>
 <div class="mini-row"><p class="mini">1 run</p><x-shape kind="arrow-right" class="mini-arrow"></x-shape><p class="mini">50 screens</p></div>
-<p class="cs">50 people on team_web have “Team issues” open. The answer can’t differ, so the server runs it once.</p>
 </div>
 <div class="card warm" style="padding:24px 28px">
 <p class="kicker o">PER CALLER</p>
 <div class="mini-row"><p class="mini">50 runs</p><x-shape kind="arrow-right" class="mini-arrow"></x-shape><p class="mini">50 screens</p></div>
-<p class="cs">“My open issues” reads <span class="c">auth</span>, so each person gets their own run.</p>
 </div>
-<p class="small">How the server knows: it reads the function’s parameters before running. Can it reach <span class="c">auth</span>, or unclear? Per caller. A shared run that touches <span class="c">auth</span> fails rather than leak an answer.</p>
 </div>
 </div>
 <aside>Two queries for two screens. openForMe is "My open issues": it destructures auth, the signed-in caller, so the answer depends on who asks. teamIssues is "Team issues": it takes the team as an argument and ignores the context (_ctx), so every teammate who opens the screen for team_web would get the same answer. That difference decides whether the server can share work. Shared: 50 people on team_web have Team issues open; the server runs it once and sends the same result to all 50. Per caller: My open issues runs once per person. How the server knows, before any run: it reads the function's parameters. No second parameter, a destructured one that does not name auth, or a named one the body never uses means it cannot reach auth, so it may be shared. Anything it cannot tell for sure counts as reading the caller, which is the safe choice. If a run marked shared touches auth anyway, the run fails closed rather than handing one person's answer to others. The rules also take part: people only share a run when their access rules resolve the same way, which is the sharing slide in the access section. Mechanics: where with an equality is an index lookup; select names the fields; the result must be JSON. client.watch(fn, args) subscribes; client.run is one-shot.</aside>

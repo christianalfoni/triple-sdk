@@ -6,7 +6,6 @@
 <div class="split-even">
 <div class="col">
 <p class="code"><span class="kw">export const</span> closeIssue = app.<span class="fn">mutation</span>(<br>&#160;&#160;<span class="kw">async</span> (db, _ctx, { id }) =&gt; {<br>&#160;&#160;&#160;&#160;<span class="kw">await</span> db.issues.<span class="fn">update</span>(id, {<br>&#160;&#160;&#160;&#160;&#160;&#160;status: <span class="st">"done"</span>,<br>&#160;&#160;&#160;&#160;&#160;&#160;closedAt: db.<span class="fn">now</span>(),<br>&#160;&#160;&#160;&#160;});<br>&#160;&#160;});<br><br><span class="cm">// on the client</span><br>client.<span class="fn">mutate</span>(closeIssue, { id: <span class="st">"issue_17"</span> });</p>
-<p class="small"><span class="c">mutate</span> returns the function’s return value: the server’s when online, the local one when offline and queued.</p>
 </div>
 <table class="tbl">
 <tr class="hrow"><th style="width:48%">Call</th><th>Effect</th></tr>

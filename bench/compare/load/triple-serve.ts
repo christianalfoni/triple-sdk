@@ -6,7 +6,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { TripleServer } from "../../../packages/sdk/src/sdk/server/server.ts";
 import { SqliteStorage } from "../../../packages/sdk/src/sdk/server/sqlite.ts";
 import { listenTripleSockets } from "../../../packages/sdk/src/sdk/server/ws.ts";
-import { tracePhase } from "../../../packages/sdk/src/sdk/server/writetrace.ts";
+import { onLongBlock, tracePhase } from "../../../packages/sdk/src/sdk/server/writetrace.ts";
 import { PerformanceObserver } from "node:perf_hooks";
 import {
   Auth,
@@ -36,6 +36,13 @@ new PerformanceObserver((list) => {
 // Each stall over 50 ms, with the wall-clock time it ended, so the driver can
 // place it on the run's timeline (clients connecting, warmup, measured).
 const stallLog = process.env.STALL_LOG;
+// Every block of 20 ms or more that held the event loop, by name, so the
+// driver can say what each stall was.
+if (stallLog) {
+  onLongBlock(20, (name, ms, cpuMs) =>
+    appendFileSync(stallLog, `${Date.now()} block ${name}:${ms.toFixed(1)}${cpuMs === undefined ? "" : `:${cpuMs.toFixed(1)}`}\n`),
+  );
+}
 let tickAt = performance.now();
 setInterval(() => {
   const now = performance.now();

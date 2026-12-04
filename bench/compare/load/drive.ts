@@ -24,6 +24,7 @@ const outDir = resolve(compare, "results");
 
 type Sample = {
   latencies: number[];
+  byShape?: Record<"count" | "list" | "detail", number[]>;
   writes: number;
   writeErrors: number;
   shapes: { count: number; list: number; detail: number };
@@ -62,12 +63,17 @@ type RunRow = {
   note: string;
   /** Phase timings from the triple-sdk server, when WRITE_TRACE is on. */
   trace?: Record<string, number>;
+  /** Write-to-visible by what the subscriber watches. */
+  byShape?: Record<"count" | "list" | "detail", { n: number; p50: number; p99: number }>;
   /** The server's longest pauses in this run: garbage collection and event-loop lag, in ms. */
   pauses?: { gcMax: number; gcP99: number; gcN: number; lagMax: number; lagP99: number; walMax: number; checkpointMax: number; stalls?: StallPhases };
 };
 
 /** Stalls over 50 ms in one run, by phase: how many, and the longest. */
-type StallPhases = Record<"connect" | "warmup" | "measured" | "after", { n: number; max: number }>;
+type StallPhases = Record<"connect" | "warmup" | "measured" | "after", { n: number; max: number }> & {
+  /** Each stall, its phase, and the blocks of 20 ms or more that ended inside it. */
+  details?: { phase: string; ms: number; blocks: string[] }[];
+};
 
 /**
  * The triple-sdk server appends each stall over 50 ms to this file, and the
@@ -92,6 +98,8 @@ function stallPhases(file: string, run: number): StallPhases {
   if (!existsSync(file)) return phases;
   let inRun = false;
   let go: number | undefined;
+  const blocks: { at: number; label: string }[] = [];
+  const stalls: { at: number; ms: number; phase: keyof StallPhases & string }[] = [];
   for (const line of readFileSync(file, "utf8").split("\n")) {
     const [at, event, value] = line.split(" ");
     if (event === "connect") {
@@ -99,14 +107,26 @@ function stallPhases(file: string, run: number): StallPhases {
       go = undefined;
     } else if (event === "go" && inRun) {
       go = Number(at);
+    } else if (event === "block" && inRun) {
+      const [name, ms, cpu] = (value ?? "").split(":");
+      const cpuNote = cpu === undefined ? "" : `, cpu ${Math.round(Number(cpu))}`;
+      blocks.push({ at: Number(at), label: `${name} ${Math.round(Number(ms))} ms${cpuNote}` });
     } else if (event === "stall" && inRun) {
       const ms = Number(value);
       const since = go === undefined ? -1 : Number(at) - go;
       const phase = since < 0 ? "connect" : since < WARMUP_MS ? "warmup" : since < WARMUP_MS + DURATION_MS ? "measured" : "after";
       phases[phase].n++;
       phases[phase].max = Math.max(phases[phase].max, ms);
+      stalls.push({ at: Number(at), ms, phase });
     }
   }
+  // A block belongs to a stall when it ended inside it. GC is reported a
+  // little after the pause, hence the slack.
+  phases.details = stalls.map((stall) => ({
+    phase: stall.phase,
+    ms: stall.ms,
+    blocks: blocks.filter((block) => block.at >= stall.at - stall.ms - 5 && block.at <= stall.at + 15).map((block) => block.label),
+  }));
   return phases;
 }
 
@@ -270,8 +290,15 @@ function summarize(samples: Sample[], cpuMs: number, rssMb: number, base: Omit<R
     }),
     { count: 0, list: 0, detail: 0 },
   );
+  const byShape = Object.fromEntries(
+    (["count", "list", "detail"] as const).map((kind) => {
+      const list = samples.flatMap((sample) => sample.byShape?.[kind] ?? []);
+      return [kind, { n: list.length, p50: list.length ? round(percentile(list, 50)) : 0, p99: list.length ? round(percentile(list, 99)) : 0 }];
+    }),
+  ) as RunRow["byShape"];
   return {
     ...base,
+    byShape,
     writes: samples.reduce((sum, sample) => sum + sample.writes, 0),
     writeErrors: samples.reduce((sum, sample) => sum + sample.writeErrors, 0),
     samples: latencies.length,
@@ -408,6 +435,8 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
           stalls: stallLog ? stallPhases(stallLog, run) : undefined,
         };
       }
+      // The write breakdown for steady runs too, not only the probe.
+      if (t) row.trace = t;
       rows.push(row);
     }
     stallRun = 0;
@@ -743,6 +772,34 @@ function markdown(rows: RunRow[]): string {
   }
   lines.push(
     "",
+    "### What the stalls were",
+    "",
+    "Each stall over 50 ms, with every single block of 20 ms or more that ended inside it: a query run (`run`), the synchronous handling of a socket's messages (`socket`), the write walk (`walk`), the step after a flush (`finish`), a fan-out send (`send`), or garbage collection (`gc`). `cpu` is the CPU time the block used: far less than its length means the server was waiting for a core, which the client processes on the same runner compete for. None listed means the stall was many smaller pieces.",
+    "",
+  );
+  for (const row of rows) {
+    const details = row.pauses?.stalls?.details ?? [];
+    if (details.length === 0) continue;
+    const parts = details.map((d) => `${d.phase} ${round(d.ms)} ms (${d.blocks.length ? d.blocks.join(", ") : "none over 20 ms"})`);
+    lines.push(`**${row.system} ${row.profile} run ${row.run}.** ${parts.join("; ")}`, "");
+  }
+  lines.push(
+    "### Latency by watch shape",
+    "",
+    "Write-to-visible split by what the subscriber watches: the open count, the 500-row list, or one issue. `n` is how many changes that shape saw.",
+    "",
+    "| system | profile | run | count p50 | count p99 | list p50 | list p99 | detail p50 | detail p99 | n (count / list / detail) |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+  );
+  for (const row of rows) {
+    const b = row.byShape;
+    if (!b || b.count.n + b.list.n + b.detail.n === 0) continue;
+    lines.push(
+      `| ${row.system} | ${row.profile} | ${row.run} | ${b.count.p50} ms | ${b.count.p99} ms | ${b.list.p50} ms | ${b.list.p99} ms | ${b.detail.p50} ms | ${b.detail.p99} ms | ${b.count.n} / ${b.list.n} / ${b.detail.n} |`,
+    );
+  }
+  lines.push(
+    "",
     "### Failures",
     "",
   );
@@ -810,7 +867,8 @@ const watchdog = setTimeout(() => {
   process.exit(0);
 }, 38 * 60 * 1000);
 
-const docker = await dockerOk();
+// BENCH_LOCAL=1 runs triple-sdk on loopback only, without Docker, for quick local iterations.
+const docker = process.env.BENCH_LOCAL === "1" ? false : await dockerOk();
 if (!docker) {
   rows.push(missed("convex", "loopback", new Error("docker info failed"), "No containers were started."));
   rows.push(missed("triplit", "loopback", new Error("docker info failed"), "No containers were started."));

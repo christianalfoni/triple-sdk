@@ -7,12 +7,10 @@
 <div class="row">
 <div class="card">
 <h3>Write A · the title</h3>
-<p class="cs">(issue_17, issue/title) “Fix login” → “Login times out”. No key of <span class="c">openCount</span> names issue/title. The lookup finds nothing: no re-run, nothing sent. Ada’s <span class="c">openForMe</span> selected title, so it does re-run.</p>
 <p class="badge">openCount: 0 re-runs</p>
 </div>
 <div class="card">
 <h3>Write B · the status</h3>
-<p class="cs">(issue_17, issue/status) “open” → “done”. The old value matches the key (issue/status, “open”). <span class="c">openCount</span> re-runs once. A new result is sent only if its JSON changed.</p>
 <p class="badge">openCount: 1 re-run</p>
 </div>
 </div>

@@ -14,5 +14,6 @@ The pitch is the [README](../README.md). These pages are the rest.
 10. [Deployment](deployment.md) — Node, SQLite, Durable Objects, one writer per cell.
 11. [Performance](performance.md) — numbers from this tree, and what they do not say.
 12. [Comparison](comparison.md) — Convex, Zero, InstantDB, Triplit, Jazz, Replicache, LiveStore, ElectricSQL, Firestore, Meteor.
+13. [Future optimizations](future-optimizations.md) — incremental view maintenance, the stall sources still open, admission control.
 
 [`SPEC.md`](../SPEC.md) is the contract those pages are describing. Where a page and the spec disagree, the spec wins.

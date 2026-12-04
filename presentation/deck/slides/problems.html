@@ -7,24 +7,19 @@
 <div class="card cool">
 <p class="kicker">QUERY</p>
 <h3>Find rows by any field</h3>
-<p class="cs">Without writing an index for each query. <b>Needs:</b> a lookup from a field’s value to the rows that hold it.</p>
 </div>
 <div class="card">
 <p class="kicker">SELECT</p>
 <h3>Read only the fields a screen shows</h3>
-<p class="cs">A list of titles reads titles, not whole rows. <b>Needs:</b> each field stored, read and sent on its own.</p>
 </div>
 <div class="card warm">
 <p class="kicker o">STAY IN SYNC</p>
 <h3>Re-run only what a write changed</h3>
-<p class="cs">Every open screen stays current. <b>Needs:</b> a write and a query described in the same small units, so the two can be matched.</p>
 </div>
 <div class="card">
 <p class="kicker">PERMISSIONS</p>
 <h3>Hide rows, and single fields</h3>
-<p class="cs">Per person, decided on the server. <b>Needs:</b> a unit small enough that one field can be held back.</p>
 </div>
 </div>
-<p class="lead">All four ask for the same unit: <b>one field of one row</b>. That is how the data is stored.</p>
 <aside>Before the storage format, what it has to make possible. Four problems, each of which comes back later in the deck. Query: find rows by the value of any field, without the app author declaring an index per query; that needs a lookup from a field value to the rows holding it, which the indexes slide answers. Select: a screen that shows titles should read and receive titles only; that needs fields to be stored and read individually, not as whole documents. Stay in sync: when a write lands, only the queries it affects should re-run, which needs the write and the query's reads expressed in the same units so they can be compared; that is the read set and wake-up section. Permissions: rules hide whole rows and also single fields, like notes, from some people; that needs a unit as small as one field. Every one of these lands on the same unit, one field of one row. The next slide shows that unit: the triple.</aside>
 </section>

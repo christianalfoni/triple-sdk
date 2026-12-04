@@ -7,11 +7,11 @@
 <div class="row">
 <div class="card cool" style="padding:24px 32px">
 <p class="kicker">ROLE · ABOUT WHO IS ASKING</p>
-<p class="cs">The server reads what the answer depends on, here the level, so everyone with the same level shares one run.</p>
+<h3>Same level, one shared run</h3>
 </div>
 <div class="card warm" style="padding:24px 32px">
 <p class="kicker o">FUNCTION WHERE · ABOUT THE ROW</p>
-<p class="cs">Checked on every row, like an object where, and no slower: 2,000 rows take 8.5 ms with either, 4.2 ms with no rule. It never sees who is asking, so runs stay shared.</p>
+<h3>Every row, no slower, still shared</h3>
 </div>
 </div>
 <aside>One rule for how entries combine: a list allows when any entry does, and inside a clause everything must hold. Roles are about who is asking; a comparison role takes an operator, so "my level is at least the document's clearance" is a role keyed by the level, and everyone at level 5 shares. A clause's where can be a query-shaped object or a function of the row, for what the object cannot say. The read rule: cleared, and the doc is not a draft. The update rule: cleared now, and after the write still cleared and the title not blank; under after, the function gets the row as the write leaves it. Because the function only ever narrows a clause, it can never open access on its own, and because it never sees the caller, it does not split sharing: with 1,000 subscribers in 20 teams and a title write on one team, a membership role re-ran once in 1.18 ms and a function where once in 1.17 ms (pnpm fn:bench, one machine, December 2026). The cost of the fallback: a where, object or function, is checked on every row the query finds, about 2 microseconds a row. Measured on 2,000 rows: 4.2 ms with no read rule, 8.54 ms with the object where status is not draft, 8.53 ms with the same condition as a function. So a function costs nothing over an object where; what it cannot do is follow a ref to another row. In real code every row field may be undefined, so the title reads (row.title ?? "").trim().</aside>
