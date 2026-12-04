@@ -5,11 +5,11 @@
 </div>
 <div class="split">
 <div class="col">
+<p class="code" style="font-size:24px; line-height:1.45; padding:20px 26px"><span class="cm">// the write</span><br>issue_17.title = <span class="st">"Login times out"</span><br><span class="cm">// for each of 1,000 connected clients:</span><br><span class="cm">// may it receive this change?</span><br>read: [<span class="st">"owner"</span>, <span class="st">"teammate"</span>]</p>
 <ol class="steps">
-<li>The write touched one row: issue_17.</li>
-<li>Walk that row’s role once: issue_17 → team_web → its 50 members → their auth ids. One walk, not 1,000.</li>
-<li>Each subscriber gets a <b>signature</b>: a short string of everything that decides what they may see of this change. Their auth flags, then one bit per role: “do I hold it on issue_17?”, before and after the write.</li>
-<li>Same signature, same view. The filtered change is built once per signature: 1,000 subscribers, 2 answers.</li>
+<li>Walk issue_17’s roles once: team_web → 50 members.</li>
+<li>Each client gets a <b>signature</b>: what decides its view.</li>
+<li>One filtered change per signature: 1,000 clients, 2 answers.</li>
 </ol>
 <p class="code" style="font-size:21px; line-height:1.4; padding:18px 24px"><span class="cm">// signature = auth flags | teammate before, after</span><br>Ada, on team_web&#160;&#160;&#160;<span class="st">isAdmin=false | 1 1</span><br>Bea, on team_web&#160;&#160;&#160;<span class="st">isAdmin=false | 1 1</span><br>Cal, another team&#160;&#160;<span class="st">isAdmin=false | 0 0</span></p>
 </div>
