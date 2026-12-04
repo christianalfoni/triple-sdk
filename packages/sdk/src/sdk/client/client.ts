@@ -221,6 +221,21 @@ export class TripleClient {
   }
 
   #install(saved: PersistedSnapshot): void {
+    // A cache saved before owners were recorded has none; it carries over once
+    // and is stamped with this caller on the next flush.
+    if (saved.actor !== undefined && saved.actor !== this.#actor) {
+      // Filled for someone else: their rows are not ours to show, and their
+      // unsent writes must not go out on our connection. Start empty.
+      for (const entry of saved.outbox) {
+        this.#surfaceUndelivered(entry.mutationId, "Unsent change belonged to a different signed-in user.");
+      }
+      this.#replaceTriples = true;
+      this.#outboxDirty = true;
+      this.#cursorsDirty = true;
+      this.#coveredDirty = true;
+      this.#metaDirty = true;
+      return;
+    }
     if (saved.schema !== this.#schemaHash) {
       // The user's unsent WRITES carry over (§13). The cache keeps a triple
       // whose predicate still exists and whose value still validates. The
@@ -329,6 +344,7 @@ export class TripleClient {
     const batch: PersistenceBatch = {
       meta: {
         schema: this.#schemaHash,
+        ...(this.#actor !== undefined ? { actor: this.#actor } : {}),
         ...(this.#epoch !== undefined ? { epoch: this.#epoch } : {}),
         version: this.#version,
       },

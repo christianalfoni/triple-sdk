@@ -7,6 +7,7 @@
 
 import { pathToFileURL } from "node:url";
 import * as Y from "yjs";
+import { TripleClient, memoryPersistence, type Transport } from "../sdk/client/index.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { rowWriteAllowed } from "../sdk/shared/access.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
@@ -464,6 +465,43 @@ async function testCreateIds(): Promise<void> {
   check("db.notes.update refuses a user id", cross.kind === "reject", JSON.stringify(cross));
 }
 
+/**
+ * The device cache and the offline outbox belong to the caller who filled
+ * them. Bea opening the app after Ada must not see Ada's rows, and Ada's unsent
+ * write must not go out on Bea's connection.
+ */
+async function testCacheOwner(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const app = AppSchema.build({ note: AppSchema.from({ text: Schema.string() }) });
+  const saved = {
+    schema: app.schema.hash,
+    actor: "$Auth_ada",
+    version: 3,
+    triples: [["note_1", "note/text", "Ada's private note"]] as Triple[],
+    outbox: [
+      {
+        mutationId: "ada_1",
+        operations: [{ op: "set" as const, subject: "note_1", predicate: "note/text", value: "edited offline" }],
+        delta: { added: [["note_1", "note/text", "edited offline"]] as Triple[], removed: [] },
+      },
+    ],
+    cursors: [],
+    covered: [],
+  };
+  const offline = {} as Transport;
+  const same = new TripleClient({ app, transport: offline, actor: "$Auth_ada", persistence: memoryPersistence(saved) });
+  await same.ready;
+  check("the same caller gets their cache back", same.size > 0 && same.outboxCount === 1);
+
+  const other = new TripleClient({ app, transport: offline, actor: "$Auth_bea", persistence: memoryPersistence(saved) });
+  await other.ready;
+  const rejected: string[] = [];
+  other.onRejected((id) => rejected.push(id));
+  check("another caller starts with an empty cache", other.size === 0, String(other.size));
+  check("…and an empty outbox", other.outboxCount === 0, String(other.outboxCount));
+  check("…and the previous caller's unsent write is reported, not sent", rejected.includes("ada_1"), rejected.join(","));
+}
+
 export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
@@ -476,6 +514,7 @@ export async function testSecurity(): Promise<void> {
   await testReadsCaller();
   await testMutationOrder();
   await testCreateIds();
+  await testCacheOwner();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
