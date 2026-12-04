@@ -229,7 +229,7 @@ The roles used to be checked only by function queries and mutations. Raw transac
 
 | Case | Before | After | Change |
 | --- | ---: | ---: | --- |
-| Title write, 1,000 stream subscribers, membership role | 0.27 ms, sent to all 1,000 | 5.0 ms, sent to the 50 members | Correct now. Per-caller filtering, resolving each changed row's role holders once instead of each caller's teams |
+| Title write, 1,000 stream subscribers, membership role | 0.27 ms, sent to all 1,000 | 0.78 ms, sent to the 50 members | Correct now. Each changed row's role holders are found once, and callers whose roles answer the same for those rows share one filtered delta |
 | Commit of 20,000 triples with one watch | 2,102 ms | 56 ms | Affected runs found in one pass per written entity |
 | Title write, 1,000 subscribers, closure policy per caller | 4.3 ms | 5.4 ms | A reused row is checked again on every re-run, so a row turned into a draft leaves the result |
 | Title write, 1,000 subscribers, access class | 1.3 ms | 1.3–1.5 ms | Within run-to-run noise |

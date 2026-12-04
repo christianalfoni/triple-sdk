@@ -12,6 +12,7 @@
 
 import {
   accessAllows,
+  accessSignature,
   checkRoleWrite,
   holdersView,
   roleReadFilter,
@@ -34,6 +35,20 @@ export type Guard = {
   checkWrite(store: Readable, actor: Id, delta: Delta, deleted: ReadonlySet<Id>): string | null;
   /** Rows whose visibility this write may have changed, for anyone (§10.6). */
   affected(delta: Delta, pre: Readable, post: Readable): Set<Id>;
+  /**
+   * Optional. For a fan-out over these rows: filters for the state before and
+   * after, and a signature such that callers with the same one see the same
+   * triples of these rows. The server filters once per signature.
+   */
+  fanOut?(
+    pre: Readable,
+    post: Readable,
+    subjects: readonly Id[],
+  ): {
+    before: (actor: Id) => (triple: Triple) => boolean;
+    after: (actor: Id) => (triple: Triple) => boolean;
+    signature: (actor: Id) => string;
+  };
 };
 
 export function policyGuard(policy: Policy): Guard {
@@ -88,5 +103,14 @@ export function rolesGuard(built: BuiltSchema): Guard | undefined {
     },
     checkWrite: (store, actor, delta, deleted) => checkRoleWrite(store, entities, actor, delta, deleted),
     affected: (delta, pre, post) => visibilityRoots(entities, delta, pre, post),
+    fanOut(pre, post, subjects) {
+      const before = holdersView(pre);
+      const after = holdersView(post);
+      return {
+        before: (actor) => roleReadFilter(before, entities, actor),
+        after: (actor) => roleReadFilter(after, entities, actor),
+        signature: (actor) => accessSignature(entities, actor, subjects, [before, after]),
+      };
+    },
   };
 }

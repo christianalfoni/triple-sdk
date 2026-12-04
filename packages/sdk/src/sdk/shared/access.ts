@@ -18,6 +18,7 @@ import {
   FieldBuilder,
   entityModels,
   entityName,
+  subjectEntityName,
   isMany,
   manyTarget,
   isNotCmp,
@@ -439,18 +440,22 @@ function authFields(auth: AuthSnap, only?: ReadonlySet<string>): string {
   return `auth:${fields.join(",")}`;
 }
 
-const decisions = new Map<string, RuleDecision>();
-const storeIds = new WeakMap<object, number>();
-let nextStoreId = 1;
+/**
+ * Per store: decisions made against the generation it held. A short-lived
+ * view (a query run, a fan-out) drops its cache with it; the long-lived
+ * storage starts a fresh one when it moves on.
+ */
+const decisionCache = new WeakMap<object, { generation: number; decisions: Map<string, RuleDecision> }>();
 
 function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id): RuleDecision | undefined {
   const fn = modelRules(entity);
   if (!fn) return undefined;
   const auth = callerAuth(store, entityModels(entity) ?? {}, actor);
-  const version = generation(store);
-  let storeId = storeIds.get(store);
-  if (!storeId) storeIds.set(store, (storeId = nextStoreId++));
-  const key = `${storeId}\u0000${version}\u0000${authFields(auth)}\u0000${actor}\u0000${subject}\u0000${entityName(entity)}`;
+  const now = generation(store);
+  let cache = decisionCache.get(store);
+  if (!cache || cache.generation !== now) decisionCache.set(store, (cache = { generation: now, decisions: new Map() }));
+  const decisions = cache.decisions;
+  const key = `${authFields(auth)}\u0000${actor}\u0000${subject}\u0000${entityName(entity)}`;
   const hit = decisions.get(key);
   if (hit) return hit;
   // Roles resolve when a rule first asks for one. A read check names the read
@@ -467,7 +472,7 @@ function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id): Rul
   const decision = list
     ? decideList(store, entity, list, role, subject)
     : fn({ auth, role, row: rowOf(store, entity, subject) }) ?? {};
-  if (decisions.size > 4096) decisions.clear();
+  if (decisions.size > 50_000) decisions.clear();
   decisions.set(key, decision);
   return decision;
 }
@@ -522,6 +527,40 @@ export function holdersView(store: Readable): Readable {
   holderStores.add(view);
   shareAuthMemory(view, store);
   return view;
+}
+
+/**
+ * What decides a caller's view of these rows, as a string: their role flags,
+ * and for each row and each role path whether they hold it (and whether the
+ * row is their own auth row). Callers with the same signature see exactly the
+ * same triples of these rows, so a fan-out filters once per signature instead
+ * of once per caller. `stores` are holders views (`holdersView`).
+ */
+export function accessSignature(
+  entities: Record<string, EntityDef>,
+  actor: Id,
+  subjects: readonly Id[],
+  stores: readonly Readable[],
+): string {
+  const parts: string[] = [];
+  const auth = callerAuth(stores[0]!, entities, actor);
+  parts.push(authFields(auth, flagFields(entities)));
+  const authId = auth?._id;
+  for (const subject of subjects) {
+    const name = subjectEntityName(subject);
+    if (name === "$Auth") {
+      parts.push(subject === authId ? "1" : "0");
+      continue;
+    }
+    const entity = entities[name];
+    if (!entity || !modelRules(entity)) continue;
+    for (const role of Object.values(modelRoles(entity) ?? {})) {
+      const compiled = compileRole(entity, role);
+      if (compiled.kind !== "path") continue;
+      for (const store of stores) parts.push(authId && cachedHolders(store, compiled, subject).has(authId) ? "1" : "0");
+    }
+  }
+  return parts.join("");
 }
 
 /** Every auth id the path reaches from this row. */
@@ -580,8 +619,15 @@ function cachedAnchors(store: Readable, path: CompiledPath, authId: Id): Set<str
   return ids;
 }
 
+const pathKeys = new WeakMap<CompiledPath, string>();
+
 function pathKey(path: CompiledPath): string {
-  return `${path.authPredicate}\u0000${path.steps.map((step) => `${step.kind}:${step.predicate}`).join("\u0000")}`;
+  let key = pathKeys.get(path);
+  if (key === undefined) {
+    key = `${path.authPredicate}\u0000${path.steps.map((step) => `${step.kind}:${step.predicate}`).join("\u0000")}`;
+    pathKeys.set(path, key);
+  }
+  return key;
 }
 
 /** Steps before the first many-hop. No many-hop means the subject itself is the anchor. */

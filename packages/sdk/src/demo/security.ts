@@ -239,6 +239,8 @@ async function testStream(): Promise<void> {
   const all = (actor: string) => received.get(actor)!.flatMap((delta) => [...delta.added, ...delta.removed]);
   listen("$Auth_cy");
   listen("$Auth_bea");
+  listen("$Auth_ada");
+  listen("$Auth_root");
   const edit = server.transact(
     {
       kind: "transact",
@@ -256,6 +258,8 @@ async function testStream(): Promise<void> {
   check("a stranger's stream carries none of it", all("$Auth_cy").length === 0, JSON.stringify(all("$Auth_cy")));
   check("a teammate's stream carries the title", has(all("$Auth_bea"), "issue/title"));
   check("…and not the notes", !has(all("$Auth_bea"), "issue/notes"));
+  check("in the same fan-out, the owner's stream carries the notes", has(all("$Auth_ada"), "issue/notes"));
+  check("…and so does an admin's, by flag", has(all("$Auth_root"), "issue/notes"));
 
   listen("$Auth_cy", 0);
   await tick();

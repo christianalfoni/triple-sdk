@@ -803,18 +803,25 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     }
     const affected = this.#affectedSubjects(delta, post);
 
+    // Every row this write's subscribers might see change: its own, and the
+    // ones whose visibility it moved.
+    const touched = [...new Set([...delta.added, ...delta.removed].map((triple) => triple[0]).concat([...affected]))];
+    const fan = guard.fanOut?.(this.storage, post, touched);
     // Shared across every actor: filter factories (one fields cache per state)…
-    const preFilterFor = guard.filterFactory(this.storage);
-    const postFilterFor = guard.filterFactory(post);
+    const preFilterFor = fan?.before ?? guard.filterFactory(this.storage);
+    const postFilterFor = fan?.after ?? guard.filterFactory(post);
     // …and the affected subjects' triples, listed once.
     const subjectTriples = [...affected].map((subject) => ({
       before: this.storage.match([subject, undefined, undefined]),
       after: post.match([subject, undefined, undefined]),
     }));
 
+    // Memoized per caller, or per signature when the guard can tell which
+    // callers see the same thing: 1,000 callers on one team are two answers.
     const byActor = new Map<Id, Delta>();
     const visible = (actor: Id): Delta => {
-      const cached = byActor.get(actor);
+      const memo = fan ? fan.signature(actor) : actor;
+      const cached = byActor.get(memo);
       if (cached) return cached;
 
       const preFilter = preFilterFor(actor);
@@ -841,7 +848,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
       }
 
       const result = { added: [...added.values()], removed: [...removed.values()] };
-      byActor.set(actor, result);
+      byActor.set(memo, result);
       return result;
     };
 
