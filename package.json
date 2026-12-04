@@ -11,6 +11,7 @@
     "hooks": "pnpm --filter triple-sdk hooks",
     "fn": "pnpm --filter triple-sdk fn",
     "security": "pnpm --filter triple-sdk security",
+    "queries": "pnpm --filter triple-sdk queries",
     "efficiency": "pnpm --filter triple-sdk efficiency",
     "fn:bench": "pnpm --filter triple-sdk fn:bench",
     "bench:compare": "pnpm --filter triple-sdk exec tsx ../../bench/compare/load/drive.ts",

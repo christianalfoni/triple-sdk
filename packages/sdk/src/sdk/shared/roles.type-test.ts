@@ -122,7 +122,7 @@ type _openStatus = Expect<Equal<OpenRow["status"], "draft" | "open" | "done">>;
 type Detail = NonNullable<Awaited<ReturnType<typeof issueDetail.fn>>>;
 type _notes = Expect<Equal<Detail["notes"], string | undefined>>;
 type _detailTitle = Expect<Equal<Detail["title"], string>>;
-type _ownerName = Expect<Equal<Detail["owner"], { name: string } | null>>;
+type _ownerName = Expect<Equal<Detail["owner"], ({ readonly _id: string } & { name: string }) | null>>;
 type _comments = Expect<Equal<Detail["comments"][number]["body"], string>>;
 
 const kept = Query.not("done");
