@@ -1647,7 +1647,7 @@ async function testCoverage(): Promise<void> {
 }
 
 async function testLargeMembership(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   type TeamFields = {
     name: FieldBuilder<"string", false, false>;
@@ -1672,13 +1672,13 @@ async function testLargeMembership(): Promise<void> {
   })
     .roles({ member: "team.members.user.auth" })
     .rules({ read: ["member"], update: ["member"] });
-  const accessApp = auth.define({ user: User, team: Team, member: Member, issue: Issue });
+  const accessApp = auth.build({ user: User, team: Team, member: Member, issue: Issue });
   const openCount = accessApp.query(async (db, _ctx, args: { team: { _id: string } }) => {
     const open = await db.issues.where({ team: args.team, status: Query.not("done") });
     return open.length;
   });
   const server = new TripleServer({
-    schema: accessApp.schema,
+    app: accessApp,
     queries: defineRegistry({ [openCount.hash]: openCount }),
   });
   const tx = server.transaction();
@@ -1720,7 +1720,7 @@ async function testLargeMembership(): Promise<void> {
 }
 
 async function testRolePaths(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   type OrgFields = {
     name: FieldBuilder<"string", false, false>;
@@ -1777,7 +1777,7 @@ async function testRolePaths(): Promise<void> {
   })
     .roles({ member: "org.teams.members.user.auth" })
     .rules({ read: ["member"] });
-  const rolesApp = auth.define({
+  const rolesApp = auth.build({
     user: User,
     org: Org,
     team: Team,
@@ -1800,7 +1800,7 @@ async function testRolePaths(): Promise<void> {
     return rows.map((row) => row._id).sort();
   });
   const server = new TripleServer({
-    schema: rolesApp.schema,
+    app: rolesApp,
     queries: defineRegistry({
       [issues.hash]: issues,
       [notes.hash]: notes,
@@ -1952,7 +1952,7 @@ async function testFirstPaint(): Promise<void> {
   const fnWaiters: (() => void)[] = [];
   const writeWaiters: (() => void)[] = [];
   const client = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2022,7 +2022,7 @@ async function testFirstPaint(): Promise<void> {
   check("the ack keeps the optimistic count", cold.data === 1 && second.data === 1, `${cold.status} ${cold.data} ${second.data}`);
 
   const titled = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2064,7 +2064,7 @@ async function testFirstPaint(): Promise<void> {
   await catches(titleWrite);
 
   const overlapping = new TripleClient({
-    schema,
+    app,
     actor: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),
