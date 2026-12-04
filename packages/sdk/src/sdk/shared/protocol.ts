@@ -91,6 +91,8 @@ export type FnRequestMessage = {
   since?: number;
   /** Re-sync an existing watch without counting another subscriber. */
   resume?: boolean;
+  /** This connection applies `patch` updates. Without it, every changed result arrives whole. */
+  patches?: boolean;
 };
 
 export type FnResultMessage = {
@@ -135,6 +137,12 @@ export type FnUpdateMessage = {
   cursor: number;
   resultHash: string;
   result?: unknown;
+  /**
+   * Instead of `result`, for an array result: the rows that changed since the
+   * result whose hash is `base`. The client splices `insert` in at `at` after
+   * removing `remove` rows, and checks the outcome against `resultHash`.
+   */
+  patch?: { base: string; at: number; remove: number; insert: unknown[] };
   covered?: string[];
   /** With a widened read set: the keys as read, which is what the client now holds. */
   exact?: string[];

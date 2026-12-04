@@ -1111,6 +1111,119 @@ async function testPerConnectionUpdates(): Promise<void> {
   check("…and the other its count update only", heard.b.length > 0 && heard.b.every((hash) => hash.startsWith(count.hash)), heard.b.join(","));
 }
 
+/**
+ * Over a real WebSocket, a list watch receives row patches, not the whole list,
+ * and its result stays equal to an uncached run through edits, inserts and
+ * removals. A raw in-process subscriber that never asked for patches still
+ * gets whole results.
+ */
+async function testResultPatches(): Promise<void> {
+  const { listenTripleSockets } = await import("../sdk/server/ws.ts");
+  const { WebSocketTransport } = await import("../sdk/client/transport.ts");
+  const AppSchema = Schema.configure({ rawWrites: true });
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const open = app.query(async (db) => (await db.issues.where({ status: "open" })).map((row) => ({ id: row._id, title: row.title })));
+  const server = new TripleServer({ app, queries: defineRegistry({ [open.hash]: open }) });
+  const seed = server.transaction();
+  for (let i = 0; i < 200; i++) {
+    seed.edit(Issue, `issue_${String(i).padStart(3, "0")}`).title = `Issue ${i} with a reasonably long title`;
+    seed.edit(Issue, `issue_${String(i).padStart(3, "0")}`).status = "open";
+  }
+  server.commit(seed);
+  const port = 40_000 + Math.floor(Math.random() * 10_000);
+  const listener = await listenTripleSockets(server, port);
+  const raw: unknown[] = [];
+  server.subscribe("user_raw", (message: StreamMessage) => {
+    if (message.kind === "fn") raw.push(message);
+  });
+  await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: open.hash, args: {}, watch: true }, "user_raw");
+  const transport = new WebSocketTransport(`ws://127.0.0.1:${port}/api/ws?actor=user_a`);
+  const client = new TripleClient({ app, transport });
+  client.connect();
+  const live = client.watch(open);
+  await live.ready;
+  const fresh = async () => (await executeFunctionQuery({ query: open, args: {}, store: server.storage, schema: app.schema })).result;
+  let mismatches = 0;
+  const writes: ((tx: ReturnType<typeof server.transaction>) => void)[] = [
+    (tx) => { tx.edit(Issue, "issue_010").title = "Changed in the middle"; },
+    (tx) => { tx.edit(Issue, "issue_500").title = "A new row"; tx.edit(Issue, "issue_500").status = "open"; },
+    (tx) => { tx.edit(Issue, "issue_000").status = "done"; },
+    (tx) => { tx.edit(Issue, "issue_100").status = "done"; tx.edit(Issue, "issue_150").title = "Two at once"; },
+  ];
+  const before = server.functions.stats.bytes;
+  for (const write of writes) {
+    const tx = server.transaction();
+    write(tx);
+    server.commit(tx);
+    await server.functions.idle();
+    for (let i = 0; i < 50 && JSON.stringify(live.data) !== JSON.stringify(await fresh()); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    if (JSON.stringify(live.data) !== JSON.stringify(await fresh())) mismatches++;
+  }
+  // The raw subscriber's whole results are counted too; take them out.
+  const rawBytes = (raw as object[]).reduce((sum, message) => sum + JSON.stringify(message).length, 0);
+  const sent = server.functions.stats.bytes - before - rawBytes;
+  check("a patched list stays equal to an uncached run", mismatches === 0, `${mismatches} of ${writes.length}`);
+  const fullSize = JSON.stringify(await fresh()).length;
+  check("…and the updates are far smaller than whole lists", sent < (fullSize * writes.length) / 2, `${sent} bytes for ${writes.length} writes; one whole list is ${fullSize}`);
+  const rawWhole = (raw as { result?: unknown; patch?: unknown }[]).filter((message) => message.patch === undefined && message.result !== undefined);
+  check("a subscriber that never asked for patches gets whole results", rawWhole.length >= writes.length && (raw as { patch?: unknown }[]).every((message) => message.patch === undefined));
+  client.disconnect();
+  await listener.close();
+}
+
+/** A patch that does not fit the client's last result makes the watch fetch the whole result again. */
+async function testPatchMismatch(): Promise<void> {
+  const AppSchema = Schema.configure({ rawWrites: true });
+  const Issue = AppSchema.from({ title: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ title: ["A", "B", "C"] })).map((row) => row.title).sort());
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const seed = server.transaction();
+  for (const title of ["A", "B"]) seed.edit(Issue, `issue_${title}`).title = title;
+  server.commit(seed);
+  let push: ((message: StreamMessage) => void) | undefined;
+  let requests = 0;
+  const client = new TripleClient({
+    app,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => server.transact(message, "user_a"),
+      broadcast: async () => {},
+      fn: async (message) => {
+        requests++;
+        return message.watch ? server.functions.watch(message, "user_a") : server.functions.run(message, "user_a");
+      },
+      fnUnwatch: async (message) => server.functions.unwatch(message, "user_a"),
+      deltas: (_since, onMessage) => {
+        push = onMessage;
+        return () => {};
+      },
+    },
+  });
+  client.connect();
+  const live = client.watch(titles);
+  await live.ready;
+  const before = requests;
+  // The server meanwhile has a third row; the patch claims a base the client never had.
+  const add = server.transaction();
+  add.edit(Issue, "issue_C").title = "C";
+  server.commit(add);
+  await server.functions.idle();
+  const truth = (await server.functions.run({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {} }, "user_a")) as { argsKey: string; resultHash: string; version: number };
+  push?.({
+    kind: "fn",
+    hash: titles.hash,
+    argsKey: truth.argsKey,
+    version: truth.version,
+    cursor: truth.version,
+    resultHash: truth.resultHash,
+    patch: { base: "not-the-clients-base", at: 2, remove: 0, insert: ["C"] },
+  } as unknown as StreamMessage);
+  for (let i = 0; i < 50 && JSON.stringify(live.data) !== JSON.stringify(["A", "B", "C"]); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  check("a patch on the wrong base fetches the whole result again", requests > before && JSON.stringify(live.data) === JSON.stringify(["A", "B", "C"]), `${requests - before} requests, ${JSON.stringify(live.data)}`);
+}
+
 /** A range beside an equality is checked on the equality's rows and scoped to it in the read set. */
 async function testScopedRange(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
@@ -1676,6 +1789,8 @@ export async function testSecurity(): Promise<void> {
   await testNestFirst();
   await testReuseStaleness();
   await testPerConnectionUpdates();
+  await testResultPatches();
+  await testPatchMismatch();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

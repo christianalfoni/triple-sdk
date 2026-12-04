@@ -9,7 +9,9 @@
 
 import {
   argsKey,
+  applyResultPatch,
   canonicalJson,
+  hashResult,
   executeFunctionQuery,
   overlapsReadSet,
   readSetFromCovered,
@@ -162,6 +164,26 @@ export class FunctionLive<Result> {
     if (this.#closed) return;
     if (message.hash !== this.query.hash || message.argsKey !== this.#argsKey) return;
     if (this.cursor !== undefined && message.cursor < this.cursor) return;
+    if (message.patch && message.result === undefined) {
+      // The rows that changed, against the last server result. Applied and
+      // checked against the result's hash; anything off, and the watch reloads
+      // for the whole result.
+      const next = this.#serverJson !== undefined && hashResult(this.#serverJson) === message.patch.base
+        ? applyResultPatch(this.#serverResult, message.patch)
+        : undefined;
+      let nextJson: string | undefined;
+      try {
+        nextJson = next === undefined ? undefined : canonicalJson(next);
+      } catch {
+        nextJson = undefined;
+      }
+      if (next === undefined || nextJson === undefined || hashResult(nextJson) !== message.resultHash) {
+        this.#takeSync(message);
+        void this.#load();
+        return;
+      }
+      message = { ...message, result: next };
+    }
     const coveredBefore = this.syncedKeys;
     this.#takeSync(message);
     if (message.result !== undefined) {
@@ -218,6 +240,7 @@ export class FunctionLive<Result> {
         watch: true,
         ...(since !== undefined ? { since } : {}),
         ...(this.#registered ? { resume: true } : {}),
+        patches: true,
       });
       if (this.#closed) {
         if (!this.#registered) {
