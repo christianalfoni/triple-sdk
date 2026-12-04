@@ -160,11 +160,43 @@ async function testWidenedCoverage(): Promise<void> {
   client.disconnect();
 }
 
+/**
+ * `.where(…).select({ title: true })` loads the selected field and the one it
+ * matched on, not every field of every row. Ten fields × 50 rows is 500
+ * triples; the selection needs 100, so a 200-triple cap is enough. A field the
+ * selection did not name still loads on first read (fnquery.ts re-run tests).
+ */
+async function testSelectedPrefetch(): Promise<void> {
+  const AppSchema = Schema.configure();
+  const fields = Object.fromEntries(Array.from({ length: 8 }, (_, index) => [`extra${index}`, Schema.string()]));
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string(), ...fields });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => db.issues.where({ status: "open" }).select({ title: true }));
+  const server = new TripleServer({
+    app,
+    queries: defineRegistry({ [titles.hash]: titles }),
+    fnLimits: { maxReads: 200 },
+  });
+  const seed = server.transaction();
+  for (let index = 0; index < 50; index++) {
+    const row = seed.edit(Issue, `issue_${index}`) as unknown as Record<string, string>;
+    row.title = `Issue ${index}`;
+    row.status = "open";
+    for (let extra = 0; extra < 8; extra++) row[`extra${extra}`] = "x";
+  }
+  server.commit(seed);
+  const run = (hash: string) => server.functions.run({ kind: "fn", schema: app.schema.hash, hash, args: {} }, "x");
+  const selected = await run(titles.hash).catch((cause: Error) => cause);
+  check("a selected find stays under the read cap", !(selected instanceof Error), selected instanceof Error ? selected.message : "");
+  check("…and returns every row", Array.isArray((selected as { result?: unknown[] }).result) && (selected as { result: unknown[] }).result.length === 50);
+}
+
 export async function testEfficiency(): Promise<void> {
   console.log("efficiency");
   await testWriteOnlyRoles();
   await testUnusedAuthFields();
   await testWidenedCoverage();
+  await testSelectedPrefetch();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

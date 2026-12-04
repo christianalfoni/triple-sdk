@@ -921,6 +921,9 @@ export type FnAccess = {
 
 const fullScans = new Set<string>();
 
+/** Rows the prefetch loaded for some fields only, and which predicates those were. */
+const PARTIAL = new WeakMap<Map<string, Triple[]>, Set<string>>();
+
 /** A find with no equality reads every row of the model. Say so, once. */
 function warnFullScan(entity: EntityDef): void {
   let name = "model";
@@ -953,8 +956,17 @@ class QueryDb {
     return this.#timed(() => this.#get(entity, typeof id === "string" ? id : id._id, true));
   }
 
-  async find<E extends EntityDef>(entity: E, where?: Where<E> | Record<string, unknown>): Promise<EntityRow<E>[]> {
-    return this.#timed(() => this.#find(entity, where));
+  /**
+   * `fields`, when the caller knows them (`.where(…).select({ title: true })`),
+   * are the only fields loaded up front. Any other field a row is asked for
+   * still loads, on first read.
+   */
+  async find<E extends EntityDef>(
+    entity: E,
+    where?: Where<E> | Record<string, unknown>,
+    fields?: readonly string[],
+  ): Promise<EntityRow<E>[]> {
+    return this.#timed(() => this.#find(entity, where, fields));
   }
 
   #timed<T>(body: () => T): T {
@@ -1058,8 +1070,12 @@ class QueryDb {
     return grouped;
   }
 
-  #find<E extends EntityDef>(entity: E, where: Where<E> | Record<string, unknown> | undefined): EntityRow<E>[] {
-    const selected = this.#selectIds(entity, where);
+  #find<E extends EntityDef>(
+    entity: E,
+    where: Where<E> | Record<string, unknown> | undefined,
+    fields?: readonly string[],
+  ): EntityRow<E>[] {
+    const selected = this.#selectIds(entity, where, fields);
     return this.#filterNot(
       this.#materialize(entity, selected.idList, selected.equalities, selected.fromCache, selected.prefetched),
       selected.negative,
@@ -1073,6 +1089,7 @@ class QueryDb {
   #selectIds<E extends EntityDef>(
     entity: E,
     where: Where<E> | Record<string, unknown> | undefined,
+    fields?: readonly string[],
   ): {
     idList: string[];
     equalities: { predicate: string; encoded: string }[];
@@ -1143,7 +1160,10 @@ class QueryDb {
       }
     }
     const idList = [...(ids ?? [])].sort();
-    const prefetched = this.#prefetch(entity, idList);
+    // The fields the where matched on prove each row exists, so they load
+    // even when the selection does not name them.
+    const wanted = fields ? [...new Set([...fields, ...positive.map(([field]) => field)])] : undefined;
+    const prefetched = this.#prefetch(entity, idList, wanted);
     if (this.cache && equalities.length > 0) {
       this.cache.lists.set(cacheKey, idList);
       if (prefetched) {
@@ -1311,10 +1331,17 @@ class QueryDb {
   }
 
   /** One query per attribute for the whole id list, instead of one query per row. */
-  #prefetch<E extends EntityDef>(entity: E, ids: string[]): Map<string, Map<string, Triple[]>> | undefined {
+  #prefetch<E extends EntityDef>(
+    entity: E,
+    ids: string[],
+    fields?: readonly string[],
+  ): Map<string, Map<string, Triple[]>> | undefined {
     if (!this.base.matchSubjects || ids.length < 2) return undefined;
     const grouped = new Map<string, Map<string, Triple[]>>();
-    for (const field of fieldNames(entity)) {
+    const all = fieldNames(entity);
+    const names = fields ? all.filter((field) => fields.includes(field)) : all;
+    const loaded = fields ? new Set(names.map((field) => predicateOf(entity, field))) : undefined;
+    for (const field of names) {
       const predicate = predicateOf(entity, field);
       const triples = this.base.matchSubjects(ids, predicate);
       this.log.charge(triples.length);
@@ -1327,6 +1354,9 @@ class QueryDb {
         row.set(predicate, list);
       }
     }
+    // A row loaded for some fields only remembers which, so a read of any
+    // other loads it then (see `#complete`).
+    if (loaded) for (const row of grouped.values()) PARTIAL.set(row, new Set(loaded));
     return grouped;
   }
 
@@ -1408,6 +1438,18 @@ class QueryDb {
     return ids;
   }
 
+  /** Load one predicate into a row the prefetch only partly loaded. */
+  #complete(subject: string, grouped: Map<string, Triple[]>, predicate: string): void {
+    const loaded = PARTIAL.get(grouped);
+    if (!loaded || loaded.has(predicate)) return;
+    loaded.add(predicate);
+    const triples = this.base.match([subject, predicate, undefined]);
+    this.log.charge(triples.length);
+    const allow = this.access.allow;
+    const kept = allow ? triples.filter((triple) => allow(triple)) : triples;
+    if (kept.length > 0) grouped.set(predicate, kept);
+  }
+
   #proxy<E extends EntityDef>(
     entity: E,
     subject: string,
@@ -1425,6 +1467,7 @@ class QueryDb {
         return undefined;
       }
       const predicate = predicateOf(entity, field);
+      this.#complete(subject, grouped, predicate);
       const triples = grouped.get(predicate) ?? [];
       this.log.noteField(subject, predicate, triples);
       const value = shapeField(builder, triples);
@@ -1445,7 +1488,8 @@ class QueryDb {
         readField(prop);
         return true;
       },
-      ownKeys() {
+      ownKeys: () => {
+        for (const field of fieldNames(entity)) this.#complete(subject, grouped, predicateOf(entity, field));
         const triples: Triple[] = [];
         for (const list of grouped.values()) triples.push(...list);
         log.noteEntity(subject, triples);
@@ -1520,9 +1564,13 @@ function queryModel<E extends EntityDef>(db: QueryDb, entity: E, me: Id): QueryM
   return {
     where(where: QueryWhere<E>) {
       const spec = coerceWhere(entity, where as Record<string, unknown>, me);
-      const promise = Promise.resolve().then(() => db.find(entity, spec));
+      // `.select()` is called in the same tick, before this find runs, so the
+      // find can load just the fields the selection names.
+      let fields: string[] | undefined;
+      const promise = Promise.resolve().then(() => db.find(entity, spec, fields));
       return Object.assign(promise, {
         select(shape: Record<string, unknown>) {
+          fields = Object.keys(shape).filter((key) => shape[key] !== false && entity[key] instanceof FieldBuilder);
           return promise.then((rows) => Promise.all(rows.map((row) => projectRow(db, entity, row as { _id: string }, shape))));
         },
       });
