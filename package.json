@@ -14,11 +14,6 @@
     "fn:bench": "pnpm --filter triple-sdk fn:bench",
     "bench:compare": "pnpm --filter triple-sdk exec tsx ../../bench/compare/load/drive.ts",
     "dev": "pnpm --filter triple-sdk dev",
-    "service:dev": "pnpm --filter worker dev",
-    "service:smoke": "pnpm --filter worker smoke",
-    "console:dev": "pnpm --filter console dev",
-    "console:build": "pnpm --filter console build",
-    "ops": "pnpm --filter worker ops",
     "presentation:dev": "pnpm --filter presentation dev",
     "presentation:build": "pnpm --filter presentation build"
   },
