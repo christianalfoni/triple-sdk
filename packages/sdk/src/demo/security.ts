@@ -626,6 +626,57 @@ async function testCarriedOutbox(): Promise<void> {
   client.disconnect();
 }
 
+/**
+ * A rule's where can follow a ref: Bea reads issues whose owner is named
+ * "Ada". Renaming the owner changes which issues she may see, so her stream
+ * must lose them, though no issue triple changed.
+ */
+async function testNestedWhereStream(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const User = AppSchema.from({ name: Schema.string() });
+  const Issue = AppSchema.from({ title: Schema.string(), owner: Schema.ref(User) })
+    .rules({ read: [{ where: { owner: { name: "Ada" } } }], update: [{ where: { owner: { name: "Ada" } } }] });
+  const app = AppSchema.build({ user: User, issue: Issue });
+  const server = new TripleServer({ app });
+  const seed = server.transaction();
+  seed.edit(app.$Auth, "$Auth_bea").isAdmin = false;
+  seed.edit(User, "user_ada").name = "Ada";
+  seed.edit(Issue, "issue_1").title = "Fix login";
+  seed.edit(Issue, "issue_1").owner = { _id: "user_ada" };
+  server.commit(seed);
+  const removed: Triple[] = [];
+  server.subscribe("$Auth_bea", (message: StreamMessage) => {
+    if (message.kind === "delta") removed.push(...message.delta.removed);
+  });
+  const rename = server.transaction();
+  rename.edit(User, "user_ada").name = "Ada Lovelace";
+  server.commit(rename);
+  await tick();
+  check("renaming the owner a rule's where follows pushes the issue out", removed.some((triple) => triple[0] === "issue_1"), JSON.stringify(removed));
+}
+
+/**
+ * Bea is made an admin: every admin-only row is now hers to see. Her stream
+ * is told to rebuild from state rather than sent a diff of the whole app.
+ */
+async function testFlagResync(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const Doc = AppSchema.from({ title: Schema.string() }).roles({ admin: "$auth.isAdmin" }).rules({ read: ["admin"], update: ["admin"] });
+  const app = AppSchema.build({ doc: Doc });
+  const server = new TripleServer({ app });
+  server.auth.upsert("bea", { isAdmin: false });
+  const seed = server.transaction();
+  seed.edit(Doc, "doc_1").title = "Board minutes";
+  server.commit(seed);
+  const kinds: string[] = [];
+  server.subscribe("$Auth_bea", (message: StreamMessage) => kinds.push(message.kind));
+  server.subscribe("$Auth_cy", (message: StreamMessage) => kinds.push(`cy:${message.kind}`));
+  server.auth.upsert("bea", { isAdmin: true });
+  await tick();
+  check("a caller whose flag changed is told to resync", kinds.includes("resync"), kinds.join(","));
+  check("…and nobody else is", !kinds.includes("cy:resync"), kinds.join(","));
+}
+
 export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
@@ -642,6 +693,8 @@ export async function testSecurity(): Promise<void> {
   await testCachedRows();
   await testPartialCacheWrite();
   await testCarriedOutbox();
+  await testNestedWhereStream();
+  await testFlagResync();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

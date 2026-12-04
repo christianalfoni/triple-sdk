@@ -6,9 +6,9 @@
  * its problem — see ./http.ts for the Node HTTP binding.
  */
 
-import { assertRolePaths } from "../shared/access.ts";
+import { assertRolePaths, flagFields } from "../shared/access.ts";
 import { policyGuard, rolesGuard, type Guard } from "./guard.ts";
-import { isAuthPredicate, isAuthSubject, shareAuthMemory } from "../shared/auth.ts";
+import { authSubject, isAuthPredicate, isAuthSubject, shareAuthMemory } from "../shared/auth.ts";
 import { ConnectionAuth } from "./auth.ts";
 import { mergeCollabUpdate, collabPlainText } from "../shared/collab.ts";
 import {
@@ -988,7 +988,29 @@ export class TripleServer<A extends AnyApp = AnyApp> {
       if (this.#subscribers.has(pair[0])) live.push(pair);
     }
     this.#send(live, queued.version, queued.actor);
+    this.#resyncFlagged(queued.delta);
     if (this.#outbound) this.#armOutbound();
+  }
+
+  /**
+   * A caller whose own `$Auth` flag changed (made an admin, say) may now see,
+   * or no longer see, rows anywhere in the app. That is not a diff worth
+   * computing: their stream is told to rebuild from state. Function queries
+   * already move them to their new access class.
+   */
+  #resyncFlagged(delta: Delta): void {
+    if (this.#guard?.kind !== "roles") return;
+    const flags = flagFields(this.built.entities);
+    if (flags.size === 0) return;
+    const changed = new Set<Id>();
+    for (const [subject, predicate] of [...delta.added, ...delta.removed]) {
+      if (!isAuthSubject(subject)) continue;
+      if (flags.has(predicate.slice(predicate.indexOf("/") + 1))) changed.add(subject);
+    }
+    if (changed.size === 0) return;
+    for (const subscriber of this.#subscribers) {
+      if (changed.has(authSubject(subscriber.actor))) subscriber.send({ kind: "resync" });
+    }
   }
 
   #armOutbound(): void {

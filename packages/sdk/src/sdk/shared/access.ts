@@ -221,9 +221,9 @@ export function roleReadFilter(
  * back to the rows it can affect, in both states, since the delta may add or
  * remove the links themselves.
  *
- * Not covered: a `where` that follows a ref (`{ owner: { name } }`) and a
- * change to the caller's own `$Auth` flags. A function query re-runs for both;
- * a raw-stream client sees the change on its next query.
+ * A `where` that follows a ref (`{ owner: { name } }`) or a reverse relation
+ * is walked the same way. A change to a caller's own `$Auth` flags is not a
+ * row's: the server resyncs that caller's stream instead.
  */
 export function visibilityRoots(
   entities: Record<string, EntityDef>,
@@ -239,48 +239,100 @@ export function visibilityRoots(
     if (entity && modelRules(entity)) roots.add(subject);
   }
   for (const [name, entity] of Object.entries(entities)) {
-    if (name === "$Auth") continue;
-    const roles = modelRoles(entity);
-    if (!roles || !modelRules(entity)) continue;
-    for (const role of Object.values(roles)) {
-      const compiled = compileRole(entity, role);
-      if (compiled.kind !== "path") continue;
-      const { steps, authPredicate } = compiled;
-      for (const [subject, predicate, value] of triples) {
-        // The rows at some level of the path that this triple belongs to.
-        const starts: { level: number; ids: Id[] }[] = [];
-        if (predicate === authPredicate) starts.push({ level: steps.length, ids: [subject] });
-        steps.forEach((step, index) => {
-          if (step.predicate !== predicate) return;
-          if (step.kind === "ref") starts.push({ level: index, ids: [subject] });
-          else {
-            const parent = refId(value);
-            if (parent) starts.push({ level: index, ids: [parent] });
-          }
-        });
-        for (const start of starts) {
-          let ids = new Set<Id>(start.ids);
-          for (let index = start.level - 1; index >= 0 && ids.size > 0; index--) {
-            const step = steps[index]!;
-            const next = new Set<Id>();
-            for (const id of ids) {
-              for (const store of [pre, post]) {
-                if (step.kind === "ref") {
-                  for (const [parent] of store.match([undefined, step.predicate, { _id: id }])) next.add(parent);
-                } else {
-                  const parent = refId(point(store, id, step.predicate));
-                  if (parent) next.add(parent);
-                }
-              }
-            }
-            ids = next;
-          }
-          for (const id of ids) roots.add(id);
-        }
-      }
-    }
+    if (name === "$Auth" || !modelRules(entity)) continue;
+    for (const path of visibilityPaths(entity)) rootsAlong(path, triples, pre, post, roots);
   }
   return roots;
+}
+
+/** Steps from a root row to one predicate a rule depends on, at the end. */
+type DependencyPath = { steps: readonly Step[]; end: string };
+
+const dependencyPaths = new WeakMap<EntityDef, DependencyPath[]>();
+
+/**
+ * Every path a row's visibility depends on beyond its own triples: each role
+ * path down to its `$Auth` ref, and each `where` in a read list that follows
+ * a ref or a reverse relation, down to the field it compares.
+ */
+function visibilityPaths(entity: EntityDef): DependencyPath[] {
+  const cached = dependencyPaths.get(entity);
+  if (cached) return cached;
+  const paths: DependencyPath[] = [];
+  for (const role of Object.values(modelRoles(entity) ?? {})) {
+    const compiled = compileRole(entity, role);
+    if (compiled.kind === "path") paths.push({ steps: compiled.steps, end: compiled.authPredicate });
+  }
+  const list = ruleList(modelRules(entity)!);
+  const reads = [list?.read, ...Object.values(list?.fields ?? {}).map((bits) => bits?.read)];
+  for (const terms of reads) {
+    for (const term of terms ?? []) {
+      if (typeof term !== "string" && term.where) paths.push(...wherePaths(entity, term.where, []));
+    }
+  }
+  dependencyPaths.set(entity, paths);
+  return paths;
+}
+
+function wherePaths(entity: EntityDef, where: Readonly<Record<string, unknown>>, steps: Step[]): DependencyPath[] {
+  const out: DependencyPath[] = [];
+  for (const [field, expected] of Object.entries(where)) {
+    const builder = entity[field];
+    if (isMany(builder) && isPlainRecord(expected)) {
+      const target = manyTarget(builder);
+      out.push(...wherePaths(target, expected, [...steps, { kind: "many", predicate: predicateOf(target, builder.field) }]));
+      continue;
+    }
+    if (!(builder instanceof FieldBuilder)) continue;
+    if (isRefNest(builder, expected)) {
+      const target = refTarget(builder);
+      if (target) out.push(...wherePaths(target, expected as Record<string, unknown>, [...steps, { kind: "ref", predicate: predicateOf(entity, field) }]));
+      continue;
+    }
+    // A field on the root row is the row's own triple, already a root.
+    if (steps.length > 0) out.push({ steps, end: predicateOf(entity, field) });
+  }
+  return out;
+}
+
+/**
+ * Walk each triple that lies on `path` back to the root rows it can affect,
+ * in both states, since the delta may add or remove the links themselves.
+ */
+function rootsAlong(path: DependencyPath, triples: readonly Triple[], pre: Readable, post: Readable, roots: Set<Id>): void {
+  const { steps, end } = path;
+  for (const [subject, predicate, value] of triples) {
+    // The rows at some level of the path that this triple belongs to.
+    const starts: { level: number; ids: Id[] }[] = [];
+    if (predicate === end) starts.push({ level: steps.length, ids: [subject] });
+    steps.forEach((step, index) => {
+      if (step.predicate !== predicate) return;
+      if (step.kind === "ref") starts.push({ level: index, ids: [subject] });
+      else {
+        const parent = refId(value);
+        if (parent) starts.push({ level: index, ids: [parent] });
+      }
+    });
+    for (const start of starts) {
+      let ids = new Set<Id>(start.ids);
+      for (let index = start.level - 1; index >= 0 && ids.size > 0; index--) {
+        const step = steps[index]!;
+        const next = new Set<Id>();
+        for (const id of ids) {
+          for (const store of [pre, post]) {
+            if (step.kind === "ref") {
+              for (const [parent] of store.match([undefined, step.predicate, { _id: id }])) next.add(parent);
+            } else {
+              const parent = refId(point(store, id, step.predicate));
+              if (parent) next.add(parent);
+            }
+          }
+        }
+        ids = next;
+      }
+      for (const id of ids) roots.add(id);
+    }
+  }
 }
 
 /** A field the function names is absent unless its read bit is true. */
@@ -353,7 +405,7 @@ export function uniformAccess(
  * only takes role lists, so nothing else reaches the auth row. A field no role
  * names (an email, a display name) cannot change what a caller may see.
  */
-function flagFields(entities: Record<string, EntityDef>): ReadonlySet<string> {
+export function flagFields(entities: Record<string, EntityDef>): ReadonlySet<string> {
   const cached = flagFieldCache.get(entities);
   if (cached) return cached;
   const fields = new Set<string>();
