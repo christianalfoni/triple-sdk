@@ -183,6 +183,8 @@ The workflow is `.github/workflows/bench-compare.yml`. `workflow_dispatch` is re
 
 ### Sustained load
 
+> The "claim" rows below were measured when that grant was written as "the connection's caller is the team". It is now the role `["$auth.teamId", "=", "team"]`, the same rule as Triplit's `team = $session.team`. Between the two, the compare harness briefly ran claim on the membership role by mistake. The rows need a new run.
+
 [Run 47118224352](https://github.com/christianalfoni/triple-sdk/actions/runs/47118224352) on `ubuntu-latest`, commit `77d6083`. 20 teams × 500 issues. 200 subscribers in 4 processes, one connection each. Each subscriber watches an open count, a filtered open list, or one issue. Four writers, one write every 500 ms, for 12 s after 4 s of warmup. Three runs. The median below is the middle of the three runs' own percentiles. Spread is the lowest and highest of those three. The delayed profile is a new database for each system, then the same proxy.
 
 Two triple-sdk grants ran in this same job. **Membership** is the headline: an issue is visible when its team is in the teams of `members` rows whose user is the caller, one check for a `find({ team })`. **Claim** is the session team, the same shape as Triplit's token: the connection actor is the team, `where({ team: me })`, with no membership read.
@@ -229,7 +231,7 @@ The roles used to be checked only by function queries and mutations. Raw transac
 
 | Case | Before | After | Change |
 | --- | ---: | ---: | --- |
-| Title write, 1,000 stream subscribers, membership role | 0.27 ms, sent to all 1,000 | 0.78 ms, sent to the 50 members | Correct now. Each changed row's role holders are found once, and callers whose roles answer the same for those rows share one filtered delta |
+| Title write, 1,000 stream subscribers, membership role | 0.27 ms, sent to all 1,000 | 0.78 ms, sent to the 50 members | Correct now. Filtering each subscriber separately took 11.2 ms; finding the changed row's role holders once, 4.9 ms; one filtered delta per access signature (here two: the 50 members, everyone else), 0.78 ms |
 | Commit of 20,000 triples with one watch | 2,102 ms | 56 ms | Affected runs found in one pass per written entity |
 | Title write, 1,000 subscribers, closure policy per caller | 4.3 ms | 5.4 ms | A reused row is checked again on every re-run, so a row turned into a draft leaves the result |
 | Title write, 1,000 subscribers, access class | 1.3 ms | 1.3–1.5 ms | Within run-to-run noise |
