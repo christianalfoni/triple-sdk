@@ -16,6 +16,7 @@
  */
 
 import { createReadFilter, canSeeSubject, type Policy } from "./policy.ts";
+import type { Guard } from "./guard.ts";
 import { accessAllows, accessGrants } from "../shared/access.ts";
 import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
 import { subjectEntityName, type BuiltSchema } from "../shared/schema.ts";
@@ -57,6 +58,8 @@ import {
 export type FnServer = {
   readonly storage: StorageAdapter;
   readonly policy?: Policy;
+  /** Every access check the server makes. Absent when the app has no rules. */
+  readonly guard?: Guard;
   readonly built: BuiltSchema;
   readonly acceptedSchemas: ReadonlySet<string>;
   /** Commit any writes that arrived while a re-run was in progress. */

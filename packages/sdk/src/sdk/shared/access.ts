@@ -32,7 +32,8 @@ import {
   type RuleListInput,
   type RuleTermInput,
 } from "./schema.ts";
-import type { Id, Readable, Value } from "./types.ts";
+import { withDelta } from "./store.ts";
+import type { Delta, Id, Readable, Triple, Value } from "./types.ts";
 import { encodeValue, isRef } from "./value.ts";
 
 const emptyDeps = (): SealedReadSet => ({ keys: new Set(), ranges: [], widened: false });
@@ -99,35 +100,177 @@ export function accessAllows(store: Readable, entity: EntityDef, actor: Id, subj
   return decision.read === true;
 }
 
-/**
- * May this caller remove the row? `delete` wins when the function returns it,
- * and `update` covers it otherwise. No rules means open.
- */
-export function writeAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id): boolean {
-  const decision = decide(store, entity, actor, subject);
-  if (!decision) return true;
-  return decision.delete ?? decision.update ?? false;
-}
+export type WriteVerb = "create" | "update" | "delete";
 
 /**
- * Each field uses its own write bit when the function returns one, and the
- * model `update` (or `create`) otherwise.
+ * May this caller make this write to one row? Each verb is judged against the
+ * state(s) the row exists in:
+ *
+ *   create  the row as it lands (`after`): there is no row before it.
+ *           `create`, or `update` when omitted.
+ *   update  the row as it is (`before`). The roles come from the current row,
+ *           so a write cannot grant itself the role it needs — making yourself
+ *           an issue's owner is judged on the issue you do not own. The owner
+ *           can still hand it away: the row they edit is theirs.
+ *   delete  the row as it is (`before`). `delete`, or `update` when omitted.
+ *
+ * A field with its own write list uses that list instead of the verb, on the
+ * same state(s). No rules means open.
  */
-export function fieldsWriteAllowed(
-  store: Readable,
+export function rowWriteAllowed(
+  before: Readable,
+  after: Readable,
   entity: EntityDef,
   actor: Id,
   subject: Id,
+  verb: WriteVerb,
   fields: readonly string[],
 ): boolean {
-  const decision = decide(store, entity, actor, subject);
-  if (!decision) return true;
-  const fallback = decision.update ?? decision.create ?? false;
-  for (const field of fields) {
-    const bit = decision.fields?.[field]?.write;
-    if (!(bit ?? fallback)) return false;
+  if (!modelRules(entity)) return true;
+  if (verb === "delete") {
+    const decision = decide(before, entity, actor, subject);
+    return decision ? (decision.delete ?? decision.update ?? false) : true;
   }
-  return true;
+  const judge = (store: Readable): boolean => {
+    const decision = decide(store, entity, actor, subject);
+    if (!decision) return true;
+    const fallback = (verb === "create" ? (decision.create ?? decision.update) : decision.update) ?? false;
+    for (const field of fields) {
+      const bit = decision.fields?.[field]?.write;
+      if (!(bit ?? fallback)) return false;
+    }
+    return true;
+  };
+  return judge(verb === "create" ? after : before);
+}
+
+/**
+ * Check a whole write against the roles: group the delta per subject, take the
+ * verb from whether the row existed (a stated delete wins), and judge each row
+ * with `rowWriteAllowed`. All or nothing. Returns the reason, or null.
+ *
+ * A predicate no model declares is refused: nothing grants it.
+ */
+export function checkRoleWrite(
+  before: Readable,
+  entities: Record<string, EntityDef>,
+  actor: Id,
+  delta: Delta,
+  deleted: ReadonlySet<Id> = new Set(),
+): string | null {
+  const after = withDelta(before, delta);
+  const rows = new Map<string, { subject: Id; entity: EntityDef; name: string; fields: Set<string> }>();
+  for (const [subject, predicate] of [...delta.removed, ...delta.added]) {
+    const slash = predicate.indexOf("/");
+    const name = slash === -1 ? "" : predicate.slice(0, slash);
+    const entity = entities[name];
+    if (!entity) return `No model declares "${predicate}" — refusing to write it.`;
+    const key = `${subject}\u0000${name}`;
+    let row = rows.get(key);
+    if (!row) rows.set(key, (row = { subject, entity, name, fields: new Set() }));
+    row.fields.add(predicate.slice(slash + 1));
+  }
+  for (const { subject, entity, name, fields } of rows.values()) {
+    const verb: WriteVerb = deleted.has(subject)
+      ? "delete"
+      : before.match([subject, undefined, undefined]).length > 0
+        ? "update"
+        : "create";
+    if (!rowWriteAllowed(before, after, entity, actor, subject, verb, [...fields])) {
+      return `Not allowed to ${verb} ${name} ${subject}.`;
+    }
+  }
+  return null;
+}
+
+/**
+ * The read filter the roles imply, for one caller over one store: a triple
+ * passes when its row is readable and, for a field with its own read list,
+ * that field is too. A predicate no model declares never passes.
+ */
+export function roleReadFilter(
+  store: Readable,
+  entities: Record<string, EntityDef>,
+  actor: Id,
+): (triple: Triple) => boolean {
+  return ([subject, predicate]) => {
+    const slash = predicate.indexOf("/");
+    if (slash === -1) return false;
+    const entity = entities[predicate.slice(0, slash)];
+    if (!entity) return false;
+    if (!accessAllows(store, entity, actor, subject)) return false;
+    return fieldReadable(store, entity, actor, subject, predicate.slice(slash + 1));
+  };
+}
+
+/**
+ * Which rows' visibility may this delta have changed? A row's own triples can
+ * (a `where` on a rule reads its fields). So can any triple along one of its
+ * role paths: for `team.members.user.auth` on Issue, a changed `member/team`
+ * moves the issues of the old and the new team. Each such triple is walked
+ * back to the rows it can affect, in both states, since the delta may add or
+ * remove the links themselves.
+ *
+ * Not covered: a `where` that follows a ref (`{ owner: { name } }`) and a
+ * change to the caller's own `$Auth` flags. A function query re-runs for both;
+ * a raw-stream client sees the change on its next query.
+ */
+export function visibilityRoots(
+  entities: Record<string, EntityDef>,
+  delta: Delta,
+  pre: Readable,
+  post: Readable,
+): Set<Id> {
+  const roots = new Set<Id>();
+  const triples = [...delta.added, ...delta.removed];
+  for (const [subject, predicate] of triples) {
+    const slash = predicate.indexOf("/");
+    const entity = slash === -1 ? undefined : entities[predicate.slice(0, slash)];
+    if (entity && modelRules(entity)) roots.add(subject);
+  }
+  for (const [name, entity] of Object.entries(entities)) {
+    if (name === "$Auth") continue;
+    const roles = modelRoles(entity);
+    if (!roles || !modelRules(entity)) continue;
+    for (const role of Object.values(roles)) {
+      const compiled = compileRole(entity, role);
+      if (compiled.kind !== "path") continue;
+      const { steps, authPredicate } = compiled;
+      for (const [subject, predicate, value] of triples) {
+        // The rows at some level of the path that this triple belongs to.
+        const starts: { level: number; ids: Id[] }[] = [];
+        if (predicate === authPredicate) starts.push({ level: steps.length, ids: [subject] });
+        steps.forEach((step, index) => {
+          if (step.predicate !== predicate) return;
+          if (step.kind === "ref") starts.push({ level: index, ids: [subject] });
+          else {
+            const parent = refId(value);
+            if (parent) starts.push({ level: index, ids: [parent] });
+          }
+        });
+        for (const start of starts) {
+          let ids = new Set<Id>(start.ids);
+          for (let index = start.level - 1; index >= 0 && ids.size > 0; index--) {
+            const step = steps[index]!;
+            const next = new Set<Id>();
+            for (const id of ids) {
+              for (const store of [pre, post]) {
+                if (step.kind === "ref") {
+                  for (const [parent] of store.match([undefined, step.predicate, { _id: id }])) next.add(parent);
+                } else {
+                  const parent = refId(point(store, id, step.predicate));
+                  if (parent) next.add(parent);
+                }
+              }
+            }
+            ids = next;
+          }
+          for (const id of ids) roots.add(id);
+        }
+      }
+    }
+  }
+  return roots;
 }
 
 /** A field the function names is absent unless its read bit is true. */

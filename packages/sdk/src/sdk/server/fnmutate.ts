@@ -7,7 +7,7 @@
  * that result is the one that is stored.
  */
 
-import { accessAllows, fieldsWriteAllowed, writeAllows } from "../shared/access.ts";
+import { accessAllows } from "../shared/access.ts";
 import {
   MutationRejected,
   assertSeed,
@@ -20,8 +20,6 @@ import { parseWireHash } from "../shared/fnquery.ts";
 import type { AckMessage, MutateMessage, RejectMessage } from "../shared/protocol.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import { subjectEntityName } from "../shared/schema.ts";
-import { withDelta } from "../shared/store.ts";
-import { compileOperations } from "../shared/transaction.ts";
 import type { Id, Readable, Triple } from "../shared/types.ts";
 import { createReadFilter } from "./policy.ts";
 import type { TripleServer } from "./server.ts";
@@ -168,42 +166,8 @@ export class MutationHost {
     }
     tracePhase("mutation", performance.now() - mutationStarted);
 
-    if (!this.server.policy) {
-      const grantStarted = performance.now();
-      let compiled;
-      try {
-        compiled = compileOperations(view, this.server.schema, executed.operations);
-      } catch (cause) {
-        return { ack: Promise.resolve(reject(message.mutationId, "invalid", cause instanceof Error ? cause.message : String(cause))) };
-      }
-      const after = withDelta(view, compiled.delta);
-      const written = new Set<Id>();
-      for (const triple of [...compiled.delta.added, ...compiled.delta.removed]) written.add(triple[0]);
-      for (const subject of written) {
-        const entity = this.server.built.entities[subjectEntityName(subject)];
-        if (!entity) continue;
-        // A delete is authorized against the row that is going away. A create or
-        // update is authorized per field against the row the write leaves behind.
-        if (compiled.deleted.has(subject)) {
-          if (!writeAllows(view, entity, actor, subject)) {
-            tracePhase("grant", performance.now() - grantStarted);
-            return { ack: Promise.resolve(reject(message.mutationId, "access", `Not allowed to write ${subject}.`)) };
-          }
-          continue;
-        }
-        const fields = new Set<string>();
-        for (const triple of [...compiled.delta.added, ...compiled.delta.removed]) {
-          if (triple[0] !== subject) continue;
-          const slash = triple[1].indexOf("/");
-          if (slash !== -1) fields.add(triple[1].slice(slash + 1));
-        }
-        if (!fieldsWriteAllowed(after, entity, actor, subject, [...fields])) {
-          tracePhase("grant", performance.now() - grantStarted);
-          return { ack: Promise.resolve(reject(message.mutationId, "access", `Not allowed to write ${subject}.`)) };
-        }
-      }
-      tracePhase("grant", performance.now() - grantStarted);
-    }
+    // The write check runs once, in `transactJoined`, through the server's
+    // guard: the same rules a raw transact meets, judged before and after.
 
     const committed = this.server.transactJoined(
       {
@@ -243,9 +207,18 @@ export class MutationHost {
     return accessAllows(view, entity, actor, subject);
   }
 
+  /**
+   * The rows this mutation read or wrote, as they are after the commit: only
+   * the rows the caller may see, and only the fields they may read. The ack
+   * goes to the author alone, but it is still a read.
+   */
   #snapshot(subjects: readonly Id[], actor: Id): Triple[] {
     const visible = subjects.filter((subject) => this.#visible(subject, actor));
-    return subjectSnapshot(this.server.storage, visible);
+    const triples = subjectSnapshot(this.server.storage, visible);
+    const guard = this.server.guard;
+    if (!guard) return triples;
+    const readable = guard.filterFactory(this.server.storage)(actor);
+    return triples.filter(readable);
   }
 }
 

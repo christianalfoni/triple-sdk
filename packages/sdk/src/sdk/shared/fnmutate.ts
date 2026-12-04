@@ -8,7 +8,7 @@
  * delta and its subject snapshots win and the client rebases.
  */
 
-import { fieldsWriteAllowed, writeAllows } from "./access.ts";
+import { checkRoleWrite } from "./access.ts";
 import { callerAuth, isAuthPredicate, isAuthSubject } from "./auth.ts";
 import { collabPlainText } from "./collab.ts";
 import { hashText, type QueryCtx } from "./fnquery.ts";
@@ -301,48 +301,16 @@ export async function executeMutation(options: {
     throw new MutationRejected("access", "Clients cannot write $Auth.");
   }
   if (options.actor) {
-    const after = withDelta(options.store, built.delta);
+    // The same check the server makes, so a write the server would refuse
+    // fails here before it paints. The server's answer is still the one kept.
     const deleted = new Set<Id>();
     for (const operation of built.operations) {
       if (operation.op === "delete") deleted.add(operation.subject);
     }
-    const fieldsBySubject = new Map<Id, Set<string>>();
-    for (const triple of [...built.delta.added, ...built.delta.removed]) {
-      const slash = triple[1].indexOf("/");
-      if (slash === -1) continue;
-      let fields = fieldsBySubject.get(triple[0]);
-      if (!fields) fieldsBySubject.set(triple[0], (fields = new Set()));
-      fields.add(triple[1].slice(slash + 1));
-    }
-    for (const subject of deleted) {
-      const entity = options.schema.entities[subjectEntityName(subject)];
-      if (!entity) continue;
-      if (!writeAllows(options.store, entity, options.actor, subject)) {
-        throw new MutationRejected("access", `Not allowed to write ${subject}.`);
-      }
-    }
-    for (const [subject, fields] of fieldsBySubject) {
-      if (deleted.has(subject)) continue;
-      const entity = options.schema.entities[subjectEntityName(subject)];
-      if (!entity) continue;
-      if (!fieldsWriteAllowed(after, entity, options.actor, subject, [...fields])) {
-        throw new MutationRejected("access", `Not allowed to write ${subject}.`);
-      }
-    }
+    const reason = checkRoleWrite(options.store, options.schema.entities, options.actor, built.delta, deleted);
+    if (reason) throw new MutationRejected("access", reason);
   }
   return { result, operations: built.operations, delta: built.delta, subjects: [...subjects] };
-}
-
-/** Post-state write check for one subject. A missing entity is a rejection. */
-export function subjectWriteAllowed(
-  store: Readable,
-  schema: BuiltSchema,
-  actor: Id,
-  subject: Id,
-): boolean {
-  const entity = schema.entities[subjectEntityName(subject)];
-  if (!entity) return false;
-  return writeAllows(store, entity, actor, subject);
 }
 
 function subjectOf(id: Ref | Id | { readonly _id: string }): Id {
