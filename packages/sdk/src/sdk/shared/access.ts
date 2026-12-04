@@ -358,6 +358,13 @@ export function fieldReadable(
   subject: Id,
   field: string,
 ): boolean {
+  // No read rule on this field: the row's own visibility is the answer, and
+  // that is checked elsewhere. Deciding the whole row just to find no entry
+  // cost a decision per row per field read.
+  const fn = modelRules(entity);
+  if (!fn) return true;
+  const list = ruleList(fn);
+  if (list && list.fields?.[field]?.read === undefined) return true;
   const decision = decide(store, entity, actor, subject);
   if (!decision) return true;
   const bit = decision.fields?.[field]?.read;

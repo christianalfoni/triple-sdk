@@ -97,8 +97,6 @@ type Exec = {
   history: { version: number; added: Triple[]; removed: Triple[] }[];
   widened: boolean;
   cache: FindCache;
-  /** `triples` by key, built by the last diff that needed it, so the next diff does not build it again. */
-  tripleKeys?: Map<string, Triple>;
   actors: Map<Id, number>;
   /** Full reset for a fresh watch. Reused until the execution changes. */
   snapshot?: { message: FnResultMessage; bytes: number };
@@ -461,7 +459,7 @@ export class FunctionQueryHost {
     const resultChanged = out.resultJson !== exec.resultJson;
     // The exact difference, once: whether the facts changed, and what to send.
     // A sorted copy of the whole set just to compare it cost a sort per re-run.
-    const diff = diffTriples(exec.triples, out.triples, exec);
+    const diff = diffTriples(exec.triples, out.triples);
     const factsChanged = diff.added.length > 0 || diff.removed.length > 0;
     exec.result = out.result;
     exec.resultJson = out.resultJson;
@@ -985,14 +983,11 @@ function composeChanges(steps: readonly { added: Triple[]; removed: Triple[] }[]
 /**
  * What a re-run added and removed. Most re-runs ship the same triples in the
  * same order, so they are compared in place first and nothing is allocated.
- * Otherwise each side is keyed once; `keep` holds the keyed `next` for the
- * following re-run, where it is the `prev` side and is not built again.
+ * Otherwise a re-run reuses the cached rows, so an unchanged triple is usually
+ * the same object on both sides: objects are matched first, and only the few
+ * left over get a string key, to catch a value that is equal but rebuilt.
  */
-function diffTriples(
-  prev: Triple[],
-  next: Triple[],
-  keep?: { tripleKeys?: Map<string, Triple> },
-): { added: Triple[]; removed: Triple[] } {
+function diffTriples(prev: Triple[], next: Triple[]): { added: Triple[]; removed: Triple[] } {
   if (prev.length === next.length) {
     let same = true;
     for (let i = 0; i < prev.length; i++) {
@@ -1003,14 +998,21 @@ function diffTriples(
     }
     if (same) return NO_CHANGE;
   }
-  const before = keep?.tripleKeys ?? new Map(prev.map((triple) => [tripleKey(triple), triple]));
-  const after = new Map(next.map((triple) => [tripleKey(triple), triple]));
-  if (keep) keep.tripleKeys = after;
-  const removed: Triple[] = [];
+  const before = new Set(prev);
+  const after = new Set(next);
+  const gone = prev.filter((triple) => !after.has(triple));
+  const fresh = next.filter((triple) => !before.has(triple));
+  if (gone.length === 0 && fresh.length === 0) return NO_CHANGE;
+  const removedByKey = new Map(gone.map((triple) => [tripleKey(triple), triple]));
+  // A run's triples are unique by value (they are collected by key), so a
+  // rebuilt object equal to a removed one is the only overlap to cancel.
   const added: Triple[] = [];
-  for (const [key, triple] of before) if (!after.has(key)) removed.push(triple);
-  for (const [key, triple] of after) if (!before.has(key)) added.push(triple);
-  return { added, removed };
+  for (const triple of fresh) {
+    const key = tripleKey(triple);
+    if (removedByKey.has(key)) removedByKey.delete(key);
+    else added.push(triple);
+  }
+  return { added, removed: [...removedByKey.values()] };
 }
 
 function sameTriple(a: Triple, b: Triple): boolean {
