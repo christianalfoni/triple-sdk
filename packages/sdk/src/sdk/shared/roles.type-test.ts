@@ -304,17 +304,16 @@ OrgSchema.from({ orgId: Schema.string() })
   // @ts-expect-error a read has no row "as it lands"
   .rules({ read: [{ roles: ["sameOrg"], after: { roles: ["sameOrg"] } }] });
 
-// A callback: the row's own fields and the caller's auth fields, typed.
+// A callback: the row's own fields, typed. It is not given the caller.
 OrgSchema.from({ orgId: Schema.string(), seats: Schema.number(), owner: Schema.ref(User) })
   .roles({ sameOrg: ["$auth.orgId", "=", "orgId"] })
   .rules({
     read: [
       "sameOrg",
-      (row, { auth }) => {
+      (row) => {
         const seats: number | undefined = row.seats;
         const owner: string | undefined = row.owner?._id;
-        const org: string | undefined = auth?.orgId;
-        return seats !== undefined && owner !== undefined && org === row.orgId;
+        return seats !== undefined && owner !== undefined;
       },
     ],
     update: [(row, { after }) => (after?.seats ?? 0) >= (row.seats ?? 0)],
@@ -324,6 +323,16 @@ OrgSchema.from({ orgId: Schema.string() }).rules({
   read: [(row) => row.tenant === "x"],
 });
 OrgSchema.from({ orgId: Schema.string() }).rules({
-  // @ts-expect-error no such field on the auth row
-  read: [(_row, { auth }) => auth?.tenant === "x"],
+  // @ts-expect-error a callback is not given the caller: that is a role
+  read: [(_row, { auth }) => auth?.orgId === "x"],
 });
+
+// Comparison roles take an operator.
+const LevelSchema = Schema.configure({ auth: { level: Schema.number(), orgId: Schema.string() } });
+LevelSchema.from({ clearance: Schema.number(), orgId: Schema.string() }).roles({
+  cleared: ["$auth.level", ">=", "clearance"],
+  below: ["$auth.level", "<", "clearance"],
+  otherOrg: ["$auth.orgId", "!=", "orgId"],
+});
+// @ts-expect-error not an operator
+LevelSchema.from({ clearance: Schema.number() }).roles({ bad: ["$auth.level", "=>", "clearance"] });

@@ -91,9 +91,9 @@ A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each 
 | `"owner.auth"` | The path ends on a `$Auth` ref. It holds when that id is `auth._id` | Keyed by the caller, unless an auth boolean alone grants the read |
 | `"team.members.user.auth"` | The path ends on `$Auth` through the member rows | Keyed by the team ids |
 | `"$auth.isAdmin"` | A boolean on the auth row. It holds when the field is true | Callers with the same auth fields share one run |
-| `["$auth.orgId", "=", "orgId"]` | An auth field equals a row field, through refs if the path has them. A list field holds when any item equals | Callers with the same `orgId` share one run |
+| `["$auth.orgId", "=", "orgId"]`, `["$auth.level", ">=", "clearance"]` | An auth field compared with a row field, through refs if the path has them: `=`, `!=`, `>`, `>=`, `<`, `<=`. A list field holds when any item does. A ref compares by id, with `=` or `!=` | Callers with the same `orgId` (or `level`) share one run |
 | `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` | Every named role, and the row matches the where. The same operators as a query, including a nested ref | The key uses the roles. The where filters rows inside that shared run |
-| `(row, { auth }) => row.clearance <= auth.level` | A callback, for the rule a role cannot say. It gets the row's own fields and the auth row, plus `after` in a write list. Only `true` allows; a throw denies | Only when it takes `auth`: then the queries that can reach this model run per caller, and the rest keep sharing. `(row) => …` shares. A write-only callback costs nothing on reads |
+| `(row) => row.status !== "draft"` | A callback, for a rule about the row that a `where` cannot say. It gets the row's own fields, plus `after` in a write list, and not the caller: that is a role. Only `true` allows; a throw denies | Yes: everyone gets the same answer |
 | no `.rules()` | Anyone can read and write | Yes |
 | omitted verb | The verb is denied. `update` covers create and delete when those are omitted | |
 | `fields.notes.read` | Stricter than the row. Absent callers get `string \| undefined`, and the triple is not loaded | |

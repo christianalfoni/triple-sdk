@@ -1207,13 +1207,16 @@ const Todo = AppSchema.from({
   owner: Schema.ref(User),
   team: Schema.ref(Team).optional(),
 })
-  .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .roles({
+    owner: "owner.auth",
+    teammate: "team.members.user.auth",
+    admin: "$auth.isAdmin",
+    cleared: ["$auth.level", ">=", "clearance"],
+  })
   .rules({
     read: ["owner", "teammate", "admin"],
     update: ["owner", "admin"],
-    fields: {
-      text: { read: ["owner", "teammate", (row, { auth }) => (row.clearance ?? 0) <= (auth?.level ?? -1)] },
-    },
+    fields: { text: { read: ["owner", "cleared"] } },
   })
 
 new TripleServer({ app })
@@ -1226,11 +1229,12 @@ clauses, and callbacks. Any entry allows; an omitted verb denies; no `.rules()`
 is public. Server and client take the same `app`. The client's checks only
 decide what it paints before the server answers.
 
-A callback, `(row, { auth, after }) => boolean`, is the escape hatch for a rule
-a role cannot say. It sees the row's own fields and the caller's auth row, and
-`after` in a write list. The engine cannot read it, so a read callback that
-takes `auth` is checked per caller, and only queries that can reach its model
-are keyed by the caller (§6.11). One that does not take `auth` is shared.
+A callback, `(row, { after }) => boolean`, is the escape hatch for a rule about
+the row that a `where` cannot say. It sees the row's own fields, and `after` in
+a write list. It is not given the caller: what depends on who is asking is a
+role, so the engine can still tell which callers share an answer, and a
+callback's answer is the same for everyone. A direct role like `owner.auth`
+makes only the queries that can reach its model per caller (§6.11).
 
 > **History.** Until December 2026 the escape hatch was a separate closure
 > `Policy` (`definePolicy`, `Policy.from`, `Policy.build`, `new TripleServer({ policy })`)

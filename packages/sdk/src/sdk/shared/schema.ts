@@ -335,12 +335,23 @@ type AuthKey<A> = {
  * any item equals: `["$auth.email", "=", "invited"]`. A ref compares by id:
  * `["$auth.teamId", "=", "team"]`, the team taken from the sign-in.
  */
-export type AuthCompare<E, A> = readonly [`$auth.${AuthKey<A>}`, "=", FieldPath<E>];
+export type AuthCompare<E, A> = readonly [`$auth.${AuthKey<A>}`, CompareOp, FieldPath<E>];
+
+/**
+ * How a comparison role compares, read left to right: the auth value, then
+ * the row's. `["$auth.level", ">=", "clearance"]` holds when the caller's
+ * level is at least the row's clearance. A list field holds when any item
+ * does; `!=` holds when the row has a value and none of them is equal. A ref
+ * compares by id, with `=` or `!=` only.
+ */
+export type CompareOp = "=" | "!=" | ">" | ">=" | "<" | "<=";
+
+export const COMPARE_OPS: readonly CompareOp[] = ["=", "!=", ">", ">=", "<", "<="];
 
 export type RoleValue<E, A> = AuthPath<E> | AuthFlag<A> | AuthCompare<E, A>;
 
 /** What `.roles()` takes at runtime: a path string, or a comparison. */
-export type RoleSpec = string | readonly [string, "=", string];
+export type RoleSpec = string | readonly [string, CompareOp, string];
 
 type RoleNames<R> = keyof R & string;
 
@@ -364,22 +375,17 @@ export type RuleRow<E> = { readonly _id: string } & {
 };
 
 /**
- * A rule the roles cannot say, as a function of the row and the caller:
- * `(row, { auth }) => row.title.startsWith(auth.prefix)`. It allows when it
- * returns true. A write list's callback is also given `after`, the row as
- * the write leaves it.
+ * A rule about the row that a `where` cannot say:
+ * `(row) => row.title.trim().length > 0`. It allows when it returns true. A
+ * write list's callback is also given `after`, the row as the write leaves it.
  *
- * The engine cannot read a function, so it cannot tell that two callers get
- * the same answer: a read list with a callback is checked per caller, and a
- * query whose app has one is not shared between callers. Prefer roles; use a
- * callback for the rule a role cannot express.
+ * It is not given the caller. Everything that depends on who is asking is a
+ * role, which the engine can read, so it can still tell which callers share
+ * an answer. A callback's answer is the same for everyone, and runs stay shared.
  */
-export type RuleCallback<E, A> = (
-  row: RuleRow<E>,
-  context: { readonly auth: AuthFieldsOf<A> | null; readonly after?: RuleRow<E> },
-) => boolean;
+export type RuleCallback<E> = (row: RuleRow<E>, context: { readonly after?: RuleRow<E> }) => boolean;
 
-export type RuleTerm<R, E extends EntityDef, A = {}> = RoleNames<R> | RuleClause<R, E> | RuleCallback<E, A>;
+export type RuleTerm<R, E extends EntityDef> = RoleNames<R> | RuleClause<R, E> | RuleCallback<E>;
 
 /**
  * A write entry. `roles` and `where` are judged on the row before the write
@@ -387,21 +393,21 @@ export type RuleTerm<R, E extends EntityDef, A = {}> = RoleNames<R> | RuleClause
  * an issue only to a team you are in: `{ roles: ["owner"], after: { roles: ["teammate"] } }`.
  * A status that only moves forward: `{ where: { status: "open" }, after: { where: { status: ["open", "done"] } } }`.
  */
-export type WriteTerm<R, E extends EntityDef, A = {}> =
+export type WriteTerm<R, E extends EntityDef> =
   | RoleNames<R>
   | (ClauseBase<R, E> & { readonly after?: ClauseBase<R, E> })
-  | RuleCallback<E, A>;
+  | RuleCallback<E>;
 
 /** Each verb is a list of role names, row clauses and callbacks. Any entry allows. */
-export type RuleList<R extends Record<string, unknown>, E extends EntityDef, A = {}> = {
-  read?: readonly RuleTerm<R, E, A>[];
-  create?: readonly WriteTerm<R, E, A>[];
-  update?: readonly WriteTerm<R, E, A>[];
-  delete?: readonly RuleTerm<R, E, A>[];
+export type RuleList<R extends Record<string, unknown>, E extends EntityDef> = {
+  read?: readonly RuleTerm<R, E>[];
+  create?: readonly WriteTerm<R, E>[];
+  update?: readonly WriteTerm<R, E>[];
+  delete?: readonly RuleTerm<R, E>[];
   fields?: {
     [field: string]: {
-      read?: readonly RuleTerm<R, E, A>[];
-      write?: readonly WriteTerm<R, E, A>[];
+      read?: readonly RuleTerm<R, E>[];
+      write?: readonly WriteTerm<R, E>[];
     };
   };
 };
@@ -435,13 +441,13 @@ type AuthFieldsOf<A> = {
   readonly [K in keyof A]: OptionalField<A[K]> extends true ? ValueOfField<A[K]> | undefined : ValueOfField<A[K]>;
 };
 
-type Ruled<F extends EntityDef, R extends Record<string, unknown>, A> = F & {
-  rules<const Spec extends RuleList<R, F, A>>(spec: Spec): F & ListMarks<Spec>;
+type Ruled<F extends EntityDef, R extends Record<string, unknown>> = F & {
+  rules<const Spec extends RuleList<R, F>>(spec: Spec): F & ListMarks<Spec>;
 };
 
 export type AuthModel<F extends EntityDef, A> = F & {
-  roles<const R extends Record<string, RoleValue<F, A>>>(spec: R): Ruled<F, R, A>;
-  rules<const Spec extends RuleList<Record<string, never>, F, A>>(spec: Spec): F & ListMarks<Spec>;
+  roles<const R extends Record<string, RoleValue<F, A>>>(spec: R): Ruled<F, R>;
+  rules<const Spec extends RuleList<Record<string, never>, F>>(spec: Spec): F & ListMarks<Spec>;
 };
 
 export function modelRoles(entity: EntityDef): Readonly<Record<string, RoleSpec>> | undefined {
@@ -636,19 +642,11 @@ type ClauseInput = { readonly roles?: readonly string[]; readonly where?: Readon
 /** A rule callback as the engine calls it. */
 export type RuleCallbackInput = (
   row: { readonly _id: string; readonly [field: string]: unknown },
-  context: { readonly auth: { readonly _id: string; readonly [field: string]: unknown } | null; readonly after?: { readonly _id: string; readonly [field: string]: unknown } },
+  context: { readonly after?: { readonly _id: string; readonly [field: string]: unknown } },
 ) => boolean;
 
 /** A role name, a clause, or a callback. In a write list a clause may add `after`: what must hold on the row as it lands. */
 export type RuleTermInput = string | (ClauseInput & { readonly after?: ClauseInput }) | RuleCallbackInput;
-
-/** Does any list in these rules hold a callback? */
-export function hasCallback(list: RuleListInput, reads = false): boolean {
-  const groups: (readonly RuleTermInput[] | undefined)[] = reads
-    ? [list.read, ...Object.values(list.fields ?? {}).map((bits) => bits?.read)]
-    : [list.read, list.create, list.update, list.delete, ...Object.values(list.fields ?? {}).flatMap((bits) => [bits?.read, bits?.write])];
-  return groups.some((terms) => terms?.some((term) => typeof term === "function") === true);
-}
 
 export type RuleListInput = {
   read?: readonly RuleTermInput[];
@@ -672,7 +670,7 @@ const AUTH_FIELD = /^\$auth\.[A-Za-z_][A-Za-z0-9_]*$/;
  */
 function isRoleValue(spec: unknown): spec is RoleSpec {
   if (Array.isArray(spec)) {
-    return spec.length === 3 && typeof spec[0] === "string" && AUTH_FIELD.test(spec[0]) && spec[1] === "=" && typeof spec[2] === "string" && FIELD_PATH.test(spec[2]);
+    return spec.length === 3 && typeof spec[0] === "string" && AUTH_FIELD.test(spec[0]) && COMPARE_OPS.includes(spec[1] as CompareOp) && typeof spec[2] === "string" && FIELD_PATH.test(spec[2]);
   }
   if (typeof spec !== "string") return false;
   if (spec.startsWith("$auth.")) return AUTH_FIELD.test(spec);
@@ -706,7 +704,7 @@ function assertTerm(term: unknown, known: Readonly<Record<string, unknown>>, whe
     return;
   }
   if (term === null || typeof term !== "object" || Array.isArray(term)) {
-    throw new Error(`rules().${where} takes a role name, { roles, where }, or (row, { auth }) => boolean.`);
+    throw new Error(`rules().${where} takes a role name, { roles, where }, or (row) => boolean.`);
   }
   const clause = term as { roles?: unknown; where?: unknown; after?: unknown };
   for (const key of Object.keys(clause)) {
@@ -847,7 +845,7 @@ function configureSchema(auth: AuthShape | undefined, rawWrites: boolean) {
       for (const [name, path] of Object.entries(spec)) {
         if (!isRoleValue(path)) {
           throw new Error(
-            `Role "${name}" needs a path ending on $Auth, "$auth.<boolean>", or ["$auth.<field>", "=", "<field path>"].`,
+            `Role "${name}" needs a path ending on $Auth, "$auth.<boolean>", or ["$auth.<field>", "=" | "!=" | ">" | ">=" | "<" | "<=", "<field path>"].`,
           );
         }
       }

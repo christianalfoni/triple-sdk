@@ -280,3 +280,6 @@ x-connector { color: #4A5568; border-width: 3px; }
 .skel { height: 36px; background: #E2DDD0; border-radius: 8px; }
 .frame .bh { font-size: 24px; line-height: 1.35; color: #4A5568; }
 .frame .step { font-family: 'Space Grotesk', Arial, sans-serif; font-size: 28px; font-weight: 600; color: #121826; }
+
+/* Code shows what you type: no ligatures turning >= into one glyph. */
+.code, .mono, .tbl.mono, .c { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }

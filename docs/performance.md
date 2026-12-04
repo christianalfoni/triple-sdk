@@ -39,16 +39,16 @@ These numbers are from `pnpm --filter triple-sdk fn:bench` in this tree, in one 
 
 The function number is shared server executions, not client renders. Main's number is client `rematerialize` calls. A title write re-runs every main query that selected `title`. The function did not read `title`, so it does not re-run.
 
-## Access class versus a read callback
+## Access class versus a closure
 
 1,000 subscribers across 20 teams, 50 per team, each watching their team's issues. The write is a title change on one team.
 
 | system | re-runs | ms / write |
 | --- | ---: | ---: |
 | membership role `team.members.user.auth` | 1 | 2.57 |
-| read callback `(row, { auth }) => …` | 50 | 24.15 |
+| closure policy, per caller (since removed) | 50 | 24.15 |
 
-The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. The access class turns those 50 into one execution. The callback cannot, because the server will not guess that a function answers the same for two callers. These rows were measured with the closure policy that callbacks replaced; `pnpm fn:bench` on this machine in December 2026, with the callback, gave the same shape with a callback that reads `auth`: 1 re-run in 1.32 ms against 50 in 12.05 ms. A callback that only reads the row shares like the role.
+The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. The access class turns those 50 into one execution. The closure could not, because the server will not guess that two functions agree. Closure policies have since been replaced by rule callbacks, which are given the row and not the caller, so they share: `pnpm fn:bench` on this machine in December 2026 gave 1 re-run in 1.28 ms for the role and 1 re-run in 1.30 ms for a read callback.
 
 ## Time to first result
 

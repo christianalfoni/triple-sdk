@@ -235,15 +235,14 @@ const teamTitles = accessApp.query(async (db, _ctx, args: { team: Ref }) => {
 const accessRegistry = defineRegistry({ [teamTitles.hash]: teamTitles });
 
 /**
- * The same app, with the issue's read rule as a callback. The engine cannot
- * read a function, so it cannot tell that two teammates get the same answer:
- * each caller is checked, and runs, on their own.
+ * The same app, with the issue's read rule as a callback. A callback only
+ * sees the row, so everyone gets the same answer and the run is shared.
  */
 const CallbackIssue = benchAuth.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
-}).rules({ read: [(row, { auth }) => auth !== null && row.team !== undefined], update: [(row) => row.team !== undefined] });
+}).rules({ read: [(row) => row.team !== undefined], update: [(row) => row.team !== undefined] });
 const callbackApp = benchAuth.build({ user: BenchUser, team: BenchTeam, member: BenchMember, issue: CallbackIssue });
 const callbackTitles = callbackApp.query(async (db, _ctx, args: { team: Ref }) => {
   const rows = await db.issues.where({ team: args.team });

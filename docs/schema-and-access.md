@@ -81,26 +81,38 @@ db.issues.get(id).select({
 
 ## Callbacks
 
-A rules list can hold a function, for the rule a role cannot say. It gets the row's own fields and the caller's auth row, and it allows when it returns `true`:
+Everything that depends on who is asking is a role, because the engine can read a role and tell which callers get the same answer. A comparison role takes an operator, read left to right as the auth value, then the row's:
 
 ```ts
 const Doc = AppSchema.from({ title: Schema.string(), clearance: Schema.number(), status: Schema.string() })
-  .roles({ admin: "$auth.isAdmin" })
+  .roles({ admin: "$auth.isAdmin", cleared: ["$auth.level", ">=", "clearance"] })
   .rules({
-    read: ["admin", (row, { auth }) => auth !== null && (row.clearance ?? 0) <= auth.level],
-    update: [(row, { auth, after }) => auth !== null && (row.clearance ?? 0) <= auth.level && after?.status !== "archived"],
+    read: ["admin", "cleared"],
+    update: [{ roles: ["cleared"], after: { roles: ["cleared"] } }],
   });
 ```
 
-- `row` is the row's own fields, refs as `{ _id }`. Every field may be `undefined`. Related rows are not loaded: a rule about another row is a role.
-- `auth` is the caller's auth row, or `null` when there is no caller.
+- The operators are `=`, `!=`, `>`, `>=`, `<` and `<=`. Ordered ones compare two numbers or two strings.
+- A list field holds when any item does. `!=` holds when the row has a value and none of them is equal, so a missing field never grants.
+- A ref compares by id, with `=` or `!=` only. An ordered comparison on a ref is refused when the server starts.
+- The key is the auth field's value: everyone at level 5 shares one run.
+
+A rules list can also hold a callback, for a rule about the row that a `where` cannot say. It is given the row, not the caller, and it allows when it returns `true`:
+
+```ts
+const Note = AppSchema.from({ title: Schema.string(), status: Schema.string() }).rules({
+  read: [(row) => row.status !== "draft"],
+  update: [(_row, { after }) => (after?.title ?? "").trim().length > 0],
+});
+```
+
+- `row` is the row's own fields, refs as `{ _id }`. Every field may be `undefined`. Related rows are not loaded.
 - A write list's callback also gets `after`, the row as the write leaves it. A create is judged on the row as it lands.
 - A callback that throws denies.
 - The client runs it too, before it shows a write. The server's check is the one that counts.
 - The schema fingerprint includes the callback's source text. A value the callback closes over is not part of it.
+- It is one entry in the list, and any entry allows. It cannot be combined with a role in the same entry, the way a `where` is in `{ roles, where }`.
 
-The cost: the engine cannot read a function, so when a read callback uses `auth`, it cannot tell that two callers get the same answer. Queries that can reach that model run per caller, as with a direct role like `owner.auth`, and the live stream filters that model's rows per subscriber. Queries that cannot reach it keep sharing. "Can reach" is read from the query's source: the `db.<collection>` names it uses, plus every model a ref or relation leads to from those. A query that passes `db` along or indexes it (`db[name]`) counts as reaching everything. If a shared run meets a row of a per-caller model anyway, it fails rather than answer for everyone.
+Because a callback never sees the caller, everyone gets the same answer, and runs stay shared: in [Performance](performance.md), 1,000 subscribers, a membership role re-ran once and a read callback re-ran once.
 
-A callback that does not take `auth`, such as `(row) => row.status !== "draft"`, gives everyone the same answer, and runs stay shared. That is read from its parameters, the same way a query's context is: no second parameter, or a destructured one without `auth`.
-
-Any auth field can change an auth-reading callback's answer, so with one in the app, changing any field of an auth row re-checks that caller. In [Performance](performance.md), 1,000 subscribers: a membership role re-ran once, and a read callback re-ran once for each of the 50 members of the team that was written. A callback only in a write list costs nothing on reads.
+A rule that does depend on the caller in a way only some queries can reach (a direct role like `owner.auth`) makes those queries per caller. Which queries can reach a model is read from the query's source: the `db.<collection>` names it uses, plus every model a ref or relation leads to from those. A query that passes `db` along or indexes it (`db[name]`) counts as reaching everything. If a shared run meets a row of a per-caller model anyway, it fails rather than answer for everyone.

@@ -13,7 +13,7 @@
  */
 
 import { callerAuth, shareAuthMemory, type AuthSnap } from "./auth.ts";
-import { keyAV, keyEA, readsCaller, type SealedReadSet } from "./fnquery.ts";
+import { keyAV, keyEA, type SealedReadSet } from "./fnquery.ts";
 import {
   FieldBuilder,
   entityModels,
@@ -27,6 +27,7 @@ import {
   predicateOf,
   refTarget,
   ruleList,
+  type CompareOp,
   type EntityDef,
   type RuleDecision,
   type RuleFn,
@@ -48,7 +49,7 @@ type CompiledPath = { kind: "path"; steps: Step[]; authPredicate: string };
  * `["$auth.orgId", "=", "project.orgId"]`: the auth field, the hops from the
  * row to the field compared (`steps`), and that field's predicate (`end`).
  */
-type CompiledCompare = { kind: "compare"; field: string; steps: Step[]; end: string; ref: boolean };
+type CompiledCompare = { kind: "compare"; field: string; op: CompareOp; steps: Step[]; end: string; ref: boolean };
 
 type CompiledRole = CompiledPath | CompiledCompare | { kind: "flag"; field: string };
 
@@ -92,8 +93,6 @@ export function accessGrants(
     const reads = [list?.read, ...Object.values(list?.fields ?? {}).map((bits) => bits?.read)];
     for (const terms of reads) {
       if (!terms || grantedByFlags(terms, role)) continue;
-      // A callback can answer differently for every caller.
-      if (terms.some(callerCallback)) perCaller.add(name);
       for (const roleName of rolesNamed(terms)) {
         const path = roles?.[roleName];
         if (path === undefined) continue;
@@ -260,27 +259,6 @@ export function visibilityRoots(
   return roots;
 }
 
-/**
- * A callback that can read the caller: its second parameter may reach `auth`.
- * `(row) => row.status !== "draft"` cannot, so everyone gets the same answer
- * and runs stay shared. Decided from the source, erring toward "reads", as
- * for a query's own context (`readsCaller`).
- */
-function callerCallback(term: RuleTermInput): boolean {
-  if (typeof term !== "function") return false;
-  let reads = callerCallbacks.get(term);
-  if (reads === undefined) callerCallbacks.set(term, (reads = readsCaller(term)));
-  return reads;
-}
-
-const callerCallbacks = new WeakMap<Function, boolean>();
-
-/** Does a read list in these rules hold a callback that can read the caller? */
-function hasCallerCallback(list: RuleListInput): boolean {
-  const reads = [list.read, ...Object.values(list.fields ?? {}).map((bits) => bits?.read)];
-  return reads.some((terms) => terms?.some(callerCallback) === true);
-}
-
 /** Steps from a root row to one predicate a rule depends on, at the end. */
 type DependencyPath = { steps: readonly Step[]; end: string };
 
@@ -421,8 +399,8 @@ export function uniformAccess(
     if (compiled.kind === "flag") return auth?.[compiled.field] === true;
     if (compiled.kind === "compare") {
       // `where({ orgId })` under ["$auth.orgId", "=", "orgId"]: every row found
-      // has the caller's orgId, or none does.
-      if (compiled.steps.length > 0) return false;
+      // has the caller's orgId, or none does. Other operators are asked per row.
+      if (compiled.steps.length > 0 || compiled.op !== "=") return false;
       const value = auth?.[compiled.field];
       if (value === undefined || value === null) return false;
       const equality = equalities.find((entry) => entry.predicate === compiled.end);
@@ -456,19 +434,6 @@ export function flagFields(entities: Record<string, EntityDef>): ReadonlySet<str
   const cached = flagFieldCache.get(entities);
   if (cached) return cached;
   const fields = new Set<string>();
-  // A read callback is given the whole auth row, so any field of it can
-  // change what a caller may see. A write callback is asked at each write,
-  // against the auth row as it is then, so it changes nothing here.
-  const callbacks = Object.values(entities).some((entity) => {
-    const fn = modelRules(entity);
-    const list = fn ? ruleList(fn) : undefined;
-    return list !== undefined && hasCallerCallback(list);
-  });
-  if (callbacks) {
-    for (const [field, builder] of Object.entries(entities["$Auth"] ?? {})) {
-      if (builder instanceof FieldBuilder) fields.add(field);
-    }
-  }
   for (const entity of Object.values(entities)) {
     for (const path of Object.values(modelRoles(entity) ?? {})) {
       // Flags, and the auth side of a comparison: both are values on the auth
@@ -545,7 +510,7 @@ function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id, afte
     : undefined;
   const list = ruleList(fn);
   const decision = list
-    ? decideList(store, entity, list, role, subject, auth, after && afterRole ? { store: after, role: afterRole } : undefined)
+    ? decideList(store, entity, list, role, subject, after && afterRole ? { store: after, role: afterRole } : undefined)
     : fn({ auth, role, row: rowOf(store, entity, subject) }) ?? {};
   if (decisions.size > 50_000) decisions.clear();
   decisions.set(key, decision);
@@ -644,9 +609,6 @@ export function signatureFor(
   const flags = flagFields(entities);
   const authRows: Id[] = [];
   const holderSets: Set<string>[] = [];
-  // A row whose read rules hold a callback is filtered for each caller: two
-  // people with the same flags and roles may still get different answers.
-  let perCaller = false;
   for (const subject of subjects) {
     const name = subjectEntityName(subject);
     if (name === "$Auth") {
@@ -655,8 +617,6 @@ export function signatureFor(
     }
     const entity = entities[name];
     if (!entity || !modelRules(entity)) continue;
-    const list = ruleList(modelRules(entity)!);
-    if (list && hasCallerCallback(list)) perCaller = true;
     for (const role of Object.values(modelRoles(entity) ?? {})) {
       const compiled = compileRole(entity, role);
       if (compiled.kind !== "path") continue;
@@ -669,7 +629,7 @@ export function signatureFor(
     let bits = "";
     for (const subject of authRows) bits += subject === authId ? "1" : "0";
     for (const holders of holderSets) bits += authId !== undefined && holders.has(authId) ? "1" : "0";
-    return `${flagText(auth, flags)}\u0000${bits}${perCaller ? `\u0000${actor}` : ""}`;
+    return `${flagText(auth, flags)}\u0000${bits}`;
   };
 }
 
@@ -869,8 +829,8 @@ function compileRole(root: EntityDef, spec: RoleSpec): CompiledRole {
 }
 
 /** `["$auth.orgId", "=", "project.orgId"]`: a plain auth field, then a path to a plain row field. */
-function compileCompare(root: EntityDef, spec: readonly [string, "=", string]): CompiledCompare {
-  const [left, , right] = spec;
+function compileCompare(root: EntityDef, spec: readonly [string, CompareOp, string]): CompiledCompare {
+  const [left, op, right] = spec;
   const field = left.slice("$auth.".length);
   const auth = entityModels(root)?.["$Auth"];
   const builder = auth?.[field];
@@ -892,8 +852,12 @@ function compileCompare(root: EntityDef, spec: readonly [string, "=", string]): 
   if (!(end instanceof FieldBuilder) || typesOf(end).some((type) => type === "object" || type === "collab")) {
     throw new Error(`Role ${JSON.stringify(spec)}: "${last}" on ${safeName(cursor)} is not a plain field or a ref.`);
   }
-  // A ref at the end compares by the id it points at.
-  return { kind: "compare", field, steps, end: predicateOf(cursor, last), ref: typesOf(end).includes("ref") };
+  // A ref at the end compares by the id it points at, so only for equality.
+  const ref = typesOf(end).includes("ref");
+  if (ref && op !== "=" && op !== "!=") {
+    throw new Error(`Role ${JSON.stringify(spec)}: "${last}" is a ref, which compares with "=" or "!=" only.`);
+  }
+  return { kind: "compare", field, op, steps, end: predicateOf(cursor, last), ref };
 }
 
 /** The caller's auth value equals the row's field, or one item of it when it is a list. */
@@ -908,12 +872,30 @@ function compareHolds(store: Readable, role: CompiledCompare, auth: AuthSnap, su
     }
     ids = next;
   }
+  const equal = (held: Value) => (role.ref ? refId(held) === value : sameValue(held, value));
+  let any = false;
   for (const id of ids) {
     for (const [, , held] of store.match([id, role.end, undefined])) {
-      if (role.ref ? refId(held) === value : sameValue(held, value)) return true;
+      any = true;
+      if (role.op === "=") {
+        if (equal(held)) return true;
+      } else if (role.op === "!=") {
+        if (equal(held)) return false;
+      } else if (ordered(value, role.op, held)) return true;
     }
   }
-  return false;
+  // `!=` holds only when the row has a value and none of them is equal: a
+  // missing field never grants.
+  return role.op === "!=" && any;
+}
+
+/** `auth op row`, for two numbers or two strings. Anything else does not hold. */
+function ordered(auth: unknown, op: CompareOp, held: Value): boolean {
+  const same = (typeof auth === "number" && typeof held === "number") || (typeof auth === "string" && typeof held === "string");
+  if (!same) return false;
+  const a = auth as number | string;
+  const b = held as number | string;
+  return op === ">" ? a > b : op === ">=" ? a >= b : op === "<" ? a < b : op === "<=" ? a <= b : false;
 }
 
 function compileFlag(root: EntityDef, path: string): CompiledRole {
@@ -1028,10 +1010,9 @@ function decideList(
   list: RuleListInput,
   role: Readonly<Record<string, boolean>>,
   subject: Id,
-  auth: AuthSnap,
   after?: AfterState,
 ): RuleDecision {
-  const allow = (terms: readonly RuleTermInput[]) => terms.some((term) => termAllows(store, entity, subject, term, role, auth, after));
+  const allow = (terms: readonly RuleTermInput[]) => terms.some((term) => termAllows(store, entity, subject, term, role, after));
   // Each verb is decided when it is read, once: a read check never decides
   // `update`, so it never resolves the roles only `update` names.
   const verbs = (bits: Record<string, readonly RuleTermInput[] | undefined>) =>
@@ -1088,15 +1069,15 @@ function termAllows(
   subject: Id,
   term: RuleTermInput,
   role: Readonly<Record<string, boolean>>,
-  auth: AuthSnap,
   after?: AfterState,
 ): boolean {
   if (typeof term === "string") return role[term] === true;
   if (typeof term === "function") {
     // The row is read through the store, so a query's read set records the
-    // fields the callback looked at. Only `true` allows; a throw denies.
+    // fields the callback looked at. It is not given the caller, so its answer
+    // is the same for everyone. Only `true` allows; a throw denies.
     try {
-      const context = after ? { auth, after: rowOf(after.store, entity, subject) } : { auth };
+      const context = after ? { after: rowOf(after.store, entity, subject) } : {};
       return term(rowOf(store, entity, subject), context) === true;
     } catch {
       return false;
