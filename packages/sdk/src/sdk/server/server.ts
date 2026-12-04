@@ -98,6 +98,17 @@ type Subscriber = {
   send: (message: StreamMessage, encoded?: string) => void;
 };
 
+/** A write waiting for the next flush. */
+type QueuedWrite = {
+  mutationId: string;
+  actor: Id;
+  delta: Delta;
+  fanOut: { subscribers: [Subscriber, Delta][]; ackDelta?: Delta };
+  resolve: (message: AckMessage | RejectMessage) => void;
+  enqueuedAt: number;
+  prepareMs: number;
+};
+
 export class TripleServer<A extends AnyApp = AnyApp> {
   /** The flat predicate map (`"todo/text" → Field`) the runtime layers consume. */
   schema!: Schema;
@@ -333,15 +344,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     });
   }
 
-  #group: {
-    mutationId: string;
-    actor: Id;
-    delta: Delta;
-    fanOut: { subscribers: [Subscriber, Delta][]; ackDelta?: Delta };
-    resolve: (message: AckMessage | RejectMessage) => void;
-    enqueuedAt: number;
-    prepareMs: number;
-  }[] = [];
+  #group: QueuedWrite[] = [];
   /** One re-run for every flush that landed before the walk starts. */
   #deliver: { version: number; actor?: Id; delta: Delta; subscribers: [Subscriber, Delta][] } | undefined;
   #walkArmed = false;
@@ -393,9 +396,14 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     return entry;
   }
 
-  #flushGroup(): void {
+  /**
+   * Commit the queued writes. Returns the step that acks them and queues their
+   * delivery, which the caller runs once the commit is durable: at once for a
+   * commit that flushed inline, after `storage.sync()` for a deferred one.
+   */
+  #flushGroup(defer = false): ((failed?: string) => void) | undefined {
     const batch = this.#group.splice(0);
-    if (batch.length === 0) return;
+    if (batch.length === 0) return undefined;
     const started = performance.now();
     const queueMs = batch.reduce((max, item) => Math.max(max, started - item.enqueuedAt), 0);
     const prepareMs = batch.reduce((sum, item) => sum + item.prepareMs, 0);
@@ -405,7 +413,10 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     let applied: (LogEntry | null)[];
     try {
       applied = this.storage.applyMany
-        ? this.storage.applyMany(batch.map((item) => ({ delta: item.delta, actor: item.actor })))
+        ? this.storage.applyMany(
+            batch.map((item) => ({ delta: item.delta, actor: item.actor })),
+            defer ? { defer: true } : undefined,
+          )
         : batch.map((item) => this.storage.apply(item.delta, item.actor));
       for (const entry of applied) if (entry) this.#guard?.applied?.(entry.delta);
     } catch (cause) {
@@ -413,6 +424,14 @@ export class TripleServer<A extends AnyApp = AnyApp> {
       for (const item of batch) {
         item.resolve({ kind: "reject", mutationId: item.mutationId, reason });
       }
+      return undefined;
+    }
+    return (failed) => this.#finishGroup(batch, applied, failed);
+  }
+
+  #finishGroup(batch: QueuedWrite[], applied: (LogEntry | null)[], failed?: string): void {
+    if (failed !== undefined) {
+      for (const item of batch) item.resolve({ kind: "reject", mutationId: item.mutationId, reason: failed });
       return;
     }
     const committed = applied.filter((entry): entry is LogEntry => entry !== null);
@@ -478,18 +497,64 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     setImmediate(() => this.#walk());
   }
 
+  /**
+   * A deferred flush is on the disk's thread. Until it lands, no further walk
+   * starts (writes that arrive queue up and share the next flush), no query
+   * run starts, and a new subscriber is greeted only afterwards.
+   */
+  #syncing = false;
+  /** Greetings for subscribers that connected while a flush was in flight. */
+  #afterSync: (() => void)[] = [];
+
   #walk(): void {
     this.#walkArmed = false;
-    while (this.#group.length > 0) this.#flushGroup();
+    if (this.#syncing) return;
+    const defer = this.storage.sync !== undefined;
+    const finishes: ((failed?: string) => void)[] = [];
+    while (this.#group.length > 0) {
+      const finish = this.#flushGroup(defer);
+      if (finish) finishes.push(finish);
+    }
+    if (!defer || finishes.length === 0) {
+      for (const finish of finishes) finish();
+      this.#release();
+      return;
+    }
+    this.#syncing = true;
+    const durable = this.storage.sync!();
+    this.functions.waitFor(durable);
+    durable.then(
+      () => {
+        this.#syncing = false;
+        for (const finish of finishes) finish();
+        for (const greet of this.#afterSync.splice(0)) greet();
+        this.#release();
+      },
+      (cause: unknown) => {
+        // The commits are in SQLite but not known to be on disk. Reject them
+        // to their writers instead of acking, and keep serving.
+        this.#syncing = false;
+        console.error("triple-sdk: the WAL flush failed", cause);
+        const reason = `The write could not be flushed to disk: ${cause instanceof Error ? cause.message : String(cause)}`;
+        for (const finish of finishes) finish(reason);
+        for (const greet of this.#afterSync.splice(0)) greet();
+        this.#release();
+      },
+    );
+  }
+
+  /** Re-run and push what the flushes queued, then walk again if more is waiting. */
+  #release(): void {
     const queued = this.#deliver;
     this.#deliver = undefined;
-    if (!queued) return;
-    // Queries first, then one push. A commit that landed during the walk
-    // joins that push instead of going out ahead of it.
-    this.functions.afterWrite(queued.delta, queued.version);
-    this.#enqueueSend(queued.subscribers, queued.version, queued.actor, queued.delta);
-    this.functions.unhold();
-    if (this.#deliver) this.#armWalk();
+    if (queued) {
+      // Queries first, then one push. A commit that landed during the walk
+      // joins that push instead of going out ahead of it.
+      this.functions.afterWrite(queued.delta, queued.version);
+      this.#enqueueSend(queued.subscribers, queued.version, queued.actor, queued.delta);
+      this.functions.unhold();
+    }
+    if (this.#deliver || this.#group.length > 0) this.#armWalk();
   }
 
   /**
@@ -508,78 +573,86 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     this.auth.attach(subscriber);
     this.#actorStreams.set(actor, (this.#actorStreams.get(actor) ?? 0) + 1);
 
-    // §7.3 — HELLO IS ALWAYS FIRST on a stream: the epoch/schema handshake must be
-    // settled before anything else is interpreted.
-    send({
-      kind: "hello",
-      epoch: this.epoch,
-      version: this.storage.version,
-      schema: this.schemaHash,
-      compatible: [...this.acceptedSchemas],
-    });
-    // §6.11 — function-query updates ride this stream, after hello.
-    this.functions.attach(actor, send);
+    // Greeting reads the log and the store. While a flush is in flight those
+    // hold commits that are not on disk yet, so the greeting waits for it.
+    const greet = () => {
+      // §7.3 — HELLO IS ALWAYS FIRST on a stream: the epoch/schema handshake must be
+      // settled before anything else is interpreted.
+      send({
+        kind: "hello",
+        epoch: this.epoch,
+        version: this.storage.version,
+        schema: this.schemaHash,
+        compatible: [...this.acceptedSchemas],
+      });
+      // §6.11 — function-query updates ride this stream, after hello.
+      this.functions.attach(actor, send);
 
-    // A connection join is not broadcast. Telling every existing subscriber
-    // about every join is O(N²), and it is not presence: room presence notifies
-    // only the people in that room. The newcomer can read `online` if it asks;
-    // nobody else is woken.
+      // A connection join is not broadcast. Telling every existing subscriber
+      // about every join is O(N²), and it is not presence: room presence notifies
+      // only the people in that room. The newcomer can read `online` if it asks;
+      // nobody else is woken.
 
-    if (since !== undefined) {
-      const entries = this.storage.entriesSince(since);
-      if (entries === null) {
-        // §7.3 — the cursor predates the retention floor. The gap cannot be
-        // replayed, so the client must rebuild from state.
-        send({ kind: "resync" });
-        return () => {
-          this.functions.detach(actor, send);
-          this.#unsubscribe(subscriber);
-        };
-      }
-      const guard = this.#guard;
-      const canRead = guard?.filterFactory(this.storage)(actor);
-      for (const entry of entries) {
-        const visible = canRead
-          ? {
-              added: entry.delta.added.filter(canRead),
-              removed: entry.delta.removed.filter(canRead),
+      if (since !== undefined) {
+        const entries = this.storage.entriesSince(since);
+        if (entries === null) {
+          // §7.3 — the cursor predates the retention floor. The gap cannot be
+          // replayed, so the client must rebuild from state.
+          send({ kind: "resync" });
+          return;
+        }
+        const guard = this.#guard;
+        const canRead = guard?.filterFactory(this.storage)(actor);
+        for (const entry of entries) {
+          const visible = canRead
+            ? {
+                added: entry.delta.added.filter(canRead),
+                removed: entry.delta.removed.filter(canRead),
+              }
+            : entry.delta;
+          send({
+            kind: "delta",
+            version: entry.version,
+            ...(isEmptyDelta(visible) ? {} : { auth: entry.actor }),
+            delta: visible,
+          });
+        }
+
+        // §10.6 — visibility REPAIR: the backlog above was filtered by CURRENT
+        // readability, so a policy change that happened while this client was
+        // away is invisible in it (it may not even see the revoking triple). Walk
+        // the backlog's policy-relevant subjects once: now-invisible ones are
+        // EVICTED by id (ids only — the values may no longer be its to see);
+        // still-visible ones get their current readable triples re-sent, which an
+        // up-to-date cache absorbs as no-ops. Idempotent by construction.
+        if (guard && canRead && entries.length > 0) {
+          const aggregate = {
+            added: entries.flatMap((entry) => entry.delta.added),
+            removed: entries.flatMap((entry) => entry.delta.removed),
+          };
+          const evict: Id[] = [];
+          const refresh: Triple[] = [];
+          for (const subject of this.#affectedSubjects(aggregate, this.storage)) {
+            if (guard.canSee(this.storage, actor, subject)) {
+              for (const triple of this.storage.match([subject, undefined, undefined])) {
+                if (canRead(triple)) refresh.push(triple);
+              }
+            } else {
+              evict.push(subject);
             }
-          : entry.delta;
-        send({
-          kind: "delta",
-          version: entry.version,
-          ...(isEmptyDelta(visible) ? {} : { auth: entry.actor }),
-          delta: visible,
-        });
-      }
-
-      // §10.6 — visibility REPAIR: the backlog above was filtered by CURRENT
-      // readability, so a policy change that happened while this client was
-      // away is invisible in it (it may not even see the revoking triple). Walk
-      // the backlog's policy-relevant subjects once: now-invisible ones are
-      // EVICTED by id (ids only — the values may no longer be its to see);
-      // still-visible ones get their current readable triples re-sent, which an
-      // up-to-date cache absorbs as no-ops. Idempotent by construction.
-      if (guard && canRead && entries.length > 0) {
-        const aggregate = {
-          added: entries.flatMap((entry) => entry.delta.added),
-          removed: entries.flatMap((entry) => entry.delta.removed),
-        };
-        const evict: Id[] = [];
-        const refresh: Triple[] = [];
-        for (const subject of this.#affectedSubjects(aggregate, this.storage)) {
-          if (guard.canSee(this.storage, actor, subject)) {
-            for (const triple of this.storage.match([subject, undefined, undefined])) {
-              if (canRead(triple)) refresh.push(triple);
-            }
-          } else {
-            evict.push(subject);
+          }
+          if (evict.length > 0 || refresh.length > 0) {
+            send({ kind: "repair", evict, refresh: { added: refresh, removed: [] } });
           }
         }
-        if (evict.length > 0 || refresh.length > 0) {
-          send({ kind: "repair", evict, refresh: { added: refresh, removed: [] } });
-        }
       }
+    };
+    if (this.#syncing) {
+      this.#afterSync.push(() => {
+        if (this.#subscribers.has(subscriber)) greet();
+      });
+    } else {
+      greet();
     }
 
     return () => {
@@ -924,7 +997,11 @@ export class TripleServer<A extends AnyApp = AnyApp> {
    */
   /** Commit writes that queued while queries were re-running. */
   flushPending(): void {
-    if (this.#group.length > 0) this.#flushGroup();
+    if (this.#group.length === 0) return;
+    // With a deferred flush, waiting writes go in the next walk rather than
+    // committing here and waiting for the disk on this thread.
+    if (this.storage.sync) this.#armWalk();
+    else this.#flushGroup()?.();
   }
 
   #compactIfDue(version: number): void {

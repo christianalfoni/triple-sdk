@@ -744,12 +744,30 @@ export class FunctionQueryHost {
    */
   #turn: Promise<void> = Promise.resolve();
 
+  /** Settles when the commits now flushing are on disk; no query run starts before. */
+  #barrier: Promise<void> | undefined;
+
+  /**
+   * Hold query runs until `durable` settles. A run started before would read
+   * commits that are not on disk yet, and could send them.
+   */
+  waitFor(durable: Promise<void>): void {
+    const barrier: Promise<void> = durable.then(
+      () => undefined,
+      () => undefined,
+    ).then(() => {
+      if (this.#barrier === barrier) this.#barrier = undefined;
+    });
+    this.#barrier = barrier;
+  }
+
   async #inTurn<T>(run: () => Promise<T>): Promise<T> {
     const previous = this.#turn;
     let release!: () => void;
     this.#turn = new Promise<void>((resolve) => (release = resolve));
     await previous;
     try {
+      while (this.#barrier) await this.#barrier;
       await this.#slice();
       return await run();
     } finally {

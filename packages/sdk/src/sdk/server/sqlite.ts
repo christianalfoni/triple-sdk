@@ -4,14 +4,20 @@
  * The same four-method contract as MemoryStorage, made durable: a `triples` table
  * (the STORE), a `log` table (the LOG), and `apply()` as ONE SQL transaction across
  * both — the atomicity the interface demands, now enforced by the database.
- * `synchronous = FULL` makes a commit wait for the WAL to be flushed.
+ * A commit is durable once its WAL is flushed; see below for who flushes it.
  *
  * Checkpoints, which copy the WAL back into the database file and fsync it,
  * run on a worker thread with its own connection. SQLite's default runs one
  * inside whichever commit pushes the WAL past 1,000 pages, on the main
  * thread: on a Linux CI runner that commit took 100 to 370 ms, and every
- * update and confirmation waited behind it. Moving it does not change
- * durability; each commit still waits for its own WAL flush.
+ * update and confirmation waited behind it.
+ *
+ * The commit's own WAL flush is ours, not SQLite's: the connection runs at
+ * `synchronous = NORMAL`, and after each commit we `fdatasync` the WAL file,
+ * which is what `synchronous = FULL` does in WAL mode. `applyMany` does it
+ * inline. With `{ defer: true }` it is left to `sync()`, which flushes on a
+ * libuv thread, so a slow disk no longer stops the event loop; the server
+ * releases nothing that depends on those commits until `sync()` resolves.
  *
  * `node:sqlite` is synchronous, which is why this adapter exists before Postgres:
  * it slots into the synchronous StorageAdapter contract untouched. Postgres forces
@@ -24,6 +30,7 @@
  */
 
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { closeSync, fdatasync, fdatasyncSync, openSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import type { StorageAdapter } from "../shared/storage.ts";
 import { isEmptyDelta } from "../shared/types.ts";
@@ -60,9 +67,10 @@ export class SqliteStorage implements StorageAdapter {
 
   constructor(path: string) {
     this.#db = new DatabaseSync(path);
+    this.#path = path === ":memory:" || path === "" ? undefined : path;
     this.#db.exec(`
       PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = FULL;
+      PRAGMA synchronous = NORMAL;
       CREATE TABLE IF NOT EXISTS triples (
         subject TEXT NOT NULL, predicate TEXT NOT NULL, object TEXT NOT NULL,
         PRIMARY KEY (subject, predicate, object)
@@ -168,7 +176,10 @@ export class SqliteStorage implements StorageAdapter {
     // The epoch is part of the DATA's identity, so it lives with the data (§7.3).
     const stored = this.#meta("epoch");
     this.epoch = stored !== undefined ? Number(stored) : Date.now();
-    if (stored === undefined) this.#stmt.metaSet!.run("epoch", String(this.epoch));
+    if (stored === undefined) {
+      this.#stmt.metaSet!.run("epoch", String(this.epoch));
+      this.#syncNow();
+    }
   }
 
   #meta(key: string): string | undefined {
@@ -186,6 +197,43 @@ export class SqliteStorage implements StorageAdapter {
    * check (it keys their caches), so a query per read was a query per row.
    */
   #version: number | undefined;
+  /** The database file, or undefined in memory, where there is no WAL to flush. */
+  readonly #path: string | undefined;
+  /** A read-only handle on the WAL file, opened once it exists, for fdatasync. */
+  #walFd: number | undefined;
+  /** A deferred commit has not been flushed yet. */
+  #unsynced = false;
+
+  #wal(): number | undefined {
+    if (this.#walFd !== undefined || this.#path === undefined) return this.#walFd;
+    try {
+      this.#walFd = openSync(`${this.#path}-wal`, "r");
+    } catch {
+      // No WAL yet: nothing has been written to flush.
+    }
+    return this.#walFd;
+  }
+
+  /** Flush the WAL now, on this thread. */
+  #syncNow(): void {
+    const fd = this.#wal();
+    if (fd !== undefined) fdatasyncSync(fd);
+    this.#unsynced = false;
+  }
+
+  sync(): Promise<void> {
+    const fd = this.#wal();
+    if (!this.#unsynced || fd === undefined) return Promise.resolve();
+    this.#unsynced = false;
+    const began = performance.now();
+    return new Promise((resolve, reject) => {
+      fdatasync(fd, (error) => {
+        tracePhase("fsync", performance.now() - began);
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+  }
 
   get version(): number {
     if (this.#version === undefined) {
@@ -219,7 +267,7 @@ export class SqliteStorage implements StorageAdapter {
    * One BEGIN/COMMIT for every delta in the batch, so callers that arrived
    * together share a single WAL flush. Each delta still gets its own version.
    */
-  applyMany(items: readonly { delta: Delta; actor: Id }[]): (LogEntry | null)[] {
+  applyMany(items: readonly { delta: Delta; actor: Id }[], options?: { defer?: boolean }): (LogEntry | null)[] {
     const began = performance.now();
     let version = this.version;
     this.#db.exec("BEGIN");
@@ -251,6 +299,8 @@ export class SqliteStorage implements StorageAdapter {
       const wrote = performance.now();
       this.#db.exec("COMMIT");
       this.#version = version;
+      if (options?.defer) this.#unsynced = true;
+      else this.#syncNow();
       tracePhase("wal", performance.now() - wrote);
       tracePhase("sql", wrote - began);
       return out;
@@ -355,6 +405,8 @@ export class SqliteStorage implements StorageAdapter {
 
   close(): void {
     this.#checkpointer?.postMessage("stop");
+    if (this.#unsynced) this.#syncNow();
+    if (this.#walFd !== undefined) closeSync(this.#walFd);
     this.#db.close();
   }
 }

@@ -16,7 +16,7 @@ import { SchemaMismatchError, type StreamMessage } from "../sdk/shared/protocol.
 import { Query, toPayload } from "../sdk/shared/query.ts";
 import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
 import { withDelta } from "../sdk/shared/store.ts";
-import type { Delta, Ref, Triple } from "../sdk/shared/types.ts";
+import type { Delta, Id, Ref, Triple } from "../sdk/shared/types.ts";
 
 function check(label: string, ok: boolean, detail?: string): void {
   if (!ok) throw new Error(`${label}${detail ? `: ${detail}` : ""}`);
@@ -1112,6 +1112,78 @@ async function testPerConnectionUpdates(): Promise<void> {
 }
 
 /**
+ * A commit flushed off the main thread is released only once it is on disk:
+ * no ack, no update, no query run and no greeting for a new subscriber before
+ * `storage.sync()` resolves. The fake disk here holds the flush until told.
+ */
+async function testDeferredFlush(): Promise<void> {
+  const { MemoryStorage } = await import("../sdk/shared/storage.ts");
+  class SlowDisk extends MemoryStorage {
+    release: (() => void) | undefined;
+    override applyMany(items: readonly { delta: Delta; actor: Id }[], _options?: { defer?: boolean }) {
+      return super.applyMany(items);
+    }
+    sync(): Promise<void> {
+      return new Promise((resolve) => (this.release = resolve));
+    }
+  }
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => row.title));
+  // Not watched, so a run of it has to execute rather than answer from a watch.
+  const named = app.query(async (db) => (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => `#${row.title}`));
+  const disk = new SlowDisk();
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles, [named.hash]: named }), storage: disk });
+  const seed = server.transaction();
+  seed.edit(Issue, "issue_1").title = "One";
+  seed.edit(Issue, "issue_1").status = "open";
+  server.commit(seed);
+  const request = { kind: "fn" as const, schema: app.schema.hash, hash: titles.hash, args: {}, watch: true };
+  const updates: unknown[] = [];
+  const send = (message: StreamMessage) => {
+    if (message.kind === "fn") updates.push(message);
+  };
+  server.subscribe("user_a", send);
+  await server.functions.watch(request, "user_a", send);
+
+  const write = server.transaction();
+  write.edit(Issue, "issue_2").title = "Two";
+  write.edit(Issue, "issue_2").status = "open";
+  let acked = false;
+  const ack = server
+    .transactJoined({ kind: "transact", schema: server.schemaHash, mutationId: "m1", operations: write.build().operations }, "user_a")
+    .then((reply) => {
+      acked = true;
+      return reply;
+    });
+  for (let i = 0; i < 100 && !disk.release; i++) await tick();
+  check("a joined write asks the disk to flush", disk.release !== undefined);
+  const late: string[] = [];
+  server.subscribe("user_b", (message: StreamMessage) => late.push(message.kind));
+  let ran = false;
+  const run = server.functions.run({ ...request, hash: named.hash, watch: false }, "user_a").then((reply) => {
+    ran = true;
+    return reply;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  check("while the flush is out, the writer is not acked", !acked);
+  check("…no watcher gets an update", updates.length === 0, String(updates.length));
+  check("…no query run starts", !ran);
+  check("…and a subscriber that joined is not greeted yet", late.length === 0, late.join(","));
+
+  disk.release!();
+  const reply = await ack;
+  const result = (await run).result as string[];
+  await server.functions.idle();
+  await tick();
+  check("once it lands, the writer is acked", reply.kind === "ack");
+  check("…the watcher gets the update", updates.length > 0);
+  check("…the run sees the write", Array.isArray(result) && result.includes("#Two"), JSON.stringify(result));
+  check("…and the late subscriber is greeted, hello first", late[0] === "hello", late.join(","));
+}
+
+/**
  * A connection that closes without unwatching releases its watches. Before,
  * only an unwatch message did, so every closed tab left its executions cached
  * and re-running on writes for as long as the server lived.
@@ -1881,6 +1953,7 @@ export async function testSecurity(): Promise<void> {
   await testNestFirst();
   await testReuseStaleness();
   await testPerConnectionUpdates();
+  await testDeferredFlush();
   await testDisconnectReleases();
   await testHalfOpenSocketReleases();
   await testResultPatches();
