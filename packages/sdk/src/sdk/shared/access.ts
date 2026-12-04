@@ -58,7 +58,7 @@ export function accessGrants(
   if (!schema.entities["$Auth"]) {
     return { key: "*", deps: emptyDeps() };
   }
-  parts.push(authFields(auth));
+  parts.push(authFields(auth, flagFields(schema.entities)));
   let direct = false;
   let anyRules = false;
   for (const [name, entity] of Object.entries(schema.entities)) {
@@ -312,10 +312,30 @@ export function uniformAccess(
   return undefined;
 }
 
-function authFields(auth: AuthSnap): string {
+/**
+ * The auth fields a rule can read: the `"$auth.<field>"` roles. `.rules()`
+ * only takes role lists, so nothing else reaches the auth row. A field no role
+ * names (an email, a display name) cannot change what a caller may see.
+ */
+function flagFields(entities: Record<string, EntityDef>): ReadonlySet<string> {
+  const cached = flagFieldCache.get(entities);
+  if (cached) return cached;
+  const fields = new Set<string>();
+  for (const entity of Object.values(entities)) {
+    for (const path of Object.values(modelRoles(entity) ?? {})) {
+      if (path.startsWith("$auth.")) fields.add(path.slice("$auth.".length));
+    }
+  }
+  flagFieldCache.set(entities, fields);
+  return fields;
+}
+
+const flagFieldCache = new WeakMap<object, ReadonlySet<string>>();
+
+function authFields(auth: AuthSnap, only?: ReadonlySet<string>): string {
   if (!auth) return "auth:none";
   const fields = Object.keys(auth)
-    .filter((key) => key !== "_id")
+    .filter((key) => key !== "_id" && (!only || only.has(key)))
     .sort()
     .map((key) => `${key}=${JSON.stringify(auth[key])}`);
   return `auth:${fields.join(",")}`;
@@ -335,17 +355,16 @@ function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id): Rul
   const key = `${storeId}\u0000${version}\u0000${authFields(auth)}\u0000${actor}\u0000${subject}\u0000${entityName(entity)}`;
   const hit = decisions.get(key);
   if (hit) return hit;
+  // Roles resolve when a rule first asks for one. A read check names the read
+  // list's roles only, so a role only `update` uses is never walked — and its
+  // triples never enter a query's read set, where a write to them would re-run
+  // a query whose answer they cannot change.
   const roles = modelRoles(entity) ?? {};
-  const role: Record<string, boolean> = {};
-  for (const [name, path] of Object.entries(roles)) {
-    const compiled = compileRole(entity, path);
-    role[name] =
-      compiled.kind === "flag"
-        ? auth?.[compiled.field] === true
-        : auth?._id
-          ? holds(store, compiled, auth._id, subject)
-          : false;
-  }
+  const role = lazyRecord(Object.keys(roles), (name) => {
+    const compiled = compileRole(entity, roles[name]!);
+    if (compiled.kind === "flag") return auth?.[compiled.field] === true;
+    return auth?._id ? holds(store, compiled, auth._id, subject) : false;
+  });
   const list = ruleList(fn);
   const decision = list
     ? decideList(store, entity, list, role, subject)
@@ -596,24 +615,47 @@ function decideList(
   role: Readonly<Record<string, boolean>>,
   subject: Id,
 ): RuleDecision {
-  const allow = (terms: readonly RuleTermInput[] | undefined) =>
-    terms?.some((term) => termAllows(store, entity, subject, term, role)) ?? false;
-  const decision: RuleDecision = {};
-  if (list.read) decision.read = allow(list.read);
-  if (list.create) decision.create = allow(list.create);
-  if (list.update) decision.update = allow(list.update);
-  if (list.delete) decision.delete = allow(list.delete);
+  const allow = (terms: readonly RuleTermInput[]) => terms.some((term) => termAllows(store, entity, subject, term, role));
+  // Each verb is decided when it is read, once: a read check never decides
+  // `update`, so it never resolves the roles only `update` names.
+  const verbs = (bits: Record<string, readonly RuleTermInput[] | undefined>) =>
+    lazyRecord(
+      Object.keys(bits).filter((verb) => bits[verb] !== undefined),
+      (verb) => allow(bits[verb]!),
+    );
+  const decision = verbs({ read: list.read, create: list.create, update: list.update, delete: list.delete }) as RuleDecision;
   if (list.fields) {
     const fields: NonNullable<RuleDecision["fields"]> = {};
     for (const [field, bits] of Object.entries(list.fields)) {
-      const out: { read?: boolean; write?: boolean } = {};
-      if (bits?.read) out.read = allow(bits.read);
-      if (bits?.write) out.write = allow(bits.write);
-      fields[field] = out;
+      fields[field] = verbs({ read: bits?.read, write: bits?.write });
     }
-    decision.fields = fields;
+    Object.defineProperty(decision, "fields", { value: fields, enumerable: true });
   }
   return decision;
+}
+
+/**
+ * An object whose keys are known up front and whose values are computed on
+ * first read, then kept. A key outside the list reads as undefined.
+ */
+function lazyRecord<T>(keys: readonly string[], compute: (key: string) => T): Record<string, T> {
+  const out: Record<string, T> = {};
+  for (const key of keys) {
+    let done = false;
+    let value: T;
+    Object.defineProperty(out, key, {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        if (!done) {
+          value = compute(key);
+          done = true;
+        }
+        return value;
+      },
+    });
+  }
+  return out;
 }
 
 function termAllows(

@@ -14,6 +14,7 @@
     "hooks": "tsx src/demo/hooks-check.tsx",
     "fn": "tsx src/demo/fnquery.ts",
     "security": "tsx src/demo/security.ts",
+    "efficiency": "tsx src/demo/efficiency.ts",
     "fn:bench": "tsx src/demo/fn-bench.ts",
     "fn:extract": "tsx src/sdk/fn/extract.ts",
     "do:dev": "wrangler dev --local --port 8787",
