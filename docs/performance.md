@@ -46,9 +46,9 @@ The function number is shared server executions, not client renders. Main's numb
 | system | re-runs | ms / write |
 | --- | ---: | ---: |
 | membership role `team.members.user.auth` | 1 | 2.57 |
-| read callback `(row) => row.team !== undefined` | 50 | 24.15 |
+| read callback `(row, { auth }) => …` | 50 | 24.15 |
 
-The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. The access class turns those 50 into one execution. The callback cannot, because the server will not guess that a function answers the same for two callers. These rows were measured with the closure policy that callbacks replaced; `pnpm fn:bench` on this machine in December 2026, with the callback, gave the same shape: 1 re-run in 1.18 ms against 50 in 8.08 ms.
+The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. The access class turns those 50 into one execution. The callback cannot, because the server will not guess that a function answers the same for two callers. These rows were measured with the closure policy that callbacks replaced; `pnpm fn:bench` on this machine in December 2026, with the callback, gave the same shape with a callback that reads `auth`: 1 re-run in 1.32 ms against 50 in 12.05 ms. A callback that only reads the row shares like the role.
 
 ## Time to first result
 

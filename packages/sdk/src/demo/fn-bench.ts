@@ -243,7 +243,7 @@ const CallbackIssue = benchAuth.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
-}).rules({ read: [(row) => row.team !== undefined], update: [(row) => row.team !== undefined] });
+}).rules({ read: [(row, { auth }) => auth !== null && row.team !== undefined], update: [(row) => row.team !== undefined] });
 const callbackApp = benchAuth.build({ user: BenchUser, team: BenchTeam, member: BenchMember, issue: CallbackIssue });
 const callbackTitles = callbackApp.query(async (db, _ctx, args: { team: Ref }) => {
   const rows = await db.issues.where({ team: args.team });

@@ -10,7 +10,7 @@ No rules means one class for everyone: `*`. Same args, one execution.
 
 ## What does not share
 
-A read list with a callback (`(row, { auth }) => boolean`) is per caller, like a direct role. The server cannot see that two callers would get the same rows from a function, so it does not try. The class is per app, so one such list puts every query of the app on per-caller runs.
+A read rule that answers per caller (a direct role like `owner.auth`, or a callback that takes `auth`) makes a query per caller only when the query can reach that model. The class names those models (`per:doc`), and each query is checked against the models its source names and the refs and relations from them. A callback without `auth`, like `(row) => row.status !== "draft"`, is not per caller.
 
 Different args are different executions. A function that may read `auth` is keyed by the caller as well, so Ada and Bea do not share it even when their grants match. The server decides this from the function's parameters before it runs, and errs toward "reads": a function is shared only when it has no context parameter, destructures one without `auth`, or names one (`_ctx`) its body never uses. If a shared run touches `auth` anyway, the run fails instead of answering for everyone.
 

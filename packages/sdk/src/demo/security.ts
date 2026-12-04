@@ -899,6 +899,88 @@ async function testMultipleRefRole(): Promise<void> {
 }
 
 /**
+ * A per-caller read rule only splits the queries that can reach it. A query
+ * that reads teams shares its run even though docs have a callback, and a
+ * callback that never reads `auth` shares too.
+ */
+async function testPerQuerySharing(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { level: Schema.number() } });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  // Teams have no rules: anyone may read them, and a team query has nothing per caller.
+  const Team = AppSchema.from({ name: Schema.string(), member: Schema.ref(User).multiple() });
+  const Doc = AppSchema.from({ title: Schema.string(), clearance: Schema.number() }).rules({
+    read: [(row, { auth }) => (row.clearance ?? 0) <= (auth?.level ?? -1)],
+  });
+  const Post = AppSchema.from({ title: Schema.string(), status: Schema.string() }).rules({
+    read: [(row) => row.status !== "draft"],
+  });
+  const app = AppSchema.build({ user: User, team: Team, doc: Doc, post: Post });
+  const teamNames = app.query(async (db) => (await db.teams.where({ name: ["Platform", "Platform team"] }).select({ name: true })).map((row) => row.name));
+  const docTitles = app.query(async (db) => (await db.docs.where({ title: "Plan" }).select({ title: true })).map((row) => row.title));
+  const postTitles = app.query(async (db) => (await db.posts.where({ title: ["Hello", "Draft"] }).select({ title: true })).map((row) => row.title).sort());
+  const viaHelper = app.query(async (db) => {
+    const pick = (sets: typeof db) => sets.teams;
+    return (await pick(db).where({ name: ["Platform", "Platform team"] }).select({ name: true })).length;
+  });
+  const server = new TripleServer({
+    app,
+    queries: defineRegistry({ [teamNames.hash]: teamNames, [docTitles.hash]: docTitles, [postTitles.hash]: postTitles, [viaHelper.hash]: viaHelper }),
+  });
+  server.auth.upsert("ada", { level: 5 });
+  server.auth.upsert("bea", { level: 5 });
+  const seed = server.transaction();
+  for (const who of ["ada", "bea"]) {
+    seed.edit(User, `user_${who}`).name = who;
+    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+  }
+  const team = seed.edit(Team, "team_1");
+  team.name = "Platform";
+  team.member.push({ _id: "user_ada" });
+  team.member.push({ _id: "user_bea" });
+  seed.edit(Doc, "doc_1").title = "Plan";
+  seed.edit(Doc, "doc_1").clearance = 1;
+  seed.edit(Post, "post_1").title = "Hello";
+  seed.edit(Post, "post_1").status = "published";
+  seed.edit(Post, "post_2").title = "Draft";
+  seed.edit(Post, "post_2").status = "draft";
+  server.commit(seed);
+  const watch = async (hash: string, actor: string) =>
+    (await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash, args: {}, watch: true }, actor)).result;
+  for (const actor of ["$Auth_ada", "$Auth_bea"]) {
+    await watch(teamNames.hash, actor);
+    await watch(docTitles.hash, actor);
+    await watch(viaHelper.hash, actor);
+  }
+  check("a row-only callback hides the draft", JSON.stringify(await watch(postTitles.hash, "$Auth_ada")) === JSON.stringify(["Hello"]));
+  await watch(postTitles.hash, "$Auth_bea");
+
+  const reruns = async (write: (tx: ReturnType<typeof server.transaction>) => void): Promise<number> => {
+    server.functions.resetStats();
+    const tx = server.transaction();
+    write(tx);
+    server.commit(tx);
+    await server.functions.idle();
+    return server.functions.stats.runs;
+  };
+  // A team rename re-runs the team query once, shared by Ada and Bea, and the
+  // helper query once each: it passes `db` along, so the source reading
+  // cannot tell what it reaches and keys it by the caller.
+  check("a query that only reads teams shares its run, though docs have a callback", (await reruns((tx) => { tx.edit(Team, "team_1").name = "Platform team"; })) === 3, `${server.functions.stats.runs} re-runs`);
+  const docTx = server.transaction();
+  docTx.edit(Doc, "doc_1").clearance = 2;
+  server.functions.resetStats();
+  server.commit(docTx);
+  await server.functions.idle();
+  check("…while the docs query, whose callback reads auth, runs per caller", server.functions.stats.runs === 2, `${server.functions.stats.runs} re-runs`);
+  server.functions.resetStats();
+  const postTx = server.transaction();
+  postTx.edit(Post, "post_1").status = "featured";
+  server.commit(postTx);
+  await server.functions.idle();
+  check("a callback that never reads auth shares its run", server.functions.stats.runs === 1, `${server.functions.stats.runs} re-runs`);
+}
+
+/**
  * A callback in a rules list: the rule a role cannot say. Here a document is
  * readable when its clearance is at most the caller's level, which no path or
  * comparison expresses (it is a less-than, against a number on the sign-in).
@@ -1211,6 +1293,7 @@ export async function testSecurity(): Promise<void> {
   await testCompareRef();
   await testRuleCallbacks();
   await testMultipleRefRole();
+  await testPerQuerySharing();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

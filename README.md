@@ -93,7 +93,7 @@ A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each 
 | `"$auth.isAdmin"` | A boolean on the auth row. It holds when the field is true | Callers with the same auth fields share one run |
 | `["$auth.orgId", "=", "orgId"]` | An auth field equals a row field, through refs if the path has them. A list field holds when any item equals | Callers with the same `orgId` share one run |
 | `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` | Every named role, and the row matches the where. The same operators as a query, including a nested ref | The key uses the roles. The where filters rows inside that shared run |
-| `(row, { auth }) => row.clearance <= auth.level` | A callback, for the rule a role cannot say. It gets the row's own fields and the auth row, plus `after` in a write list. Only `true` allows; a throw denies | No: a read list with a callback is checked per caller, and the app's queries are not shared. A write-only callback costs nothing on reads |
+| `(row, { auth }) => row.clearance <= auth.level` | A callback, for the rule a role cannot say. It gets the row's own fields and the auth row, plus `after` in a write list. Only `true` allows; a throw denies | Only when it takes `auth`: then the queries that can reach this model run per caller, and the rest keep sharing. `(row) => …` shares. A write-only callback costs nothing on reads |
 | no `.rules()` | Anyone can read and write | Yes |
 | omitted verb | The verb is denied. `update` covers create and delete when those are omitted | |
 | `fields.notes.read` | Stricter than the row. Absent callers get `string \| undefined`, and the triple is not loaded | |

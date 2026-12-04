@@ -13,7 +13,7 @@
  */
 
 import { callerAuth, shareAuthMemory, type AuthSnap } from "./auth.ts";
-import { keyAV, keyEA, type SealedReadSet } from "./fnquery.ts";
+import { keyAV, keyEA, readsCaller, type SealedReadSet } from "./fnquery.ts";
 import {
   FieldBuilder,
   entityModels,
@@ -27,7 +27,6 @@ import {
   predicateOf,
   refTarget,
   ruleList,
-  hasCallback,
   type EntityDef,
   type RuleDecision,
   type RuleFn,
@@ -68,7 +67,10 @@ export function accessGrants(
     return { key: "*", deps: emptyDeps() };
   }
   parts.push(authFields(auth, flagFields(schema.entities)));
-  let direct = false;
+  // Models whose read rules can answer differently for this caller than for
+  // someone with the same flags and memberships. The key names them; a query
+  // that can reach one of them is keyed by the caller (`executionKey`).
+  const perCaller = new Set<string>();
   let anyRules = false;
   for (const [name, entity] of Object.entries(schema.entities)) {
     if (name === "$Auth") continue;
@@ -91,14 +93,14 @@ export function accessGrants(
     for (const terms of reads) {
       if (!terms || grantedByFlags(terms, role)) continue;
       // A callback can answer differently for every caller.
-      if (terms.some((term) => typeof term === "function")) direct = true;
+      if (terms.some(callerCallback)) perCaller.add(name);
       for (const roleName of rolesNamed(terms)) {
         const path = roles?.[roleName];
         if (path === undefined) continue;
         const compiled = compileRole(entity, path);
         // A comparison role reads an auth field, which is in the key already:
         // callers with the same orgId share. Only a direct path is per caller.
-        if (compiled.kind === "path" && !compiled.steps.some((step) => step.kind === "many")) direct = true;
+        if (compiled.kind === "path" && !compiled.steps.some((step) => step.kind === "many")) perCaller.add(name);
       }
     }
     for (const [roleName, path] of Object.entries(roles ?? {})) {
@@ -111,8 +113,8 @@ export function accessGrants(
     }
   }
   if (!anyRules) return { key: "*", deps: emptyDeps() };
-  if (direct) parts.push(`id:${actor}`);
   parts.sort();
+  if (perCaller.size > 0) parts.push(`per:${[...perCaller].sort().join(",")}`);
   return { key: parts.join("|"), deps: { keys, ranges: [], widened: false } };
 }
 
@@ -256,6 +258,27 @@ export function visibilityRoots(
     for (const path of visibilityPaths(entity)) rootsAlong(path, triples, pre, post, roots);
   }
   return roots;
+}
+
+/**
+ * A callback that can read the caller: its second parameter may reach `auth`.
+ * `(row) => row.status !== "draft"` cannot, so everyone gets the same answer
+ * and runs stay shared. Decided from the source, erring toward "reads", as
+ * for a query's own context (`readsCaller`).
+ */
+function callerCallback(term: RuleTermInput): boolean {
+  if (typeof term !== "function") return false;
+  let reads = callerCallbacks.get(term);
+  if (reads === undefined) callerCallbacks.set(term, (reads = readsCaller(term)));
+  return reads;
+}
+
+const callerCallbacks = new WeakMap<Function, boolean>();
+
+/** Does a read list in these rules hold a callback that can read the caller? */
+function hasCallerCallback(list: RuleListInput): boolean {
+  const reads = [list.read, ...Object.values(list.fields ?? {}).map((bits) => bits?.read)];
+  return reads.some((terms) => terms?.some(callerCallback) === true);
 }
 
 /** Steps from a root row to one predicate a rule depends on, at the end. */
@@ -439,7 +462,7 @@ export function flagFields(entities: Record<string, EntityDef>): ReadonlySet<str
   const callbacks = Object.values(entities).some((entity) => {
     const fn = modelRules(entity);
     const list = fn ? ruleList(fn) : undefined;
-    return list !== undefined && hasCallback(list, true);
+    return list !== undefined && hasCallerCallback(list);
   });
   if (callbacks) {
     for (const [field, builder] of Object.entries(entities["$Auth"] ?? {})) {
@@ -633,7 +656,7 @@ export function signatureFor(
     const entity = entities[name];
     if (!entity || !modelRules(entity)) continue;
     const list = ruleList(modelRules(entity)!);
-    if (list && hasCallback(list, true)) perCaller = true;
+    if (list && hasCallerCallback(list)) perCaller = true;
     for (const role of Object.values(modelRoles(entity) ?? {})) {
       const compiled = compileRole(entity, role);
       if (compiled.kind !== "path") continue;

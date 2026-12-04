@@ -9,13 +9,13 @@
 </div>
 <div class="row">
 <div class="card cool" style="padding:24px 32px">
-<p class="kicker">ROLES · 1 RUN, 1.18 MS</p>
+<p class="kicker">ROLES · 1 RUN, 1.32 MS</p>
 <p class="cs">The server can read the roles, so it can tell that 50 teammates get the same answer. It runs the query once.</p>
 </div>
 <div class="card warm" style="padding:24px 32px">
-<p class="kicker o">READ CALLBACK · 50 RUNS, 8.08 MS</p>
-<p class="cs">A function is opaque: the server can’t know two people get the same answer, so it runs per person. Use it for the rule a role can’t say; everything else stays on roles.</p>
+<p class="kicker o">CALLBACK READING AUTH · 50 RUNS, 12.05 MS</p>
+<p class="cs">A function is opaque: when it reads auth, queries that reach this model run per person. Other models keep sharing, and a callback that never reads auth, like (row) =&gt; row.status !== "draft", shares too.</p>
 </div>
 </div>
-<aside>The escape hatch is now a callback inside the rules, next to the roles, instead of a separate closure policy that replaced the roles for the whole server. Left: roles, which are data. The engine follows owner.auth and team.members.user.auth itself, so it can work out that the 50 members of a team share one answer and one run. Right: a rule no role can say, a document readable when its clearance is at most the caller's level, a less-than against a number on the sign-in. The callback gets the row's own fields and the caller's auth row; in a write list it also gets after, the row as the write leaves it, here refusing to archive. Only true allows, and a callback that throws denies. The cost: the engine cannot read a function, so a read list with a callback is checked per caller. With 1,000 subscribers in 20 teams and a title write on one team, the role re-ran once in 1.18 ms and a read callback re-ran 50 times in 8.08 ms (pnpm fn:bench, one machine, December 2026). A callback only in a write list costs nothing on reads.</aside>
+<aside>The escape hatch is now a callback inside the rules, next to the roles, instead of a separate closure policy that replaced the roles for the whole server. Left: roles, which are data. The engine follows owner.auth and team.members.user.auth itself, so it can work out that the 50 members of a team share one answer and one run. Right: a rule no role can say, a document readable when its clearance is at most the caller's level, a less-than against a number on the sign-in. The callback gets the row's own fields and the caller's auth row; in a write list it also gets after, the row as the write leaves it, here refusing to archive. Only true allows, and a callback that throws denies. The cost: the engine cannot read a function, so a read list with a callback is checked per caller. With 1,000 subscribers in 20 teams and a title write on one team, the role re-ran once in 1.32 ms and a read callback that reads auth re-ran 50 times in 12.05 ms (pnpm fn:bench, one machine, December 2026). Only queries that can reach the model with the callback pay this; queries on other models keep sharing. A callback that never reads auth, only the row, shares like a role, and a callback only in a write list costs nothing on reads.</aside>
 </section>

@@ -17,7 +17,7 @@
 import type { Guard } from "./guard.ts";
 import { accessAllows, accessGrants } from "../shared/access.ts";
 import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
-import { subjectEntityName, type BuiltSchema } from "../shared/schema.ts";
+import { FieldBuilder, collectionName, isMany, manyTarget, refTarget, subjectEntityName, type BuiltSchema } from "../shared/schema.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
@@ -34,8 +34,12 @@ import {
   defaultFnLimits,
   encodedInRange,
   executeFunctionQuery,
+  collectionsNamed,
   executionKey,
   hashResult,
+  perCallerModels,
+  reachesPerCaller,
+  setReachedModels,
   parseWireHash,
   keyAV,
   keyAVA,
@@ -681,7 +685,7 @@ export class FunctionQueryHost {
         schema: this.server.built,
         limits: this.#limits,
         widen: true,
-        access: (log) => this.#access(log, actor),
+        access: (log) => this.#access(log, actor, query),
         actor,
         cache,
         written,
@@ -695,12 +699,25 @@ export class FunctionQueryHost {
     );
   }
 
-  #access(log: Parameters<typeof recordingReadable>[1], actor: Id) {
+  #access(log: Parameters<typeof recordingReadable>[1], actor: Id, query?: AnyFunctionQuery) {
     const recording: Readable = recordingReadable(this.server.storage, log);
+    // A run shared between callers must not meet a row whose read rules answer
+    // per caller: the source reading said it could not, so if it does, the
+    // run fails instead of answering for everyone.
+    const accessKey = this.#grants.get(actor)?.key ?? "";
+    const forbidden =
+      query && !query.readsMe && !reachesPerCaller(query, accessKey) ? new Set(perCallerModels(accessKey)) : undefined;
     return {
       actor,
       canSee: (subject: Id) => {
-        const entity = this.server.built.entities[subjectEntityName(subject)];
+        const name = subjectEntityName(subject);
+        if (forbidden?.has(name)) {
+          throw new FnQueryError(
+            "failed",
+            `Function query "${query!.hash}" reached ${name}, whose read rules answer per caller, in a run shared between callers.`,
+          );
+        }
+        const entity = this.server.built.entities[name];
         if (!entity) return false;
         return accessAllows(recording, entity, actor, subject);
       },
@@ -740,6 +757,7 @@ export class FunctionQueryHost {
       throw new SchemaMismatchError();
     }
     const query = this.#registry.get(parsed.ast);
+    if (query) this.#reach(query);
     if (!query) {
       throw new FnQueryError(
         "unknown_query",
@@ -748,6 +766,59 @@ export class FunctionQueryHost {
     }
     return query;
   }
+
+  /**
+   * Which models this query can reach on the schema the server runs: the
+   * collections its source names, and every model a ref or relation leads to
+   * from those. A query that cannot reach a per-caller model shares its run.
+   */
+  #reach(query: AnyFunctionQuery): void {
+    const built = this.server.built;
+    if (this.#reachedOn.get(query) === built) return;
+    this.#reachedOn.set(query, built);
+    const named = collectionsNamed(query.fn);
+    if (named === "all") {
+      setReachedModels(query, "all");
+      return;
+    }
+    const byCollection = new Map<string, string>();
+    const byEntity = new Map<object, string>();
+    for (const [name, entity] of Object.entries(built.entities)) {
+      byCollection.set(collectionName(name), name);
+      byEntity.set(entity, name);
+    }
+    const reached = new Set<string>();
+    const queue: string[] = [];
+    for (const collection of named) {
+      const name = byCollection.get(collection);
+      if (name === undefined) {
+        setReachedModels(query, "all");
+        return;
+      }
+      queue.push(name);
+    }
+    while (queue.length > 0) {
+      const name = queue.pop()!;
+      if (reached.has(name)) continue;
+      reached.add(name);
+      const entity = built.entities[name];
+      if (!entity) continue;
+      for (const builder of Object.values(entity)) {
+        const target = isMany(builder) ? manyTarget(builder) : builder instanceof FieldBuilder ? refTarget(builder) : undefined;
+        if (!target) continue;
+        const next = byEntity.get(target);
+        // A target this schema does not hold under a name: assume anything.
+        if (next === undefined) {
+          setReachedModels(query, "all");
+          return;
+        }
+        queue.push(next);
+      }
+    }
+    setReachedModels(query, reached);
+  }
+
+  readonly #reachedOn = new WeakMap<object, object>();
 
   #checkSchema(schema: string): void {
     if (!this.server.acceptedSchemas.has(schema)) throw new SchemaMismatchError();

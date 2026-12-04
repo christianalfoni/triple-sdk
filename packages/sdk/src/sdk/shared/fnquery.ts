@@ -1779,7 +1779,13 @@ export const Query = {
   },
 };
 
-/** Sharing key. A function that reads `auth` is keyed by the caller as well as the role inputs. */
+/**
+ * Sharing key. A function that reads `auth` is keyed by the caller as well as
+ * the role inputs. So is one that can reach a model whose read rules answer
+ * per caller (a direct role like `owner.auth`, or a callback): the access key
+ * names those models as `per:<names>`, and only queries that can reach one of
+ * them pay for it.
+ */
 export function executionKey(
   query: { hash: string; readsMe: boolean },
   args: string,
@@ -1787,7 +1793,57 @@ export function executionKey(
   actor: string,
 ): string {
   const base = `${query.hash}\u0000${args}\u0000${accessKey}`;
-  return query.readsMe ? `${base}\u0000${actor}` : base;
+  return query.readsMe || reachesPerCaller(query, accessKey) ? `${base}\u0000${actor}` : base;
+}
+
+/** The models an access key says answer per caller. */
+export function perCallerModels(accessKey: string): string[] {
+  const part = accessKey.split("|").find((item) => item.startsWith("per:"));
+  return part ? part.slice("per:".length).split(",") : [];
+}
+
+/** Can this query reach a model this access key answers per caller? Unknown reach counts as yes. */
+export function reachesPerCaller(query: object, accessKey: string): boolean {
+  const per = perCallerModels(accessKey);
+  if (per.length === 0) return false;
+  const reached = reachedModels.get(query);
+  if (reached === undefined || reached === "all") return true;
+  return per.some((name) => reached.has(name));
+}
+
+const reachedModels = new WeakMap<object, ReadonlySet<string> | "all">();
+
+/**
+ * Record which models a query can reach, by name. The server does this once
+ * per registered query: `modelsNamed` reads the source, and the server adds
+ * every model a ref or relation leads to from those, since a `select` or a
+ * `follow` can go there.
+ */
+export function setReachedModels(query: object, models: ReadonlySet<string> | "all"): void {
+  reachedModels.set(query, models);
+}
+
+/**
+ * The collections a query names on its first parameter: `db.issues` → "issues".
+ * Any other use of it (`db[key]`, passing `db` along, destructuring) is "all",
+ * because the reader cannot see what that reaches.
+ */
+export function collectionsNamed(fn: Function): ReadonlySet<string> | "all" {
+  const parsed = parameters(fn.toString());
+  if (!parsed) return "all";
+  const db = parsed.params[0]?.replace(/=[\s\S]*$/, "").trim();
+  if (!db) return new Set();
+  if (!/^[A-Za-z_$][\w$]*$/.test(db)) return "all";
+  const name = db.replace(/\$/g, "\\$");
+  const uses = [...parsed.body.matchAll(new RegExp(`(?<![\\w$.])${name}(?![\\w$])`, "g"))];
+  const out = new Set<string>();
+  for (const use of uses) {
+    const after = parsed.body.slice((use.index ?? 0) + use[0].length);
+    const member = /^\s*\.\s*([A-Za-z_$][\w$]*)/.exec(after);
+    if (!member) return "all";
+    out.add(member[1]!);
+  }
+  return out;
 }
 
 /**

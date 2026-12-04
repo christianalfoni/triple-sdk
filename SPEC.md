@@ -1228,8 +1228,9 @@ decide what it paints before the server answers.
 
 A callback, `(row, { auth, after }) => boolean`, is the escape hatch for a rule
 a role cannot say. It sees the row's own fields and the caller's auth row, and
-`after` in a write list. The engine cannot read it, so a read list with one is
-checked per caller and its queries are not shared (§6.11).
+`after` in a write list. The engine cannot read it, so a read callback that
+takes `auth` is checked per caller, and only queries that can reach its model
+are keyed by the caller (§6.11). One that does not take `auth` is shared.
 
 > **History.** Until December 2026 the escape hatch was a separate closure
 > `Policy` (`definePolicy`, `Policy.from`, `Policy.build`, `new TripleServer({ policy })`)
