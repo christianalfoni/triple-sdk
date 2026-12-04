@@ -21,6 +21,6 @@ body.subscribe((text) => render(text));
 
 A function that reads `doc.body` gets the plain string. The read set records that one field, `(E, body)`, so a title write does not wake it and a keystroke does. Two editors inserting into the same document both keep their characters. Yjs merges the updates. Applying the same update twice is a no-op, which is what a retried request needs.
 
-`db.set(id, { body: "..." })` is rejected. Replacing the document from a mutation would throw away concurrent edits. Status and title stay on `db.set`.
+`db.docs.update(id, { body: "..." })` is rejected. Replacing the document from a mutation would throw away concurrent edits. Status and title stay on `db.docs.update`.
 
 This is not a general CRDT database. There is no CRDT counter, no CRDT map of fields, and no offline merge of two status writes. Those stay server-authoritative.

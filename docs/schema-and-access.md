@@ -52,7 +52,7 @@ A role is a path of field names that ends on a `$Auth` ref, or `"$auth.<field>"`
 
 No `.rules()` means anyone can read and write. That is the right default for a fixture and the wrong default for a user table.
 
-A create or update is checked per field on the row the write leaves behind. A delete uses `delete` when the rule lists it, and `update` otherwise.
+A create is checked on the row as it lands, with `create` (or `update` when omitted). An update is checked on the row as it is before the write, so a write cannot grant itself the role it needs. A delete uses `delete` when the rule lists it, and `update` otherwise, on the row as it is. A field with its own write list uses it instead of the verb. Every server path applies these rules: function queries and mutations, declarative queries, raw transacts, the delta stream, catch-up, collaborative text and ephemeral broadcasts.
 
 Every path is an index lookup. The sharing key is the auth fields, the team ids for a many-path, and the caller id when a direct role is what grants the read. Callers with the same inputs share one execution. An auth write refreshes the in-memory row for each connection on that id and re-runs their queries, including removals. See [Live queries and sharing](live-queries.md).
 
