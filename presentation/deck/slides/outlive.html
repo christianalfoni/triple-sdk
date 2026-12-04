@@ -1,0 +1,20 @@
+<section id="outlive" data-transition="fade">
+<div class="head">
+<p class="eyebrow">Instant · the partial cache</p>
+<h2>Keep a watch open and the next visit is local</h2>
+</div>
+<div class="split">
+<p class="code"><span class="kw">const</span> client = <span class="kw">new</span> <span class="fn">TripleClient</span>({<br>&#160;&#160;app, transport,<br>&#160;&#160;persistence: <span class="fn">indexedDbPersistence</span>({ name: <span class="st">"app"</span> }),<br>});<br><span class="kw">await</span> client.ready;&#160;&#160;<span class="cm">// one IndexedDB read into memory</span><br><br><span class="cm">// app level: opened once, never closed</span><br><span class="kw">const</span> open = client.<span class="fn">watch</span>(openForMe);<br><br><span class="cm">// the list screen</span><br><span class="kw">const</span> list = client.<span class="fn">watch</span>(openForMe);<br>list.<span class="fn">close</span>();&#160;&#160;<span class="cm">// unmount: the rows stay</span><br><br><span class="cm">// back on the list: paints before the round trip</span><br><span class="kw">const</span> again = client.<span class="fn">watch</span>(openForMe);</p>
+<div class="col">
+<p class="lead">The client store is not a replica. It is the triples the open watches asked for, plus unacknowledged optimistic writes.</p>
+<table class="tbl">
+<tr class="hrow"><th style="width:62%">First result, 25 issues</th><th>ms</th></tr>
+<tr><td>Cold, waiting on the server</td><td>6.98</td></tr>
+<tr class="win"><td>Warm, local</td><td>0.35</td></tr>
+<tr><td>Warm, then confirmed</td><td>0.93</td></tr>
+</table>
+<p class="small">In-process bench. Retained per client: 50 triples, 2,031 bytes. The last unwatch drops triples after 200 ms.</p>
+</div>
+</div>
+<aside>This is the instant part. A screen that unmounts closes its own watch, but an app-level watch of the same function keeps the triples, so coming back paints locally before the server replies. Triples are refcounted across the watches on one client; the last unwatch drops what nothing else needs after fnGraceMs, default 200 ms, so a quick re-watch is still local. With indexedDbPersistence, client.ready resolves after one read into memory; reads always hit the in-memory store; flushes are debounced single IndexedDB transactions with a put or delete per changed triple. What is available offline is exactly what a live watch holds; a read of anything else stays provisional. Numbers: docs/performance.md time-to-first-result bench, one owner, the open-count function, 25 issues, in one process; the retained set is the read set, owner link and status for each issue, not the database.</aside>
+</section>

@@ -1,0 +1,20 @@
+<section id="wake" class="dark" data-transition="fade">
+<div class="head">
+<p class="eyebrow">Mechanisms · invalidation</p>
+<h2>A write wakes only the runs it hits</h2>
+</div>
+<p class="code"><span class="kw">const</span> openCount = app.<span class="fn">query</span>(<span class="kw">async</span> (db, { auth }) =&gt;<br>&#160;&#160;(<span class="kw">await</span> db.issues.<span class="fn">where</span>({ owner: { auth }, status: <span class="st">"open"</span> })).length);<br><span class="cm">// read set for Ada: (issue/owner, user_ada), (issue/status, "open")</span></p>
+<div class="row">
+<div class="card">
+<h3>Write A · the title</h3>
+<p class="cs">(issue_17, issue/title) “Fix login” → “Login times out”. No key of <span class="c">openCount</span> names issue/title. The lookup finds nothing: no re-run, nothing sent. Ada’s <span class="c">openForMe</span> selected title, so it does re-run.</p>
+<p class="badge">openCount: 0 re-runs</p>
+</div>
+<div class="card">
+<h3>Write B · the status</h3>
+<p class="cs">(issue_17, issue/status) “open” → “done”. The old value matches the key (issue/status, “open”). <span class="c">openCount</span> re-runs once. A new result is sent only if its JSON changed.</p>
+<p class="badge">openCount: 1 re-run</p>
+</div>
+</div>
+<aside>Invalidation is a lookup, not a scan of subscribers. A committed write is a set of triple changes; each change is looked up in the hash maps of recorded keys: (E), (E, A), (A, V), (Model, A); ranges are tested only against intervals subscribed on that attribute. openCount here is a status-only reader I wrote for this slide, modelled on the bench's open-count function. Write A changes issue_17's title: openCount never read a title, so it is not woken. Ada's openForMe from earlier did select title, so that one re-runs, which is exactly right. Write B changes status from open to done: (A, V) keys wake when the old or new value equals V, so the open count re-runs. The new result goes out only when its canonical JSON changed; the triple diff only when the triple set changed. The client keeps the same index over its local watches, so a pending optimistic write also only re-runs the local watches it touches.</aside>
+</section>

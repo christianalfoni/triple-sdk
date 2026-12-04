@@ -1,0 +1,15 @@
+<section id="guard" data-transition="fade">
+<div class="head">
+<p class="eyebrow">Outcomes · one guard</p>
+<h2>The same rules on every server path</h2>
+</div>
+<p class="lead">One <b>Guard</b> answers every access check, using the schema’s roles, or a closure policy if one is installed. It covers function queries and mutations, declarative queries, raw writes, the live update stream and its catch-up, collaborative text, and ephemeral broadcasts.</p>
+<table class="tbl">
+<tr class="hrow"><th style="width:40%">Case</th><th style="width:30%">Before: rules checked only in function queries</th><th>Now: rules on every path</th></tr>
+<tr><td>A title change, 1,000 people connected, 50 of them on the team</td><td>0.27 ms, but sent to all 1,000; 950 should not have seen it</td><td>0.78 ms, sent to the 50</td></tr>
+<tr><td>Saving 20,000 rows at once, with one live query</td><td>2,102 ms</td><td>56 ms</td></tr>
+<tr><td>The same title change, with rules as a JavaScript function (closure policy, slide 12)</td><td>4.3 ms</td><td>5.4 ms: the cost of re-checking rows on every re-run</td></tr>
+</table>
+<p class="small">Measured on one machine, in one process (docs/performance.md, “Access control on every path, and what it cost (December 2026)”). Not the GitHub benchmark.</p>
+<aside>Until recently the roles were checked only by function queries and mutations; raw writes, declarative queries, the delta stream, catch-up and collaborative-text broadcasts went to every connection unfiltered. Now one Guard, packages/sdk/src/sdk/server/guard.ts, answers every check, either from the schema's roles or from a closure policy when installed. Row one: the old 0.27 ms was fast because it skipped the rules and sent a title change to all 1,000 connected people, 950 of whom should never have seen it. Now it reaches only the 50 members, in 0.78 ms: each changed row's role holders are found once, and callers whose roles answer the same for those rows share one filtered delta. The stream also handles a rule whose where follows a ref, so renaming the owner in a rule like { owner: { name: "Ada" } } pushes the issue out, and a connected caller whose own $Auth flag changes is sent a resync. Row two got faster because the runs a commit wakes are found in one pass per written entity. Row three got slower, 4.3 to 5.4 ms, because a reused row is checked again on every re-run; that is what makes an issue turned into a draft leave Bea's result. Work also removed: a write only an update rule reads no longer re-runs a read query; an auth field no role reads no longer splits sharing; a run widened past the key limit still paints locally; a find prefetches only the fields its selection names.</aside>
+</section>

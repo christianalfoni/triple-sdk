@@ -1,0 +1,59 @@
+<section id="states" data-transition="fade">
+<div class="head">
+<p class="eyebrow">Optimistic · watch states</p>
+<h2>What Ada sees, and what happens behind it</h2>
+</div>
+<div class="board">
+<div class="frame">
+<p class="step">1 · First open</p>
+<div class="screen">
+<p class="st">My issues</p>
+<p class="chip prov">provisional</p>
+<div class="skel"></div>
+<div class="skel"></div>
+<div class="skel"></div>
+</div>
+<p class="bh">After <b>loading</b>: a skeleton, never an empty list. The local run read data never synced, so it asks the server.</p>
+</div>
+<div class="frame">
+<p class="step">2 · Server answers</p>
+<div class="screen">
+<p class="st">My issues</p>
+<p class="chip conf">confirmed</p>
+<p class="mrow">Fix login</p>
+<p class="mrow">Slow search</p>
+</div>
+<p class="bh">The rows are stored on the device, and the keys this query read are remembered as “here”.</p>
+</div>
+<div class="frame">
+<p class="step">3 · Taps Close</p>
+<div class="screen">
+<p class="st">My issues</p>
+<p class="chip loc">local</p>
+<p class="mrow gone">Fix login: closed</p>
+<p class="mrow">Slow search</p>
+</div>
+<p class="bh">Updates instantly. <span class="c">closeIssue</span> ran on her device; the same call, with its seed, is on its way.</p>
+</div>
+<div class="frame">
+<p class="step">4 · Ack arrives</p>
+<div class="screen">
+<p class="st">My issues</p>
+<p class="chip conf">confirmed</p>
+<p class="mrow">Slow search</p>
+</div>
+<p class="bh">The server ran it in one transaction. Its result replaced the optimistic one.</p>
+</div>
+<div class="frame">
+<p class="step">5 · Back later</p>
+<div class="screen">
+<p class="st">My issues</p>
+<p class="chip loc">local → confirmed</p>
+<p class="mrow">Slow search</p>
+</div>
+<p class="bh">Everything it reads is already on the device, so it paints before the server answers.</p>
+</div>
+</div>
+<p class="small"><b>error</b>: the run failed. <b>outdated</b>: the app is older than the server’s schema; refresh. <span class="c">ready</span> resolves on local or confirmed, never on provisional.</p>
+<aside>A storyboard of Ada's "My issues" screen, the openForMe watch. Row names other than Fix login are illustrative. 1: first open with nothing cached. The status is loading, then provisional: the client ran the query locally, but it read keys it never synced, so it cannot trust an empty answer. It shows a skeleton and asks the server. 2: the server answers, the status becomes confirmed, the list appears. Behind the scenes the triples are stored locally and the keys this query read are remembered as covered, meaning "we have these". 3: Ada taps Close on issue_17. Status local: closeIssue ran on her device and the row changes instantly; openForMe excludes done issues, so it leaves the list. The same call, hash plus args plus seed, is on its way to the server. 4: the ack arrives, status confirmed: the server ran the mutation once in one transaction, and its result replaced the optimistic one. 5: she leaves and comes back later. Because every key the query reads is already on the device, for example held by an app-level watch or the IndexedDB cache, the screen is local immediately and then confirmed. Footer: error means the run failed; outdated means the server no longer accepts this app's schema, so the client stops and the app should refresh. live.ready resolves on local or confirmed, never on provisional.</aside>
+</section>

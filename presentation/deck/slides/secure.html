@@ -1,0 +1,27 @@
+<section id="secure" data-transition="fade">
+<div class="head">
+<p class="eyebrow">Outcomes · secure reads</p>
+<h2>The server decides what each caller holds</h2>
+</div>
+<div class="split-even">
+<div class="col">
+<p class="small">issue_17 under the rules from earlier</p>
+<table class="tbl">
+<tr class="hrow"><th style="width:30%">Field</th><th style="width:35%">Ada, owner</th><th>Bea, teammate</th></tr>
+<tr><td>title</td><td>“Fix login”</td><td>“Fix login”</td></tr>
+<tr><td>status</td><td>open</td><td>open</td></tr>
+<tr class="win"><td>notes</td><td>“Fails on Safari”</td><td>not sent: undefined</td></tr>
+<tr class="win"><td>a draft of Ada’s</td><td>visible</td><td>row not visible</td></tr>
+</table>
+<p class="small">A hidden field is typed <span class="c">string | undefined</span>, and its triple is not loaded or sent.</p>
+</div>
+<ul class="list">
+<li><b>Identity from the connection.</b> The client’s <span class="c">auth</span> option only labels local runs; the server uses the verified connection.</li>
+<li><b>Every re-run rechecks reused rows.</b> Turn issue_17 into a draft and it leaves Bea’s result.</li>
+<li><b>The raw stream follows the rules too.</b> A rule <span class="c">where</span> through a ref moves rows in and out; a change to your own $Auth flags sends a resync.</li>
+<li><b>The ack is filtered too.</b> Bea’s mutation ack carries no <span class="c">notes</span>.</li>
+<li><b>The cache belongs to its caller.</b> Another user signing in on the same device starts empty; the old unsent writes are reported, not sent.</li>
+</ul>
+</div>
+<aside>The running example under the rules slide. Ada owns issue_17; Bea is on the same team. Both can read title and status, because the teammate entry allows rows that are not drafts. notes has its own read list, owner and admin, so for Bea the triple is never loaded on the server and never sent; on the client it is typed string or undefined. A draft of Ada's is invisible to Bea entirely. Identity: the server derives auth from the verified connection (the server hook type is ResolveAuth); the client option is now called auth and only labels local runs. Re-runs: a row reused from the previous result is checked again on every re-run, so if Ada turns issue_17 into a draft, it drops out of Bea's result. The mutation ack is also a read: it carries only the rows the caller may see and the fields they may read. The device cache and the offline outbox are stamped with the caller who filled them; if a different user signs in on that device, the client starts empty, and the previous user's unsent changes are surfaced through onRejected instead of going out on the new connection.</aside>
+</section>

@@ -1,0 +1,27 @@
+<section id="collab" data-transition="fade">
+<div class="head">
+<p class="eyebrow">Briefly · text and presence</p>
+<h2>One field that merges, and state that is never stored</h2>
+</div>
+<div class="split-even">
+<div class="col">
+<h3>Collaborative text</h3>
+<p class="code">body: Schema.<span class="fn">collabText</span>(),<br><br><span class="kw">const</span> body = client.<span class="fn">collabText</span>(Doc, id, <span class="st">"body"</span>);<br>body.<span class="fn">insert</span>(0, <span class="st">"Hello"</span>);</p>
+<ul class="list">
+<li>The triple’s value is one Yjs document. The server merges each update and broadcasts it.</li>
+<li>Applying the same update twice changes nothing, so a retry is safe.</li>
+<li>Every other field stays last-write-wins. A mutation that sets this field is rejected.</li>
+</ul>
+</div>
+<div class="col">
+<h3>Presence</h3>
+<p class="code"><span class="kw">const</span> room = client.<span class="fn">presence</span>(<span class="st">"doc:"</span> + id);<br>room.<span class="fn">set</span>({ cursor: <span class="st">12</span>, name: <span class="st">"Ada"</span> });<br>room.<span class="fn">watch</span>((peers) =&gt; render(peers));<br>room.<span class="fn">leave</span>();</p>
+<ul class="list">
+<li>Cursors and who is viewing are not facts. The roster is in memory, per room; each peer is <span class="c">{ auth, state }</span>.</li>
+<li>Never written to the log; the storage version does not move.</li>
+<li>Gone when you leave or your last stream closes. A lost update is simply lost.</li>
+</ul>
+</div>
+</div>
+<aside>Two features that sit next to the core, briefly. Yjs is a CRDT library, a conflict-free replicated data type, for text. Schema.collabText() is the one field type that merges: its stored value is a Yjs document, clients send updates, and the server merges each update into the stored document, writes that one triple, and broadcasts the update on the same stream. A function that reads the field gets a plain string, and its read set records just that field, so a title write does not wake a body read and a keystroke does. Writing the field with a normal mutation is rejected because it would throw away concurrent edits. This is not a general CRDT database: status, title and everything else stay server-authoritative. Presence is ephemeral by design: the server keeps rosters per room in memory, set broadcasts the roster, and nothing is replayed from the log because nothing was written.</aside>
+</section>

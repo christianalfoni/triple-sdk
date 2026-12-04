@@ -1,0 +1,18 @@
+<section id="whyrules" data-transition="fade">
+<div class="head">
+<p class="eyebrow">Mechanisms · compared</p>
+<h2>What each approach can do</h2>
+</div>
+<table class="tbl" style="font-size:24px">
+<tr class="hrow"><th style="width:25%">Capability</th><th style="width:25%">Convex</th><th style="width:25%">Triplit</th><th>Triple SDK</th></tr>
+<tr><td>Where access rules live</td><td>Code inside each function</td><td>Filters per collection, matched against the signed token</td><td>Roles and rules declared on the schema</td></tr>
+<tr><td>Hide one field, like notes</td><td>In your code</td><td>No: not supported yet, per its docs</td><td>Yes: per-field read and write lists</td></tr>
+<tr><td>Rules that follow relationships</td><td>In your code</td><td>Filters on the token’s claims</td><td>Yes: paths like team.members.user.auth</td></tr>
+<tr><td>Same access shares one server run</td><td>No, when the query reads the caller</td><td>—</td><td>Yes</td></tr>
+<tr><td>Runs on the client first</td><td>A separate optimistic function you write</td><td>Yes: local-first</td><td>Yes: the same function, both sides</td></tr>
+</table>
+<div class="card cool" style="padding:24px 32px">
+<p class="cs">Triple SDK also has an escape hatch, a <b>closure policy</b>: rules written as a JavaScript function (<span class="c">Policy.build</span>). It can express anything, but like Convex the server can’t tell that two people would get the same answer, so it runs once per person. Same write, 50 team members watching: <b class="hl">roles, 1 run (2.57 ms)</b>; <b class="hot">closure policy, 50 runs (24.15 ms)</b>.</p>
+</div>
+<aside>Capabilities, not internals. Where the rules live: Convex authorizes in code inside each function; Triplit has permission filters per collection matched against the signed token, for example authorId equals token sub; we declare roles and rules on the schema. Hiding a single field: in Convex you write it; Triplit's own permissions docs say attribute-level access control is not supported yet; we have per-field read and write lists. Rules that follow relationships, like "member of this issue's team": Convex in your code, Triplit filters on the token's claims, we have role paths. Sharing a server run between people with the same access: Convex runs a query that reads the caller once per subscriber; Triplit's entry is a dash because it is not verified; ours is the access class from the previous slide. Running on the client first: Convex's optimistic updates are a separate client function you write; Triplit is local-first; we run the same function on both sides. The closure policy is the escape hatch for a rule a path cannot express. Because it is arbitrary code, the server cannot prove two people get the same answer, so it never shares. Numbers: docs/performance.md, access class versus a closure, 1,000 subscribers in 20 teams, in one process.</aside>
+</section>

@@ -1,0 +1,40 @@
+<section id="hash" data-transition="fade">
+<div class="head">
+<p class="eyebrow">Functions · the wire</p>
+<h2>The wire carries a hash, not source</h2>
+</div>
+<div class="flow">
+<div class="fstep">
+<p class="nm">1 · build</p>
+<p class="nh">Vite plugin</p>
+<p class="nt"><span class="c">functionQueries()</span> hashes each exported query and mutation’s syntax tree, comments removed.</p>
+</div>
+<x-shape kind="arrow-right" class="farrow"></x-shape>
+<div class="fstep">
+<p class="nm">2 · bundle</p>
+<p class="nh">Hash stamped</p>
+<p class="nt">The client bundle carries <span class="c">astHash@schemaHash</span>. The schema half is 8 hex characters.</p>
+</div>
+<x-shape kind="arrow-right" class="farrow"></x-shape>
+<div class="fstep cool">
+<p class="nm">3 · request</p>
+<p class="nh">{ hash, args }</p>
+<p class="nt">The client sends the hash and the arguments to watch, run, or mutate. No code, no query language.</p>
+</div>
+<x-shape kind="arrow-right" class="farrow"></x-shape>
+<div class="fstep">
+<p class="nm">4 · server</p>
+<p class="nh">Registry lookup</p>
+<p class="nt">Runs the function this build imported under that hash. Unknown hash: an error. Unaccepted schema: <span class="c">schema_mismatch</span>.</p>
+</div>
+</div>
+<div class="split-even">
+<p class="code"><span class="cm">// vite.config.ts</span><br><span class="kw">import</span> { functionQueries }<br>&#160;&#160;<span class="kw">from</span> <span class="st">"triple-sdk/fn/extract"</span>;<br><span class="kw">export default</span> { plugins: [<span class="fn">functionQueries</span>()] };<br><br><span class="cm">// server</span><br><span class="kw">new</span> <span class="fn">TripleServer</span>({ app, queries, mutations });</p>
+<ul class="list">
+<li>A reformat or a comment keeps the hash. Renaming a local is a new hash.</li>
+<li>A deploy keeps the last bundle’s hashes runnable with an explicit <span class="c">previous</span> list.</li>
+<li>Nothing on the server evaluates a string the client sent.</li>
+</ul>
+</div>
+<aside>This is how the same function runs in two places without shipping code over the wire. At build time the Vite plugin functionQueries (or the fn:extract script) finds every exported query and mutation, prints the abstract syntax tree with comments removed and whitespace collapsed, and hashes that text. The wire form is astHash@schemaHash; the schema half is a fingerprint of entities, fields, types, refs, and the roles and rules. The generated registry imports the functions; the server only runs what it imported. Renaming a local variable changes the hash on purpose: the printer cannot know whether a name is load-bearing. To keep old clients working across a deploy you list previous hashes explicitly; there is no automatic expiry. A schema fingerprint the server does not accept freezes the client: watches go outdated, mutations reject with schema_mismatch.</aside>
+</section>
