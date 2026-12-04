@@ -1298,7 +1298,11 @@ class QueryDb {
     // checked on its rows (`#nestFirst`). That choice needs the nest's rows, so
     // a cached id list cannot tell which keys to record: these finds run fresh.
     const nestCandidate = !plan && nests.length > 0 && equalities.length > 0;
-    const reused = nestCandidate ? undefined : this.#reuse(cacheKey, equalities, reuseAlso);
+    // A where that only tests the row's own fields decides each row alone, so
+    // a write can only move the written rows in or out of the list.
+    const patch =
+      semis.length === 0 && nests.length === 0 ? (id: string) => this.#rowPasses(entity, id, positive, negative) : undefined;
+    const reused = nestCandidate ? undefined : this.#reuse(cacheKey, equalities, reuseAlso, patch);
     if (reused) {
       if (plan) {
         for (const check of plan.checks) this.log.noteScoped(plan.drive.predicate, plan.drive.encoded, check.predicate);
@@ -1598,15 +1602,31 @@ class QueryDb {
     cacheKey: string,
     equalities: { predicate: string; encoded: string }[],
     also: string[] = [],
+    patch?: (id: string) => boolean,
   ): string[] | undefined {
     if (!this.cache || !this.written || equalities.length === 0) return undefined;
-    const idList = this.cache.lists.get(cacheKey);
+    let idList = this.cache.lists.get(cacheKey);
     if (!idList) return undefined;
     const filters = new Set([...equalities.map((equality) => equality.predicate), ...also]);
-    for (const predicates of this.written.values()) {
+    const moved: string[] = [];
+    for (const [id, predicates] of this.written) {
       for (const predicate of predicates) {
-        if (filters.has(predicate)) return undefined;
+        if (!filters.has(predicate)) continue;
+        moved.push(id);
+        break;
       }
+    }
+    if (moved.length > 0) {
+      // A tested field changed. Without a per-row test the list is rebuilt;
+      // with one, only the written rows are checked and moved in or out.
+      if (!patch) return undefined;
+      const members = new Set(idList);
+      for (const id of moved) {
+        if (patch(id)) members.add(id);
+        else members.delete(id);
+      }
+      idList = [...members].sort();
+      this.cache.lists.set(cacheKey, idList);
     }
     const inList = new Set(idList);
     for (const id of this.written.keys()) {
@@ -1614,6 +1634,26 @@ class QueryDb {
       this.cache.rows.set(id, this.#load(id));
     }
     return idList;
+  }
+
+  /** Does this one row pass the where's own-field conditions? Read from the store, not the cache. */
+  #rowPasses<E extends EntityDef>(entity: E, id: string, positive: [string, unknown][], negative: [string, unknown][]): boolean {
+    const values = (field: string): Value[] => {
+      const triples = this.base.match([id, predicateOf(entity, field), undefined]);
+      this.log.charge(triples.length);
+      return triples.filter((triple) => !this.access.allow || this.access.allow(triple)).map((triple) => triple[2]);
+    };
+    for (const [field, expected] of positive) {
+      const found = values(field);
+      if (isBound(expected)) {
+        const range = encodeBound(expected);
+        if (!found.some((value) => encodedInRange(encodeValue(value), range))) return false;
+      } else if (!found.some((value) => holds(value, expected))) return false;
+    }
+    for (const [field, excluded] of negative) {
+      if (values(field).some((value) => holds(value, excluded))) return false;
+    }
+    return true;
   }
 
   #materialize<E extends EntityDef>(

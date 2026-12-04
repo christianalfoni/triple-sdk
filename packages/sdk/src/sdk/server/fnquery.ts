@@ -88,8 +88,13 @@ type Exec = {
   resultJson: string;
   triples: Triple[];
   version: number;
-  /** Recent triple sets, oldest first, so a cursor still in the window diffs. */
-  history: { version: number; triples: Triple[] }[];
+  /**
+   * Recent versions, oldest first, each with what changed since the one
+   * before, so a cursor still in the window gets a diff. Changes, not copies:
+   * a full triple set per version lived for 8 writes and was the biggest
+   * source of memory the collector had to promote and then reclaim.
+   */
+  history: { version: number; added: Triple[]; removed: Triple[] }[];
   widened: boolean;
   cache: FindCache;
   /** `triples` by key, built by the last diff that needed it, so the next diff does not build it again. */
@@ -464,7 +469,7 @@ export class FunctionQueryHost {
     exec.version = version;
     exec.snapshot = undefined;
     if (factsChanged) {
-      exec.history.push({ version, triples: out.triples });
+      exec.history.push({ version, added: diff.added, removed: diff.removed });
       if (exec.history.length > FACT_HISTORY) exec.history.shift();
     }
     this.#index(exec);
@@ -665,7 +670,7 @@ export class FunctionQueryHost {
       resultJson: out.resultJson,
       triples: out.triples,
       version: this.server.storage.version,
-      history: [{ version: this.server.storage.version, triples: out.triples }],
+      history: [{ version: this.server.storage.version, added: [], removed: [] }],
       widened: out.read.widened,
       cache,
       actors: new Map([[actor, count]]),
@@ -905,14 +910,14 @@ export class FunctionQueryHost {
       ...(exec.exact ? { exact: [...exec.exact] } : {}),
     };
     if (since === exec.version) return { ...base, reset: false, added: [], removed: [] };
-    const from = since === undefined ? undefined : exec.history.find((snap) => snap.version === since);
-    if (!from) {
+    const from = since === undefined ? -1 : exec.history.findIndex((snap) => snap.version === since);
+    if (from < 0) {
       if (exec.snapshot && exec.snapshot.message.version === exec.version) return exec.snapshot.message;
       const message = { ...base, reset: true as const, triples: exec.triples };
       exec.snapshot = { message, bytes: JSON.stringify(message).length };
       return message;
     }
-    const diff = diffTriples(from.triples, exec.triples);
+    const diff = composeChanges(exec.history.slice(from + 1));
     return { ...base, reset: false, added: diff.added, removed: diff.removed };
   }
 
@@ -957,6 +962,25 @@ function actorFrom(exec: Exec): Id {
 const FACT_HISTORY = 8;
 
 const NO_CHANGE = { added: [] as Triple[], removed: [] as Triple[] };
+
+/** The net change across consecutive versions: a triple added then removed is neither. */
+function composeChanges(steps: readonly { added: Triple[]; removed: Triple[] }[]): { added: Triple[]; removed: Triple[] } {
+  const added = new Map<string, Triple>();
+  const removed = new Map<string, Triple>();
+  for (const step of steps) {
+    for (const triple of step.removed) {
+      const key = tripleKey(triple);
+      if (added.has(key)) added.delete(key);
+      else removed.set(key, triple);
+    }
+    for (const triple of step.added) {
+      const key = tripleKey(triple);
+      if (removed.has(key)) removed.delete(key);
+      else added.set(key, triple);
+    }
+  }
+  return { added: [...added.values()], removed: [...removed.values()] };
+}
 
 /**
  * What a re-run added and removed. Most re-runs ship the same triples in the
