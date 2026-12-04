@@ -7,6 +7,7 @@ import { TripleServer } from "../../../packages/sdk/src/sdk/server/server.ts";
 import { SqliteStorage } from "../../../packages/sdk/src/sdk/server/sqlite.ts";
 import { listenTripleSockets } from "../../../packages/sdk/src/sdk/server/ws.ts";
 import {
+  Auth,
   Issue,
   IssueClaim,
   Member,
@@ -48,10 +49,17 @@ for (let team = 0; team < TEAMS; team++) {
 for (let index = 0; index < SUBSCRIBERS; index++) {
   const team = index % TEAMS;
   const user = `user_${index}`;
+  tx.edit(Auth, `$Auth_${index}`).isAdmin = false;
   tx.edit(UserModel, user).name = user;
+  tx.edit(UserModel, user).auth = { id: `$Auth_${index}` };
   const member = tx.edit(Member, `member_${index}`);
   member.team = { id: `team_${team}` };
   member.user = { id: user };
+}
+if (claim) {
+  for (let team = 0; team < TEAMS; team++) {
+    tx.edit(Auth, `$Auth_team_${team}`).teamId = `team_${team}`;
+  }
 }
 server.commit(tx);
 await listenTripleSockets(server, port);

@@ -29,9 +29,9 @@
  * lazily, with interface annotations breaking the TYPE cycle (§4.4).
  */
 
-import type { FunctionQuery, QueryCtx, QuerySets } from "./fnquery.ts";
+import type { FunctionQuery, QuerySets } from "./fnquery.ts";
 import type { FunctionMutation, MutSets } from "./fnmutate.ts";
-import type { Id, Ref, Value } from "./types.ts";
+import type { Id, Value } from "./types.ts";
 import type { ValueOfField } from "./query.ts";
 
 export type FieldType = "string" | "number" | "boolean" | "ref" | "object" | "collab";
@@ -188,10 +188,13 @@ type UnionOf<Members extends readonly AnyFieldBuilder[]> =
     ? T
     : never;
 
-/** What may live INSIDE a `Schema.object`: single-valued non-ref builders. */
+/**
+ * What may live INSIDE a `Schema.object`: one primitive each. No refs, no
+ * nested objects, no lists. The value is one triple and is replaced whole.
+ */
 export type ObjectShape = Record<
   string,
-  FieldBuilder<Exclude<FieldType, "ref">, false, boolean, unknown>
+  FieldBuilder<"string" | "number" | "boolean", false, boolean, unknown, unknown>
 >;
 
 /**
@@ -213,19 +216,33 @@ export function eachField(entity: EntityDef): [string, AnyFieldBuilder][] {
 export type Entities = Record<string, EntityDef>;
 
 /**
- * Roles and rules live on the model. A role is a path. A path from the row
- * (`"owner"`, `"team.members.user"`) means the caller is the user at the end.
- * `"$me"` means this row is the caller. `"$me.isAdmin"` is a boolean on the
- * caller. `.rules()` names those roles. No `.rules()` means the model is public.
+ * Roles and rules live on the model. A role is a ref path that ends at `$Auth`
+ * (`"author"` walks Comment → User → `$Auth`). The rule function sees whether
+ * that id is the caller's, and the caller's auth row. No `.rules()` means the
+ * model is public.
  */
 const ROLES = Symbol("roles");
 const RULES = Symbol("rules");
-
-declare const ACTOR_MODEL: unique symbol;
-/** Present on a model that has a role of exactly `"$me"`: this entity is the caller. */
-export type ActorModel = { readonly [ACTOR_MODEL]?: true };
+const FACTORY = Symbol("authFactory");
 
 declare const FIELD_READ: unique symbol;
+
+/** What a rule function returns. An omitted verb is denied. `update` covers create and delete when those are omitted. */
+export type RuleDecision = {
+  read?: boolean;
+  create?: boolean;
+  update?: boolean;
+  delete?: boolean;
+  fields?: {
+    [field: string]: { read?: boolean; write?: boolean };
+  };
+};
+
+export type RuleFn = (ctx: {
+  $auth: { readonly id: string; readonly [field: string]: unknown } | null;
+  role: Readonly<Record<string, boolean>>;
+  row: { readonly id: string; readonly [field: string]: unknown };
+}) => RuleDecision;
 
 export type NotCmp = { readonly not: string | number | boolean | readonly (string | number | boolean)[] };
 
@@ -253,87 +270,24 @@ type RefKey<E> = {
   [K in keyof E]-?: E[K] extends FieldBuilder<"ref", boolean, boolean, any> ? K & string : never;
 }[keyof E];
 
-type TargetOf<B> = B extends ManyBuilder<infer R, any>
-  ? R
-  : B extends FieldBuilder<"ref", boolean, boolean, infer R>
-    ? R
-    : never;
+/** A role path: field names joined by dots, from this row toward `$Auth`. Checked when the schema is used. */
+export type RolePath<E> = RoleStep<E, 5>;
 
-type IsActor<E> = E extends ActorModel ? true : false;
-
-type RowPaths<E, D extends Depth> = [D] extends [0]
+type RoleStep<E, D extends Depth> = [D] extends [0]
   ? never
   : {
       [K in ModelKey<E>]: E[K] extends FieldBuilder<"ref", boolean, boolean, infer R>
-        ? IsActor<NonNullable<R>> extends true
+        ? R extends string
           ? K
           : R extends object
-            ? `${K}.${RowPaths<R, DecDepth[D]>}`
-            : never
+            ? K | `${K}.${RoleStep<R, DecDepth[D]>}`
+            : K
         : E[K] extends ManyBuilder<infer R, any>
           ? R extends object
-            ? `${K}.${RowPaths<R, DecDepth[D]>}`
+            ? `${K}.${RoleStep<R, DecDepth[D]>}`
             : never
           : never;
     }[ModelKey<E>];
-
-type BoolKey<E> = {
-  [K in keyof E]-?: E[K] extends FieldBuilder<"boolean", boolean, boolean, any> ? K & string : never;
-}[keyof E];
-
-type ReachActor<E, D extends Depth> = [D] extends [0]
-  ? never
-  : {
-      [K in ModelKey<E>]: TargetOf<E[K]> extends infer R
-        ? [R] extends [object]
-          ? IsActor<R> extends true
-            ? R
-            : ReachActor<R, DecDepth[D]>
-          : never
-        : never;
-    }[ModelKey<E>];
-
-type MeBool<E> = BoolKey<E> | (BoolKey<ReachActor<E, 5>> & string);
-
-/** Every path `.roles()` accepts on this model. */
-export type RolePath<E> = "$me" | (MeBool<E> extends never ? never : `$me.${MeBool<E>}`) | RowPaths<E, 5>;
-
-type HasSelf<R> = {
-  [K in keyof R]: R[K] extends "$me" ? ("$me" extends R[K] ? true : never) : never;
-}[keyof R] extends never
-  ? false
-  : true;
-
-type LitOf<B> = ValueOfField<B>;
-
-type WhenValue<E, B> = B extends FieldBuilder<"boolean", boolean, boolean, any>
-  ? boolean | { readonly not: boolean | readonly boolean[] } | (MeBool<E> extends never ? never : `$me.${MeBool<E>}`)
-  : B extends FieldBuilder<"ref", boolean, boolean, any>
-    ? "$me" | Id | Ref | { readonly not: "$me" | Id | Ref | readonly ("$me" | Id | Ref)[] }
-    : LitOf<B> | readonly LitOf<B>[] | { readonly not: LitOf<B> | readonly LitOf<B>[] };
-
-/** Row conditions on a rule. Values are literals, `Query.not(...)`, or a `$me` path. */
-export type When<E> = {
-  [K in StoredKey<E>]?: WhenValue<E, E[K]>;
-};
-
-type RoleName<R> = keyof R & string;
-
-type Clause<R, E> =
-  | "everyone"
-  | RoleName<R>
-  | { role: "everyone" | RoleName<R>; when: When<E> };
-
-export type RulesSpec<E, R> = {
-  read: Clause<R, E> | readonly Clause<R, E>[];
-  write?: Clause<R, E> | readonly Clause<R, E>[];
-  fields?: {
-    [K in StoredKey<E>]?: {
-      read?: Clause<R, E> | readonly Clause<R, E>[];
-      write?: Clause<R, E> | readonly Clause<R, E>[];
-    };
-  };
-};
 
 type ReadKeys<Fields> = {
   [K in keyof Fields]: Fields[K] extends { read: unknown } ? K : never;
@@ -354,35 +308,44 @@ export type ReadGuarded<E, K> = E extends { readonly [FIELD_READ]: infer FR }
     : false
   : false;
 
-type Branded<F, R> = HasSelf<R> extends true ? F & ActorModel : F;
+type OptionalField<B> = B extends FieldBuilder<FieldType, boolean, infer O, unknown, unknown>
+  ? O extends true
+    ? true
+    : false
+  : false;
 
-export type Model<F> = F & {
-  roles<const R extends Record<string, RolePath<F>>>(spec: R): Branded<F, R> & {
-    rules<const U extends RulesSpec<F, R>>(spec: U): Branded<F, R> & FieldMarks<U>;
-  };
-  rules<const U extends RulesSpec<F, Record<never, never>>>(spec: U): F & FieldMarks<U>;
+type AuthFieldsOf<A> = {
+  readonly id: string;
+} & {
+  readonly [K in keyof A]: OptionalField<A[K]> extends true ? ValueOfField<A[K]> | undefined : ValueOfField<A[K]>;
 };
 
-/** A clause as stored. A string is a role name or `"everyone"`. */
-export type RuleClause =
-  | "everyone"
-  | string
-  | { readonly role: string; readonly when?: Readonly<Record<string, unknown>> };
+export type RuleContext<E, R, A> = {
+  readonly $auth: AuthFieldsOf<A> | null;
+  readonly role: { readonly [K in keyof R]: boolean };
+  readonly row: { readonly id: string } & {
+    readonly [K in StoredKey<E>]?: unknown;
+  };
+};
 
-export type StoredRules = {
-  readonly read: RuleClause | readonly RuleClause[];
-  readonly write?: RuleClause | readonly RuleClause[];
-  readonly fields?: Readonly<
-    Record<string, { readonly read?: RuleClause | readonly RuleClause[]; readonly write?: RuleClause | readonly RuleClause[] }>
-  >;
+export type AuthModel<F, A> = F & {
+  roles<const R extends Record<string, RolePath<F>>>(
+    spec: R,
+  ): F & {
+    rules<const D extends RuleDecision>(fn: (ctx: RuleContext<F, R, A>) => D): F & FieldMarks<D>;
+  };
 };
 
 export function modelRoles(entity: EntityDef): Readonly<Record<string, string>> | undefined {
   return (entity as { [ROLES]?: Readonly<Record<string, string>> })[ROLES];
 }
 
-export function modelRules(entity: EntityDef): StoredRules | undefined {
-  return (entity as { [RULES]?: StoredRules })[RULES];
+export function modelRules(entity: EntityDef): RuleFn | undefined {
+  return (entity as { [RULES]?: RuleFn })[RULES];
+}
+
+export function modelFactory(entity: EntityDef): number | undefined {
+  return (entity as { [FACTORY]?: number })[FACTORY];
 }
 
 /** `issue` → `issues`. The last word only, so `issueClaim` → `issueClaims`. */
@@ -400,14 +363,14 @@ type Uncap<S extends string> = S extends `${infer Head}${infer Tail}` ? `${Lower
 export type Collection<S extends string> = Plural<Uncap<S>>;
 
 /** Models grouped by `Schema.define`, plus the built schema and its functions. */
-export type Defined<Es extends Entities> = {
+export type Defined<Es extends Entities, Auth = { readonly id: string }> = {
   readonly schema: AppSchema<Es>;
   query<Args extends object, Result>(
-    fn: (db: QuerySets<Es>, ctx: QueryCtx, args: Args) => Result | Promise<Result>,
+    fn: (db: QuerySets<Es>, ctx: { readonly $auth: Auth | null }, args: Args) => Result | Promise<Result>,
     hash?: string,
   ): FunctionQuery<Args, Result>;
   mutation<Args extends object, Result>(
-    fn: (db: MutSets<Es>, ctx: QueryCtx, args: Args) => Result | Promise<Result>,
+    fn: (db: MutSets<Es>, ctx: { readonly $auth: Auth | null }, args: Args) => Result | Promise<Result>,
     hash?: string,
   ): FunctionMutation<Args, Result, MutSets<Es>>;
 } & Es;
@@ -437,8 +400,9 @@ export function pluralize(name: string): string {
   return `${name}s`;
 }
 
-/** `Issue` → `issues`, `issue` → `issues`. The name queries use on `db`. */
+/** `Issue` → `issues`, `issue` → `issues`. The name queries use on `db`. `$Auth` is `auths`. */
 export function collectionName(name: string): string {
+  if (name === "$Auth") return "auths";
   return pluralize(name.slice(0, 1).toLowerCase() + name.slice(1));
 }
 
@@ -518,6 +482,53 @@ export class AppSchema<Es extends Entities = Entities> {
   }
 }
 
+let nextFactory = 1;
+
+function checkFields(fields: EntityDef): void {
+  for (const [field, builder] of Object.entries(fields)) {
+    if (builder instanceof FieldBuilder || builder instanceof ManyBuilder) continue;
+    throw new Error(
+      `Field "${field}" is not a field builder — use Schema.string(), Schema.ref(…), Schema.many(…), ….`,
+    );
+  }
+}
+
+function assertAuthField(name: string, builder: unknown): void {
+  if (!(builder instanceof FieldBuilder)) {
+    throw new Error(`Auth field "${name}" is not a field builder.`);
+  }
+  const type = builder.field.type;
+  const types = Array.isArray(type) ? type : [type];
+  if (types.some((item) => item === "ref" || item === "object" || item === "collab")) {
+    throw new Error(`Auth field "${name}" must be a primitive. Refs are not allowed.`);
+  }
+  if (builder.field.multiple) throw new Error(`Auth field "${name}" cannot be a list.`);
+}
+
+/** `Schema.ref("User")` and `Schema.ref("$Auth")` resolve when the schema is defined. */
+function resolveNamedRefs(entities: Entities): void {
+  for (const entity of Object.values(entities)) {
+    for (const [field, builder] of eachField(entity)) {
+      if (typeof builder.target !== "string") continue;
+      const name = builder.target;
+      const target = entities[name];
+      if (!target) throw new Error(`Schema.ref("${name}") does not name a model in this schema.`);
+      (entity as Record<string, unknown>)[field] = new FieldBuilder(builder.field, () => target);
+    }
+  }
+}
+
+function schemaRef<E extends EntityDef>(target: E | (() => E)): FieldBuilder<"ref", false, false, E>;
+function schemaRef(name: string): FieldBuilder<"ref", false, false, string>;
+function schemaRef(
+  target: EntityDef | (() => EntityDef) | string,
+): FieldBuilder<"ref", false, false, EntityDef | string> {
+  if (typeof target === "string" && target.length === 0) {
+    throw new Error("Schema.ref needs a model or a model name.");
+  }
+  return new FieldBuilder({ type: "ref", multiple: false, optional: false }, target as EntityDef);
+}
+
 export const Schema = {
   /**
    * Define ONE entity: `Schema.from({ text: Schema.string(), … })`. Runtime-wise
@@ -525,30 +536,69 @@ export const Schema = {
    * through `from` checks every value is a field builder AT THE DEFINITION, not
    * three files away where the registry assembles.
    */
-  from<F extends EntityDef>(fields: F): Model<F> {
-    for (const [field, builder] of Object.entries(fields)) {
-      if (builder instanceof FieldBuilder || builder instanceof ManyBuilder) continue;
-      throw new Error(
-        `Field "${field}" is not a field builder — use Schema.string(), Schema.ref(…), Schema.many(…), ….`,
-      );
+  from<F extends EntityDef>(fields: F): F {
+    checkFields(fields);
+    return fields;
+  },
+
+  /**
+   * An auth shape, then the models. Fields are primitives: a boolean, a string,
+   * a number, or `Schema.oneOf`. Refs are rejected. `$Auth` is created for you
+   * and `schema.define` accepts only models from this factory.
+   *
+   *   const schema = Schema.withAuth({ isAdmin: Schema.boolean() })
+   *   const User = schema.from({ name: Schema.string(), auth: Schema.ref("$Auth") })
+   */
+  withAuth<const A extends Record<string, FieldBuilder<"string" | "number" | "boolean", false, boolean, unknown, unknown>>>(
+    fields: A,
+  ) {
+    const factory = nextFactory++;
+    for (const [name, builder] of Object.entries(fields)) {
+      assertAuthField(name, builder);
     }
-    const roles = (spec: Record<string, string>) => {
-      for (const [name, path] of Object.entries(spec)) {
-        if (typeof path !== "string" || path.length === 0) {
-          throw new Error(`Role "${name}" needs a path.`);
+    const authFields = { ...fields };
+    const self: RuleFn = ({ $auth, row }) => ({ read: $auth?.id === row.id });
+    Object.defineProperty(authFields, RULES, { value: self, enumerable: false });
+    Object.defineProperty(authFields, FACTORY, { value: factory });
+
+    const from = <F extends EntityDef>(modelFields: F): AuthModel<F, A> => {
+      checkFields(modelFields);
+      const roles = (spec: Record<string, string>) => {
+        for (const [name, path] of Object.entries(spec)) {
+          if (typeof path !== "string" || path.length === 0) {
+            throw new Error(`Role "${name}" needs a path.`);
+          }
+        }
+        Object.defineProperty(modelFields, ROLES, { value: spec, enumerable: false, configurable: true });
+        const rules = (fn: RuleFn) => {
+          if (typeof fn !== "function") throw new Error("rules() takes a function of { $auth, role, row }.");
+          Object.defineProperty(modelFields, RULES, { value: fn, enumerable: false, configurable: true });
+          return modelFields;
+        };
+        Object.defineProperty(modelFields, "rules", { enumerable: false, configurable: true, value: rules });
+        return modelFields;
+      };
+      Object.defineProperty(modelFields, "roles", { enumerable: false, configurable: true, value: roles });
+      Object.defineProperty(modelFields, FACTORY, { value: factory });
+      return modelFields as AuthModel<F, A>;
+    };
+
+    const define = <Es extends Record<string, EntityDef>>(entities: Es) => {
+      for (const [name, entity] of Object.entries(entities)) {
+        if (name === "$Auth") throw new Error('"$Auth" is reserved for the auth entity.');
+        if (modelFactory(entity) !== factory) {
+          throw new Error(`"${name}" was not built from this schema. Use schema.from().`);
         }
       }
-      Object.defineProperty(fields, ROLES, { value: spec, enumerable: false, configurable: true });
-      return fields;
+      const all = { ...entities, $Auth: authFields } as Es & { $Auth: A };
+      resolveNamedRefs(all);
+      return Schema.define(all as unknown as Es & { $Auth: EntityDef }) as unknown as Defined<
+        Es & { $Auth: A },
+        AuthFieldsOf<A>
+      >;
     };
-    const rules = (spec: StoredRules) => {
-      if (spec.read === undefined) throw new Error("rules() needs a read list.");
-      Object.defineProperty(fields, RULES, { value: spec, enumerable: false, configurable: true });
-      return fields;
-    };
-    Object.defineProperty(fields, "roles", { enumerable: false, configurable: true, value: roles });
-    Object.defineProperty(fields, "rules", { enumerable: false, configurable: true, value: rules });
-    return fields as Model<F>;
+
+    return { from, define };
   },
 
   /** Assemble the app's schema: `Schema.build({ user: User, team: Team, todo: Todo })`. */
@@ -623,10 +673,10 @@ export const Schema = {
   /**
    * §4.7 — a structured value WITHOUT identity: stored as ONE triple, replaced
    * whole on every change (which is exactly right when members change together —
-   * `{ x, y }` can never tear under per-field merge). Members use the same
-   * builders as fields — scalars, unions, `.optional()`, nested `Schema.object`
-   * — but never refs (an object value cannot be pointed at, so it does not get
-   * to point) and never `.multiple()` (no triples inside a value). The shape is
+   * `{ x, y }` can never tear under per-field merge). Members are primitives
+   * only — string, number, boolean, `oneOf` — never refs, nested objects, or
+   * lists. A mutation replaces the whole value; a partial object is not a
+   * valid write. The shape is
    * runtime data: writes validate against it, and it feeds the schema hash, so
    * reshaping an object is a schema generation change (§7.3).
    */
@@ -646,8 +696,9 @@ export const Schema = {
         throw new Error(`Object member "${name}" is not a field builder.`);
       }
       const type = builder.field.type;
-      if (type === "ref" || (Array.isArray(type) && type.includes("ref"))) {
-        throw new Error(`Object member "${name}" is a ref — object values have no identity (§4.7).`);
+      const types = Array.isArray(type) ? type : [type];
+      if (types.some((item) => item === "ref" || item === "object" || item === "collab")) {
+        throw new Error(`Object member "${name}" must be a primitive. No refs and no nested objects.`);
       }
       if (builder.field.multiple) {
         throw new Error(`Object member "${name}" is .multiple() — there are no triples inside a value (§4.7).`);
@@ -672,9 +723,7 @@ export const Schema = {
    * circular types, so each side of the cycle annotates its fields with an
    * interface (§4.4 shows the pattern; pinned in query.type-test.ts).
    */
-  ref<E extends EntityDef>(target: E | (() => E)): FieldBuilder<"ref", false, false, E> {
-    return new FieldBuilder({ type: "ref", multiple: false, optional: false }, target);
-  },
+  ref: schemaRef,
 
   /**
    * A reverse relation. Nothing is stored. `Schema.many(() => Member, "team")`
@@ -837,7 +886,7 @@ export function schemaHash(entities: Entities): string {
     .map(([entity, fields]) => ({
       name: entity,
       roles: modelRoles(fields) ?? null,
-      rules: modelRules(fields) ?? null,
+      rules: modelRules(fields) ? modelRules(fields)!.toString() : null,
       many: relationsOf(fields),
       fields: eachField(fields)
         .map(([name, builder]) => ({

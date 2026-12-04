@@ -756,8 +756,8 @@ A query may be an ordinary async function instead of a `Query` builder. The
 same function runs on the server and on the client.
 
 ```ts
-export const openForMe = query<typeof schema>()(async (db, { me }) => {
-  const open = await db.issues.where({ owner: me, status: not("done") });
+export const openForMe = query<typeof schema>()(async (db, { $auth }) => {
+  const open = await db.issues.where({ owner: $auth?.id, status: not("done") });
   return open.map(i => ({ id: i.id, title: i.title }));
 });
 

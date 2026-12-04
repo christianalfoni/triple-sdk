@@ -3,13 +3,13 @@
 A query is an async function. The build hashes it. The client sends the hash and the arguments. The server runs the copy it registered under that hash.
 
 ```ts
-export const openForMe = app.query(async (db, { me }) =>
-  db.issues.where({ owner: me, status: Query.not("done") }).select({ title: true, status: true }));
+export const openForMe = app.query(async (db, { $auth }) =>
+  db.issues.where({ owner: $auth?.id, status: Query.not("done") }).select({ title: true, status: true }));
 ```
 
-`app` is what `Schema.define` returns, and `app.query` types `db` from those models. The second argument is the context. `me` is the signed-in caller, from the connection on the server and from the client's `actor` on a local run. It is not a query argument, and a function that reads it is not shared across callers. The third argument is the client's arguments. `Query.not` is the negative comparison.
+`app` is what `Schema.define` returns, and `app.query` types `db` from those models. The second argument is the context. `$auth` is the signed-in caller, from the connection on the server and from the client's `actor` on a local run. With `Schema.withAuth` it is the auth row, or null when the connection has no caller. It is not a query argument, and a function that reads it is not shared across callers. The third argument is the client's arguments. `Query.not` is the negative comparison.
 
-`where` runs: an equality, `Query.not`, a range, or a many-relation used as a semi-join (`where({ members: { user: me } })`), by index. A `where` with no equality reads the whole model and warns. `.select({ title: true, owner: { name: true } })` reads only those triples. A field you leave out is not in the read set.
+`where` runs: an equality, `Query.not`, a range, or a many-relation used as a semi-join (`where({ members: { user: { id } } })`), by index. A `where` with no equality reads the whole model and warns. `.select({ title: true, owner: { name: true } })` reads only those triples. A field you leave out is not in the read set.
 
 The return value has to be JSON. `Date`, `undefined` inside an object, and class instances are errors.
 
@@ -22,8 +22,8 @@ Each entity is loaded with one EAV scan. A proxy records the fields the function
 | Call | What it does |
 | --- | --- |
 | `db.issues.get(id)` | One entity, or null. A point get that then reads no field records the whole entity. |
-| `db.issues.where({ owner: me, status: Query.not("done") })` | Equality, plus an exclusion on the same index. A value may be an array (`IN`) or a bound (`{ gte, lt }`). |
-| `db.teams.where({ members: { user: me } })` | Semi-join through `Schema.many`. The related rows are an index lookup. |
+| `db.issues.where({ owner: $auth?.id, status: Query.not("done") })` | Equality, plus an exclusion on the same index. A value may be an array (`IN`) or a bound (`{ gte, lt }`). |
+| `db.teams.where({ members: { user: { id } } })` | Semi-join through `Schema.many`. The related rows are an index lookup. |
 | `db.issues.get(id).select({ title: true, notes: true })` | Only those fields. A field read rule makes the value `T \| undefined` and skips the triple. |
 | `db.issues.where({})` | Every entity of that type. This warns, and widens to attribute keys. |
 | `db.issues.follow(issue, "owner")` | The target of a ref. A list of refs follows to a list. |

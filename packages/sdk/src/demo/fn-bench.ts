@@ -195,7 +195,8 @@ async function timed(fn: () => void | Promise<void>, writes: number): Promise<nu
   return (performance.now() - start) / writes;
 }
 
-const BenchUser = Schema.from({ name: Schema.string() }).roles({ self: "$me" });
+const benchAuth = Schema.withAuth({ isAdmin: Schema.boolean() });
+const BenchUser = benchAuth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
 type BenchTeamFields = {
   name: FieldBuilder<"string", false, false>;
   member: FieldBuilder<"ref", true, false, typeof BenchUser>;
@@ -205,23 +206,23 @@ type BenchMemberFields = {
   team: FieldBuilder<"ref", false, false, BenchTeamFields>;
   user: FieldBuilder<"ref", false, false, typeof BenchUser>;
 };
-const BenchTeam: BenchTeamFields = Schema.from({
+const BenchTeam: BenchTeamFields = benchAuth.from({
   name: Schema.string(),
   member: Schema.ref(BenchUser).multiple(),
   members: Schema.many((): BenchMemberFields => BenchMember, "team"),
 });
-const BenchMember: BenchMemberFields = Schema.from({
+const BenchMember: BenchMemberFields = benchAuth.from({
   team: Schema.ref((): BenchTeamFields => BenchTeam),
   user: Schema.ref(BenchUser),
 });
-const BenchIssue = Schema.from({
+const BenchIssue = benchAuth.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
 })
   .roles({ member: "team.members.user" })
-  .rules({ read: "member", write: "member" });
-const accessApp = Schema.define({
+  .rules(({ role }) => ({ read: role.member, update: role.member }));
+const accessApp = benchAuth.define({
   user: BenchUser,
   team: BenchTeam,
   member: BenchMember,
@@ -249,7 +250,9 @@ function seedTeams(server: TripleServer, subscribers: number): void {
   for (let index = 0; index < subscribers; index++) {
     const team = index % OWNERS;
     const user = `user_${index}`;
+    tx.edit(accessApp.$Auth, `$Auth_${index}`).isAdmin = false;
     tx.edit(BenchUser, user).name = user;
+    tx.edit(BenchUser, user).auth = { id: `$Auth_${index}` };
     const member = tx.edit(BenchMember, `member_${index}`);
     member.team = { id: `team_${team}` };
     member.user = { id: user };
@@ -269,7 +272,7 @@ async function watchTeams(server: TripleServer, subscribers: number): Promise<vo
         args: { team: { id: `team_${team}` } },
         watch: true,
       },
-      `user_${index}`,
+      `$Auth_${index}`,
     );
   }
 }
@@ -298,6 +301,12 @@ async function benchShared(subscribers: number): Promise<void> {
 async function benchPerActor(subscribers: number): Promise<void> {
   const Policy = definePolicy({ actor: BenchUser });
   const closure = Policy.build(accessSchema, {
+    $Auth: Policy.from(accessApp.$Auth, {
+      read: () => true,
+      create: () => false,
+      update: () => false,
+      delete: () => false,
+    }),
     user: Policy.from(BenchUser, {
       read: () => true,
       create: () => true,

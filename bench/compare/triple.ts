@@ -22,23 +22,24 @@ const SIZES = (process.env.SIZES ?? "100,1000,5000").split(",").map((n) => Numbe
 const FRAMES = process.env.FRAMES;
 const RUNS = 5;
 
-const User = Schema.from({ name: Schema.string() }).roles({ self: "$me" });
-const Team = Schema.from({
+const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+const Team = auth.from({
   name: Schema.string(),
   members: Schema.many(() => Member, "team"),
 });
-const Member = Schema.from({
+const Member = auth.from({
   team: Schema.ref(Team),
   user: Schema.ref(User),
 });
-const Issue = Schema.from({
+const Issue = auth.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
 })
   .roles({ member: "team.members.user" })
-  .rules({ read: "member", write: "member" });
-const app = Schema.define({ user: User, team: Team, member: Member, issue: Issue });
+  .rules(({ role }) => ({ read: role.member, update: role.member }));
+const app = auth.define({ user: User, team: Team, member: Member, issue: Issue });
 const schema = app.schema;
 
 const openCount = app.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
@@ -68,7 +69,9 @@ function seed(server: TripleServer, subscribers: number): void {
   for (let index = 0; index < subscribers; index++) {
     const team = index % TEAMS;
     const user = `user_${index}`;
+    tx.edit(app.$Auth, `$Auth_${index}`).isAdmin = false;
     tx.edit(User, user).name = user;
+    tx.edit(User, user).auth = { id: `$Auth_${index}` };
     const member = tx.edit(Member, `member_${index}`);
     member.team = { id: `team_${team}` };
     member.user = { id: user };
@@ -120,7 +123,7 @@ async function measure(subscribers: number): Promise<void> {
   const first: number[] = [];
   for (let index = 0; index < subscribers; index++) {
     const team = index % TEAMS;
-    const actor = `user_${index}`;
+    const actor = `$Auth_${index}`;
     const client = new TripleClient({ schema, transport: transport(server, actor) });
     client.connect();
     const started = performance.now();

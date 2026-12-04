@@ -9,24 +9,27 @@ Names come from the keys in `Schema.build`. A ref's id prefix is that name: `iss
 ```ts
 import { Schema } from "triple-sdk/schema";
 
-const User = Schema.from({
-  name: Schema.string(),
-}).roles({ self: "$me" });
+const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
 
-const Issue = Schema.from({
+const User = auth.from({
+  name: Schema.string(),
+  auth: Schema.ref("$Auth"),
+});
+
+const Issue = auth.from({
   title: Schema.string(),
   status: Schema.string(),
   owner: Schema.ref(User),
   closedAt: Schema.number().optional(),
 })
   .roles({ owner: "owner" })
-  .rules({ read: "owner", write: "owner" });
+  .rules(({ role }) => ({ read: role.owner, update: role.owner }));
 
-const app = Schema.define({ user: User, issue: Issue });
+const app = auth.define({ User, Issue });
 export const schema = app.schema;
 ```
 
-`.roles()` names paths. `"owner"` means the caller is that user. `"$me"` means the row is the caller. `.rules()` lists those names for read and write. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
+`.roles()` names a ref path. `"owner"` walks the user, then that user's `auth` ref, and compares it with `$auth.id`. `.rules()` is a function of `$auth`, `role`, and `row`. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
 
 ## A query
 
@@ -34,13 +37,17 @@ export const schema = app.schema;
 import { Query } from "triple-sdk/fn";
 import type { Ref } from "triple-sdk/types";
 
-export const openForMe = app.query(async (db, { me }) => {
-  const open = await db.issues.where({ owner: me, status: Query.not("done") }).select({ title: true, status: true });
+export const openForMe = app.query(async (db, { $auth }) => {
+  if (!$auth) return [];
+  const mine = await db.users.where({ auth: { id: $auth.id } });
+  const me = mine[0];
+  if (!me) return [];
+  const open = await db.issues.where({ owner: { id: me.id }, status: Query.not("done") }).select({ title: true, status: true });
   return open.map((row) => ({ title: row.title, status: row.status }));
 });
 ```
 
-`where` is an indexed read. `select` reads only those fields. `me` is the signed-in caller, taken from the connection, not from the arguments. `Query.not("done")` stays on that index. On the server, a row the caller may not see is absent, not an error.
+`where` is an indexed read. `select` reads only those fields. `$auth` is the signed-in caller, taken from the connection, and it is null when the connection has no caller. `Query.not("done")` stays on that index. On the server, a row the caller may not see is absent.
 
 ## A mutation
 
@@ -68,9 +75,11 @@ const server = new TripleServer({
 });
 
 // createHttpHandler(server, (req) => actorIdFrom(req))
+// The verified token writes the auth row. Clients cannot.
+server.auth.upsert(actorId, { isAdmin });
 ```
 
-Identity comes from the connection. It is not a field of the message. An unknown hash is an error. A schema fingerprint the server does not accept is `schema_mismatch`.
+Identity comes from the connection. It is not a field of the message. `server.auth.upsert` and `server.auth.delete` commit through the normal path, so a connected caller is refreshed and their queries re-run. An unknown hash is an error. A schema fingerprint the server does not accept is `schema_mismatch`.
 
 The registry is generated. See [Build step and versioning](build-and-versioning.md).
 

@@ -44,6 +44,7 @@ import {
   type ReadGuarded,
 } from "./schema.ts";
 import { fieldReadable, uniformAccess } from "./access.ts";
+import { callerAuth } from "./auth.ts";
 import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
 import type { EntityResult, ValueOfField } from "./query.ts";
 import type { Delta, Id, Pattern, Readable, Ref, Triple, Value } from "./types.ts";
@@ -740,11 +741,13 @@ export type FollowOne<E extends EntityDef, K extends RefKeys<E>> = E[K] extends 
 
 /**
  * The caller, supplied by the server from the connection (and by the client
- * for a local run). It is not a query argument. Reading `me` puts the caller
- * in the sharing key, so two people do not share that execution.
+ * for a local run). It is not a query argument. Reading `$auth` puts the
+ * caller in the sharing key, so two people do not share that execution.
+ * With `Schema.withAuth`, `$auth` is the auth row, or null when it has not
+ * been upserted. Without one, it is `{ id }` of the connection.
  */
 export type QueryCtx = {
-  readonly me: Id;
+  readonly $auth: { readonly id: string; readonly [field: string]: unknown } | null;
 };
 
 type NotOf<V> = { readonly not: V | readonly V[] };
@@ -879,6 +882,8 @@ function warnFullScan(entity: EntityDef): void {
 
 class QueryDb {
   readonly #visible = new Map<string, boolean>();
+  /** Equality triples from this run, so a reused find can still ship them. */
+  readonly #probed = new Map<string, Triple[]>();
 
   constructor(
     private readonly base: Readable,
@@ -1048,6 +1053,21 @@ class QueryDb {
       this.cache.lists.set(cacheKey, idList);
       if (prefetched) {
         for (const [id, grouped] of prefetched) this.cache.rows.set(id, grouped);
+      } else {
+        for (const equality of equalities) {
+          const triples = this.#probed.get(`${equality.predicate}\u0000${equality.encoded}`) ?? [];
+          const byId = new Map<string, Triple[]>();
+          for (const triple of triples) {
+            const list = byId.get(triple[0]) ?? [];
+            list.push(triple);
+            byId.set(triple[0], list);
+          }
+          for (const [id, list] of byId) {
+            let row = this.cache.rows.get(id);
+            if (!row) this.cache.rows.set(id, (row = new Map()));
+            row.set(equality.predicate, list);
+          }
+        }
       }
     }
     return this.#filterNot(this.#materialize(entity, idList, equalities, false, prefetched), negative);
@@ -1220,15 +1240,19 @@ class QueryDb {
   }
 
   #equality(predicate: string, value: Value): Set<string> {
-    this.log.noteEquality(predicate, encodeValue(value));
+    const encoded = encodeValue(value);
+    this.log.noteEquality(predicate, encoded);
     const triples = this.base.match([undefined, predicate, value]);
     this.log.charge(triples.length);
     const ids = new Set<string>();
+    const kept: Triple[] = [];
     for (const triple of triples) {
       if (this.access.allow && !this.access.allow(triple)) continue;
       ids.add(triple[0]);
+      kept.push(triple);
       this.log.rememberCandidate(triple);
     }
+    this.#probed.set(`${predicate}\u0000${encoded}`, kept);
     return ids;
   }
 
@@ -1488,7 +1512,7 @@ export type FunctionQueryResult<Q> = Q extends FunctionQuery<any, infer R> ? R :
 export class FunctionQuery<Args extends object, Result> {
   readonly kind = "function-query" as const;
   readonly fn: (sets: QuerySets<Record<string, EntityDef>>, ctx: QueryCtx, args: Args) => Result | Promise<Result>;
-  /** True when the function reads `me`. Those executions are not shared across callers. */
+  /** True when the function reads `$auth`. Those executions are not shared across callers. */
   readonly readsMe: boolean;
   hash: string;
 
@@ -1517,7 +1541,7 @@ export const Query = {
   },
 };
 
-/** Sharing key. A function that reads `me` is keyed by the caller as well as the policy. */
+/** Sharing key. A function that reads `$auth` is keyed by the caller as well as the role inputs. */
 export function executionKey(
   query: { hash: string; readsMe: boolean },
   args: string,
@@ -1529,11 +1553,7 @@ export function executionKey(
 }
 
 function readsCaller(fn: Function): boolean {
-  const source = fn.toString();
-  const arrow = source.indexOf("=>");
-  const head = arrow === -1 ? source.slice(0, source.indexOf("{")) : source.slice(0, arrow);
-  if (/\{[^{}]*\bme\b[^{}]*\}/.test(head)) return true;
-  return /\.\s*me\b/.test(source);
+  return /\$auth\b/.test(fn.toString());
 }
 
 export function isFunctionQuery(value: unknown): value is FunctionQuery<object, unknown> {
@@ -1623,7 +1643,11 @@ export async function executeFunctionQuery(options: {
   const sets = querySets(db, options.schema, options.actor ?? "");
   let returned: unknown;
   try {
-    returned = await options.query.fn(sets, { me: options.actor ?? "" }, options.args as never);
+    returned = await options.query.fn(
+      sets,
+      { $auth: callerAuth(options.store, options.schema.entities, options.actor) },
+      options.args as never,
+    );
   } catch (cause) {
     if (cause instanceof FnQueryError) throw cause;
     const detail = cause instanceof Error ? cause.message : String(cause);

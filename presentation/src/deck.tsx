@@ -284,21 +284,22 @@ function SchemaModels() {
 function Roles() {
   return (
     <div className="frame tight">
-      <Head kicker="Roles" title="A role is a path. The path compiles to lookups." />
+      <Head kicker="Roles" title="A role walks refs until it reaches $Auth." />
       <Code
         lines={[
-          { code: "const Issue = Schema.from({" },
+          { code: "const schema = Schema.withAuth({ isAdmin: Schema.boolean() })" },
+          { code: "const User = schema.from({" },
+          { code: "  name: Schema.string()," },
+          { code: "  auth: Schema.ref(\"$Auth\"), // compared with $auth.id" },
+          { code: "})" },
+          { code: "const Issue = schema.from({" },
           { code: "  owner: Schema.ref(User)," },
           { code: "  team: Schema.ref(Team)," },
           { code: "})" },
           { code: "  .roles({" },
-          { code: "    // Issue/owner, compared with the caller" },
-          { code: "    owner: \"owner\"," },
-          { code: "    // Issue/team, then Member where team = that id, then Member/user" },
+          { code: "    owner: \"owner\", // User, then User/auth" },
           { code: "    teammate: \"team.members.user\"," },
-          { code: "    // User/isAdmin on the caller. $me.email is a string, so it is not a path." },
-          { code: "    admin: \"$me.isAdmin\"," },
-          { code: "  });" },
+          { code: "  })" },
         ]}
       />
     </div>
@@ -308,28 +309,22 @@ function Roles() {
 function Rules() {
   return (
     <div className="frame tight">
-      <Head kicker="Rules" title="read and write name roles. when is a where-clause." />
+      <Head kicker="Rules" title="A function of $auth, the role, and the row." />
       <Code
         dense
         lines={[
-          { code: "const Issue = Schema.from({ title, status, notes, owner, team, comments })" },
-          { code: "  .roles({ owner: \"owner\", teammate: \"team.members.user\", admin: \"$me.isAdmin\" })" },
-          { code: "  .rules({" },
-          { code: "    // no .rules() is public. An omitted write uses read. [] denies." },
-          { code: "    read: [" },
-          { code: "      \"owner\"," },
-          { code: "      // Query.not, same helper as where(). \"dne\" is a type error on this oneOf." },
-          { code: "      { role: \"teammate\", when: { status: Query.not(\"draft\") } }," },
-          { code: "      \"admin\"," },
-          { code: "    ]," },
-          { code: "    write: [\"owner\", \"admin\"]," },
-          { code: "    fields: {" },
-          { code: "      // replaces the model list. Hidden: the triple is not loaded, type is string | undefined." },
-          { code: "      notes: { read: [\"owner\", \"admin\"] }," },
-          { code: "      // teammate may set status. title still uses the model write list." },
-          { code: "      status: { write: [\"owner\", \"teammate\", \"admin\"] }," },
-          { code: "    }," },
-          { code: "  });" },
+          { code: ".roles({ owner: \"owner\", teammate: \"team.members.user\" })" },
+          { code: ".rules(({ $auth, role, row }) => ({" },
+          { code: "  // an omitted verb denies. update covers create and delete." },
+          { code: "  read: role.owner || (role.teammate && row.status !== \"draft\") || $auth?.isAdmin," },
+          { code: "  update: role.owner || $auth?.isAdmin," },
+          { code: "  fields: {" },
+          { code: "    // hidden: the triple is not loaded. The type is string | undefined." },
+          { code: "    notes: { read: role.owner || $auth?.isAdmin }," },
+          { code: "    // a teammate may set status. title uses update." },
+          { code: "    status: { write: role.owner || role.teammate || $auth?.isAdmin }," },
+          { code: "  }," },
+          { code: "}))" },
         ]}
       />
     </div>
@@ -348,10 +343,10 @@ function QuerySelect(step: number) {
           { code: "// every key covered: the answer is local, before the server returns", focus: mark(0) },
           { code: "// the server runs the same function. That result is the authority.", focus: mark(1) },
           { code: "// the wire is { hash, args }. The server syncs the triples this run read.", focus: mark(1) },
-          { code: "export const openForMe = app.query(async (db, { me }) =>" },
-          { code: "  // me: from the signed-in connection, not a client arg" },
+          { code: "export const openForMe = app.query(async (db, { $auth }) =>" },
+          { code: "  // $auth.id is the caller, from the connection" },
           { code: "  db.issues" },
-          { code: "    .where({ owner: me, status: Query.not(\"done\") })" },
+          { code: "    .where({ owner: $auth?.id, status: Query.not(\"done\") })" },
           { code: "    .select({" },
           { code: "      title: true, // one triple. Unselected fields stay out of the read set." },
           { code: "      status: true," },
@@ -447,8 +442,8 @@ function Shared(step: number) {
             { code: "hash + args + role inputs", focus: mark(0) },
             { code: "// owner: the caller id", focus: mark(0) },
             { code: "// team.members.user: the sorted team ids", focus: mark(0) },
-            { code: "// $me.isAdmin: the boolean. Every admin shares it.", focus: mark(0) },
-            { code: "// a function that reads me puts the caller in the key", focus: mark(0) },
+            { code: "// $auth.isAdmin: the auth row. Same value, same execution.", focus: mark(0) },
+            { code: "// a function that reads $auth puts the caller in the key", focus: mark(0) },
             { code: "// no .rules() is \"*\"", focus: mark(0) },
             { code: "" },
             { code: "// one run of the function for that key", focus: mark(1) },
@@ -471,7 +466,7 @@ function MutationFn() {
         lines={[
           { code: "export const closeIssue = app.mutation(" },
           { code: "  async (db, _ctx, { id }: { id: Ref<typeof Issue> }) => {" },
-          { code: "    // me is _ctx.me, from the connection. id is the argument." },
+          { code: "    // $auth is _ctx.$auth, from the connection. id is the argument." },
           { code: "    await db.issues.update(id, { status: \"done\" });" },
           { code: "  }," },
           { code: ");" },

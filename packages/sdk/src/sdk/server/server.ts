@@ -6,7 +6,9 @@
  * its problem — see ./http.ts for the Node HTTP binding.
  */
 
-import { fieldsWriteAllowed } from "../shared/access.ts";
+import { assertRolePaths, fieldsWriteAllowed } from "../shared/access.ts";
+import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
+import { ConnectionAuth } from "./auth.ts";
 import { mergeCollabUpdate, collabPlainText } from "../shared/collab.ts";
 import { FieldBuilder, predicateOf, subjectEntityName, type AppSchema, type Schema } from "../shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
@@ -110,6 +112,8 @@ export class TripleServer {
   readonly functions: FunctionQueryHost;
   /** Registered function mutations. Always present; empty unless `mutations` was passed. */
   readonly mutations: MutationHost;
+  /** Auth rows for live connections, and `upsert` / `delete` from a verified token. */
+  readonly auth: ConnectionAuth;
   policy?: Policy;
 
   readonly epoch: number;
@@ -133,6 +137,7 @@ export class TripleServer {
     this.#retainLog = options.retainLog;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
+    this.auth = new ConnectionAuth(this);
     this.functions = new FunctionQueryHost(this, options.queries, options.fnLimits);
     this.mutations = new MutationHost(this, options.mutations);
   }
@@ -169,6 +174,7 @@ export class TripleServer {
     this.schema = app.flat;
     this.policy = options.policy;
     this.schemaHash = app.hash;
+    assertRolePaths(app.entities);
     this.acceptedSchemas = new Set([this.schemaHash, ...(options.compatibleSchemas ?? [])]);
     this.#required.clear();
     for (const [name, entity] of Object.entries(app.entities)) {
@@ -223,6 +229,14 @@ export class TripleServer {
         kind: "reject",
         mutationId: message.mutationId,
         reason: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+
+    if ([...delta.added, ...delta.removed].some((triple) => isAuthSubject(triple[0]) || isAuthPredicate(triple[1]))) {
+      return {
+        kind: "reject",
+        mutationId: message.mutationId,
+        reason: "Clients cannot write $Auth.",
       };
     }
 
@@ -480,6 +494,7 @@ export class TripleServer {
   ): () => void {
     const subscriber: Subscriber = { actor, send };
     this.#subscribers.add(subscriber);
+    this.auth.attach(subscriber);
     this.#actorStreams.set(actor, (this.#actorStreams.get(actor) ?? 0) + 1);
 
     // §7.3 — HELLO IS ALWAYS FIRST on a stream: the epoch/schema handshake must be
@@ -564,6 +579,7 @@ export class TripleServer {
   }
 
   #unsubscribe(subscriber: Subscriber): void {
+    this.auth.detach(subscriber);
     this.#subscribers.delete(subscriber);
     const left = (this.#actorStreams.get(subscriber.actor) ?? 1) - 1;
     if (left > 0) {

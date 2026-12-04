@@ -1,5 +1,5 @@
 /**
- * Type-level tests for roles, rules, and select. `npm run typecheck` is the assertion.
+ * Type-level tests for auth, roles, rules, and select. `npm run typecheck` is the assertion.
  */
 
 import { Query, type Selected } from "./fnquery.ts";
@@ -10,13 +10,13 @@ type Equal<X, Y> =
   (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? true : false;
 type Expect<T extends true> = T;
 
-const User = Schema.from({
+const schema = Schema.withAuth({ isAdmin: Schema.boolean() });
+
+const User = schema.from({
   name: Schema.string(),
   email: Schema.string(),
-  isAdmin: Schema.boolean(),
-})
-  .roles({ self: "$me", admin: "$me.isAdmin" })
-  .rules({ read: "everyone", write: ["self", "admin"], fields: { email: { read: ["self", "admin"] } } });
+  auth: Schema.ref("$Auth"),
+});
 
 // Cycles need a type alias, the same constraint mutual refs already have.
 type TeamFields = {
@@ -42,22 +42,18 @@ type CommentFields = {
   issue: FieldBuilder<"ref", false, false, IssueFields>;
 };
 
-const Team: TeamFields = Schema.from({
+const Team: TeamFields = schema.from({
   name: Schema.string(),
   members: Schema.many((): MemberFields => Member, "team"),
   issues: Schema.many((): IssueFields => Issue, "team"),
-})
-  .roles({ member: "members.user", admin: "$me.isAdmin" })
-  .rules({ read: ["member", "admin"], write: ["admin"] });
+});
 
-const Member: MemberFields = Schema.from({
+const Member: MemberFields = schema.from({
   team: Schema.ref((): TeamFields => Team),
   user: Schema.ref(User),
-})
-  .roles({ self: "user", teammate: "team.members.user", admin: "$me.isAdmin" })
-  .rules({ read: ["self", "teammate", "admin"], write: ["admin"] });
+});
 
-const Issue: IssueFields = Schema.from({
+const Issue: IssueFields = schema.from({
   title: Schema.string(),
   status: Schema.oneOf("draft", "open", "done"),
   notes: Schema.string(),
@@ -65,33 +61,33 @@ const Issue: IssueFields = Schema.from({
   team: Schema.ref((): TeamFields => Team),
   comments: Schema.many((): CommentFields => Comment, "issue"),
 })
-  .roles({ owner: "owner", teammate: "team.members.user", admin: "$me.isAdmin" })
-  .rules({
-    read: ["owner", { role: "teammate", when: { status: Query.not("draft") } }, "admin"],
-    write: ["owner", "admin"],
+  .roles({ owner: "owner", teammate: "team.members.user" })
+  .rules(({ $auth, role, row }) => ({
+    read: role.owner || (role.teammate && row.status !== "draft") || $auth?.isAdmin === true,
+    update: role.owner || $auth?.isAdmin === true,
     fields: {
-      notes: { read: ["owner", "admin"] },
-      status: { write: ["owner", "teammate", "admin"] },
+      notes: { read: role.owner || $auth?.isAdmin === true },
+      status: { write: role.owner || role.teammate || $auth?.isAdmin === true },
     },
-  });
+  }));
 
-const Comment: CommentFields = Schema.from({
+const Comment: CommentFields = schema.from({
   body: Schema.string(),
   author: Schema.ref(User),
   issue: Schema.ref((): IssueFields => Issue),
 })
   .roles({ author: "author", reader: "issue.team.members.user" })
-  .rules({ read: ["author", "reader"], write: ["author"] });
+  .rules(({ role }) => ({ read: role.author || role.reader, update: role.author }));
 
-const app = Schema.define({ User, Team, Member, Issue, Comment });
+const app = schema.define({ User, Team, Member, Issue, Comment });
 
-const openForMe = app.query(async (db, { me }) =>
-  db.issues.where({ owner: me, status: Query.not("done") }).select({ title: true, status: true }),
-);
-
-const myTeams = app.query(async (db, { me }) =>
-  db.teams.where({ members: { user: me } }).select({ name: true, members: { user: { name: true } } }),
-);
+const openForMe = app.query(async (db, { $auth }) => {
+  if (!$auth) return [];
+  const mine = await db.users.where({ auth: { id: $auth.id } });
+  const me = mine[0];
+  if (!me) return [];
+  return db.issues.where({ owner: { id: me.id }, status: Query.not("done") }).select({ title: true, status: true });
+});
 
 const issueDetail = app.query(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) =>
   db.issues.get(id).select({
@@ -108,8 +104,9 @@ const closeIssue = app.mutation(async (db, _ctx, { id }: { id: Ref<typeof Issue>
   await db.issues.update(id, { status: "done" });
 });
 
-const addComment = app.mutation(async (db, { me }, { issue, body }: { issue: Ref<typeof Issue>; body: string }) => {
-  await db.comments.create({ issue, body, author: me });
+const addComment = app.mutation(async (db, { $auth }, args: { issue: Ref<typeof Issue>; body: string; author: Ref<typeof User> }) => {
+  if (!$auth) return;
+  await db.comments.create({ issue: args.issue, body: args.body, author: args.author });
 });
 
 type OpenRow = Awaited<ReturnType<typeof openForMe.fn>> extends (infer R)[] ? R : never;
@@ -125,39 +122,67 @@ type _comments = Expect<Equal<Detail["comments"][number]["body"], string>>;
 const kept = Query.not("done");
 export const keptStatus = app.query(async (db) => db.issues.where({ status: kept }));
 
-export type _anchors = [_openTitle, _openStatus, _notes, _detailTitle, _ownerName, _comments, _noSchemaNot, typeof closeIssue, typeof addComment, typeof myTeams, Selected<IssueFields, { title: true }>];
+const Note = schema.from({ meta: Schema.object({ x: Schema.number(), y: Schema.number() }) });
+const notes = schema.define({ Note });
+const replaceMeta = notes.mutation(async (db, _ctx, { id }: { id: Ref<typeof Note> }) => {
+  await db.notes.update(id, { meta: { x: 1, y: 2 } });
+});
 
-Schema.from({ name: Schema.string() }).roles({ self: "$me" });
+export type _anchors = [
+  _openTitle,
+  _openStatus,
+  _notes,
+  _detailTitle,
+  _ownerName,
+  _comments,
+  _noSchemaNot,
+  _authAdmin,
+  typeof closeIssue,
+  typeof addComment,
+  typeof replaceMeta,
+  Selected<IssueFields, { title: true }>,
+];
+
+const seesAdmin = app.query(async (_db, { $auth }) => $auth?.isAdmin === true);
+type _authAdmin = Expect<Equal<Awaited<ReturnType<typeof seesAdmin.fn>>, boolean>>;
+type _noSchemaNot = Expect<Equal<"not" extends keyof typeof Schema ? true : false, false>>;
+
+// @ts-expect-error auth fields are primitives
+Schema.withAuth({ owner: Schema.ref(User) });
 
 // @ts-expect-error bad path segment
-Schema.from({ owner: Schema.ref(User) }).roles({ owner: "ownerr" });
+schema.from({ owner: Schema.ref(User) }).roles({ owner: "ownerr" });
 
-// @ts-expect-error a role path must end at the caller, not at a team
-Schema.from({ team: Schema.ref(Team), owner: Schema.ref(User) }).roles({ member: "team" });
+schema.from({ title: Schema.string(), owner: Schema.ref(User) })
+  .roles({ owner: "owner" })
+  .rules(({ role, $auth }) => {
+    const _role: boolean = role.owner;
+    const _admin: boolean = $auth?.isAdmin === true;
+    return { read: _role || _admin };
+  });
 
-// @ts-expect-error $me.email is a string, not a boolean
-User.roles({ admin: "$me.email" });
-
-const BadRules = Schema.from({ title: Schema.string(), owner: Schema.ref(User) }).roles({ owner: "owner" });
-// @ts-expect-error unknown role
-BadRules.rules({ read: ["nope"] });
-// @ts-expect-error unknown field
-BadRules.rules({ read: "owner", fields: { missing: { read: ["owner"] } } });
+schema.from({ title: Schema.string(), owner: Schema.ref(User) })
+  .roles({ owner: "owner" })
+  .rules(({ role }) =>
+    // @ts-expect-error unknown role
+    ({ read: role.nope }),
+  );
 
 // @ts-expect-error "dne" is not one of draft | open | done
 app.query(async (db) => db.issues.where({ status: Query.not("dne") }));
 
-const notDraft = Query.not("draft");
-Schema.from({ status: Schema.oneOf("draft", "open", "done"), owner: Schema.ref(User) })
-  .roles({ owner: "owner" })
-  .rules({ read: [{ role: "owner", when: { status: notDraft } }] });
-
-Schema.from({ status: Schema.oneOf("draft", "open", "done"), owner: Schema.ref(User) })
-  .roles({ owner: "owner" })
-  // @ts-expect-error "dne" is not one of draft | open | done
-  .rules({ read: [{ role: "owner", when: { status: Query.not("dne") } }] });
-
-type _noSchemaNot = Expect<Equal<"not" extends keyof typeof Schema ? true : false, false>>;
-
 // @ts-expect-error unknown select field
 app.query(async (db) => db.issues.where({}).select({ nope: true }));
+
+notes.mutation(async (db, _ctx, { id }: { id: Ref<typeof Note> }) => {
+  // @ts-expect-error a partial object is not a write
+  await db.notes.update(id, { meta: { x: 1 } });
+});
+
+app.mutation(async (db) => {
+  // @ts-expect-error clients cannot write auth
+  await db.auths.where({});
+});
+
+// @ts-expect-error an object cannot hold a ref
+Schema.object({ owner: Schema.ref(User) });

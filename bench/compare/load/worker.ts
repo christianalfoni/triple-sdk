@@ -183,7 +183,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
   for (const index of mine) {
     const team = teamOf(index);
     const claim = process.env.GRANT === "claim";
-    const actor = claim ? `team_${team}` : `user_${index}`;
+    const actor = claim ? `$Auth_team_${team}` : `$Auth_${index}`;
     const transport = new WebSocketTransport(`${base}?actor=${encodeURIComponent(actor)}`);
     const client = new TripleClient({ schema: claim ? claimSchema : schema, transport });
     client.connect();

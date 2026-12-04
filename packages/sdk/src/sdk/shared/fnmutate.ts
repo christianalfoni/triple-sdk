@@ -9,6 +9,7 @@
  */
 
 import { fieldsWriteAllowed, writeAllows } from "./access.ts";
+import { callerAuth, isAuthPredicate, isAuthSubject } from "./auth.ts";
 import { collabPlainText } from "./collab.ts";
 import { hashText, type QueryCtx } from "./fnquery.ts";
 import type { ValueOfField } from "./query.ts";
@@ -104,9 +105,13 @@ export class FunctionMutation<Args extends object, Result, Db = MutDb> {
 export type AnyFunctionMutation = FunctionMutation<any, any, any>;
 
 type MutModels<Es> = {
-  [K in keyof Es as string extends K ? never : number extends K ? never : Collection<K & string>]: Es[K] extends EntityDef
-    ? MutModel<Es[K]>
-    : never;
+  [K in keyof Es as string extends K
+    ? never
+    : number extends K
+      ? never
+      : K extends "$Auth"
+        ? never
+        : Collection<K & string>]: Es[K] extends EntityDef ? MutModel<Es[K]> : never;
 };
 
 type MutModel<E extends EntityDef> = {
@@ -256,6 +261,7 @@ export async function executeMutation(options: {
   };
 
   for (const [name, entity] of Object.entries(options.schema.entities)) {
+    if (name === "$Auth") continue;
     const model = collectionName(name);
     (db as unknown as Record<string, unknown>)[model] = {
       get: (id: Ref | Id) => db.get(id as Ref<EntityDef>),
@@ -271,7 +277,11 @@ export async function executeMutation(options: {
 
   let returned: unknown;
   try {
-    returned = await options.mutation.fn(db as never, { me: options.actor ?? "" }, options.args as never);
+    returned = await options.mutation.fn(
+      db as never,
+      { $auth: callerAuth(options.store, options.schema.entities, options.actor) },
+      options.args as never,
+    );
   } catch (cause) {
     if (cause instanceof MutationRejected) throw cause;
     const detail = cause instanceof Error ? cause.message : String(cause);
@@ -284,6 +294,9 @@ export async function executeMutation(options: {
     throw new MutationRejected("invalid", "A mutation must return JSON.");
   }
   const built = tx.build();
+  if ([...built.delta.added, ...built.delta.removed].some((triple) => isAuthSubject(triple[0]) || isAuthPredicate(triple[1]))) {
+    throw new MutationRejected("access", "Clients cannot write $Auth.");
+  }
   if (options.actor) {
     const after = withDelta(options.store, built.delta);
     const deleted = new Set<Id>();

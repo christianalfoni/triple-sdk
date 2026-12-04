@@ -17,37 +17,50 @@ A value that does not match the field is rejected at the write, on the client dr
 ## Roles and rules
 
 ```ts
-const Issue = Schema.from({
+const schema = Schema.withAuth({ isAdmin: Schema.boolean() });
+
+const User = schema.from({
+  name: Schema.string(),
+  auth: Schema.ref("$Auth"),
+});
+
+const Issue = schema.from({
   title: Schema.string(),
   status: Schema.oneOf("draft", "open", "done"),
   notes: Schema.string(),
   owner: Schema.ref(User),
   team: Schema.ref(Team),
 })
-  .roles({ owner: "owner", teammate: "team.members.user", admin: "$me.isAdmin" })
-  .rules({
-    read: ["owner", { role: "teammate", when: { status: Query.not("draft") } }, "admin"],
-    write: ["owner", "admin"],
+  .roles({ owner: "owner", teammate: "team.members.user" })
+  .rules(({ $auth, role, row }) => ({
+    read: role.owner || (role.teammate && row.status !== "draft") || $auth?.isAdmin === true,
+    update: role.owner || $auth?.isAdmin === true,
     fields: {
-      notes: { read: ["owner", "admin"] },
-      status: { write: ["owner", "teammate", "admin"] },
+      notes: { read: role.owner || $auth?.isAdmin === true },
+      status: { write: role.owner || role.teammate || $auth?.isAdmin === true },
     },
-  });
+  }));
+
+const app = schema.define({ User, Issue });
 ```
 
-A role is a path. `"owner"` means the caller is that user. `"team.members.user"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, and ends at the user. `"$me"` means this row is the caller. `"$me.isAdmin"` is a boolean on the caller. The path is checked as you type it: a bad segment is an error, a row path must end at the caller entity, and `$me.x` must end at a boolean.
+`Schema.withAuth` takes primitives only: string, number, boolean, `oneOf`. A ref there is a type error and a runtime error. It creates the `$Auth` entity, with an implicit `id`. `$auth` in a query or a rule is that row, or null when the connection has no caller. `$auth.id` is the caller. A User is ordinary app data whose `auth` ref points at `$Auth`.
 
-`read` and `write` name those roles, or `"everyone"`. `{ role, when }` adds a condition. `when` is a where-clause on the row: a literal, `Query.not(...)`, or a `$me` path. `Query.not` is the same helper a query uses, and a `oneOf` rejects a literal outside the enum. Several entries are a union.
+A role is a path of field names. `"owner"` walks the user, then follows that user's single ref chain to `$Auth`, and compares the id with `$auth.id`. `"team.members.user"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, then the user, then `auth`. A bad segment is a type error. A path that does not reach `$Auth` throws when the server starts.
 
-No `.rules()` means anyone can read and write. That is the right default for a fixture and the wrong default for a user table. `read: []` is the opposite: nobody. If you omit `write`, it uses `read`. An empty write list denies every client write.
+The rule function returns the verbs it allows. An omitted verb denies. `update` covers create and delete when those are omitted. A field read bit that is false hides the triple and types the value as `T | undefined`. A field with no read bit stays visible once the row is readable. A field write bit falls back to `update`.
 
-`fields` replaces the model list for that field. `notes` is visible to the owner and an admin even when a teammate can read the row. The value is `string | undefined`, and the triple is not loaded for a caller who fails the field rule. `status` has its own write list, so a teammate can set status and cannot set title.
+No `.rules()` means anyone can read and write. That is the right default for a fixture and the wrong default for a user table.
 
-A create or update is checked per field on the row the write leaves behind. A field with a write list uses that list. Every other field uses the model write list. A delete uses the model write list on the row that is about to disappear.
+A create or update is checked per field on the row the write leaves behind. A delete uses `delete` when the function returns it, and `update` otherwise.
 
-Every path is an index lookup. The sharing key is the resolved input: the caller id for `"owner"`, the team ids for `"team.members.user"`, the boolean for `"$me.isAdmin"`. Callers with the same inputs share one execution. See [Live queries and sharing](live-queries.md).
+Every path is an index lookup. The sharing key is the auth fields, the team ids for a many-path, and the caller id when a direct role is what grants the read. Callers with the same inputs share one execution. An auth write refreshes the in-memory row for each connection on that id and re-runs their queries, including removals. See [Live queries and sharing](live-queries.md).
 
-`Schema.many(() => Member, "team")` stores nothing. It is the rows of Member whose `team` is this row, which is the index that field already has. It can appear in a role path, in `where({ members: { user: me } })` as a semi-join, and in `select`.
+Clients cannot write `$Auth`. `mutate` and `transact` reject it, and the mutation `db` has no `auths` collection. `server.auth.upsert(id, fields)` and `server.auth.delete(id)` commit through the normal path, which is how a verified token creates the row on connect.
+
+`Schema.object({ x: Schema.number(), y: Schema.number() })` is one triple. Members are primitives. A mutation replaces the whole value. A partial object is a type error and a rejected write.
+
+`Schema.many(() => Member, "team")` stores nothing. It is the rows of Member whose `team` is this row, which is the index that field already has. It can appear in a role path, in `where({ members: { user: { id } } })` as a semi-join, and in `select`.
 
 Rules are part of the schema fingerprint. Changing who may read or write is a new generation. See [Build step and versioning](build-and-versioning.md).
 

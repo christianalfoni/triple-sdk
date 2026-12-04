@@ -17,6 +17,7 @@
 
 import { createReadFilter, canSeeSubject, type Policy } from "./policy.ts";
 import { accessAllows, accessGrants } from "../shared/access.ts";
+import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
 import { subjectEntityName, type AppSchema } from "../shared/schema.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
@@ -61,6 +62,10 @@ export type FnServer = {
   readonly acceptedSchemas: ReadonlySet<string>;
   /** Commit any writes that arrived while a re-run was in progress. */
   flushPending?: () => void;
+  readonly auth: {
+    actors(authId: string): readonly string[];
+    reload(authId: string): void;
+  };
 };
 
 type Send = (message: FnUpdateMessage, encoded?: string) => void;
@@ -251,6 +256,14 @@ export class FunctionQueryHost {
 
   async #afterWrite(delta: Delta, version: number): Promise<void> {
     const profiling = profileOn();
+    const authIds = new Set<string>();
+    for (const triple of [...delta.added, ...delta.removed]) {
+      if (isAuthSubject(triple[0]) || isAuthPredicate(triple[1])) authIds.add(triple[0]);
+    }
+    if (authIds.size > 0) {
+      for (const id of authIds) this.server.auth.reload(id);
+      await this.#refreshAuth([...authIds]);
+    }
     const movedAt = profiling ? performance.now() : 0;
     await this.#moveClasses(delta);
     if (profiling) profileAdd("moveClasses", performance.now() - movedAt);
@@ -271,6 +284,29 @@ export class FunctionQueryHost {
       const started = performance.now();
       await this.#rerun(exec, version, delta);
       tracePhase("rerun", performance.now() - started);
+    }
+  }
+
+  /** An auth write changes what `$auth` is. Re-run every query on those connections. */
+  async #refreshAuth(ids: readonly string[]): Promise<void> {
+    const actors = new Set<string>();
+    for (const id of ids) for (const actor of this.server.auth.actors(id)) actors.add(actor);
+    for (const actor of actors) {
+      const previous = this.#grants.get(actor);
+      if (!previous) continue;
+      const next = this.#computeGrants(actor);
+      if (next.key === previous.key) {
+        this.#setGrant(actor, next);
+        const subs = this.#subs.get(actor);
+        if (!subs) continue;
+        for (const sub of subs.values()) {
+          const exec = this.#execs.get(executionKey(sub.query, sub.argsKey, next.key, actor));
+          if (exec) await this.#rerun(exec, this.server.storage.version, { added: [], removed: [] });
+        }
+        continue;
+      }
+      this.#setGrant(actor, next);
+      await this.#reseat(actor, previous.key, next.key);
     }
   }
 

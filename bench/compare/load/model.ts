@@ -15,33 +15,36 @@ export const DURATION_MS = 12_000;
 export const WRITE_EVERY_MS = 500;
 export const RUNS = 3;
 
-const User = Schema.from({ name: Schema.string() }).roles({ self: "$me" });
-const Team = Schema.from({
+const auth = Schema.withAuth({ isAdmin: Schema.boolean(), teamId: Schema.string().optional() });
+const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+const Team = auth.from({
   name: Schema.string(),
   members: Schema.many(() => Member, "team"),
 });
-export const Member = Schema.from({
+export const Member = auth.from({
   team: Schema.ref(Team),
   user: Schema.ref(User),
 });
-export const Issue = Schema.from({
+export const Issue = auth.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
 })
   .roles({ member: "team.members.user" })
-  .rules({ read: "member", write: "member" });
-/** Session claim: the connection's actor is the team id. No membership read. */
-export const IssueClaim = Schema.from({
+  .rules(({ role }) => ({ read: role.member, update: role.member }));
+/** Session claim: `$auth.teamId` is the team. No membership read. */
+export const IssueClaim = auth.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
-}).rules({
-  read: [{ role: "everyone", when: { team: "$me" } }],
-  write: [{ role: "everyone", when: { team: "$me" } }],
+}).rules(({ $auth, row }) => {
+  const team = row.team as { id?: string } | undefined;
+  const mine = team?.id !== undefined && team.id === $auth?.teamId;
+  return { read: mine, update: mine };
 });
-const app = Schema.define({ user: User, team: Team, member: Member, issue: Issue });
-const claimApp = Schema.define({ user: User, team: Team, member: Member, issue: IssueClaim });
+const app = auth.define({ user: User, team: Team, member: Member, issue: Issue });
+const claimApp = auth.define({ user: User, team: Team, member: Member, issue: IssueClaim });
+export const Auth = app.$Auth;
 export const TeamModel = Team;
 export const UserModel = User;
 export const schema = app.schema;
