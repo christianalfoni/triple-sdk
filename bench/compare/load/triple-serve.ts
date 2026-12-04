@@ -2,7 +2,7 @@
  * Sustained-load server. SQLite WAL, synchronous=FULL, WebSocket on PORT.
  *   tsx triple-serve.ts
  */
-import { mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync } from "node:fs";
 import { TripleServer } from "../../../packages/sdk/src/sdk/server/server.ts";
 import { SqliteStorage } from "../../../packages/sdk/src/sdk/server/sqlite.ts";
 import { listenTripleSockets } from "../../../packages/sdk/src/sdk/server/ws.ts";
@@ -33,10 +33,15 @@ process.env.WRITE_TRACE = "1";
 new PerformanceObserver((list) => {
   for (const entry of list.getEntries()) tracePhase("gc", entry.duration);
 }).observe({ entryTypes: ["gc"] });
+// Each stall over 50 ms, with the wall-clock time it ended, so the driver can
+// place it on the run's timeline (clients connecting, warmup, measured).
+const stallLog = process.env.STALL_LOG;
 let tickAt = performance.now();
 setInterval(() => {
   const now = performance.now();
-  tracePhase("lag", Math.max(0, now - tickAt - 10));
+  const lag = Math.max(0, now - tickAt - 10);
+  tracePhase("lag", lag);
+  if (stallLog && lag > 50) appendFileSync(stallLog, `${Date.now()} stall ${lag.toFixed(1)}\n`);
   tickAt = now;
 }, 10).unref();
 const port = Number(process.env.PORT ?? 8788);
