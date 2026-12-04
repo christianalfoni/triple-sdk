@@ -679,7 +679,7 @@ function Presence() {
 function Scale(step: number) {
   const events = [
     ["1", "Write, as the herd grows", "One shared execution. Re-runs stay 1. Time until the watch shows the write. The ack returns first."],
-    ["2", "Time until every watch is ready", "This machine. The query runs 20 times, one per team. Ready time grows with the herd."],
+    ["2", "Server, until the last frame is ready", "This machine. One query per team. The frame is built once and reused."],
     ["3", "A key that was not read", "fn:bench, separate from the herd. A missed key is 0 re-runs. A membership role is 1 re-run."],
   ];
   const write: [string, string, string, number, number][] = [
@@ -689,10 +689,10 @@ function Scale(step: number) {
     ["10,000", "10.27", "56.65", 18, 100],
   ];
   const ready: [string, string, string, number, number][] = [
-    ["100", "41.05", "46.50", 3, 3],
-    ["1,000", "162.14", "185.50", 12, 13],
-    ["5,000", "701.51", "811.29", 51, 59],
-    ["10,000", "1,191.78", "1,382.03", 86, 100],
+    ["100", "25.2", "18.1", 15, 15],
+    ["1,000", "39.8", "18.2", 23, 23],
+    ["5,000", "92.0", "11.6", 53, 53],
+    ["10,000", "172.4", "11.2", 100, 100],
   ];
   const rows = step === 1 ? ready : write;
   const tone = step === 1 ? "blue" : "mint";
@@ -713,7 +713,7 @@ function Scale(step: number) {
         </ol>
         {step < 2 ? (
           <div className="bench">
-            <div className="bench-head"><span>subscribers</span><span></span><span>p50 ms</span><span>p99 ms</span></div>
+            <div className="bench-head"><span>subscribers</span><span></span><span>{step === 1 ? "server ms" : "p50 ms"}</span><span>{step === 1 ? "usec" : "p99 ms"}</span></div>
             {rows.map(([n, p50, p99, w50, w99]) => (
               <div className="bench-row" key={n}>
                 <span className="bench-name">{n}</span>

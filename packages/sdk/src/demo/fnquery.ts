@@ -159,6 +159,7 @@ async function main(): Promise<void> {
   await testCoverage();
   await testFirstPaint();
   await testLargeMembership();
+  await testRolePaths();
   await testMutations();
   await testCollab();
   console.log("\nfunction queries: all checks passed");
@@ -1716,6 +1717,196 @@ async function testLargeMembership(): Promise<void> {
   );
   const outsider = await server.functions.watch(request, "$Auth_out");
   check("a non-member of the large team sees nothing", outsider.result === 0, JSON.stringify(outsider.result));
+}
+
+async function testRolePaths(): Promise<void> {
+  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  type OrgFields = {
+    name: FieldBuilder<"string", false, false>;
+    teams: ManyBuilder<TeamFields, "org">;
+  };
+  type TeamFields = {
+    name: FieldBuilder<"string", false, false>;
+    org: FieldBuilder<"ref", false, false, OrgFields>;
+    members: ManyBuilder<MemberFields, "team">;
+  };
+  type MemberFields = {
+    team: FieldBuilder<"ref", false, false, TeamFields>;
+    user: FieldBuilder<"ref", false, false, typeof User>;
+  };
+  type ProjectFields = {
+    name: FieldBuilder<"string", false, false>;
+    team: FieldBuilder<"ref", false, false, TeamFields>;
+  };
+  const Org: OrgFields = auth.from({
+    name: Schema.string(),
+    teams: Schema.many((): TeamFields => Team, "org"),
+  });
+  const Team: TeamFields = auth.from({
+    name: Schema.string(),
+    org: Schema.ref((): OrgFields => Org),
+    members: Schema.many((): MemberFields => Member, "team"),
+  });
+  const Member: MemberFields = auth.from({
+    team: Schema.ref((): TeamFields => Team),
+    user: Schema.ref(User),
+  });
+  const Project: ProjectFields = auth.from({
+    name: Schema.string(),
+    team: Schema.ref((): TeamFields => Team),
+  });
+  const Issue = auth.from({
+    title: Schema.string(),
+    status: Schema.string(),
+    team: Schema.ref(Team),
+  })
+    .roles({ member: "team.members.user.auth" })
+    .rules({ read: ["member"] });
+  const Note = auth.from({
+    title: Schema.string(),
+    status: Schema.string(),
+    project: Schema.ref(Project),
+  })
+    .roles({ member: "project.team.members.user.auth" })
+    .rules({ read: ["member"] });
+  const Doc = auth.from({
+    title: Schema.string(),
+    status: Schema.string(),
+    org: Schema.ref(Org),
+  })
+    .roles({ member: "org.teams.members.user.auth" })
+    .rules({ read: ["member"] });
+  const rolesApp = auth.define({
+    user: User,
+    org: Org,
+    team: Team,
+    member: Member,
+    project: Project,
+    issue: Issue,
+    note: Note,
+    doc: Doc,
+  });
+  const issues = rolesApp.query(async (db) => {
+    const rows = await db.issues.where({ status: "open" });
+    return rows.map((row) => row._id).sort();
+  });
+  const notes = rolesApp.query(async (db) => {
+    const rows = await db.notes.where({ status: "open" });
+    return rows.map((row) => row._id).sort();
+  });
+  const docs = rolesApp.query(async (db) => {
+    const rows = await db.docs.where({ status: "open" });
+    return rows.map((row) => row._id).sort();
+  });
+  const server = new TripleServer({
+    schema: rolesApp.schema,
+    queries: defineRegistry({
+      [issues.hash]: issues,
+      [notes.hash]: notes,
+      [docs.hash]: docs,
+    }),
+  });
+  const tx = server.transaction();
+  tx.edit(rolesApp.$Auth, "$Auth_a").isAdmin = false;
+  tx.edit(rolesApp.$Auth, "$Auth_out").isAdmin = false;
+  tx.edit(User, "user_a").name = "Ada";
+  tx.edit(User, "user_a").auth = { _id: "$Auth_a" };
+  tx.edit(User, "user_out").name = "Out";
+  tx.edit(User, "user_out").auth = { _id: "$Auth_out" };
+  for (const index of [0, 1, 2]) {
+    tx.edit(Org, `org_${index}`).name = `Org ${index}`;
+    tx.edit(Team, `team_${index}`).name = `Team ${index}`;
+    tx.edit(Team, `team_${index}`).org = { _id: `org_${index}` };
+    tx.edit(Project, `project_${index}`).name = `Project ${index}`;
+    tx.edit(Project, `project_${index}`).team = { _id: `team_${index}` };
+    const issue = tx.edit(Issue, `issue_${index}`);
+    issue.title = `Issue ${index}`;
+    issue.status = "open";
+    issue.team = { _id: `team_${index}` };
+    const note = tx.edit(Note, `note_${index}`);
+    note.title = `Note ${index}`;
+    note.status = "open";
+    note.project = { _id: `project_${index}` };
+    const doc = tx.edit(Doc, `doc_${index}`);
+    doc.title = `Doc ${index}`;
+    doc.status = "open";
+    doc.org = { _id: `org_${index}` };
+  }
+  tx.edit(Member, "member_a0").team = { _id: "team_0" };
+  tx.edit(Member, "member_a0").user = { _id: "user_a" };
+  tx.edit(Member, "member_a1").team = { _id: "team_1" };
+  tx.edit(Member, "member_a1").user = { _id: "user_a" };
+  server.commit(tx);
+
+  const request = (query: { hash: string }) => ({
+    kind: "fn" as const,
+    schema: rolesApp.schema.hash,
+    hash: query.hash,
+    args: {},
+    watch: true,
+  });
+  const watched = await server.functions.watch(request(issues), "$Auth_a");
+  check(
+    "a caller in two teams sees both teams' issues",
+    JSON.stringify(watched.result) === JSON.stringify(["issue_0", "issue_1"]),
+    JSON.stringify(watched.result),
+  );
+  const notesResult = await server.functions.run(
+    { kind: "fn", schema: rolesApp.schema.hash, hash: notes.hash, args: {} },
+    "$Auth_a",
+  );
+  check(
+    "a deeper path sees both teams' notes",
+    JSON.stringify(notesResult.result) === JSON.stringify(["note_0", "note_1"]),
+    JSON.stringify(notesResult.result),
+  );
+  const docsResult = await server.functions.run(
+    { kind: "fn", schema: rolesApp.schema.hash, hash: docs.hash, args: {} },
+    "$Auth_a",
+  );
+  check(
+    "a second many-hop sees both orgs' docs",
+    JSON.stringify(docsResult.result) === JSON.stringify(["doc_0", "doc_1"]),
+    JSON.stringify(docsResult.result),
+  );
+  const hidden = await server.functions.run(
+    { kind: "fn", schema: rolesApp.schema.hash, hash: issues.hash, args: {} },
+    "$Auth_out",
+  );
+  check("a third team stays hidden", JSON.stringify(hidden.result) === "[]", JSON.stringify(hidden.result));
+
+  const heard: unknown[] = [];
+  server.functions.attach("$Auth_a", (message) => {
+    if (message.result !== undefined) heard.push(message.result);
+  });
+  const drop = server.transaction();
+  drop.delete("member_a1");
+  server.commit(drop);
+  await server.functions.idle();
+  check(
+    "removing a membership drops that team's issues",
+    heard.some((result) => JSON.stringify(result) === JSON.stringify(["issue_0"])),
+    JSON.stringify(heard),
+  );
+  const notesAfter = await server.functions.run(
+    { kind: "fn", schema: rolesApp.schema.hash, hash: notes.hash, args: {} },
+    "$Auth_a",
+  );
+  check(
+    "removing a membership drops the deeper path too",
+    JSON.stringify(notesAfter.result) === JSON.stringify(["note_0"]),
+    JSON.stringify(notesAfter.result),
+  );
+  const docsAfter = await server.functions.run(
+    { kind: "fn", schema: rolesApp.schema.hash, hash: docs.hash, args: {} },
+    "$Auth_a",
+  );
+  check(
+    "removing a membership drops the second many-hop too",
+    JSON.stringify(docsAfter.result) === JSON.stringify(["doc_0"]),
+    JSON.stringify(docsAfter.result),
+  );
 }
 
 async function testFirstPaint(): Promise<void> {

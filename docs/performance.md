@@ -108,7 +108,7 @@ At 100, 1,000, and 5,000 every watch confirmed with the right count. The query r
 
 A CPU profile of 1,000 subscribers (about 4.6 s) put roughly 3 s in `#moveClasses`. The seed commit's follow-up yields once, and by then every subscriber has registered a grant. For each of those actors, `overlapsReadSet` grouped the entire seed delta again. That is one walk of every seeded triple per connected actor. The same profile's client apply path was a few tens of milliseconds.
 
-The membership role did the other half. `team.members.user.auth` answered "is this caller a member?" by reading every member of the team, once per issue. The read set gained one key per teammate (40 keys at 200 subscribers, 80 at 1,000). At 10,000 subscribers each team has 500 members and 25 issues, and 25 × 500 member reads crosses the 20,000 cap. The cap is a real guard. Hitting it here was the check, amplified by a bench that makes every subscriber a member. A 500-person team is a fair herd, so the bench stays. The check now resolves the caller's own team and compares it to the issue's team. A 500-member watch returns the open count, and the covered-key list stays at 31.
+The membership role did the other half. `team.members.user.auth` answered "is this caller a member?" by reading every member of the team, once per issue. The read set gained one key per teammate (40 keys at 200 subscribers, 80 at 1,000). At 10,000 subscribers each team has 500 members and 25 issues, and 25 × 500 member reads crosses the 20,000 cap. The cap is a real guard. Hitting it here was the check, amplified by a bench that makes every subscriber a member. A 500-person team is a fair herd, so the bench stays. The check now walks the path backwards from `$Auth` through the indexes: the users with that auth, the members whose user is one of those, then each member's team. The issue holds the role when its team is in that set. A longer path and a second many-hop are the same walk, and the set is reused for every row of the query. A 500-member watch returns the open count, and the covered-key list stays at 31.
 
 After that, a profile of 2,000 subscribers shows `#moveClasses` at about 6 ms and the ready path in client triple apply and subscribe. Covered keys stay 31 at every size. Executions stay 20. The seed, which sits outside the ready clock, was still the large bucket: each `tx.edit` field write scanned every triple already staged in that transaction. At 10,000 subscribers that scan was 17.8 s. Staged adds are now indexed by subject and predicate, and the same seed is 173 ms. That is the harness building one transaction, and it is what any bulk `commit` paid.
 
@@ -121,7 +121,22 @@ Wall below is the subscribe loop plus the wait until every `ready` settles. It d
 | 5,000 | 95,410.86 ms | 823.68 ms | 95,292.86 ms | 701.51 ms | 95,395.02 ms | 811.29 ms | 20 | 5,000 | 5,000 | 90.5 ms | 199.9 ms | 623.8 ms |
 | 10,000 | 410,951.94 ms | 1,402.62 ms | 410,734.42 ms | 1,191.78 ms | 410,930.94 ms | 1,382.03 ms | 20 | 0 | 10,000 | 173.3 ms | 347.5 ms | 1,055.1 ms |
 
-From 5,000 to 10,000 the wall goes from 824 ms to 1,403 ms. At 10,000 the subscribe loop is 348 ms of that 1,403 ms, and seeding is 173 ms that the ready clock does not include. The slide uses these p50 and p99 values. They are the same metric as the 2.1 s table above, on this machine, with the per-subscriber walk gone. That earlier table tracks this one within about 1.7× at every size.
+From 5,000 to 10,000 the wall goes from 824 ms to 1,403 ms. At 10,000 the subscribe loop is 348 ms of that 1,403 ms, and seeding is 173 ms that the ready clock does not include. They are the same metric as the 2.1 s table above, on this machine, with the per-subscriber walk gone. That earlier table tracks this one within about 1.7× at every size.
+
+### What the second is made of
+
+The query runs 20 times, once per team, and every later subscriber of that team is handed the same result object. A measured pass at 10,000 saw 9,980 followers share their team's frame. The frame is 3,367 bytes and 50 triples, built on the first subscriber of the team. Nothing re-encodes it per connection. There is no `setImmediate` per push. `connect()` was arming an outbox-drain timer even when the outbox was empty, one timer per client; an empty outbox no longer arms it.
+
+Server time below is a cold herd with no clients: each `functions.watch` awaited in turn, from the first call to the last frame returned. Leaders are the 20 watches that run the query. Followers are everyone after that, and µs each is their average. Handshake is `subscribe` alone: auth load, hello, attach. The wall is the in-process herd on a second server, loop plus wait, and it includes those clients applying the 50 triples on this one event loop. In a deployment that apply runs on each machine.
+
+| subscribers | server | 20 queries | followers | µs each | handshake | loop | wait | wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 25.2 ms | 23.7 ms | 1.4 ms | 18.1 | 1.4 ms | 4.6 ms | 31.5 ms | 36.1 ms |
+| 1,000 | 39.8 ms | 21.8 ms | 17.8 ms | 18.2 | 2.6 ms | 30.3 ms | 108.1 ms | 138.4 ms |
+| 5,000 | 92.0 ms | 33.3 ms | 58.0 ms | 11.6 | 10.4 ms | 151.4 ms | 463.5 ms | 614.9 ms |
+| 10,000 | 172.4 ms | 59.0 ms | 112.3 ms | 11.2 | 18.0 ms | 236.6 ms | 1,365.7 ms | 1,602.3 ms |
+
+At 10,000 the server is 172 ms. About 59 ms of that is the 20 queries. The other 112 ms is 11.2 µs per extra subscriber: resolve who the caller is, attach them to the execution that is already running, and return the frame. The handshake is 18 ms, 1.8 µs each. The remaining wait, about 1.2 s, is the 10,000 in-process clients inserting those triples into their own stores. A profile of 2,000 subscribers puts that ready path in `#applyFnSync` and `#holdFacts`. From 5,000 to 10,000 the server goes from 92 ms to 172 ms. The slide shows this server column.
 
 ### Same runner, one-write herd
 

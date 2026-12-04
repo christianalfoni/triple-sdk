@@ -1261,7 +1261,9 @@ export class TripleClient {
   }
 
   #scheduleDrain(): void {
-    if (this.#drainTimer || this.#draining) return;
+    // Nothing queued: a timer per connection just to notice an empty outbox
+    // piles up on a shared event loop. A later enqueue schedules the drain.
+    if (this.#outbox.length === 0 || this.#drainTimer || this.#draining) return;
     this.#drainTimer = setTimeout(() => {
       this.#drainTimer = undefined;
       void this.#drain();
