@@ -121,9 +121,19 @@ export class SqliteStorage implements StorageAdapter {
     return Number(this.#meta("floor") ?? 0);
   }
 
+  /**
+   * Read once from the log, then kept: this storage is the file's one writer,
+   * and only `applyMany` moves it. Callers read the version on every access
+   * check (it keys their caches), so a query per read was a query per row.
+   */
+  #version: number | undefined;
+
   get version(): number {
-    const row = this.#stmt.maxVersion!.get() as { v: number | null };
-    return row.v ?? this.#floor;
+    if (this.#version === undefined) {
+      const row = this.#stmt.maxVersion!.get() as { v: number | null };
+      this.#version = row.v ?? this.#floor;
+    }
+    return this.#version;
   }
 
   match([s, p, o]: Pattern): Triple[] {
@@ -152,6 +162,7 @@ export class SqliteStorage implements StorageAdapter {
    */
   applyMany(items: readonly { delta: Delta; actor: Id }[]): (LogEntry | null)[] {
     const began = performance.now();
+    let version = this.version;
     this.#db.exec("BEGIN");
     try {
       const out: (LogEntry | null)[] = [];
@@ -170,7 +181,7 @@ export class SqliteStorage implements StorageAdapter {
           continue;
         }
         const entry: LogEntry = {
-          version: this.version + 1,
+          version: ++version,
           delta: effective,
           actor: item.actor,
           at: Date.now(),
@@ -180,11 +191,13 @@ export class SqliteStorage implements StorageAdapter {
       }
       const wrote = performance.now();
       this.#db.exec("COMMIT");
+      this.#version = version;
       tracePhase("wal", performance.now() - wrote);
       tracePhase("sql", wrote - began);
       return out;
     } catch (cause) {
       this.#db.exec("ROLLBACK");
+      this.#version = undefined;
       throw cause;
     }
   }

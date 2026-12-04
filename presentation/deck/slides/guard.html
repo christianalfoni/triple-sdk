@@ -1,0 +1,30 @@
+<section id="guard" data-transition="fade" style="gap:24px">
+<div class="head">
+<p class="eyebrow">Outcomes · why checking is cheap</p>
+<h2>1,000 subscribers checked in under 1 ms</h2>
+</div>
+<p class="small">Context: until this work the live update stream was not filtered by the rules at all, so every connected user got every change. It took 0.27 ms because it checked nothing, and 950 of 1,000 people got a change they shouldn’t see.</p>
+<div class="split">
+<div class="col">
+<p class="lead">A title change on issue_17. 1,000 people connected, 50 of them on team_web.</p>
+<ol class="steps">
+<li>The write touched one row: issue_17.</li>
+<li>Walk that row’s role once: issue_17 → team_web → its 50 members → their auth ids. One walk, not 1,000.</li>
+<li>Each subscriber gets a <b>signature</b>: a short string of everything that decides what they may see of this change. Their auth flags, then one bit per role: “do I hold it on issue_17?”, before and after the write.</li>
+<li>Same signature, same view. The filtered change is built once per signature: 1,000 subscribers, 2 answers.</li>
+</ol>
+<p class="code" style="font-size:21px; line-height:1.4; padding:18px 24px"><span class="cm">// signature = auth flags | teammate before, after</span><br>Ada, on team_web&#160;&#160;&#160;<span class="st">isAdmin=false | 1 1</span><br>Bea, on team_web&#160;&#160;&#160;<span class="st">isAdmin=false | 1 1</span><br>Cal, another team&#160;&#160;<span class="st">isAdmin=false | 0 0</span></p>
+</div>
+<div class="col">
+<p class="small">Same write and setup</p>
+<p class="cs" style="font-size:24px">Checking each subscriber separately</p>
+<div class="row" style="gap:16px; align-items:center"><div style="width:440px; height:36px; background:#CFC8B8; border-radius:6px"></div><p class="small">11.2 ms</p></div>
+<p class="cs" style="font-size:24px">Resolving the row’s role holders once</p>
+<div class="row" style="gap:16px; align-items:center"><div style="width:192px; height:36px; background:#E8A46F; border-radius:6px"></div><p class="small">4.9 ms</p></div>
+<p class="cs" style="font-size:24px">One filtered change per signature</p>
+<div class="row" style="gap:16px; align-items:center"><div style="width:31px; height:36px; background:#2348B8; border-radius:6px"></div><p class="small"><b>0.78 ms</b></p></div>
+</div>
+</div>
+<p class="small">Same check on every path: queries, mutations, the live stream and its catch-up, collaborative text. One process, one machine: docs/performance.md.</p>
+<aside>The non-intuitive part is that checking every subscriber is cheap. Context first: until this work, the raw live update stream was not filtered by the rules at all; every connected user got every change. That is why it used to take 0.27 ms: it did no checking, and 950 of 1,000 people received a change they should not see. Now walk the example: a title change on issue_17, 1,000 people connected, 50 on team_web. One: the write touched one row. Two: the server walks that row's role once, from issue_17 to team_web to its 50 members to their auth ids; that is the set of people who hold the teammate role, found with one walk instead of one per subscriber. Three: each subscriber gets a signature, a short string of everything that decides what they may see of this change: the auth flags the rules read, then one bit per role, do I hold it on issue_17, before and after the write. Ada and Bea, both on team_web, get the same signature; Cal on another team gets a different one. Finding the bit is a set lookup, is my auth id in the holders set. Four: subscribers with the same signature see the same thing, so the filtered change is built once per signature: 1,000 subscribers produce 2 answers, the 50 members and everyone else. The bars are the progression on the same write and setup: checking each subscriber separately 11.2 ms, resolving the row's role holders once 4.9 ms, one filtered change per signature 0.78 ms. Bar lengths are to scale. One Guard, packages/sdk/src/sdk/server/guard.ts, applies the same rules on every path listed.</aside>
+</section>

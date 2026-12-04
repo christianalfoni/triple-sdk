@@ -3,8 +3,8 @@
 The pitch is the [README](../README.md). These pages are the rest.
 
 1. [Getting started](getting-started.md) — schema, one query, one mutation, the server, the client.
-2. [Schema and access](schema-and-access.md) — fields, roles, per-field rules, `select`, and what a closure policy still does.
-3. [Query functions](query-functions.md) — `db.get` / `db.find` / `db.follow`, read-set keys, limits.
+2. [Schema and access](schema-and-access.md) — fields, roles, per-field rules, `select`, comparisons, and a function `where` for row conditions.
+3. [Query functions](query-functions.md) — `db.issues.get` / `.where` / `.select`, read-set keys, limits.
 4. [Live queries and sharing](live-queries.md) — one execution per `(hash, args, access class)`.
 5. [Local-first and offline](local-first.md) — coverage, `local` / `confirmed` / `provisional`, a watch that outlives the screen, cursors.
 6. [Mutations](mutations.md) — optimistic run, the server transaction, seeds, idempotent retries, the queue.

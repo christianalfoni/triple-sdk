@@ -6,13 +6,15 @@ import { Query, type EntityResult, type ResultOf } from "./query.ts";
 import { Schema, type FieldBuilder } from "./schema.ts";
 import type { Ref } from "./types.ts";
 
+const AppSchema = Schema.configure();
+
 type Equal<X, Y> =
   (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? true : false;
 type Expect<T extends true> = T;
 type Flat<T> = T extends object ? { [K in keyof T]: T[K] } : T;
 
-const User = Schema.from({ name: Schema.string() });
-const Todo = Schema.from({
+const User = AppSchema.from({ name: Schema.string() });
+const Todo = AppSchema.from({
   text: Schema.string(), // required — the default (§4.5)
   note: Schema.string().optional(),
   priority: Schema.union(Schema.string(), Schema.number()), // transitional retype (§4.5)
@@ -179,15 +181,15 @@ type DogFields = {
   called: FieldBuilder<"string", false, false>;
   human: FieldBuilder<"ref", false, false, PersonFields>;
 };
-const Person: PersonFields = Schema.from({
+const Person: PersonFields = AppSchema.from({
   name: Schema.string(),
   dog: Schema.ref((): DogFields => Dog).optional(),
 });
-const Dog: DogFields = Schema.from({
+const Dog: DogFields = AppSchema.from({
   called: Schema.string(),
   human: Schema.ref((): PersonFields => Person),
 });
-export const cyclic = Schema.build({ person: Person, dog: Dog });
+export const cyclic = AppSchema.build({ person: Person, dog: Dog }).schema;
 
 // traversal works in BOTH directions, through the cycle:
 const throughCycle = Query.from(Person)

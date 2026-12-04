@@ -1,0 +1,32 @@
+<section id="indexes" data-transition="fade">
+<div class="head">
+<p class="eyebrow">The tech · two indexes</p>
+<h2>Two indexes answer every read</h2>
+</div>
+<div class="row">
+<div class="card cool">
+<p class="kicker">EAV · ENTITY, ATTRIBUTE, VALUE</p>
+<h3>“What is this entity?”</h3>
+<p class="cs">Sorted by entity, then attribute. Loads issue_17 in one scan.</p>
+<table class="tbl mono">
+<tr class="hrow"><th style="width:32%">entity</th><th style="width:38%">attribute</th><th>value</th></tr>
+<tr><td>issue_17</td><td>issue/owner</td><td>user_ada</td></tr>
+<tr><td>issue_17</td><td>issue/status</td><td>"open"</td></tr>
+<tr><td>issue_17</td><td>issue/title</td><td>"Fix login"</td></tr>
+</table>
+</div>
+<div class="card warm">
+<p class="kicker o">AVE · ATTRIBUTE, VALUE, ENTITY</p>
+<h3>“Which rows have this value?”</h3>
+<p class="cs">Sorted by attribute, then value. Finds Ada’s issues without scanning titles.</p>
+<table class="tbl mono">
+<tr class="hrow"><th style="width:38%">attribute</th><th style="width:32%">value</th><th>entity</th></tr>
+<tr><td>issue/owner</td><td>user_ada</td><td>issue_17</td></tr>
+<tr><td>issue/owner</td><td>user_ada</td><td>issue_18</td></tr>
+<tr><td>issue/status</td><td>"open"</td><td>issue_17</td></tr>
+</table>
+</div>
+</div>
+<p class="lead">There is no value-first index, because no read starts from a bare value. A range read uses a sorted view of one attribute’s AVE keys, built on demand and dropped on the next write to that attribute.</p>
+<aside>Two indexes over the same triples. EAV, entity-attribute-value (the spec calls it SPO), answers "give me this entity": load issue_17 in one scan. AVE, attribute-value-entity (POS in the spec), answers "which entities have owner = Ada" or "status = open". A where clause like owner equals Ada is an AVE lookup, not a filter over fetched rows. Because every read in the API names an attribute, there is no third, value-first index. These two indexes also shape the read-set keys we will see later: an EAV read records (entity, attribute); an AVE scan records (attribute, value).</aside>
+</section>

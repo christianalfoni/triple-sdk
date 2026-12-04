@@ -6,21 +6,23 @@
  * its problem — see ./http.ts for the Node HTTP binding.
  */
 
-import { assertRolePaths, fieldsWriteAllowed } from "../shared/access.ts";
-import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
+import { assertRolePaths, flagFields } from "../shared/access.ts";
+import { rolesGuard, type Guard } from "./guard.ts";
+import { authSubject, isAuthPredicate, isAuthSubject, shareAuthMemory } from "../shared/auth.ts";
 import { ConnectionAuth } from "./auth.ts";
 import { mergeCollabUpdate, collabPlainText } from "../shared/collab.ts";
-import { FieldBuilder, predicateOf, subjectEntityName, type AppSchema, type Schema } from "../shared/schema.ts";
+import {
+  FieldBuilder,
+  predicateOf,
+  subjectEntityName,
+  type AnyApp,
+  type AuthOf,
+  type BuiltSchema,
+  type Schema,
+} from "../shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples } from "../shared/query.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
-import {
-  canSeeSubject,
-  checkWrite,
-  createFilterFactory,
-  createReadFilter,
-  type Policy,
-} from "./policy.ts";
 import type { Id } from "../shared/types.ts";
 import {
   SchemaMismatchError,
@@ -46,15 +48,9 @@ import { MutationHost } from "./fnmutate.ts";
 import { FunctionQueryHost } from "./fnquery.ts";
 import type { QueryRegistry, FnLimits } from "../shared/fnquery.ts";
 
-export type TripleServerOptions = {
-  /** The app's schema — `Schema.build({...})`, the same object clients hold. */
-  schema: AppSchema;
-  /**
-   * The access rules, assembled by `Policy.build(schema, { … })` from one
-   * `Policy.from(Entity, …)` per entity (SPEC §10) — coverage is checked there,
-   * at compile time. Omit for a wide-open dev server. Clients never see rules.
-   */
-  policy?: Policy;
+export type TripleServerOptions<A extends AnyApp = AnyApp> = {
+  /** The app — `Schema.configure(...).build({...})`, the same object clients hold. */
+  app: A;
   /** Defaults to in-memory. Swap for SQLite/Postgres behind the same interface (§5). */
   storage?: StorageAdapter;
   /**
@@ -102,19 +98,25 @@ type Subscriber = {
   send: (message: StreamMessage, encoded?: string) => void;
 };
 
-export class TripleServer {
+export class TripleServer<A extends AnyApp = AnyApp> {
   /** The flat predicate map (`"todo/text" → Field`) the runtime layers consume. */
   schema!: Schema;
-  /** The entity registry function queries read rows through (§6.11). */
-  app!: AppSchema;
+  /** The built schema: the entity registry function queries read rows through (§6.11). */
+  built!: BuiltSchema;
   readonly storage: StorageAdapter;
   /** §6.11 — registered function queries. Always present; empty unless `queries` was passed. */
   readonly functions: FunctionQueryHost;
   /** Registered function mutations. Always present; empty unless `mutations` was passed. */
   readonly mutations: MutationHost;
   /** Auth rows for live connections, and `upsert` / `delete` from a verified token. */
-  readonly auth: ConnectionAuth;
-  policy?: Policy;
+  readonly auth: ConnectionAuth<AuthOf<A>>;
+  /** Every access check: the roles and rules on the models. */
+  #guard: Guard | undefined;
+
+  /** The access checks this server makes. Undefined when the app has no rules. */
+  get guard(): Guard | undefined {
+    return this.#guard;
+  }
 
   readonly epoch: number;
   /** This build's schema generation (§7.3). */
@@ -132,24 +134,24 @@ export class TripleServer {
   readonly #required = new Map<string, string[]>();
   readonly #retainLog: number | undefined;
 
-  constructor(options: TripleServerOptions) {
+  constructor(options: TripleServerOptions<A>) {
     this.storage = options.storage ?? new MemoryStorage();
     this.#retainLog = options.retainLog;
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
-    this.auth = new ConnectionAuth(this);
+    this.auth = new ConnectionAuth<AuthOf<A>>(this);
     this.functions = new FunctionQueryHost(this, options.queries, options.fnLimits);
     this.mutations = new MutationHost(this, options.mutations);
   }
 
   /**
-   * §4.9 — swap the schema (and policy) IN PLACE: the storage, the log, the
+   * §7.3 — swap the schema (and its rules) IN PLACE: the storage, the log, the
    * epoch and every open stream stay. Subscribers get a fresh `hello` naming the
    * new generation and what it still accepts, so a client on a compatible
    * generation keeps working and one that is not freezes (§7.3). This is how a
-   * workspace whose schema is data takes a new declaration without a restart.
+   * running server takes a new schema without a restart.
    */
-  reload(options: Pick<TripleServerOptions, "schema" | "policy" | "compatibleSchemas">): void {
+  reload(options: Pick<TripleServerOptions<A>, "app" | "compatibleSchemas">): void {
     this.#adopt(options);
     for (const subscriber of this.#subscribers) {
       subscriber.send({
@@ -162,17 +164,12 @@ export class TripleServer {
     }
   }
 
-  #adopt(options: Pick<TripleServerOptions, "schema" | "policy" | "compatibleSchemas">): void {
-    const app = options.schema;
-    this.app = app;
-    if (options.policy && options.policy.app !== app) {
-      throw new Error(
-        "This policy was built from a DIFFERENT schema — Policy.build(schema, …) " +
-          "must be given the same schema object this server runs.",
-      );
-    }
+  #adopt(options: Pick<TripleServerOptions<A>, "app" | "compatibleSchemas">): void {
+    const app = options.app.schema;
+    this.built = app;
     this.schema = app.flat;
-    this.policy = options.policy;
+    // One guard answers every path.
+    this.#guard = rolesGuard(app);
     this.schemaHash = app.hash;
     assertRolePaths(app.entities);
     this.acceptedSchemas = new Set([this.schemaHash, ...(options.compatibleSchemas ?? [])]);
@@ -195,9 +192,7 @@ export class TripleServer {
    */
   query(message: QueryMessage, actor: Id): QueryResultMessage {
     if (!this.acceptedSchemas.has(message.schema)) throw new SchemaMismatchError();
-    const canRead = this.policy
-      ? createReadFilter(this.storage, this.policy, actor)
-      : undefined;
+    const canRead = this.#guard?.filterFactory(this.storage)(actor);
 
     return {
       kind: "queryResult",
@@ -213,6 +208,21 @@ export class TripleServer {
    * is NOT read off the message, because the client controls that (SPEC §7.4).
    */
   transact(message: TransactMessage, actor: Id): AckMessage | RejectMessage {
+    // Only registered mutations write unless the app opted in: an invariant a
+    // mutation checks in code must not be skippable by sending operations.
+    if (!this.built.rawWrites) {
+      return {
+        kind: "reject",
+        mutationId: message.mutationId,
+        code: "access",
+        reason: "This app does not accept raw writes. Use a registered mutation, or Schema.configure({ rawWrites: true }).",
+      };
+    }
+    return this.#transact(message, actor);
+  }
+
+  /** A raw write the server itself makes (collaborative text), whatever `rawWrites` says. */
+  #transact(message: TransactMessage, actor: Id): AckMessage | RejectMessage {
     if (!this.acceptedSchemas.has(message.schema)) {
       return {
         kind: "reject",
@@ -240,10 +250,10 @@ export class TripleServer {
       };
     }
 
-    if (this.policy) {
+    if (this.#guard) {
       // Checked AFTER §9.1 normalization, so the server-derived removes are
       // authorized too. Per subject, per verb, all-or-nothing (§10.4).
-      const reason = checkWrite(this.storage, this.policy, actor, delta, deleted);
+      const reason = this.#guard.checkWrite(this.storage, actor, delta, deleted);
       if (reason) {
         return { kind: "reject", mutationId: message.mutationId, reason };
       }
@@ -368,8 +378,8 @@ export class TripleServer {
         reason: cause instanceof Error ? cause.message : String(cause),
       };
     }
-    if (this.policy) {
-      const reason = checkWrite(view, this.policy, actor, delta, deleted);
+    if (this.#guard) {
+      const reason = this.#guard.checkWrite(view, actor, delta, deleted);
       if (reason) return { kind: "reject", mutationId: message.mutationId, reason };
     }
     const required = this.#checkRequired(delta, view);
@@ -378,7 +388,9 @@ export class TripleServer {
   }
 
   #applyNow(delta: Delta, actor: Id): LogEntry | null {
-    return this.storage.apply(delta, actor);
+    const entry = this.storage.apply(delta, actor);
+    if (entry) this.#guard?.applied?.(entry.delta);
+    return entry;
   }
 
   #flushGroup(): void {
@@ -395,6 +407,7 @@ export class TripleServer {
       applied = this.storage.applyMany
         ? this.storage.applyMany(batch.map((item) => ({ delta: item.delta, actor: item.actor })))
         : batch.map((item) => this.storage.apply(item.delta, item.actor));
+      for (const entry of applied) if (entry) this.#guard?.applied?.(entry.delta);
     } catch (cause) {
       const reason = cause instanceof Error ? cause.message : String(cause);
       for (const item of batch) {
@@ -525,9 +538,8 @@ export class TripleServer {
           this.#unsubscribe(subscriber);
         };
       }
-      const canRead = this.policy
-        ? createReadFilter(this.storage, this.policy, actor)
-        : undefined;
+      const guard = this.#guard;
+      const canRead = guard?.filterFactory(this.storage)(actor);
       for (const entry of entries) {
         const visible = canRead
           ? {
@@ -538,7 +550,7 @@ export class TripleServer {
         send({
           kind: "delta",
           version: entry.version,
-          ...(isEmptyDelta(visible) ? {} : { actor: entry.actor }),
+          ...(isEmptyDelta(visible) ? {} : { auth: entry.actor }),
           delta: visible,
         });
       }
@@ -550,7 +562,7 @@ export class TripleServer {
       // EVICTED by id (ids only — the values may no longer be its to see);
       // still-visible ones get their current readable triples re-sent, which an
       // up-to-date cache absorbs as no-ops. Idempotent by construction.
-      if (this.policy && canRead && entries.length > 0) {
+      if (guard && canRead && entries.length > 0) {
         const aggregate = {
           added: entries.flatMap((entry) => entry.delta.added),
           removed: entries.flatMap((entry) => entry.delta.removed),
@@ -558,7 +570,7 @@ export class TripleServer {
         const evict: Id[] = [];
         const refresh: Triple[] = [];
         for (const subject of this.#affectedSubjects(aggregate, this.storage)) {
-          if (canSeeSubject(this.storage, this.policy, actor, subject)) {
+          if (guard.canSee(this.storage, actor, subject)) {
             for (const triple of this.storage.match([subject, undefined, undefined])) {
               if (canRead(triple)) refresh.push(triple);
             }
@@ -600,13 +612,22 @@ export class TripleServer {
       return { kind: "reject", mutationId: "collab", reason: new SchemaMismatchError().message, code: "schema_mismatch" };
     }
     const name = subjectEntityName(message.subject);
-    const entity = this.app.entities[name];
+    const entity = this.built.entities[name];
     const builder = entity?.[message.field];
     if (!entity || !(builder instanceof FieldBuilder) || builder.field.type !== "collab") {
       return { kind: "reject", mutationId: "collab", reason: `${message.field} is not collaborative text.`, code: "invalid" };
     }
-    if (!this.policy && !fieldsWriteAllowed(this.storage, entity, actor, message.subject, [message.field])) {
-      return { kind: "reject", mutationId: "collab", reason: `Not allowed to write ${message.subject}.`, code: "access" };
+    // Checked before the merge, so a refused write costs no Yjs work. `transact`
+    // below checks again against the same state: one rule, both places.
+    const guard = this.#guard;
+    if (guard) {
+      const reason = guard.checkWrite(
+        this.storage,
+        actor,
+        { added: [[message.subject, predicateOf(entity, message.field), ""]], removed: [] },
+        new Set(),
+      );
+      if (reason) return { kind: "reject", mutationId: "collab", reason, code: "access" };
     }
     const predicate = predicateOf(entity, message.field);
     const current = this.storage.match([message.subject, predicate, undefined])[0]?.[2];
@@ -617,7 +638,7 @@ export class TripleServer {
     } catch (cause) {
       return { kind: "reject", mutationId: "collab", reason: cause instanceof Error ? cause.message : String(cause), code: "invalid" };
     }
-    const committed = this.transact(
+    const committed = this.#transact(
       {
         kind: "transact",
         schema: message.schema,
@@ -629,14 +650,14 @@ export class TripleServer {
     if (committed.kind === "reject") return committed;
     const notice: StreamMessage = {
       kind: "collab",
-      actor,
+      auth: actor,
       subject: message.subject,
       field: message.field,
       update: message.update,
       version: committed.version,
     };
     for (const subscriber of this.#subscribers) {
-      if (this.policy && !canSeeSubject(this.storage, this.policy, subscriber.actor, message.subject)) continue;
+      if (guard && !guard.canSee(this.storage, subscriber.actor, message.subject)) continue;
       subscriber.send(notice);
     }
     return {
@@ -652,7 +673,7 @@ export class TripleServer {
    * Ephemeral presence for a room (cursors, who's viewing). Memory only.
    * A disconnect drops the actor from every room.
    */
-  presence(actor: Id, message: RoomMessage): { actor: Id; state: unknown }[] {
+  presence(actor: Id, message: RoomMessage): { auth: Id; state: unknown }[] {
     let watchers = this.#roomWatch.get(message.room);
     if (!watchers) this.#roomWatch.set(message.room, (watchers = new Set()));
     let states = this.#roomState.get(message.room);
@@ -665,12 +686,12 @@ export class TripleServer {
       states.set(actor, message.state);
       watchers.add(actor);
     }
-    const peers = [...states].map(([id, state]) => ({ actor: id, state }));
+    const peers = [...states].map(([id, state]) => ({ auth: id, state }));
     this.#sendRoom(message.room, peers);
     return peers;
   }
 
-  #sendRoom(room: string, peers: { actor: Id; state: unknown }[]): void {
+  #sendRoom(room: string, peers: { auth: Id; state: unknown }[]): void {
     const watchers = this.#roomWatch.get(room);
     if (!watchers || watchers.size === 0) return;
     const message: StreamMessage = { kind: "room", room, peers };
@@ -685,7 +706,7 @@ export class TripleServer {
       const watched = watchers.delete(actor);
       const stated = states?.delete(actor) ?? false;
       if (!watched && !stated) continue;
-      const peers = [...(states ?? [])].map(([id, state]) => ({ actor: id, state }));
+      const peers = [...(states ?? [])].map(([id, state]) => ({ auth: id, state }));
       this.#sendRoom(room, peers);
     }
   }
@@ -697,15 +718,14 @@ export class TripleServer {
    */
   broadcast(actor: Id, payload: unknown, about?: Id): void {
     const visible =
-      about !== undefined && this.policy
-        ? (subscriberActor: Id) =>
-            canSeeSubject(this.storage, this.policy!, subscriberActor, about)
+      about !== undefined && this.#guard
+        ? (subscriberActor: Id) => this.#guard!.canSee(this.storage, subscriberActor, about)
         : () => true;
     const verdicts = new Map<Id, boolean>();
     for (const subscriber of this.#subscribers) {
       let ok = verdicts.get(subscriber.actor);
       if (ok === undefined) verdicts.set(subscriber.actor, (ok = visible(subscriber.actor)));
-      if (ok) subscriber.send({ kind: "ephemeral", actor, payload });
+      if (ok) subscriber.send({ kind: "ephemeral", auth: actor, payload });
     }
   }
 
@@ -759,7 +779,19 @@ export class TripleServer {
     delta: Delta,
     ackActor?: Id,
   ): { subscribers: [Subscriber, Delta][]; ackDelta?: Delta } {
-    if (!this.policy) {
+    const guard = this.#guard;
+    // Nobody to send to but, maybe, the author: skip the visibility walks.
+    if (guard && this.#subscribers.size === 0) {
+      if (ackActor === undefined) return { subscribers: [] };
+      const post = withDelta(this.storage, delta);
+      const pre = guard.filterFactory(this.storage)(ackActor);
+      const after = guard.filterFactory(post)(ackActor);
+      return {
+        subscribers: [],
+        ackDelta: { added: delta.added.filter(after), removed: delta.removed.filter(pre) },
+      };
+    }
+    if (!guard) {
       return {
         subscribers: [...this.#subscribers].map((subscriber) => [subscriber, delta]),
         ...(ackActor !== undefined ? { ackDelta: delta } : {}),
@@ -767,20 +799,32 @@ export class TripleServer {
     }
 
     const post = withDelta(this.storage, delta);
+    // A write that touches no auth row leaves every caller's auth row as it
+    // is: the state after it shares the connections' remembered rows.
+    if (![...delta.added, ...delta.removed].some((triple) => isAuthSubject(triple[0]))) {
+      shareAuthMemory(post, this.storage);
+    }
     const affected = this.#affectedSubjects(delta, post);
 
+    // Every row this write's subscribers might see change: its own, and the
+    // ones whose visibility it moved.
+    const touched = [...new Set([...delta.added, ...delta.removed].map((triple) => triple[0]).concat([...affected]))];
+    const fan = guard.fanOut?.(this.storage, post, touched, delta);
     // Shared across every actor: filter factories (one fields cache per state)…
-    const preFilterFor = createFilterFactory(this.storage, this.policy);
-    const postFilterFor = createFilterFactory(post, this.policy);
+    const preFilterFor = fan?.before ?? guard.filterFactory(this.storage);
+    const postFilterFor = fan?.after ?? guard.filterFactory(post);
     // …and the affected subjects' triples, listed once.
     const subjectTriples = [...affected].map((subject) => ({
       before: this.storage.match([subject, undefined, undefined]),
       after: post.match([subject, undefined, undefined]),
     }));
 
+    // Memoized per caller, or per signature when the guard can tell which
+    // callers see the same thing: 1,000 callers on one team are two answers.
     const byActor = new Map<Id, Delta>();
     const visible = (actor: Id): Delta => {
-      const cached = byActor.get(actor);
+      const memo = fan ? fan.signature(actor) : actor;
+      const cached = byActor.get(memo);
       if (cached) return cached;
 
       const preFilter = preFilterFor(actor);
@@ -807,7 +851,7 @@ export class TripleServer {
       }
 
       const result = { added: [...added.values()], removed: [...removed.values()] };
-      byActor.set(actor, result);
+      byActor.set(memo, result);
       return result;
     };
 
@@ -829,30 +873,9 @@ export class TripleServer {
    * pre- and post-state, since the delta may add or remove the refs themselves).
    */
   #affectedSubjects(delta: Delta, post: Readable): Set<Id> {
-    const affected = new Set<Id>();
-    if (!this.policy) return affected;
-
-    for (const [subject, predicate] of [...delta.added, ...delta.removed]) {
-      const paths = this.policy.dependencies.get(predicate);
-      if (!paths) continue;
-      for (const path of paths) {
-        let level = new Set<Id>([subject]);
-        for (let i = path.length - 1; i >= 0; i--) {
-          const refPredicate = path[i]!;
-          const next = new Set<Id>();
-          for (const mid of level) {
-            for (const [s] of this.storage.match([undefined, refPredicate, { _id: mid }]))
-              next.add(s);
-            for (const [s] of post.match([undefined, refPredicate, { _id: mid }]))
-              next.add(s);
-          }
-          level = next;
-        }
-        for (const root of level) affected.add(root);
-      }
-    }
-    return affected;
+    return this.#guard ? this.#guard.affected(delta, this.storage, post) : new Set();
   }
+
 
 
 
@@ -886,6 +909,7 @@ export class TripleServer {
     const entry = this.storage.apply(delta, actor);
     if (profiling) profileAdd("storageApply", performance.now() - appliedAt);
     if (entry) {
+      this.#guard?.applied?.(entry.delta);
       this.#compactIfDue(entry.version);
       const kickedAt = profiling ? performance.now() : 0;
       this.functions.afterWrite(entry.delta, entry.version);
@@ -928,7 +952,7 @@ export class TripleServer {
     if (items.length === 0) return undefined;
     const actors = new Set(items.map((item) => item.actor));
     const actor = actors.size === 1 ? items[0]!.actor : undefined;
-    if (!this.policy) {
+    if (!this.#guard) {
       const merged = mergeDeltas(items.map((item) => item.delta));
       return { subscribers: [...this.#subscribers].map((subscriber) => [subscriber, merged]), actor };
     }
@@ -975,7 +999,29 @@ export class TripleServer {
       if (this.#subscribers.has(pair[0])) live.push(pair);
     }
     this.#send(live, queued.version, queued.actor);
+    this.#resyncFlagged(queued.delta);
     if (this.#outbound) this.#armOutbound();
+  }
+
+  /**
+   * A caller whose own `$Auth` flag changed (made an admin, say) may now see,
+   * or no longer see, rows anywhere in the app. That is not a diff worth
+   * computing: their stream is told to rebuild from state. Function queries
+   * already move them to their new access class.
+   */
+  #resyncFlagged(delta: Delta): void {
+    if (this.#guard?.kind !== "roles") return;
+    const flags = flagFields(this.built.entities);
+    if (flags.size === 0) return;
+    const changed = new Set<Id>();
+    for (const [subject, predicate] of [...delta.added, ...delta.removed]) {
+      if (!isAuthSubject(subject)) continue;
+      if (flags.has(predicate.slice(predicate.indexOf("/") + 1))) changed.add(subject);
+    }
+    if (changed.size === 0) return;
+    for (const subscriber of this.#subscribers) {
+      if (changed.has(authSubject(subscriber.actor))) subscriber.send({ kind: "resync" });
+    }
   }
 
   #armOutbound(): void {
@@ -998,7 +1044,7 @@ export class TripleServer {
       const message = {
         kind: "delta" as const,
         version,
-        ...(isEmptyDelta(visible) || actor === undefined ? {} : { actor }),
+        ...(isEmptyDelta(visible) || actor === undefined ? {} : { auth: actor }),
         delta: visible,
       };
       if (encodedDelta !== visible || encoded === undefined) {

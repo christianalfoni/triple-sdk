@@ -7,7 +7,7 @@ export const openForMe = app.query(async (db, { auth }) =>
   db.issues.where({ owner: { auth }, status: Query.not("done") }).select({ title: true, status: true }));
 ```
 
-`app` is what `Schema.define` returns, and `app.query` types `db` from those models. The second argument is the context. `auth` is the signed-in caller, from the connection on the server and from the client's `actor` on a local run. With `Schema.withAuth` it is the auth row, or null when the connection has no caller. It is not a query argument, and a function that reads it is not shared across callers. The third argument is the client's arguments. `Query.not` is the negative comparison.
+`app` is what `AppSchema.build` returns, and `app.query` types `db` from those models. The second argument is the context. `auth` is the signed-in caller, from the connection on the server and from the client's `actor` on a local run. With `Schema.configure({ auth })` it is the auth row, or null when the connection has no caller. It is not a query argument, and a function that reads it is not shared across callers. The third argument is the client's arguments. `Query.not` is the negative comparison.
 
 `where` runs: an equality, `Query.not`, a range, a many-relation used as a semi-join (`where({ members: { user: { _id } } })`), or a ref followed by a where on its target (`where({ owner: { auth } })`), by index. A `where` with no equality reads the whole model and warns. `.select({ title: true, owner: { name: true } })` reads only those triples. A field you leave out is not in the read set.
 
@@ -63,7 +63,7 @@ A synchronous infinite loop between reads is not preempted. The server only runs
 
 ```ts
 new TripleServer({
-  schema,
+  app,
   queries,
   fnLimits: { maxReads: 5_000, maxMs: 50, maxKeys: 128 },
 });

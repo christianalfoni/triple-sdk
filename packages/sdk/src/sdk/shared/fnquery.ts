@@ -37,7 +37,7 @@ import {
   isMany,
   isNotCmp,
   manyTarget,
-  type AppSchema,
+  type BuiltSchema,
   type AnyFieldBuilder,
   type Collection,
   type EntityDef,
@@ -254,7 +254,17 @@ export type SealedReadSet = {
   keys: ReadonlySet<string>;
   ranges: readonly (EncodedRange & { predicate: string })[];
   widened: boolean;
+  /**
+   * When `widened`: the keys as read, before widening, if there are at most
+   * `EXACT_KEYS` of them. The widened keys are for waking the run. These say
+   * which triples the client actually holds, so a later local run can still
+   * count as covered.
+   */
+  exact?: readonly string[];
 };
+
+/** Past this many keys a widened run does not ship its exact keys; the client asks the server. */
+export const EXACT_KEYS = 2_048;
 
 export type WriteChange = {
   entity: string;
@@ -569,7 +579,7 @@ export class ReadCapture {
     }
   }
 
-  seal(schema: AppSchema, widen: boolean): SealedReadSet {
+  seal(schema: BuiltSchema, widen: boolean): SealedReadSet {
     for (const id of this.pointReads) {
       if (!this.touched.has(id) && !this.fullEntities.has(id)) {
         this.#e(id);
@@ -577,11 +587,17 @@ export class ReadCapture {
       }
     }
     this.#compact();
+    const before = this.points.size + this.ranges.length;
+    const exact =
+      widen && before > this.limits.maxKeys && before <= EXACT_KEYS
+        ? coveredKeys({ keys: new Set(this.points.keys()), ranges: this.ranges, widened: false })
+        : undefined;
     if (widen) this.#widen(schema);
     return {
       keys: new Set(this.points.keys()),
       ranges: this.ranges.map((range) => ({ ...range })),
       widened: this.widened,
+      ...(exact && this.widened ? { exact } : {}),
     };
   }
 
@@ -641,7 +657,7 @@ export class ReadCapture {
    * That wakes on any write of the attribute — a false positive, never a miss.
    * (E) keys of one model collapse to that model's attributes the same way.
    */
-  #widen(schema: AppSchema): void {
+  #widen(schema: BuiltSchema): void {
     const size = () => this.points.size + this.ranges.length;
     if (size() <= this.limits.maxKeys) return;
     this.widened = true;
@@ -774,7 +790,7 @@ export type FollowOne<E extends EntityDef, K extends RefKeys<E>> = E[K] extends 
  * The caller, supplied by the server from the connection (and by the client
  * for a local run). It is not a query argument. Reading `auth` puts the
  * caller in the sharing key, so two people do not share that execution.
- * With `Schema.withAuth`, `auth` is the auth row, or null when it has not
+ * With `Schema.configure({ auth })`, `auth` is the auth row, or null when it has not
  * been upserted. Without one, it is `{ _id }` of the connection.
  * `_id` is assigned by the system and is not writable.
  */
@@ -905,6 +921,9 @@ export type FnAccess = {
 
 const fullScans = new Set<string>();
 
+/** Rows the prefetch loaded for some fields only, and which predicates those were. */
+const PARTIAL = new WeakMap<Map<string, Triple[]>, Set<string>>();
+
 /** A find with no equality reads every row of the model. Say so, once. */
 function warnFullScan(entity: EntityDef): void {
   let name = "model";
@@ -937,8 +956,17 @@ class QueryDb {
     return this.#timed(() => this.#get(entity, typeof id === "string" ? id : id._id, true));
   }
 
-  async find<E extends EntityDef>(entity: E, where?: Where<E> | Record<string, unknown>): Promise<EntityRow<E>[]> {
-    return this.#timed(() => this.#find(entity, where));
+  /**
+   * `fields`, when the caller knows them (`.where(…).select({ title: true })`),
+   * are the only fields loaded up front. Any other field a row is asked for
+   * still loads, on first read.
+   */
+  async find<E extends EntityDef>(
+    entity: E,
+    where?: Where<E> | Record<string, unknown>,
+    fields?: readonly string[],
+  ): Promise<EntityRow<E>[]> {
+    return this.#timed(() => this.#find(entity, where, fields));
   }
 
   #timed<T>(body: () => T): T {
@@ -1042,8 +1070,12 @@ class QueryDb {
     return grouped;
   }
 
-  #find<E extends EntityDef>(entity: E, where: Where<E> | Record<string, unknown> | undefined): EntityRow<E>[] {
-    const selected = this.#selectIds(entity, where);
+  #find<E extends EntityDef>(
+    entity: E,
+    where: Where<E> | Record<string, unknown> | undefined,
+    fields?: readonly string[],
+  ): EntityRow<E>[] {
+    const selected = this.#selectIds(entity, where, fields);
     return this.#filterNot(
       this.#materialize(entity, selected.idList, selected.equalities, selected.fromCache, selected.prefetched),
       selected.negative,
@@ -1057,6 +1089,7 @@ class QueryDb {
   #selectIds<E extends EntityDef>(
     entity: E,
     where: Where<E> | Record<string, unknown> | undefined,
+    fields?: readonly string[],
   ): {
     idList: string[];
     equalities: { predicate: string; encoded: string }[];
@@ -1127,7 +1160,10 @@ class QueryDb {
       }
     }
     const idList = [...(ids ?? [])].sort();
-    const prefetched = this.#prefetch(entity, idList);
+    // The fields the where matched on prove each row exists, so they load
+    // even when the selection does not name them.
+    const wanted = fields ? [...new Set([...fields, ...positive.map(([field]) => field)])] : undefined;
+    const prefetched = this.#prefetch(entity, idList, wanted);
     if (this.cache && equalities.length > 0) {
       this.cache.lists.set(cacheKey, idList);
       if (prefetched) {
@@ -1255,10 +1291,12 @@ class QueryDb {
     for (const id of idList) this.log.scoped.set(id, equalities);
     for (const id of idList) {
       const grouped = fromCache ? this.cache?.rows.get(id) : prefetched?.get(id);
-      // A team-scoped find has one grant answer for every row. Cached rows
-      // already passed it, and membership did not change.
+      // A team-scoped find has one grant answer for every row. Otherwise each
+      // row is asked — a cached one too: the write that caused this re-run may
+      // have changed what the rule reads (an issue turned into a draft) without
+      // touching the fields that found it.
       const row = grouped
-        ? fromCache || uniform === true
+        ? uniform === true
           ? this.#proxy(entity, id, grouped)
           : this.#fromGrouped(entity, id, grouped)
         : this.#get(entity, id, false);
@@ -1293,10 +1331,17 @@ class QueryDb {
   }
 
   /** One query per attribute for the whole id list, instead of one query per row. */
-  #prefetch<E extends EntityDef>(entity: E, ids: string[]): Map<string, Map<string, Triple[]>> | undefined {
+  #prefetch<E extends EntityDef>(
+    entity: E,
+    ids: string[],
+    fields?: readonly string[],
+  ): Map<string, Map<string, Triple[]>> | undefined {
     if (!this.base.matchSubjects || ids.length < 2) return undefined;
     const grouped = new Map<string, Map<string, Triple[]>>();
-    for (const field of fieldNames(entity)) {
+    const all = fieldNames(entity);
+    const names = fields ? all.filter((field) => fields.includes(field)) : all;
+    const loaded = fields ? new Set(names.map((field) => predicateOf(entity, field))) : undefined;
+    for (const field of names) {
       const predicate = predicateOf(entity, field);
       const triples = this.base.matchSubjects(ids, predicate);
       this.log.charge(triples.length);
@@ -1309,6 +1354,9 @@ class QueryDb {
         row.set(predicate, list);
       }
     }
+    // A row loaded for some fields only remembers which, so a read of any
+    // other loads it then (see `#complete`).
+    if (loaded) for (const row of grouped.values()) PARTIAL.set(row, new Set(loaded));
     return grouped;
   }
 
@@ -1390,6 +1438,18 @@ class QueryDb {
     return ids;
   }
 
+  /** Load one predicate into a row the prefetch only partly loaded. */
+  #complete(subject: string, grouped: Map<string, Triple[]>, predicate: string): void {
+    const loaded = PARTIAL.get(grouped);
+    if (!loaded || loaded.has(predicate)) return;
+    loaded.add(predicate);
+    const triples = this.base.match([subject, predicate, undefined]);
+    this.log.charge(triples.length);
+    const allow = this.access.allow;
+    const kept = allow ? triples.filter((triple) => allow(triple)) : triples;
+    if (kept.length > 0) grouped.set(predicate, kept);
+  }
+
   #proxy<E extends EntityDef>(
     entity: E,
     subject: string,
@@ -1407,6 +1467,7 @@ class QueryDb {
         return undefined;
       }
       const predicate = predicateOf(entity, field);
+      this.#complete(subject, grouped, predicate);
       const triples = grouped.get(predicate) ?? [];
       this.log.noteField(subject, predicate, triples);
       const value = shapeField(builder, triples);
@@ -1427,7 +1488,8 @@ class QueryDb {
         readField(prop);
         return true;
       },
-      ownKeys() {
+      ownKeys: () => {
+        for (const field of fieldNames(entity)) this.#complete(subject, grouped, predicateOf(entity, field));
         const triples: Triple[] = [];
         for (const list of grouped.values()) triples.push(...list);
         log.noteEntity(subject, triples);
@@ -1490,7 +1552,7 @@ function plainValue(value: unknown): unknown {
   return value;
 }
 
-function querySets(db: QueryDb, schema: AppSchema, me: Id): QuerySets<Record<string, EntityDef>> {
+function querySets(db: QueryDb, schema: BuiltSchema, me: Id): QuerySets<Record<string, EntityDef>> {
   const sets: Record<string, QueryModel<EntityDef>> = {};
   for (const [name, entity] of Object.entries(schema.entities)) {
     sets[collectionName(name)] = queryModel(db, entity, me);
@@ -1502,9 +1564,13 @@ function queryModel<E extends EntityDef>(db: QueryDb, entity: E, me: Id): QueryM
   return {
     where(where: QueryWhere<E>) {
       const spec = coerceWhere(entity, where as Record<string, unknown>, me);
-      const promise = Promise.resolve().then(() => db.find(entity, spec));
+      // `.select()` is called in the same tick, before this find runs, so the
+      // find can load just the fields the selection names.
+      let fields: string[] | undefined;
+      const promise = Promise.resolve().then(() => db.find(entity, spec, fields));
       return Object.assign(promise, {
         select(shape: Record<string, unknown>) {
+          fields = Object.keys(shape).filter((key) => shape[key] !== false && entity[key] instanceof FieldBuilder);
           return promise.then((rows) => Promise.all(rows.map((row) => projectRow(db, entity, row as { _id: string }, shape))));
         },
       });
@@ -1705,7 +1771,7 @@ export class FunctionQuery<Args extends object, Result> {
 
 /**
  * `Query.not("done")` keeps the literal, so a `oneOf` rejects `Query.not("dne")`.
- * A function query is `app.query`, on the value `Schema.define` returns.
+ * A function query is `app.query`, on the value `Schema.configure(...).build` returns.
  */
 export const Query = {
   not<const T extends string | number | boolean>(value: T | readonly T[]): { readonly not: T | readonly T[] } {
@@ -1713,7 +1779,13 @@ export const Query = {
   },
 };
 
-/** Sharing key. A function that reads `auth` is keyed by the caller as well as the role inputs. */
+/**
+ * Sharing key. A function that reads `auth` is keyed by the caller as well as
+ * the role inputs. So is one that can reach a model whose read rules answer
+ * per caller (a direct role like `owner.auth`, or a callback): the access key
+ * names those models as `per:<names>`, and only queries that can reach one of
+ * them pay for it.
+ */
 export function executionKey(
   query: { hash: string; readsMe: boolean },
   args: string,
@@ -1721,12 +1793,123 @@ export function executionKey(
   actor: string,
 ): string {
   const base = `${query.hash}\u0000${args}\u0000${accessKey}`;
-  return query.readsMe ? `${base}\u0000${actor}` : base;
+  return query.readsMe || reachesPerCaller(query, accessKey) ? `${base}\u0000${actor}` : base;
 }
 
-function readsCaller(fn: Function): boolean {
+/** The models an access key says answer per caller. */
+export function perCallerModels(accessKey: string): string[] {
+  const part = accessKey.split("|").find((item) => item.startsWith("per:"));
+  return part ? part.slice("per:".length).split(",") : [];
+}
+
+/** Can this query reach a model this access key answers per caller? Unknown reach counts as yes. */
+export function reachesPerCaller(query: object, accessKey: string): boolean {
+  const per = perCallerModels(accessKey);
+  if (per.length === 0) return false;
+  const reached = reachedModels.get(query);
+  if (reached === undefined || reached === "all") return true;
+  return per.some((name) => reached.has(name));
+}
+
+const reachedModels = new WeakMap<object, ReadonlySet<string> | "all">();
+
+/**
+ * Record which models a query can reach, by name. The server does this once
+ * per registered query: `modelsNamed` reads the source, and the server adds
+ * every model a ref or relation leads to from those, since a `select` or a
+ * `follow` can go there.
+ */
+export function setReachedModels(query: object, models: ReadonlySet<string> | "all"): void {
+  reachedModels.set(query, models);
+}
+
+/**
+ * The collections a query names on its first parameter: `db.issues` → "issues".
+ * Any other use of it (`db[key]`, passing `db` along, destructuring) is "all",
+ * because the reader cannot see what that reaches.
+ */
+export function collectionsNamed(fn: Function): ReadonlySet<string> | "all" {
+  const parsed = parameters(fn.toString());
+  if (!parsed) return "all";
+  const db = parsed.params[0]?.replace(/=[\s\S]*$/, "").trim();
+  if (!db) return new Set();
+  if (!/^[A-Za-z_$][\w$]*$/.test(db)) return "all";
+  const name = db.replace(/\$/g, "\\$");
+  const uses = [...parsed.body.matchAll(new RegExp(`(?<![\\w$.])${name}(?![\\w$])`, "g"))];
+  const out = new Set<string>();
+  for (const use of uses) {
+    const after = parsed.body.slice((use.index ?? 0) + use[0].length);
+    const member = /^\s*\.\s*([A-Za-z_$][\w$]*)/.exec(after);
+    if (!member) return "all";
+    out.add(member[1]!);
+  }
+  return out;
+}
+
+/**
+ * May this function read the caller? This decides, before any run, whether
+ * callers can share an execution, so it errs toward "yes": a query is shared
+ * only when its source shows it cannot reach `auth` — no second parameter, a
+ * destructured one that does not name `auth`, or a named one the body never
+ * mentions (`_ctx`). A rest parameter, `arguments`, or anything this reader
+ * does not understand counts as reading it. The run itself enforces the
+ * answer: see `executeFunctionQuery`'s `shared`.
+ */
+export function readsCaller(fn: Function): boolean {
   const source = fn.toString();
-  return /,\s*\{[^}]*\bauth\b/.test(source) || /\bctx\.auth\b/.test(source);
+  const parsed = parameters(source);
+  if (!parsed) return true;
+  const { params, body } = parsed;
+  if (params.slice(0, 2).some((param) => param.startsWith("..."))) return true;
+  if (/\barguments\b/.test(body)) return true;
+  const ctx = params[1]?.replace(/=[\s\S]*$/, "").trim();
+  if (!ctx) return false;
+  if (ctx.startsWith("{")) return ctx.includes("...") || /\bauth\b/.test(ctx);
+  if (!/^[A-Za-z_$][\w$]*$/.test(ctx)) return true;
+  return new RegExp(`(?<![\\w$.])${ctx.replace(/\$/g, "\\$")}(?![\\w$])`).test(body);
+}
+
+/** The parameter list and the rest of a function's source, or undefined when it does not parse. */
+function parameters(source: string): { params: string[]; body: string } | undefined {
+  let text = source.trim().replace(/^async(?=[\s(])\s*/, "");
+  const single = /^([A-Za-z_$][\w$]*)\s*=>/.exec(text);
+  if (single) return { params: [single[1]!], body: text.slice(single[0].length) };
+  text = text.replace(/^function\s*\*?\s*[\w$]*\s*/, "");
+  if (!text.startsWith("(")) return undefined;
+  let depth = 0;
+  let quote: string | undefined;
+  const params: string[] = [];
+  let current = "";
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]!;
+    if (quote) {
+      current += char;
+      if (char === "\\") current += text[++index] ?? "";
+      else if (char === quote) quote = undefined;
+      continue;
+    }
+    if (char === '"' || char === "'" || char === "`") {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === "(" || char === "{" || char === "[") {
+      depth++;
+      if (depth === 1 && char === "(") continue;
+    } else if (char === ")" || char === "}" || char === "]") {
+      depth--;
+      if (depth === 0 && char === ")") {
+        if (current.trim()) params.push(current.trim());
+        return { params, body: text.slice(index + 1) };
+      }
+    } else if (char === "," && depth === 1) {
+      params.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  return undefined;
 }
 
 export function isFunctionQuery(value: unknown): value is FunctionQuery<object, unknown> {
@@ -1797,7 +1980,7 @@ export async function executeFunctionQuery(options: {
   query: AnyFunctionQuery;
   args: object;
   store: Readable;
-  schema: AppSchema;
+  schema: BuiltSchema;
   limits?: Partial<FnLimits>;
   /** When false, keep every fine key. The client does; the server widens. */
   widen?: boolean;
@@ -1808,6 +1991,12 @@ export async function executeFunctionQuery(options: {
   cache?: FindCache;
   /** Predicates this re-run's write changed, per entity. Absent on the first run. */
   written?: ReadonlyMap<string, ReadonlySet<string>>;
+  /**
+   * This run's result goes to every caller in the access class. Reading
+   * `auth` then fails the run instead of handing one caller's answer to the
+   * rest. The server sets it whenever `readsCaller` said the query is safe to share.
+   */
+  shared?: boolean;
 }): Promise<ExecutedQuery> {
   const limits = resolveFnLimits(options.limits);
   const log = new ReadCapture(options.query.hash, limits, performance.now());
@@ -1816,11 +2005,19 @@ export async function executeFunctionQuery(options: {
   const sets = querySets(db, options.schema, options.actor ?? "");
   let returned: unknown;
   try {
-    returned = await options.query.fn(
-      sets,
-      { auth: callerAuth(options.store, options.schema.entities, options.actor) },
-      options.args as never,
-    );
+    const auth = callerAuth(options.store, options.schema.entities, options.actor);
+    const hash = options.query.hash;
+    const ctx = options.shared
+      ? {
+          get auth(): never {
+            throw new FnQueryError(
+              "failed",
+              `Function query "${hash}" read auth in a run shared across callers. Name the context parameter so the build can see it.`,
+            );
+          },
+        }
+      : { auth };
+    returned = await options.query.fn(sets, ctx, options.args as never);
   } catch (cause) {
     if (cause instanceof FnQueryError) throw cause;
     const detail = cause instanceof Error ? cause.message : String(cause);

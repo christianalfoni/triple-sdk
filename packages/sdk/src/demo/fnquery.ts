@@ -10,7 +10,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { TripleClient, indexedDbPersistence, memoryPersistence, type Transport } from "../sdk/client/index.ts";
-import { definePolicy } from "../sdk/server/policy.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import {
@@ -31,13 +30,14 @@ import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import { tripleKey } from "../sdk/shared/value.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { renderRegistry, transformQueryModule } from "../sdk/fn/extract.ts";
-import { policy as demoPolicy } from "./server/policy.ts";
 import { seed as demoSeed } from "./server/seed.ts";
-import { app as demoApp, schema as demoSchema } from "./shared/schema.ts";
+import { DEMO_AUTH, app as demoApp } from "./shared/schema.ts";
 import { Issue, User, app, schema } from "./fn/schema.ts";
 import { openForMe } from "./fn/queries.ts";
 import { testMutations } from "./fnmutate.ts";
 import { testCollab } from "./collab.ts";
+import { testSecurity } from "./security.ts";
+import { testEfficiency } from "./efficiency.ts";
 
 const openCount = app.query(async (db, { auth }) => {
   const open = await db.issues.where({ owner: auth?._id, status: Query.not("done") });
@@ -69,33 +69,89 @@ const ownerNames = app.query(async (db, { auth }) => {
   return names;
 });
 
-const Policy = definePolicy({ actor: User });
-const policy = Policy.build(schema, {
-  user: Policy.from(User, {
-    read: () => true,
-    create: () => true,
-    update: () => true,
-    delete: () => true,
-  }),
-  issue: Policy.from(Issue, {
-    fields: { owner: true },
-    read: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
-    create: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
-    update: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
-    delete: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
-  }),
+// The same shape as ./fn/schema.ts, with a caller: each user points at the
+// `$Auth` row it signs in as, and an issue is its owner's alone. Users have no
+// `.rules()`, so they stay public. The wire predicates (issue/title, user/name)
+// are the same as the open app's.
+const Guarded = Schema.configure({ auth: { name: Schema.string() }, rawWrites: true });
+const GuardedUser = Guarded.from({
+  name: Schema.string(),
+  auth: Schema.ref("$Auth"),
 });
+const GuardedIssue = Guarded.from({
+  title: Schema.string(),
+  status: Schema.string(),
+  note: Schema.string().optional(),
+  owner: Schema.ref(GuardedUser),
+  updatedAt: Schema.number(),
+})
+  .roles({ owner: "owner.auth" })
+  .rules({ read: ["owner"], update: ["owner"] });
+const guardedApp = Guarded.build({ user: GuardedUser, issue: GuardedIssue });
+
+// The callers of the guarded app. Its user ids stay user_a / user_b in data.
+const AUTH_A = "$Auth_a";
+const AUTH_B = "$Auth_b";
+
+const guardedOpenCount = guardedApp.query(async (db, { auth }) => {
+  if (!auth) return 0;
+  const open = await db.issues.where({ owner: { auth }, status: Query.not("done") });
+  return open.length;
+});
+
+const guardedStatusOf = guardedApp.query(async (db, _ctx, args: { id: string }) => {
+  const issue = await db.issues.get(args.id);
+  return issue ? issue.status : null;
+});
+
+const guardedOpenForMe = guardedApp.query(async (db, { auth }) => {
+  if (!auth) return [];
+  const open = await db.issues.where({ owner: { auth }, status: Query.not("done") }).select({ title: true, status: true });
+  return open.map((issue) => ({ title: issue.title, status: issue.status }));
+});
+
+function guardedServer(): TripleServer {
+  return new TripleServer({
+    app: guardedApp,
+    queries: defineRegistry({
+      [guardedOpenCount.hash]: guardedOpenCount,
+      [guardedStatusOf.hash]: guardedStatusOf,
+      [guardedOpenForMe.hash]: guardedOpenForMe,
+    }),
+  });
+}
+
+/** The same rows as `seed`, plus the `$Auth` rows the users point at. */
+function seedGuarded(server: TripleServer): void {
+  const tx = server.transaction();
+  tx.edit(guardedApp.$Auth, AUTH_A).name = "a";
+  tx.edit(guardedApp.$Auth, AUTH_B).name = "b";
+  tx.edit(GuardedUser, "user_a").name = "Ada";
+  tx.edit(GuardedUser, "user_a").auth = { _id: AUTH_A };
+  tx.edit(GuardedUser, "user_b").name = "Bea";
+  tx.edit(GuardedUser, "user_b").auth = { _id: AUTH_B };
+  for (const [id, owner, title, status, updatedAt] of ISSUES) {
+    const issue = tx.edit(GuardedIssue, id);
+    issue.title = title;
+    issue.status = status;
+    issue.owner = { _id: owner };
+    issue.updatedAt = updatedAt;
+  }
+  server.commit(tx);
+}
+
+function guardedReq(hash: string, args: Record<string, unknown>, watch = false) {
+  return { ...req(hash, args, watch), schema: guardedApp.schema.hash };
+}
 
 function serverFor(options: {
   storage?: StorageAdapter;
-  withPolicy?: boolean;
   limits?: { maxReads?: number; maxMs?: number; maxKeys?: number };
   registry?: ReturnType<typeof defineRegistry>;
 }): TripleServer {
   return new TripleServer({
-    schema,
+    app,
     storage: options.storage,
-    ...(options.withPolicy ? { policy } : {}),
     queries: options.registry ?? defineRegistry({
       [openForMe.hash]: openForMe,
       [openCount.hash]: openCount,
@@ -108,17 +164,18 @@ function serverFor(options: {
   });
 }
 
+const ISSUES: readonly [string, string, string, string, number][] = [
+  ["issue_a1", "user_a", "Ship it", "open", 5],
+  ["issue_a2", "user_a", "Wait", "done", 15],
+  ["issue_a3", "user_a", "Later", "open", 50],
+  ["issue_b1", "user_b", "Bea's", "open", 12],
+];
+
 function seed(server: TripleServer): void {
   const tx = server.transaction();
   tx.edit(User, "user_a").name = "Ada";
   tx.edit(User, "user_b").name = "Bea";
-  const rows: [string, string, string, string, number][] = [
-    ["issue_a1", "user_a", "Ship it", "open", 5],
-    ["issue_a2", "user_a", "Wait", "done", 15],
-    ["issue_a3", "user_a", "Later", "open", 50],
-    ["issue_b1", "user_b", "Bea's", "open", 12],
-  ];
-  for (const [id, owner, title, status, updatedAt] of rows) {
+  for (const [id, owner, title, status, updatedAt] of ISSUES) {
     const issue = tx.edit(Issue, id);
     issue.title = title;
     issue.status = status;
@@ -145,7 +202,7 @@ async function main(): Promise<void> {
   await testGroup();
   await testLimits();
   await testAccess();
-  await testDemoPolicy();
+  await testDemoRules();
   await testShare();
   await testClient();
   await testSqliteAgrees();
@@ -162,6 +219,8 @@ async function main(): Promise<void> {
   await testRolePaths();
   await testMutations();
   await testCollab();
+  await testSecurity();
+  await testEfficiency();
   console.log("\nfunction queries: all checks passed");
 }
 
@@ -383,50 +442,50 @@ async function testLimits(): Promise<void> {
 }
 
 async function testAccess(): Promise<void> {
-  const server = serverFor({ withPolicy: true });
-  seed(server);
-  const own = await server.functions.run(req(openCount.hash, {}), "user_a");
+  const server = guardedServer();
+  seedGuarded(server);
+  const own = await server.functions.run(guardedReq(guardedOpenCount.hash, {}), AUTH_A);
   check("owner sees open issues", own.result === 2);
-  const other = await server.functions.run(req(openCount.hash, {}), "user_b");
+  const other = await server.functions.run(guardedReq(guardedOpenCount.hash, {}), AUTH_B);
   check("the other caller sees only their own", other.result === 1, JSON.stringify(other.result));
 
-  const hidden = await server.functions.run(req(statusOf.hash, { id: "issue_a1" }), "user_b");
+  const hidden = await server.functions.run(guardedReq(guardedStatusOf.hash, { id: "issue_a1" }), AUTH_B);
   check("get past the read rule is null", hidden.result === null);
 
   server.functions.resetStats();
-  const watched = await server.functions.watch(req(openCount.hash, {}, true), "user_a");
-  check("policy does not record unread attributes", watched.result === 2);
+  const watched = await server.functions.watch(guardedReq(guardedOpenCount.hash, {}, true), AUTH_A);
+  check("rules do not record unread attributes", watched.result === 2);
   server.functions.resetStats();
-  rename("issue_a1", "Still shipping", server);
+  const tx = server.transaction();
+  tx.edit(GuardedIssue, "issue_a1").title = "Still shipping";
+  server.commit(tx);
   await settle(server);
-  check("title write stays quiet under policy", server.functions.stats.runs === 0, String(server.functions.stats.runs));
+  check("title write stays quiet under rules", server.functions.stats.runs === 0, String(server.functions.stats.runs));
 }
 
-async function testDemoPolicy(): Promise<void> {
+async function testDemoRules(): Promise<void> {
   const texts = demoApp.query(async (db) => {
     const rows = await db.todos.where({});
     return rows.map((todo) => todo.text).sort();
   });
   const server = new TripleServer({
-    schema: demoSchema,
-    policy: demoPolicy,
+    app: demoApp,
     queries: defineRegistry({ [texts.hash]: texts }),
   });
   demoSeed(server);
   const result = await server.functions.run(
     { kind: "fn", schema: server.schemaHash, hash: texts.hash, args: {} },
-    "user_christian",
+    DEMO_AUTH,
   );
   const titles = result.result as string[];
-  check("demo policy hides the private todo", !titles.includes("Ada's private todo"), titles.join(" | "));
-  check("demo policy keeps the team todo", titles.includes("Decide on the traversal design"));
+  check("demo rules hide the private todo", !titles.includes("Ada's private todo"), titles.join(" | "));
+  check("demo rules keep the team todo", titles.includes("Decide on the traversal design"));
 
   const [subject] = server.storage.match([undefined, "todo/text", "Ada's private todo"])[0] ?? [];
   check("private id is in the store", typeof subject === "string");
   const one = demoApp.query(async (db, _ctx, args: { id: string }) => db.todos.get(args.id));
   const server2 = new TripleServer({
-    schema: demoSchema,
-    policy: demoPolicy,
+    app: demoApp,
     queries: defineRegistry({ [one.hash]: one }),
   });
   // The second server has its own storage; re-seed.
@@ -434,7 +493,7 @@ async function testDemoPolicy(): Promise<void> {
   const [id] = server2.storage.match([undefined, "todo/text", "Ada's private todo"])[0] ?? [];
   const hidden = await server2.functions.run(
     { kind: "fn", schema: server2.schemaHash, hash: one.hash, args: { id: id! } },
-    "user_christian",
+    DEMO_AUTH,
   );
   check("demo get of a private todo is null", hidden.result === null);
 }
@@ -449,28 +508,28 @@ async function testShare(): Promise<void> {
   flip.edit(Issue, "issue_a1").status = "done";
   open.commit(flip);
   await settle(open);
-  check("no policy: two callers share one re-run", open.functions.stats.runs === 1, String(open.functions.stats.runs));
+  check("no rules: two callers share one re-run", open.functions.stats.runs === 1, String(open.functions.stats.runs));
 
-  const closed = serverFor({ withPolicy: true });
-  seed(closed);
-  await closed.functions.watch(req(openCount.hash, {}, true), "user_a");
-  await closed.functions.watch(req(openCount.hash, {}, true), "user_a");
+  const closed = guardedServer();
+  seedGuarded(closed);
+  await closed.functions.watch(guardedReq(guardedOpenCount.hash, {}, true), AUTH_A);
+  await closed.functions.watch(guardedReq(guardedOpenCount.hash, {}, true), AUTH_A);
   closed.functions.resetStats();
   const again = closed.transaction();
-  again.edit(Issue, "issue_a3").status = "done";
+  again.edit(GuardedIssue, "issue_a3").status = "done";
   closed.commit(again);
   await settle(closed);
   check("same actor shares one re-run", closed.functions.stats.runs === 1, String(closed.functions.stats.runs));
 
-  const split = serverFor({ withPolicy: true });
-  seed(split);
-  await split.functions.watch(req(openCount.hash, {}, true), "user_a");
-  await split.functions.watch(req(openCount.hash, {}, true), "user_b");
+  const split = guardedServer();
+  seedGuarded(split);
+  await split.functions.watch(guardedReq(guardedOpenCount.hash, {}, true), AUTH_A);
+  await split.functions.watch(guardedReq(guardedOpenCount.hash, {}, true), AUTH_B);
   split.functions.resetStats();
   const third = split.transaction();
   // Owner is the attribute both reads scanned. A status write would not overlap
   // the caller who was filtered out before touching status.
-  third.edit(Issue, "issue_a1").owner = { _id: "user_b" };
+  third.edit(GuardedIssue, "issue_a1").owner = { _id: "user_b" };
   split.commit(third);
   await settle(split);
   check("two actors re-run separately", split.functions.stats.runs === 2, String(split.functions.stats.runs));
@@ -503,7 +562,7 @@ async function testClient(): Promise<void> {
       return server.subscribe("user_a", onMessage, since > 0 ? since : undefined);
     },
   };
-  const client = new TripleClient({ schema, transport, actor: "user_a" });
+  const client = new TripleClient({ app, transport, auth: "user_a" });
   const live = client.watch(openCount);
   await live.ready;
   check("client watch is live", live.data === 2, String(live.data));
@@ -583,7 +642,7 @@ async function testExtract(): Promise<void> {
     check("registry serves the stamped function", registered?.hash === hash);
     check("unknown hash is absent", loaded.queryRegistry.get("deadbeef") === undefined);
 
-    const server = new TripleServer({ schema, queries: loaded.queryRegistry });
+    const server = new TripleServer({ app, queries: loaded.queryRegistry });
     seed(server);
     const result = await server.functions.run(req(hash, {}), "user_a");
     const rows = result.result as { title: string }[];
@@ -647,7 +706,7 @@ async function testHashAndSchema(): Promise<void> {
   check("schema fingerprint mismatch is schema_mismatch", wrong instanceof SchemaMismatchError, String(wrong));
 
   const grace = new TripleServer({
-    schema,
+    app,
     queries: defineRegistry(
       { [openCount.hash]: openCount },
       { previous: { previoushash: openCount } },
@@ -659,7 +718,7 @@ async function testHashAndSchema(): Promise<void> {
 }
 
 async function testAccessClass(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() }, rawWrites: true });
   const AUser = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   type ATeamFields = {
     name: FieldBuilder<"string", false, false>;
@@ -684,14 +743,14 @@ async function testAccessClass(): Promise<void> {
   })
     .roles({ member: "team.members.user.auth" })
     .rules({ read: ["member"], update: ["member"] });
-  const accessApp = auth.define({ user: AUser, team: ATeam, member: AMember, issue: AIssue });
+  const accessApp = auth.build({ user: AUser, team: ATeam, member: AMember, issue: AIssue });
   const accessSchema = accessApp.schema;
   const titles = accessApp.query(async (db, _ctx, args: { team: Ref }) => {
     const rows = await db.issues.where({ team: args.team });
     return rows.map((issue) => issue.title).sort();
   });
   const server = new TripleServer({
-    schema: accessSchema,
+    app: accessApp,
     queries: defineRegistry({ [titles.hash]: titles }),
   });
   const tx = server.transaction();
@@ -764,7 +823,7 @@ async function testAccessClass(): Promise<void> {
   check("another team's issue stays hidden", JSON.stringify(hidden.result) === "[]", JSON.stringify(hidden.result));
 
   const fresh = new TripleServer({
-    schema: accessSchema,
+    app: accessApp,
     queries: defineRegistry({ [titles.hash]: titles }),
   });
   const seedTx = fresh.transaction();
@@ -855,7 +914,7 @@ async function testAccessClass(): Promise<void> {
 }
 
 async function testFieldRules(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   type TeamFields = {
     name: FieldBuilder<"string", false, false>;
     members: ManyBuilder<MemberFields, "team">;
@@ -889,7 +948,7 @@ async function testFieldRules(): Promise<void> {
         status: { write: ["owner", "teammate", "admin"] },
       },
     });
-  const fieldApp = auth.define({ user: Owner, team: Team, member: Mate, issue: Item });
+  const fieldApp = auth.build({ user: Owner, team: Team, member: Mate, issue: Item });
   const fieldSchema = fieldApp.schema;
   const detail = fieldApp.query(async (db, _ctx, args: { id: string }) => {
     const row = await db.issues.get(args.id).select({ title: true, notes: true, status: true });
@@ -904,7 +963,7 @@ async function testFieldRules(): Promise<void> {
     return rows.map((row) => row.name);
   });
   const server = new TripleServer({
-    schema: fieldSchema,
+    app: fieldApp,
     queries: defineRegistry({ [detail.hash]: detail, [teams.hash]: teams }),
     mutations: defineMutations({}),
   });
@@ -955,7 +1014,7 @@ async function testFieldRules(): Promise<void> {
     await db.issues.update(args.id, { title: args.title });
   });
   const host = new TripleServer({
-    schema: fieldSchema,
+    app: fieldApp,
     queries: defineRegistry({}),
     mutations: defineMutations({ [setStatus.hash]: setStatus, [setTitle.hash]: setTitle }),
   });
@@ -990,7 +1049,7 @@ async function testFieldRules(): Promise<void> {
 }
 
 async function testAuth(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   const Note = auth.from({
     text: Schema.string(),
@@ -999,13 +1058,13 @@ async function testAuth(): Promise<void> {
   })
     .roles({ author: "author.auth", admin: "$auth.isAdmin" })
     .rules({ read: ["author", "admin"], update: ["author", "admin"] });
-  const app = auth.define({ User, Note });
+  const app = auth.build({ User, Note });
   const titles = app.query(async (db) => {
     const rows = await db.notes.where({});
     return rows.map((row) => row.text).sort();
   });
   const server = new TripleServer({
-    schema: app.schema,
+    app,
     queries: defineRegistry({ [titles.hash]: titles }),
   });
   // The verified token is what writes auth. The client never does.
@@ -1043,7 +1102,7 @@ async function testAuth(): Promise<void> {
 
   let refField = false;
   try {
-    Schema.withAuth({ owner: Schema.ref(User) } as never);
+    Schema.configure({ auth: { owner: Schema.ref(User) } as never });
   } catch {
     refField = true;
   }
@@ -1051,41 +1110,41 @@ async function testAuth(): Promise<void> {
 
   const Orphan = auth.from({ name: Schema.string() });
   const Bad = auth.from({ owner: Schema.ref(Orphan) }).roles({ member: "owner" } as never);
-  const badApp = auth.define({ Orphan, Bad });
+  const badApp = auth.build({ Orphan, Bad });
   let badPath = false;
   try {
-    new TripleServer({ schema: badApp.schema });
+    new TripleServer({ app: badApp });
   } catch {
     badPath = true;
   }
   check("a role path that does not end on $Auth is rejected", badPath);
 
   const Linked = auth.from({ author: Schema.ref(User) }).roles({ author: "author" } as never);
-  const linkedApp = auth.define({ User, Linked });
+  const linkedApp = auth.build({ User, Linked });
   let stopped = false;
   try {
-    new TripleServer({ schema: linkedApp.schema });
+    new TripleServer({ app: linkedApp });
   } catch {
     stopped = true;
   }
   check("a path that stops before $Auth is not completed", stopped);
 
   const Missing = auth.from({ name: Schema.string() }).roles({ admin: "$auth.nope" } as never);
-  const missingApp = auth.define({ Missing });
+  const missingApp = auth.build({ Missing });
   let missingFlag = false;
   try {
-    new TripleServer({ schema: missingApp.schema });
+    new TripleServer({ app: missingApp });
   } catch {
     missingFlag = true;
   }
   check("an unknown auth field is rejected", missingFlag);
 
-  const labeled = Schema.withAuth({ label: Schema.string() });
+  const labeled = Schema.configure({ auth: { label: Schema.string() } });
   const Tagged = labeled.from({ name: Schema.string() }).roles({ tag: "$auth.label" } as never);
-  const taggedApp = labeled.define({ Tagged });
+  const taggedApp = labeled.build({ Tagged });
   let stringFlag = false;
   try {
-    new TripleServer({ schema: taggedApp.schema });
+    new TripleServer({ app: taggedApp });
   } catch {
     stringFlag = true;
   }
@@ -1094,13 +1153,13 @@ async function testAuth(): Promise<void> {
   const Draft = auth.from({ status: Schema.string(), author: Schema.ref(User) })
     .roles({ author: "author.auth", admin: "$auth.isAdmin" })
     .rules({ read: [{ roles: ["author", "admin"] }] });
-  const draftApp = auth.define({ User, Draft });
+  const draftApp = auth.build({ User, Draft });
   const draftTitles = draftApp.query(async (db) => {
     const rows = await db.drafts.where({});
     return rows.map((row) => row.status).sort();
   });
   const draftServer = new TripleServer({
-    schema: draftApp.schema,
+    app: draftApp,
     queries: defineRegistry({ [draftTitles.hash]: draftTitles }),
   });
   draftServer.auth.upsert("ada", { isAdmin: false });
@@ -1136,11 +1195,11 @@ async function testAuth(): Promise<void> {
 
   let foreign = false;
   try {
-    auth.define({ Foreign: Schema.from({ name: Schema.string() }) });
+    auth.build({ Foreign: Schema.configure().from({ name: Schema.string() }) });
   } catch {
     foreign = true;
   }
-  check("define accepts only models from this schema", foreign);
+  check("build accepts only models derived from this schema", foreign);
 
   const sneak = server.transaction();
   sneak.edit(app.$Auth, "$Auth_ada").isAdmin = true;
@@ -1200,7 +1259,7 @@ async function testAuth(): Promise<void> {
 }
 
 async function testRowCondition(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   type TeamFields = {
     name: FieldBuilder<"string", false, false>;
@@ -1233,7 +1292,7 @@ async function testRowCondition(): Promise<void> {
         notes: { read: ["owner", { roles: ["teammate"], where: { status: Query.not("draft") } }] },
       },
     });
-  const app = auth.define({ user: User, team: Team, member: Member, post: Post });
+  const app = auth.build({ user: User, team: Team, member: Member, post: Post });
   const posts = app.query(async (db) => {
     const rows = await db.posts.where({});
     return rows
@@ -1241,7 +1300,7 @@ async function testRowCondition(): Promise<void> {
       .sort((a, b) => a.title.localeCompare(b.title));
   });
   const server = new TripleServer({
-    schema: app.schema,
+    app,
     queries: defineRegistry({ [posts.hash]: posts }),
   });
   const tx = server.transaction();
@@ -1324,7 +1383,7 @@ async function testRowCondition(): Promise<void> {
     JSON.stringify(beaAfter.result),
   );
 
-  const cards = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const cards = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const CardUser = cards.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   type CardTeamFields = {
     name: FieldBuilder<"string", false, false>;
@@ -1353,13 +1412,13 @@ async function testRowCondition(): Promise<void> {
     .rules({
       read: [{ roles: ["teammate"], where: { status: Query.not("draft"), owner: { name: "Ada" } } }],
     });
-  const cardApp = cards.define({ user: CardUser, team: CardTeam, member: CardMember, card: Card });
+  const cardApp = cards.build({ user: CardUser, team: CardTeam, member: CardMember, card: Card });
   const cardTitles = cardApp.query(async (db) => {
     const rows = await db.cards.where({});
     return rows.map((row) => row.title).sort();
   });
   const cardServer = new TripleServer({
-    schema: cardApp.schema,
+    app: cardApp,
     queries: defineRegistry({ [cardTitles.hash]: cardTitles }),
   });
   const seedCards = cardServer.transaction();
@@ -1442,7 +1501,7 @@ async function testRowCondition(): Promise<void> {
   }
   check("rules() rejects a function", threw);
 
-  const finger = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const finger = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const Person = finger.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   const Plain = finger
     .from({ status: Schema.string(), owner: Schema.ref(Person) })
@@ -1457,11 +1516,11 @@ async function testRowCondition(): Promise<void> {
     modelRules(Plain)!.toString() !== modelRules(Filtered)!.toString(),
   );
 
-  const badAuth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const badAuth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const Bad = badAuth.from({ title: Schema.string() }).rules({ read: [{ where: { missing: true } }] } as never);
   let badField = false;
   try {
-    new TripleServer({ schema: badAuth.define({ Bad }).schema });
+    new TripleServer({ app: badAuth.build({ Bad }) });
   } catch {
     badField = true;
   }
@@ -1469,14 +1528,14 @@ async function testRowCondition(): Promise<void> {
 }
 
 async function testNestedWhere(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   const Issue = auth.from({
     title: Schema.string(),
     status: Schema.string(),
     owner: Schema.ref(User),
   });
-  const app = auth.define({ User, Issue });
+  const app = auth.build({ User, Issue });
   const open = app.query(async (db, { auth }) => {
     const rows = await db.issues.where({ owner: { auth }, status: Query.not("done") });
     return rows.map((row) => row.title).sort();
@@ -1490,7 +1549,7 @@ async function testNestedWhere(): Promise<void> {
     return rows.map((row) => row.title).sort();
   });
   const server = new TripleServer({
-    schema: app.schema,
+    app,
     queries: defineRegistry({ [open.hash]: open, [byId.hash]: byId, [byAuth.hash]: byAuth }),
   });
   server.auth.upsert("ada", { isAdmin: false });
@@ -1574,8 +1633,8 @@ async function testCoverage(): Promise<void> {
   });
 
   const client = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     fnGraceMs: 40,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -1647,7 +1706,7 @@ async function testCoverage(): Promise<void> {
 }
 
 async function testLargeMembership(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   type TeamFields = {
     name: FieldBuilder<"string", false, false>;
@@ -1672,13 +1731,13 @@ async function testLargeMembership(): Promise<void> {
   })
     .roles({ member: "team.members.user.auth" })
     .rules({ read: ["member"], update: ["member"] });
-  const accessApp = auth.define({ user: User, team: Team, member: Member, issue: Issue });
+  const accessApp = auth.build({ user: User, team: Team, member: Member, issue: Issue });
   const openCount = accessApp.query(async (db, _ctx, args: { team: { _id: string } }) => {
     const open = await db.issues.where({ team: args.team, status: Query.not("done") });
     return open.length;
   });
   const server = new TripleServer({
-    schema: accessApp.schema,
+    app: accessApp,
     queries: defineRegistry({ [openCount.hash]: openCount }),
   });
   const tx = server.transaction();
@@ -1720,7 +1779,7 @@ async function testLargeMembership(): Promise<void> {
 }
 
 async function testRolePaths(): Promise<void> {
-  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   type OrgFields = {
     name: FieldBuilder<"string", false, false>;
@@ -1777,7 +1836,7 @@ async function testRolePaths(): Promise<void> {
   })
     .roles({ member: "org.teams.members.user.auth" })
     .rules({ read: ["member"] });
-  const rolesApp = auth.define({
+  const rolesApp = auth.build({
     user: User,
     org: Org,
     team: Team,
@@ -1800,7 +1859,7 @@ async function testRolePaths(): Promise<void> {
     return rows.map((row) => row._id).sort();
   });
   const server = new TripleServer({
-    schema: rolesApp.schema,
+    app: rolesApp,
     queries: defineRegistry({
       [issues.hash]: issues,
       [notes.hash]: notes,
@@ -1952,8 +2011,8 @@ async function testFirstPaint(): Promise<void> {
   const fnWaiters: (() => void)[] = [];
   const writeWaiters: (() => void)[] = [];
   const client = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),
       transact: async (message) => {
@@ -2022,8 +2081,8 @@ async function testFirstPaint(): Promise<void> {
   check("the ack keeps the optimistic count", cold.data === 1 && second.data === 1, `${cold.status} ${cold.data} ${second.data}`);
 
   const titled = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),
       transact: async (message) => {
@@ -2064,8 +2123,8 @@ async function testFirstPaint(): Promise<void> {
   await catches(titleWrite);
 
   const overlapping = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),
       transact: async () => new Promise(() => {}),
@@ -2152,8 +2211,8 @@ async function testGrace(server: TripleServer): Promise<void> {
   let blocked = false;
   const waiters: (() => void)[] = [];
   const client = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     fnGraceMs: 40,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2225,8 +2284,8 @@ async function testWarm(server: TripleServer): Promise<void> {
     deltas: () => () => {},
   };
   const client = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     transport,
     persistence,
   });
@@ -2253,8 +2312,8 @@ async function testWarm(server: TripleServer): Promise<void> {
     release = resolve;
   });
   const restored = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     persistence,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2282,14 +2341,15 @@ async function testWarm(server: TripleServer): Promise<void> {
 }
 
 async function testSchemaChange(): Promise<void> {
-  const Who = Schema.from({ name: Schema.string() });
-  const Item = Schema.from({
+  const Evolved = Schema.configure();
+  const Who = Evolved.from({ name: Schema.string() });
+  const Item = Evolved.from({
     title: Schema.string(),
     status: Schema.oneOf("open", "done"),
     owner: Schema.ref(Who),
     priority: Schema.number().optional(),
   });
-  const evolved = Schema.define({ who: Who, item: Item }).schema;
+  const evolved = Evolved.build({ who: Who, item: Item });
   const store = memoryPersistence({
     schema: "00000000",
     version: 4,
@@ -2307,7 +2367,7 @@ async function testSchemaChange(): Promise<void> {
     covered: ["q"],
   });
   const client = new TripleClient({
-    schema: evolved,
+    app: evolved,
     persistence: store,
     transport: {
       query: async () => {
@@ -2332,7 +2392,7 @@ async function testSchemaChange(): Promise<void> {
   check("a ref field drops a value that is not a ref", !has("item_1", "item/owner", "who_1"));
   await settled(() => {
     const snap = store.snapshot();
-    return snap?.schema === evolved.hash && snap.cursors.length === 0 && snap.covered.length === 0;
+    return snap?.schema === evolved.schema.hash && snap.cursors.length === 0 && snap.covered.length === 0;
   });
   const snap = store.snapshot()!;
   check(
@@ -2348,8 +2408,8 @@ async function testSchemaChange(): Promise<void> {
 }
 
 async function testUnreadableResync(): Promise<void> {
-  const server = serverFor({ withPolicy: true });
-  seed(server);
+  const server = guardedServer();
+  seedGuarded(server);
   let releaseNet: () => void = () => {};
   const gate = new Promise<void>((resolve) => {
     releaseNet = resolve;
@@ -2360,6 +2420,9 @@ async function testUnreadableResync(): Promise<void> {
     version: 9,
     epoch: 4,
     triples: [
+      // The owner's auth link, so the local run can match `owner: { auth }`.
+      ["user_a", "user/auth", { _id: AUTH_A }],
+      ["user_b", "user/auth", { _id: AUTH_B }],
       ["issue_a1", "issue/title", "Ship it"],
       ["issue_a1", "issue/status", "open"],
       ["issue_a1", "issue/owner", { _id: "user_a" }],
@@ -2372,20 +2435,20 @@ async function testUnreadableResync(): Promise<void> {
     covered: ["old"],
   });
   const reader = new TripleClient({
-    schema,
-    actor: "user_a",
+    app: guardedApp,
+    auth: AUTH_A,
     persistence: cache,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
-      transact: async (message) => server.transact(message, "user_a"),
+      query: async (message) => server.query(message, AUTH_A),
+      transact: async (message) => server.transact(message, AUTH_A),
       broadcast: async () => {},
       fn: async (message) => {
         seen.push(message);
         await gate;
-        return server.functions.watch(message, "user_a");
+        return server.functions.watch(message, AUTH_A);
       },
       fnUnwatch: async (message) => {
-        server.functions.unwatch(message, "user_a");
+        server.functions.unwatch(message, AUTH_A);
       },
       deltas: () => () => {},
     },
@@ -2396,7 +2459,7 @@ async function testUnreadableResync(): Promise<void> {
     reader.snapshot().some((triple) => triple[0] === "issue_a1") &&
       reader.snapshot().some((triple) => triple[0] === "issue_b1"),
   );
-  const live = reader.watch(openForMe);
+  const live = reader.watch(guardedOpenForMe);
   await settled(() => live.data !== undefined && seen.length === 1);
   const painted = live.data as { title: string }[] | undefined;
   check(
@@ -2427,8 +2490,8 @@ async function testPersistence(server: TripleServer): Promise<void> {
   const predicate = Object.keys(schema.flat)[0]!;
   const store = memoryPersistence();
   const client = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     fnGraceMs: 30,
     persistence: store,
     transport: {
@@ -2481,8 +2544,8 @@ async function testPersistence(server: TripleServer): Promise<void> {
   });
   const rejected: string[] = [];
   const moved = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     persistence: mismatched,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2530,8 +2593,8 @@ async function testPersistence(server: TripleServer): Promise<void> {
     outbox: [carried],
   });
   const restored = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     persistence: replayed,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2577,8 +2640,8 @@ async function testPersistence(server: TripleServer): Promise<void> {
   gated.load = () => gate.then(() => load());
   let settledWrite = false;
   const waiting = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     persistence: gated,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2613,8 +2676,8 @@ async function testPersistence(server: TripleServer): Promise<void> {
     covered: ["watch"],
   });
   const epochClient = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     persistence: epochStore,
     transport: {
       query: async (message) => server.query(message, "user_a"),
@@ -2674,8 +2737,8 @@ async function testReconnect(server: TripleServer): Promise<void> {
   const seen: FnResultMessage[] = [];
   const requests: { since?: number; resume?: boolean }[] = [];
   const client = new TripleClient({
-    schema,
-    actor: "user_a",
+    app,
+    auth: "user_a",
     transport: {
       query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),

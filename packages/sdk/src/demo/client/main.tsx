@@ -5,7 +5,7 @@ import { createHooks } from "../../sdk/client/react.ts";
 import { Query, type ResultOf } from "../../sdk/shared/query.ts";
 import { isRef } from "../../sdk/shared/value.ts";
 import type { Triple } from "../../sdk/shared/types.ts";
-import { DEMO_TEAM, DEMO_USER, schema, Todo } from "../shared/schema.ts";
+import { DEMO_TEAM, DEMO_USER, app, Todo } from "../shared/schema.ts";
 
 // The client holds two layers, never merged: CONFIRMED (only what the server
 // said) + PENDING (optimistic previews). Reads see both; an ack or reject just
@@ -13,7 +13,7 @@ import { DEMO_TEAM, DEMO_USER, schema, Todo } from "../shared/schema.ts";
 // triples, the outbox, and the cursors. Await `client.ready` before the first
 // paint so those rows are already in memory.
 const client = new TripleClient({
-  schema,
+  app,
   transport: new HttpTransport("/api"),
   persistence: indexedDbPersistence({ name: "rdf-demo" }),
 });

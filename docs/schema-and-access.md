@@ -1,6 +1,6 @@
 # Schema and access
 
-`Schema.from` checks that every value is a field builder. `Schema.build` stamps each entity with the key you gave it. That key is the id prefix and the predicate namespace: field `title` on `issue` is the predicate `issue/title`.
+A schema is configured first: `Schema.configure()`, or `Schema.configure({ auth: { … } })` when the app has callers. Models are derived from it: `AppSchema.from` checks that every value is a field builder. `AppSchema.build` assembles the models into the app and stamps each entity with the key you gave it. That key is the id prefix and the predicate namespace: field `title` on `issue` is the predicate `issue/title`. `build` throws on a model derived from a different configured schema. The server and the client both take the app: `new TripleServer({ app })`, `new TripleClient({ app, transport })`.
 
 ```ts
 title: Schema.string()                 // required string
@@ -17,14 +17,14 @@ A value that does not match the field is rejected at the write, on the client dr
 ## Roles and rules
 
 ```ts
-const schema = Schema.withAuth({ isAdmin: Schema.boolean() });
+const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 
-const User = schema.from({
+const User = AppSchema.from({
   name: Schema.string(),
   auth: Schema.ref("$Auth"),
 });
 
-const Issue = schema.from({
+const Issue = AppSchema.from({
   title: Schema.string(),
   status: Schema.oneOf("draft", "open", "done"),
   notes: Schema.string(),
@@ -41,18 +41,20 @@ const Issue = schema.from({
     },
   });
 
-const app = schema.define({ User, Issue });
+const app = AppSchema.build({ User, Issue });
 ```
 
-`Schema.withAuth` takes primitives only: string, number, boolean, `oneOf`. A ref there is a type error and a runtime error. It creates the `$Auth` entity. Every row has `_id`, assigned by the system and not writable. `auth` in a query is that row, or null when the connection has no caller. `auth._id` is the caller. The `$` prefix is only the role string `"$auth.isAdmin"`. A User is ordinary app data whose `auth` ref points at `$Auth`.
+`auth` takes primitives only: string, number, boolean, `oneOf`. A ref there is a type error and a runtime error. It creates the `$Auth` entity. Every row has `_id`, assigned by the system and not writable. `auth` in a query is that row, or null when the connection has no caller. `auth._id` is the caller. The `$` prefix is only the role string `"$auth.isAdmin"`. A User is ordinary app data whose `auth` ref points at `$Auth`.
 
-A role is a path of field names that ends on a `$Auth` ref, or `"$auth.<field>"` for a boolean on the auth row. `"owner.auth"` walks the user and then `auth`, and holds when that id is `auth._id`. `"team.members.user.auth"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, then the user, then `auth`. `"$auth.isAdmin"` holds when that boolean is true. A path that stops earlier, such as `"owner"`, is a type error. So is an unknown field or a field that is not boolean. The server throws the same errors when it starts. The path is not extended past its last segment.
+A role is a path of field names that ends on a `$Auth` ref, `"$auth.<field>"` for a boolean on the auth row, or a comparison `["$auth.<field>", "=", "<field path>"]`: it holds when that auth field equals the row's field. The path may follow refs (`["$auth.orgId", "=", "project.orgId"]`), and a list field holds when any item equals (`["$auth.email", "=", "invited"]`). Callers with the same value of the compared auth field share one execution, as with flags. The compared auth fields join the sharing key for the whole app, so a comparison on a field that differs per person (an email) makes runs per person wherever it applies. `"owner.auth"` walks the user and then `auth`, and holds when that id is `auth._id`. `"team.members.user.auth"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, then the user, then `auth`. `"$auth.isAdmin"` holds when that boolean is true. A path that stops earlier, such as `"owner"`, is a type error. So is an unknown field or a field that is not boolean. The server throws the same errors when it starts. The path is not extended past its last segment.
 
 `.rules({ read: ["owner", "admin"], update: ["owner"] })` allows a verb when any listed entry holds. An entry is a role name, or `{ roles: ["teammate"], where: { status: Query.not("draft") } }`. The `roles` inside one entry all have to hold (`{ roles: ["owner", "teammate"] }` is both), and the `where` uses the same operators as a query, including `Query.not` and a nested ref (`where: { owner: { name: "Ada" } }`). An omitted verb denies. `update` covers create and delete when those are omitted. A field read list that does not match hides the triple and types the value as `T | undefined`. A field with no read list stays visible once the row is readable. A field write list falls back to `update` when it is omitted. Field read and write lists take the same entries, so a teammate can read `notes` on an open row and not on a draft. A field with a read rule is typed `T | undefined` even when the schema field is required. `optional()` is a different fact: the writer may omit the value. The sharing key is the roles. A where filters the rows inside the shared run, and the engine does not try it against an empty row.
 
 No `.rules()` means anyone can read and write. That is the right default for a fixture and the wrong default for a user table.
 
-A create or update is checked per field on the row the write leaves behind. A delete uses `delete` when the rule lists it, and `update` otherwise.
+A write entry can also say what must hold on the row as the write leaves it, with `after`. `{ roles: ["owner"], after: { roles: ["teammate"] } }` lets the owner move an issue only to a team they are in. `{ roles: ["owner"], where: { status: "done" }, after: { where: { status: "done" } } }` keeps a done issue done. The entry's own `roles` and `where` are judged on the row before the write; `after` on the row after it. `after` is for `create`, `update` and a field's `write` list; in a read list it is a type error and a runtime error.
+
+A create is checked on the row as it lands, with `create` (or `update` when omitted). An update is checked on the row as it is before the write, so a write cannot grant itself the role it needs. A delete uses `delete` when the rule lists it, and `update` otherwise, on the row as it is. A field with its own write list uses it instead of the verb. Every server path applies these rules: function queries and mutations, declarative queries, raw transacts, the delta stream, catch-up, collaborative text and ephemeral broadcasts.
 
 Every path is an index lookup. The sharing key is the auth fields, the team ids for a many-path, and the caller id when a direct role is what grants the read. Callers with the same inputs share one execution. An auth write refreshes the in-memory row for each connection on that id and re-runs their queries, including removals. See [Live queries and sharing](live-queries.md).
 
@@ -77,8 +79,42 @@ db.issues.get(id).select({
 
 `true` reads one triple. A nested object follows a ref or a many-relation. The result type is that shape. A field with its own read rule is `T | undefined`. Fields you leave out are not in the read set, so a write to one of them does not re-run the query.
 
-## Closure policies
+## Comparisons and function wheres
 
-`Policy.build` is the escape hatch for a rule a path cannot say. It is a function, so two actors cannot be proved equivalent, and executions are not shared across them. When a policy is installed it wins: the roles are not consulted.
+Everything that depends on who is asking is a role, because the engine can read a role and tell which callers get the same answer. A comparison role takes an operator, read left to right as the auth value, then the row's:
 
-The cost is in [Performance](performance.md): at 1,000 subscribers a shared role re-ran once, and the same write behind a closure re-ran once per subscriber.
+```ts
+const Doc = AppSchema.from({ title: Schema.string(), clearance: Schema.number(), status: Schema.string() })
+  .roles({ admin: "$auth.isAdmin", cleared: ["$auth.level", ">=", "clearance"] })
+  .rules({
+    read: ["admin", "cleared"],
+    update: [{ roles: ["cleared"], after: { roles: ["cleared"] } }],
+  });
+```
+
+- The operators are `=`, `!=`, `>`, `>=`, `<` and `<=`. Ordered ones compare two numbers or two strings.
+- A list field holds when any item does. `!=` holds when the row has a value and none of them is equal, so a missing field never grants.
+- A ref compares by id, with `=` or `!=` only. An ordered comparison on a ref is refused when the server starts.
+- The key is the auth field's value: everyone at level 5 shares one run.
+
+A clause's `where` can also be a function of the row, for what the object shape cannot say. Inside a clause everything must hold, so it narrows the roles beside it:
+
+```ts
+const Doc = AppSchema.from({ title: Schema.string(), clearance: Schema.number(), status: Schema.string() })
+  .roles({ cleared: ["$auth.level", ">=", "clearance"] })
+  .rules({
+    read: [{ roles: ["cleared"], where: (row) => row.status !== "draft" }],
+    update: [{ roles: ["cleared"], after: { roles: ["cleared"], where: (row) => (row.title ?? "").trim() !== "" } }],
+  });
+```
+
+- The function gets the row it is judged on: the row before the write for `where`, the row as it lands for `after.where`. Its own fields, refs as `{ _id }`, every field possibly `undefined`. Related rows are not loaded.
+- It is not given the caller. What depends on who is asking is a role.
+- A throw does not hold.
+- The client runs it too, before it shows a write. The server's check is the one that counts.
+- The schema fingerprint includes its source text. A value it closes over is not part of it.
+- A function on its own in a list is refused: it is always a `where`, so it can only narrow a clause, never open one.
+
+Because the function never sees the caller, everyone gets the same answer, and runs stay shared: in [Performance](performance.md), 1,000 subscribers, a membership role re-ran once and a function `where` re-ran once.
+
+A rule that does depend on the caller in a way only some queries can reach (a direct role like `owner.auth`) makes those queries per caller. Which queries can reach a model is read from the query's source: the `db.<collection>` names it uses, plus every model a ref or relation leads to from those. A query that passes `db` along or indexes it (`db[name]`) counts as reaching everything. If a shared run meets a row of a per-caller model anyway, it fails rather than answer for everyone.

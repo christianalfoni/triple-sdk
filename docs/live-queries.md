@@ -2,17 +2,17 @@
 
 `client.watch(fn, args)` subscribes. The server keeps one execution per `(hash, args, access class)`, not per connection.
 
-The access class is what the caller's policy reads. `where({ owner: me })` contributes the actor id. A `pick` contributes the sorted ids it yields, the teams they belong to. Two members of the same teams, watching the same function with the same args, are one execution. A write re-runs it once and the result is delivered to all of them.
+The access class is what the caller's roles read. A membership role (`"team.members.user.auth"`) contributes the caller's teams. A direct role (`"owner.auth"`) contributes the caller's id, when a read list (the row's, or a field's) names it and the caller's flags do not already grant that list. Two members of the same teams, watching the same function with the same args, are one execution. A write re-runs it once and the result is delivered to all of them.
 
 A membership change recomputes the class and moves that caller's watches. Joining a team delivers the rows. Leaving drops them. The people who were already on the destination class do not re-run just because someone joined, unless the write also overlaps the query's own read set.
 
-No rules and no closure policy means one class for everyone: `*`. Same args, one execution.
+No rules means one class for everyone: `*`. Same args, one execution.
 
 ## What does not share
 
-A closure `Policy` is per actor. The class is `closure:<actor>`. The server cannot see that two closures would have returned the same rows, so it does not try. If a policy is installed, the roles are not consulted.
+A read rule that answers per caller, a direct role like `owner.auth`, makes a query per caller only when the query can reach that model. The class names those models (`per:doc`), and each query is checked against the models its source names and the refs and relations from them. A function `where` is never per caller: it is given the row, not the caller.
 
-Different args are different executions. A function that reads `me` is keyed by the caller as well, so Ada and Bea do not share it even when their grants match.
+Different args are different executions. A function that may read `auth` is keyed by the caller as well, so Ada and Bea do not share it even when their grants match. The server decides this from the function's parameters before it runs, and errs toward "reads": a function is shared only when it has no context parameter, destructures one without `auth`, or names one (`_ctx`) its body never uses. If a shared run touches `auth` anyway, the run fails instead of answering for everyone.
 
 ## Invalidation
 

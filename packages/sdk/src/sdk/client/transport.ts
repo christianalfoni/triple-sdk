@@ -42,7 +42,7 @@ export interface Transport {
   /** Run a registered mutation. Optional so older transports still typecheck. */
   mutate?(message: MutateMessage): Promise<AckMessage | RejectMessage>;
   collab?(message: CollabMessage): Promise<CollabResultMessage | RejectMessage>;
-  presence?(message: RoomMessage): Promise<{ peers: { actor: string; state: unknown }[] }>;
+  presence?(message: RoomMessage): Promise<{ peers: { auth: string; state: unknown }[] }>;
   /**
    * Open a live delta stream (SPEC §7.7). `getSince` is consulted on every
    * (re)connect so a reconnect resumes from the client's current version (§7.3);
@@ -113,14 +113,14 @@ export class HttpTransport implements Transport {
     return (await res.json()) as CollabResultMessage | RejectMessage;
   }
 
-  async presence(message: RoomMessage): Promise<{ peers: { actor: string; state: unknown }[] }> {
+  async presence(message: RoomMessage): Promise<{ peers: { auth: string; state: unknown }[] }> {
     const res = await fetch(`${this.baseUrl}/presence`, {
       method: "POST",
       headers: { ...this.headers, "content-type": "application/json" },
       body: JSON.stringify(message),
     });
     if (!res.ok) throw new Error(`presence failed: ${res.status}`);
-    return (await res.json()) as { peers: { actor: string; state: unknown }[] };
+    return (await res.json()) as { peers: { auth: string; state: unknown }[] };
   }
 
   async fnUnwatch(message: FnUnwatchMessage): Promise<void> {

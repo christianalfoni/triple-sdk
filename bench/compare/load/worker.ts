@@ -16,11 +16,11 @@ import {
   claimDetail,
   claimList,
   claimCount,
-  claimSchema,
+  app,
+  claimApp,
   issueDetail,
   openCount,
   openList,
-  schema,
   setIssue,
   teamOf,
   workerOf,
@@ -185,7 +185,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
     const claim = process.env.GRANT === "claim";
     const actor = claim ? `$Auth_team_${team}` : `$Auth_${index}`;
     const transport = new WebSocketTransport(`${base}?actor=${encodeURIComponent(actor)}`);
-    const client = new TripleClient({ schema: claim ? claimSchema : schema, transport });
+    const client = new TripleClient({ app: claim ? claimApp : app, transport });
     client.connect();
     const kind = shapeOf(index);
     if (kind === "count") {

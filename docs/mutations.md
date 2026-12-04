@@ -16,13 +16,41 @@ await client.mutate(closeIssue, { issueId });
 
 ## What db can do
 
+A mutation reaches rows through the same model names a query uses.
+
 | Call | Effect |
 | --- | --- |
-| `db.get(id)` | The row, or null. Sees this run's earlier writes. |
-| `db.set(id, patch)` | Sets fields. A list field replaces the list. |
-| `db.remove(id)` | Deletes the subject and inbound refs. |
+| `db.issues.get(id)` | The row, or null. Sees this run's earlier writes. |
+| `db.issues.where(filter)` | The matching rows, with the same operators as a query's where. Sees this run's earlier writes, and leaves out rows the caller may not read. |
+| `db.issues.update(id, patch)` | Sets fields. A list field replaces the list. |
+| `db.issues.create(fields)` | Mints an id from the seed and writes the row. Refused when that id already names a row. |
+| `db.issues.remove(id)` | Deletes the row and inbound refs. |
 | `db.now()` | The seed's timestamp. Every call in the run returns the same number. |
 | `db.id(Issue)` | An id derived from the seed and a counter: `issue_<nonce>_0`, then `_1`. |
+
+Each model only takes its own ids: `db.issues.update(userId, …)` is refused.
+
+A mutation is a transaction: it reads, then writes from what it read, and mutations run one at a time per workspace. So a check like "at most five open issues each" holds:
+
+```ts
+export const openIssue = app.mutation(async (db, { auth }, args: { owner: string; title: string }) => {
+  const mine = await db.issues.where({ owner: args.owner, status: "open" });
+  if (mine.length >= 5) throw new Error("At most five open issues each.");
+  await db.issues.create({ title: args.title, status: "open", owner: { _id: args.owner } });
+});
+```
+
+`where` leaves out rows the caller may not read, so a mutation cannot learn that hidden rows exist by counting them. A uniqueness check across rows the caller cannot see is not something a mutation can do.
+
+## Who may write
+
+The rules are checked on the server for every write. The client runs the same function before the optimistic paint when `auth` is set, and a local denial only skips the paint (see Authorization). Each row is judged in the state it exists in:
+
+- **create**: the row as it lands. The model's `create` list, or `update` when `create` is omitted.
+- **update**: the row as it is before the write. A teammate cannot make themselves an issue's owner, because the issue they edit is not theirs. The owner can still hand it to someone else.
+- **delete**: the row as it is. `delete`, or `update` when omitted.
+
+A field with its own `write` list uses that list instead of the verb.
 
 The client picks the seed (`now`, and a 12-character hex `nonce` from `crypto.getRandomValues`) and sends it with the hash and the args. A ref field accepts a string id or any object with `_id`, and the stored triple is `{ _id }` only. The server uses that seed. A function that takes the same branches mints the same ids and the same timestamps, so the optimistic rows and the committed rows are the same rows.
 
@@ -30,17 +58,23 @@ If the server's reads differ — the issue was already closed, the owner changed
 
 ## One writer
 
-Mutations on a cell run one at a time. The function is async, so two calls could otherwise interleave at an `await`. The server queues them. A Durable Object is already single-threaded; the queue is what gives a Node cell the same shape.
+Mutations on a cell run one at a time, whoever sends them. The function is async, so two calls could otherwise interleave at an `await` and lose an update. The server keeps one queue per cell. It moves on as soon as a mutation joins the flush group, so a burst still shares one fsync. A Durable Object is already single-threaded; the queue is what gives a Node cell the same shape.
 
 There is no multi-writer optimistic concurrency control. The server does not compare a version the client read and reject on mismatch. It re-runs the function on the committed store. That is the authority. Two offline clients that both close an issue both replay; the second run sees the first run's commit and returns without writing.
 
+## Raw writes are off unless you opt in
+
+`client.transact((tx) => …)` sends raw operations (set, add, remove) instead of calling a registered mutation. It is off by default: the server refuses it, and the client refuses before it paints. Then only registered mutations write, so a check a mutation makes in code, such as "a done issue stays done", cannot be skipped by sending the operations directly. The rules apply on both paths.
+
+```ts
+const AppSchema = Schema.configure({ auth: { … }, rawWrites: true }); // allow client.transact
+```
+
 ## Authorization
 
-With no closure policy, each field in the delta is checked against that field's write list, or against the model's write list when the field has none. The check sees the row after the write, except for a delete, which uses the model write list on the row before it. A failure is `MutationRejected` with `code: "access"`. The optimistic delta is removed and watches re-run on the previous rows.
+The server checks every write with the rules in "Who may write" above, through the same guard every other path uses. A function `where` in a write clause gets the row before the write, and under `after` the row as it lands. A failure is `MutationRejected` with `code: "access"`, the optimistic delta is removed, and watches re-run on the previous rows.
 
-With a closure policy installed, that policy's `checkWrite` is the check, and the model rules are not consulted. The same rule as queries.
-
-The client does not enforce write rules itself. Its cache is partial, so a missing membership triple would look like a denial. The server decides, and a denial rolls the paint back.
+The client runs the same check before it paints. Its cache is partial, so a membership row the client never synced can make an allowed write look denied. A local denial therefore only skips the optimistic paint: the write is still sent, and the server's answer is the one that counts.
 
 ## Errors
 
@@ -56,7 +90,7 @@ The client does not enforce write rules itself. Its cache is partial, so a missi
 
 ## Retries
 
-The seed is the idempotency key. The server keeps the last 128 successful calls per actor, keyed by `nonce:now`. A retry of the same seed does not run the function again. The ack is the original one: same return value, and the log does not grow. A different seed is a different call, even if the arguments match.
+The seed is the idempotency key. The server keeps the last 128 successful calls per caller, keyed by `nonce:now`. A retry of the same seed does not run the function again. The ack is the original one: same return value, and the log does not grow. A different seed is a different call, even if the arguments match.
 
 That is what a shaky connection needs. The outbox replays the same seed. A lost response followed by a retry cannot close an issue twice or mint a second row.
 

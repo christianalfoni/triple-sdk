@@ -40,12 +40,20 @@ import {
   keyMA,
   KEY_ALL,
   overlapsReadSet,
+  parseWireHash,
   wireHash,
   writeChanges,
   type FunctionQuery,
   type SealedReadSet,
 } from "../shared/fnquery.ts";
-import { predicateOf, validateValue, type AppSchema, type EntityDef, type Schema } from "../shared/schema.ts";
+import {
+  predicateOf,
+  validateValue,
+  type AnyApp,
+  type BuiltSchema,
+  type EntityDef,
+  type Schema,
+} from "../shared/schema.ts";
 import { Store, withDelta } from "../shared/store.ts";
 import { encodeValue, tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
@@ -75,17 +83,18 @@ export function takeLiveReruns(): number {
 export { indexedDbPersistence, memoryPersistence, type ClientPersistence, type PersistedSnapshot, type PersistenceBatch };
 
 export type TripleClientOptions = {
-  /** The app's schema — the same `Schema.build({...})` the server holds (SPEC §10.1). */
-  schema: AppSchema;
+  /** The app — the same `Schema.configure(...).build({...})` the server holds (SPEC §10.1). */
+  app: AnyApp;
   transport: Transport;
   persistence?: ClientPersistence;
   /** How long an unwatched triple stays before it is dropped. Default 200ms. */
   fnGraceMs?: number;
   /**
-   * Who this client is, for local runs of a function that reads `me`.
-   * The server does not trust this. It uses the connection.
+   * The signed-in caller's auth id, the `_id` a query sees as `auth._id`.
+   * Local runs read the auth row through it, and the device cache is tied to
+   * it. The server does not trust this. It uses the connection.
    */
-  actor?: Id;
+  auth?: Id;
 };
 
 /**
@@ -96,7 +105,7 @@ export class TripleClient {
   /** The flat predicate map. The triple layer speaks predicates, not entities. */
   readonly schema: Schema;
   /** The entity registry, kept so a function query can run locally (§6.11). */
-  readonly #app: AppSchema;
+  readonly #app: BuiltSchema;
 
   /**
    * SPEC §8.1 — two layers, never merged.
@@ -117,7 +126,7 @@ export class TripleClient {
   #mutationCounter = 0;
   #disconnect?: () => void;
   #epoch?: number;
-  #ephemeralListeners = new Set<(actor: Id, payload: unknown) => void>();
+  #ephemeralListeners = new Set<(auth: Id, payload: unknown) => void>();
   #presenceListeners = new Set<(online: Id[]) => void>();
   #syncListeners = new Set<(status: TripleClient["syncStatus"]) => void>();
   #collab = new Map<string, CollabText>();
@@ -182,13 +191,13 @@ export class TripleClient {
   #writeQueued = false;
 
   constructor(options: TripleClientOptions) {
-    this.#app = options.schema;
-    this.schema = options.schema.flat;
-    this.#schemaHash = options.schema.hash;
+    this.#app = options.app.schema;
+    this.schema = this.#app.flat;
+    this.#schemaHash = this.#app.hash;
     this.#transport = options.transport;
     this.#persistence = options.persistence;
     this.#fnGraceMs = options.fnGraceMs ?? 200;
-    this.#actor = options.actor;
+    this.#actor = options.auth;
     this.ready = new Promise((resolve) => {
       this.#resolveReady = resolve;
     });
@@ -214,18 +223,40 @@ export class TripleClient {
   }
 
   #install(saved: PersistedSnapshot): void {
+    // A cache saved before owners were recorded has none; it carries over once
+    // and is stamped with this caller on the next flush.
+    if (saved.auth !== undefined && saved.auth !== this.#actor) {
+      // Filled for someone else: their rows are not ours to show, and their
+      // unsent writes must not go out on our connection. Start empty.
+      for (const entry of saved.outbox) {
+        this.#surfaceUndelivered(entry.mutationId, "Unsent change belonged to a different signed-in user.");
+      }
+      this.#replaceTriples = true;
+      this.#outboxDirty = true;
+      this.#cursorsDirty = true;
+      this.#coveredDirty = true;
+      this.#metaDirty = true;
+      return;
+    }
     if (saved.schema !== this.#schemaHash) {
       // The user's unsent WRITES carry over (§13). The cache keeps a triple
       // whose predicate still exists and whose value still validates. The
       // server may have migrated data or changed rules, so what we keep is
       // unconfirmed: show it, clear cursors and covered keys, and let the
       // next full resync replace or remove it.
-      for (const entry of saved.outbox) {
-        if (this.#carriable(entry)) {
+      for (const queued of saved.outbox) {
+        if (this.#carriable(queued)) {
+          // A function call names the schema it was made under. Replayed with
+          // that name, the server refuses it as a mismatch and the client
+          // freezes with it stuck. Carried, it names this schema: the server
+          // runs the function as built now, or answers why not.
+          const entry = queued.call
+            ? { ...queued, call: { ...queued.call, hash: wireHash(parseWireHash(queued.call.hash).ast, this.#schemaHash) } }
+            : queued;
           this.#outbox.push(entry);
           this.#pending.push({ mutationId: entry.mutationId, delta: entry.delta });
         } else {
-          this.#surfaceUndelivered(entry.mutationId, "Unsent change could not be carried across a schema update.");
+          this.#surfaceUndelivered(queued.mutationId, "Unsent change could not be carried across a schema update.");
         }
       }
       const kept = saved.triples.filter((triple) => this.#stillValid(triple));
@@ -322,6 +353,7 @@ export class TripleClient {
     const batch: PersistenceBatch = {
       meta: {
         schema: this.#schemaHash,
+        ...(this.#actor !== undefined ? { auth: this.#actor } : {}),
         ...(this.#epoch !== undefined ? { epoch: this.#epoch } : {}),
         version: this.#version,
       },
@@ -581,7 +613,7 @@ export class TripleClient {
   }
 
   /** Ephemeral payloads from other clients (and echoes of our own). */
-  onEphemeral(listener: (actor: Id, payload: unknown) => void): () => void {
+  onEphemeral(listener: (auth: Id, payload: unknown) => void): () => void {
     this.#ephemeralListeners.add(listener);
     return () => this.#ephemeralListeners.delete(listener);
   }
@@ -600,7 +632,7 @@ export class TripleClient {
       return;
     }
     if (message.kind === "ephemeral") {
-      for (const listener of this.#ephemeralListeners) listener(message.actor, message.payload);
+      for (const listener of this.#ephemeralListeners) listener(message.auth, message.payload);
       return;
     }
     if (message.kind === "presence") {
@@ -1073,6 +1105,13 @@ export class TripleClient {
    * the wire waits.
    */
   async transact(build: (tx: Transaction) => void): Promise<"committed" | "queued"> {
+    if (!this.#app.rawWrites) {
+      // The server would refuse it after the paint. Say so before anything moves.
+      throw new MutationRejected(
+        "access",
+        "This app does not accept raw writes. Use a registered mutation, or Schema.configure({ rawWrites: true }).",
+      );
+    }
     if (!this.#booted) await this.ready;
     this.#assertCurrent();
     const tx = new Transaction(this.schema, this.#view());
@@ -1156,21 +1195,36 @@ export class TripleClient {
     };
     const mutationId = `m${++this.#mutationCounter}`;
     let local: Awaited<ReturnType<typeof executeMutation>> | undefined;
-    try {
-      local = await executeMutation({
+    // The local write check runs on a partial cache: the membership row that
+    // grants a write may never have been synced here. A local denial only
+    // means "do not paint it first". The write still goes to the server,
+    // which decides.
+    let paint = true;
+    const run = (actor: Id | undefined) =>
+      executeMutation({
         mutation: fn as AnyFunctionMutation,
         args,
         store: this.#view(),
         schema: this.#app,
         seed,
-        actor: this.#actor,
+        ...(actor !== undefined ? { actor } : {}),
       });
+    try {
+      try {
+        local = await run(this.#actor);
+      } catch (cause) {
+        if (!(cause instanceof MutationRejected) || cause.code !== "access") throw cause;
+        local = await run(undefined);
+        paint = false;
+      }
     } catch (cause) {
       if (cause instanceof MutationRejected) throw cause;
       throw new MutationRejected("failed", cause instanceof Error ? cause.message : String(cause));
     }
-    this.#pending.push({ mutationId, delta: local.delta });
-    this.#notify(local.delta);
+    if (paint) {
+      this.#pending.push({ mutationId, delta: local.delta });
+      this.#notify(local.delta);
+    }
 
     const call = {
       hash: wireHash(fn.hash, this.#schemaHash),
@@ -1604,8 +1658,8 @@ export class CollabText {
 }
 
 export class Room<S = unknown> {
-  peers: { actor: string; state: S }[] = [];
-  #listeners = new Set<(peers: { actor: string; state: S }[]) => void>();
+  peers: { auth: string; state: S }[] = [];
+  #listeners = new Set<(peers: { auth: string; state: S }[]) => void>();
 
   constructor(
     readonly room: string,
@@ -1621,15 +1675,15 @@ export class Room<S = unknown> {
     void this.send({ kind: "room", room: this.room, state: null });
   }
 
-  watch(listener: (peers: { actor: string; state: S }[]) => void): () => void {
+  watch(listener: (peers: { auth: string; state: S }[]) => void): () => void {
     this.#listeners.add(listener);
     listener(this.peers);
     void this.send({ kind: "room", room: this.room, watch: true });
     return () => this.#listeners.delete(listener);
   }
 
-  apply(peers: { actor: string; state: unknown }[]): void {
-    this.peers = peers as { actor: string; state: S }[];
+  apply(peers: { auth: string; state: unknown }[]): void {
+    this.peers = peers as { auth: string; state: S }[];
     for (const listener of this.#listeners) listener(this.peers);
   }
 }

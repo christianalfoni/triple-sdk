@@ -30,7 +30,7 @@ The object does not wait for the platform's output gate. Durability and the loss
 
 ## What you still write
 
-Authentication. `resolveActor` reads the cookie, the bearer token, or the mTLS peer, and returns an id or null. The id is the actor the rules see. The message body cannot choose it.
+Authentication. `resolveAuth` reads the cookie, the bearer token, or the mTLS peer, and returns an auth id or null. The id is the caller the rules see. The message body cannot choose it.
 
 The registry. The build emits it. The server is constructed with it. A client bundle that was not produced by that build gets `unknown_query`, `unknown_mutation`, or `schema_mismatch`.
 

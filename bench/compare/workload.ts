@@ -7,7 +7,7 @@ import type { Ref } from "../../packages/sdk/src/sdk/shared/types.ts";
 export const TEAMS = 20;
 export const PER_TEAM = 25;
 
-const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+const auth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
 const Team = auth.from({
   name: Schema.string(),
@@ -24,7 +24,7 @@ export const Issue = auth.from({
 })
   .roles({ member: "team.members.user.auth" })
   .rules({ read: ["member"], update: ["member"] });
-const app = auth.define({ user: User, team: Team, member: Member, issue: Issue });
+export const app = auth.build({ user: User, team: Team, member: Member, issue: Issue });
 export const Auth = app.$Auth;
 export const TeamModel = Team;
 export const UserModel = User;

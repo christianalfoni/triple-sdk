@@ -23,13 +23,13 @@ import type {
 import { FnQueryError } from "../shared/fnquery.ts";
 import type { Id } from "../shared/types.ts";
 
-export type ResolveFetchActor = (request: Request) => Id | null;
+export type ResolveFetchAuth = (request: Request) => Id | null;
 
-export function createFetchHandler(server: TripleServer, resolveActor: ResolveFetchActor) {
+export function createFetchHandler(server: TripleServer, resolveAuth: ResolveFetchAuth) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const route = url.pathname.slice(url.pathname.lastIndexOf("/api/") + 4);
-    const actor = resolveActor(request);
+    const actor = resolveAuth(request);
     if (actor === null) return json(401, { error: "Who are you?" });
 
     try {

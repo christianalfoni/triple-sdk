@@ -19,7 +19,7 @@ import {
   type FunctionQuery,
   type SealedReadSet,
 } from "../shared/fnquery.ts";
-import type { AppSchema } from "../shared/schema.ts";
+import type { BuiltSchema } from "../shared/schema.ts";
 import type { Readable, Triple } from "../shared/types.ts";
 import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
 import { SchemaMismatchError } from "./transport.ts";
@@ -32,10 +32,12 @@ export type FnSyncPatch = {
   added?: Triple[];
   removed?: Triple[];
   covered?: string[];
+  /** With a widened read set: the keys as read. What the client holds. */
+  exact?: string[];
 };
 
 export type FnLiveHost = {
-  schema: AppSchema;
+  schema: BuiltSchema;
   schemaHash: string;
   actor?: string;
   /** False until the persisted cache has been read. */
@@ -318,7 +320,9 @@ export class FunctionLive<Result> {
     this.#host.applySync(this, message);
     this.cursor = message.cursor;
     if (message.covered) {
-      this.syncedKeys = message.covered;
+      // A widened read set wakes on whole attributes, which says nothing about
+      // which rows are here. The exact keys, when sent, are what is held.
+      this.syncedKeys = message.exact ?? message.covered;
       this.#host.noteCovered();
     }
     this.#host.rememberCursor(this.query.hash, argsKey(this.args), message.cursor);

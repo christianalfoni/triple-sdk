@@ -12,28 +12,26 @@ import type { DurableObjectState, DurableObjectNamespace } from "@cloudflare/wor
 import { TripleServer } from "../sdk/server/server.ts";
 import { DurableStorage } from "../sdk/server/durable.ts";
 import { createFetchHandler } from "../sdk/server/fetch.ts";
-import { schema, DEMO_USER } from "../demo/shared/schema.ts";
-import { policy } from "../demo/server/policy.ts";
+import { app, DEMO_AUTH } from "../demo/shared/schema.ts";
 import { seed } from "../demo/server/seed.ts";
 
 type Env = { CELL: DurableObjectNamespace };
 
 // The demo trusts a header for identity; production would verify a token here.
-const resolveActor = (request: Request): string =>
-  request.headers.get("x-actor") ?? DEMO_USER;
+const resolveAuth = (request: Request): string =>
+  request.headers.get("x-actor") ?? DEMO_AUTH;
 
 export class WorkspaceCell {
   readonly #handle: (request: Request) => Promise<Response>;
 
   constructor(state: DurableObjectState) {
     const server = new TripleServer({
-      schema,
-      policy,
+      app,
       storage: new DurableStorage(state.storage),
       retainLog: 10_000,
     });
     if (server.storage.version === 0) seed(server);
-    this.#handle = createFetchHandler(server, resolveActor);
+    this.#handle = createFetchHandler(server, resolveAuth);
   }
 
   fetch(request: Request): Promise<Response> {

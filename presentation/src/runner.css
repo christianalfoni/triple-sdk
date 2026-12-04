@@ -1,0 +1,108 @@
+/* The frame around the deck. The slides' own look is deck/deck.css. */
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #0b0f17;
+}
+
+#stage {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 1920px;
+  height: 1080px;
+  transform-origin: center;
+}
+
+/* One slide at a time, cross-faded. */
+#stage > section.slide {
+  position: absolute;
+  inset: 0;
+  width: 1920px;
+  height: 1080px;
+  margin: 0;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 200ms ease, visibility 0s linear 200ms;
+}
+#stage > section.slide.present {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 200ms ease;
+}
+
+/* Slides sets these itself: no browser margins, notes never on the slide. */
+#stage section h1,
+#stage section h2,
+#stage section h3,
+#stage section p,
+#stage section ul,
+#stage section ol,
+#stage section table {
+  margin: 0;
+}
+#stage section > aside {
+  display: none;
+}
+#stage table {
+  border-collapse: collapse;
+}
+
+/* Fragments wait for their click unless the deck styles them otherwise. */
+#stage .fragment:not(.visible) {
+  opacity: 0;
+}
+
+/* The Slides runtime's own elements. */
+#stage svg.connector {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+#stage x-shape {
+  display: block;
+}
+#stage x-shape[data-kind="arrow-right"] {
+  clip-path: polygon(0 30%, 60% 30%, 60% 0, 100% 50%, 60% 100%, 60% 70%, 0 70%);
+}
+#stage x-shape[data-kind="arrow-left"] {
+  clip-path: polygon(100% 30%, 40% 30%, 40% 0, 0 50%, 40% 100%, 40% 70%, 100% 70%);
+}
+#stage x-shape[data-kind="ellipse"] {
+  border-radius: 50%;
+}
+#stage x-shape[data-kind="rounded"] {
+  border-radius: 16px;
+}
+
+#counter {
+  position: fixed;
+  right: 16px;
+  bottom: 12px;
+  font: 13px/1 "JetBrains Mono", monospace;
+  color: #8d99ae;
+}
+
+#notes {
+  display: none;
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  max-height: 34vh;
+  overflow: auto;
+  padding: 16px 24px 32px;
+  background: rgba(11, 15, 23, 0.94);
+  color: #e6e9ef;
+  font: 16px/1.5 "IBM Plex Sans", Arial, sans-serif;
+  white-space: pre-wrap;
+}
+body.show-notes #notes {
+  display: block;
+}

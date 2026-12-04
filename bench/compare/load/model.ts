@@ -15,7 +15,7 @@ export const DURATION_MS = 12_000;
 export const WRITE_EVERY_MS = 500;
 export const RUNS = 3;
 
-const auth = Schema.withAuth({ isAdmin: Schema.boolean(), teamId: Schema.string().optional() });
+const auth = Schema.configure({ auth: { isAdmin: Schema.boolean(), teamId: Schema.string().optional() } });
 const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
 const Team = auth.from({
   name: Schema.string(),
@@ -32,16 +32,19 @@ export const Issue = auth.from({
 })
   .roles({ member: "team.members.user.auth" })
   .rules({ read: ["member"], update: ["member"] });
-/** The claim model uses the same membership role. A rule function only sees roles. */
+/**
+ * The claim model is Triplit's rule, `team = $session.team`: the team comes
+ * from the sign-in (`$auth.teamId`), with no membership rows read.
+ */
 export const IssueClaim = auth.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
 })
-  .roles({ member: "team.members.user.auth" })
-  .rules({ read: ["member"], update: ["member"] });
-const app = auth.define({ user: User, team: Team, member: Member, issue: Issue });
-const claimApp = auth.define({ user: User, team: Team, member: Member, issue: IssueClaim });
+  .roles({ onTeam: ["$auth.teamId", "=", "team"] })
+  .rules({ read: ["onTeam"], update: ["onTeam"] });
+export const app = auth.build({ user: User, team: Team, member: Member, issue: Issue });
+export const claimApp = auth.build({ user: User, team: Team, member: Member, issue: IssueClaim });
 export const Auth = app.$Auth;
 export const TeamModel = Team;
 export const UserModel = User;

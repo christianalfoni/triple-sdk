@@ -7,7 +7,7 @@
  * that result is the one that is stored.
  */
 
-import { accessAllows, fieldsWriteAllowed, writeAllows } from "../shared/access.ts";
+import { accessAllows } from "../shared/access.ts";
 import {
   MutationRejected,
   assertSeed,
@@ -20,10 +20,7 @@ import { parseWireHash } from "../shared/fnquery.ts";
 import type { AckMessage, MutateMessage, RejectMessage } from "../shared/protocol.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import { subjectEntityName } from "../shared/schema.ts";
-import { withDelta } from "../shared/store.ts";
-import { compileOperations } from "../shared/transaction.ts";
 import type { Id, Readable, Triple } from "../shared/types.ts";
-import { createReadFilter } from "./policy.ts";
 import type { TripleServer } from "./server.ts";
 import { tracePhase } from "./writetrace.ts";
 
@@ -31,8 +28,13 @@ const emptyRegistry: MutationRegistry = { get: () => undefined };
 
 export class MutationHost {
   #registry: MutationRegistry;
-  /** Per actor, so one caller stays ordered and different callers can share a flush. */
-  #tails = new Map<string, Promise<void>>();
+  /**
+   * One queue for the whole workspace. A mutation reads, then writes from
+   * what it read; two running interleaved — from any two callers — lose an
+   * update. The queue moves on as soon as a mutation joins the flush group,
+   * so a burst still shares one fsync.
+   */
+  #tail: Promise<void> = Promise.resolve();
   /** Recent successful calls per actor, keyed by the seed. A retry returns the original ack. */
   #done = new Map<string, Map<string, AckMessage>>();
   /** Calls that have been queued but not acked. A retry of the same seed joins this promise. */
@@ -52,13 +54,13 @@ export class MutationHost {
     const key = message.seed && typeof message.seed.nonce === "string" ? this.#key(message.seed) : undefined;
     const flying = key ? this.#flying.get(actor)?.get(key) : undefined;
     if (flying) return flying;
-    const previous = this.#tails.get(actor) ?? Promise.resolve();
+    const previous = this.#tail;
     let release = () => {};
     const enqueued = new Promise<void>((resolve) => {
       release = resolve;
     });
     // The tail releases once this call is on the flush group, not when the
-    // fsync returns. The next mutation from the same actor can join that flush.
+    // fsync returns. The next mutation, from anyone, can join that flush.
     const finished = previous.then(async () => {
       const again = this.#recall(actor, message.seed);
       if (again) {
@@ -76,12 +78,9 @@ export class MutationHost {
         throw cause;
       }
     });
-    this.#tails.set(
-      actor,
-      enqueued.then(
-        () => undefined,
-        () => undefined,
-      ),
+    this.#tail = enqueued.then(
+      () => undefined,
+      () => undefined,
     );
     if (key) {
       let table = this.#flying.get(actor);
@@ -155,7 +154,7 @@ export class MutationHost {
         mutation: fn,
         args: message.args,
         store: view,
-        schema: this.server.app,
+        schema: this.server.built,
         seed,
         actor,
         visible: (subject) => this.#visible(subject, actor, view),
@@ -168,42 +167,8 @@ export class MutationHost {
     }
     tracePhase("mutation", performance.now() - mutationStarted);
 
-    if (!this.server.policy) {
-      const grantStarted = performance.now();
-      let compiled;
-      try {
-        compiled = compileOperations(view, this.server.schema, executed.operations);
-      } catch (cause) {
-        return { ack: Promise.resolve(reject(message.mutationId, "invalid", cause instanceof Error ? cause.message : String(cause))) };
-      }
-      const after = withDelta(view, compiled.delta);
-      const written = new Set<Id>();
-      for (const triple of [...compiled.delta.added, ...compiled.delta.removed]) written.add(triple[0]);
-      for (const subject of written) {
-        const entity = this.server.app.entities[subjectEntityName(subject)];
-        if (!entity) continue;
-        // A delete is authorized against the row that is going away. A create or
-        // update is authorized per field against the row the write leaves behind.
-        if (compiled.deleted.has(subject)) {
-          if (!writeAllows(view, entity, actor, subject)) {
-            tracePhase("grant", performance.now() - grantStarted);
-            return { ack: Promise.resolve(reject(message.mutationId, "access", `Not allowed to write ${subject}.`)) };
-          }
-          continue;
-        }
-        const fields = new Set<string>();
-        for (const triple of [...compiled.delta.added, ...compiled.delta.removed]) {
-          if (triple[0] !== subject) continue;
-          const slash = triple[1].indexOf("/");
-          if (slash !== -1) fields.add(triple[1].slice(slash + 1));
-        }
-        if (!fieldsWriteAllowed(after, entity, actor, subject, [...fields])) {
-          tracePhase("grant", performance.now() - grantStarted);
-          return { ack: Promise.resolve(reject(message.mutationId, "access", `Not allowed to write ${subject}.`)) };
-        }
-      }
-      tracePhase("grant", performance.now() - grantStarted);
-    }
+    // The write check runs once, in `transactJoined`, through the server's
+    // guard: the same rules a raw transact meets, judged before and after.
 
     const committed = this.server.transactJoined(
       {
@@ -234,18 +199,23 @@ export class MutationHost {
   #visible(subject: Id, actor: Id, view: Readable = this.server.storage): boolean {
     const triples = view.match([subject, undefined, undefined]);
     if (triples.length === 0) return true;
-    if (this.server.policy) {
-      const filter = createReadFilter(view, this.server.policy, actor);
-      return triples.some((triple) => filter(triple));
-    }
-    const entity = this.server.app.entities[subjectEntityName(subject)];
+    const entity = this.server.built.entities[subjectEntityName(subject)];
     if (!entity) return false;
     return accessAllows(view, entity, actor, subject);
   }
 
+  /**
+   * The rows this mutation read or wrote, as they are after the commit: only
+   * the rows the caller may see, and only the fields they may read. The ack
+   * goes to the author alone, but it is still a read.
+   */
   #snapshot(subjects: readonly Id[], actor: Id): Triple[] {
     const visible = subjects.filter((subject) => this.#visible(subject, actor));
-    return subjectSnapshot(this.server.storage, visible);
+    const triples = subjectSnapshot(this.server.storage, visible);
+    const guard = this.server.guard;
+    if (!guard) return triples;
+    const readable = guard.filterFactory(this.server.storage)(actor);
+    return triples.filter(readable);
   }
 }
 

@@ -3,15 +3,15 @@
 A local-first sync engine on triples. You write a query or a mutation as an ordinary async function. The same function runs on the client, against the rows it has already synced, and on the server, where it is the authority. The wire carries a hash and the arguments, never the source. One workspace is one writer — a SQLite file, or one Cloudflare Durable Object — so a commit is just a transaction.
 
 ```ts
-const schema = Schema.withAuth({ isAdmin: Schema.boolean() });
+const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 
-const User = schema.from({
+const User = AppSchema.from({
   name: Schema.string(),
   email: Schema.string(),
   auth: Schema.ref("$Auth"),
 });
 
-const Team = schema.from({
+const Team = AppSchema.from({
   name: Schema.string(),
   members: Schema.many(() => Member, "team"), // reverse relation: Member where team = this
   issues: Schema.many(() => Issue, "team"),
@@ -19,11 +19,11 @@ const Team = schema.from({
   .roles({ member: "members.user.auth", admin: "$auth.isAdmin" })
   .rules({ read: ["member", "admin"], update: ["admin"] });
 
-const Member = schema.from({ team: Schema.ref(Team), user: Schema.ref(User) })
+const Member = AppSchema.from({ team: Schema.ref(Team), user: Schema.ref(User) })
   .roles({ self: "user.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
   .rules({ read: ["self", "teammate", "admin"], update: ["admin"] });
 
-const Issue = schema.from({
+const Issue = AppSchema.from({
   title: Schema.string(),
   status: Schema.oneOf("draft", "open", "done"),
   notes: Schema.string(),
@@ -41,12 +41,11 @@ const Issue = schema.from({
     },
   });
 
-const Comment = schema.from({ body: Schema.string(), author: Schema.ref(User), issue: Schema.ref(Issue) })
+const Comment = AppSchema.from({ body: Schema.string(), author: Schema.ref(User), issue: Schema.ref(Issue) })
   .roles({ author: "author.auth", reader: "issue.team.members.user.auth" })
   .rules({ read: ["author", "reader"], update: ["author"] });
 
-export const app = schema.define({ User, Team, Member, Issue, Comment });
-export const schema = app.schema;
+export const app = AppSchema.build({ User, Team, Member, Issue, Comment });
 
 export const openForMe = app.query(async (db, { auth }) =>
   db.issues
@@ -79,26 +78,28 @@ export const addComment = app.mutation(async (db, { auth }, args: { issue: Ref<t
   await db.comments.create({ issue: args.issue, body: args.body, author: args.author });
 });
 
-const client = new TripleClient({ schema, transport });
+const client = new TripleClient({ app, transport });
 client.watch(openForMe);
 client.watch(issueDetail, { id });
 await client.mutate(closeIssue, { issueId });
 ```
 
-A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each side. TypeScript cannot infer it. That is the same constraint a mutual `Schema.ref` already has, and the compiling version is `packages/sdk/src/sdk/shared/roles.type-test.ts`. `app.query` and `app.mutation` type `db` from the models passed to `Schema.define`. `Query.not` is the only negation, and it belongs in `where`. A `oneOf` rejects a literal outside the enum. `Query.from(Todo)` is still the declarative query, a different entry point.
+A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each side. TypeScript cannot infer it. That is the same constraint a mutual `Schema.ref` already has, and the compiling version is `packages/sdk/src/sdk/shared/roles.type-test.ts`. `Schema.configure` comes first: the auth fields, when the app has callers. Models are derived from it with `AppSchema.from`, and `AppSchema.build` assembles them into the app. `build` accepts only models derived from that same configured schema. `app.query` and `app.mutation` type `db` from the models passed to `build`. The server and the client both take the `app`, and `server.auth.upsert` is typed from its auth fields. `Query.not` is the only negation, and it belongs in `where`. A `oneOf` rejects a literal outside the enum. `Query.from(Todo)` is still the declarative query, a different entry point.
 
 | Form | What it allows | Shared execution |
 | --- | --- | --- |
 | `"owner.auth"` | The path ends on a `$Auth` ref. It holds when that id is `auth._id` | Keyed by the caller, unless an auth boolean alone grants the read |
 | `"team.members.user.auth"` | The path ends on `$Auth` through the member rows | Keyed by the team ids |
 | `"$auth.isAdmin"` | A boolean on the auth row. It holds when the field is true | Callers with the same auth fields share one run |
+| `["$auth.orgId", "=", "orgId"]`, `["$auth.level", ">=", "clearance"]` | An auth field compared with a row field, through refs if the path has them: `=`, `!=`, `>`, `>=`, `<`, `<=`. A list field holds when any item does. A ref compares by id, with `=` or `!=` | Callers with the same `orgId` (or `level`) share one run |
 | `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` | Every named role, and the row matches the where. The same operators as a query, including a nested ref | The key uses the roles. The where filters rows inside that shared run |
+| `{ roles: ["cleared"], where: (row) => row.status !== "draft" }` | A clause's `where` as a function of the row, for what the object shape cannot say. Under `after` it gets the row as it lands. It is not given the caller: that is a role. A throw does not hold | Yes: everyone gets the same answer |
 | no `.rules()` | Anyone can read and write | Yes |
 | omitted verb | The verb is denied. `update` covers create and delete when those are omitted | |
 | `fields.notes.read` | Stricter than the row. Absent callers get `string \| undefined`, and the triple is not loaded | |
 | `fields.status.write` | That field's own write bit. A teammate can set status and cannot set title | |
 
-`.rules({ read: ["owner", "admin"] })` allows the verb when any listed entry holds. A string is one role. `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` allows when every named role holds and the row matches the where. The where uses the same operators as a query, including a nested ref and `Query.not`. The sharing key reads the role names. The where is applied to real rows, so a draft stays hidden from a teammate and visible to the owner, and those two do not share an execution. A path that stops before `$Auth`, or a non-boolean `auth` field, is a type error, and the server throws when it starts. No `.rules()` means the model is public. A delete uses `delete` when the rule lists it, and `update` otherwise. A create or update checks each field you set: a field with its own write bit uses that bit, and every other field uses `update`. Clients cannot write `$Auth`. The server writes it from the verified token with `server.auth.upsert(id, fields)`.
+`.rules({ read: ["owner", "admin"] })` allows the verb when any listed entry holds. A string is one role. `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` allows when every named role holds and the row matches the where. The where uses the same operators as a query, including a nested ref and `Query.not`. The sharing key reads the role names. The where is applied to real rows, so a draft stays hidden from a teammate and visible to the owner, and those two do not share an execution. A path that stops before `$Auth`, or a non-boolean `auth` field, is a type error, and the server throws when it starts. No `.rules()` means the model is public. A create is judged on the row as it lands, with `create` (or `update` when omitted). An update is judged on the row as it is, so nobody can grant themselves the role the write needs. A delete uses `delete` when the rule lists it, and `update` otherwise. Each field you set uses its own write list when it has one. Every server path enforces the rules: function queries and mutations, declarative queries, raw transacts, the delta stream, catch-up, collaborative text, and ephemeral broadcasts. Clients cannot write `$Auth`. The server writes it from the verified token with `server.auth.upsert(id, fields)`.
 
 `select` names the fields. `true` is one triple. A nested object follows a ref or a `Schema.many`. Only those fields enter the read set, so a change to a field you did not select does not re-run the query. A field read rule applies inside the select. `_id` is on every row and every ref. The system assigns it, and a patch cannot set it. `where({ owner: { auth } })` compares the auth object by that id. A mutation stores a ref as `{ _id }` whether the caller passed a string or an object that has `_id`.
 
@@ -114,19 +115,20 @@ What neither gives you is the part in the example above. Convex checks auth in c
 
 ## Benchmark
 
-Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. The middle of three runs, [run 47118224352](https://github.com/christianalfoni/triple-sdk/actions/runs/47118224352).
+Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. The middle of three runs, [run 47335047902](https://github.com/christianalfoni/triple-sdk/actions/runs/47335047902).
 
 | | Typical update | Slowest 1% | With 15 ms delay each way | Burst writes kept up | Server memory |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| triple-sdk, membership | 42.73 ms | 80.13 ms | 77.82 ms | 808 / 808 | 327 MB |
-| Convex | 134.15 ms | 465.72 ms | 151.61 ms | 629 / 807 | 1,517 MB |
-| Triplit | 67.82 ms | 85.51 ms | 83.83 ms | 807 / 807 | 183 MB |
+| triple-sdk, membership | 42.25 ms | 70.00 ms | 79.81 ms | 808 / 808 | 425 MB |
+| triple-sdk, team from the sign-in | 39.86 ms | 73.37 ms | 125.91 ms | 804 / 804 | 410 MB |
+| Convex | 143.00 ms | 221.38 ms | 172.50 ms | 600 / 806 | 1,462 MB |
+| Triplit | 82.25 ms | 98.06 ms | 109.15 ms | 808 / 808 | 219 MB |
 
-Steady load is a write every 500 ms. Typical update and the slowest 1% are how long until another screen shows it. The delay column is that typical time when each message waits about 15 ms going out and again coming back. The slowest 1% on that delay was 218.69 ms, 325.37 ms, and 119.69 ms.
+Steady load is a write every 500 ms. Typical update and the slowest 1% are how long until another screen shows it. The delay column is that typical time when each message waits about 15 ms going out and again coming back. The slowest 1% on that delay was 184.88 ms (membership), 190.91 ms (sign-in), 240.22 ms (Convex), and 137.38 ms (Triplit). Membership compares with Convex, which checks membership the same way. The sign-in row is Triplit's rule, `team = $session.team`: faster without delay, slower with it, and that delay cost is not explained yet.
 
 Burst is 4 users writing every 50 ms without waiting. Kept up is how many of those writes the server finished, out of how many were sent.
 
-Server memory is from the steady test on this same run. Triplit uses less memory than triple-sdk. The speed in the table is update time and keeping up with writes, not memory.
+Server memory is from the steady test on this same run. Triplit uses about half the memory of triple-sdk. Ours rose with the access work (327 MB before) and is not investigated yet.
 
 Triplit's SQLite adapter uses `synchronous=NORMAL`, which fsyncs at checkpoint. Triplit's confirm is a local return. Details are in [Performance](docs/performance.md#sustained-load).
 
@@ -188,16 +190,17 @@ export default { plugins: [functionQueries()] };
 
 ```ts
 // server
-new TripleServer({ schema, queries: queryRegistry, mutations: mutationRegistry });
+const server = new TripleServer({ app, queries: queryRegistry, mutations: mutationRegistry });
+server.auth.upsert(authId, { isAdmin: false }); // typed from the configured auth
 ```
 
 A watch you leave open holds its triples. A screen that unmounts closes its own watch. Open the same query once when the app starts, and that watch outlives the screen, so the next visit paints from the rows already here.
 
 ```ts
 const client = new TripleClient({
-  schema,
+  app,
   transport,
-  actor: me, // local runs only. The server uses the connection.
+  auth: me, // local runs only. The server uses the connection.
 });
 
 const open = client.watch(openForMe);
@@ -220,9 +223,9 @@ A dropped connection retries with backoff and sends the same mutation seed again
 import { indexedDbPersistence } from "triple-sdk/client";
 
 const client = new TripleClient({
-  schema,
+  app,
   transport,
-  actor: me,
+  auth: me,
   persistence: indexedDbPersistence({ name: "app" }),
 });
 await client.ready; // one read, then the cache is in memory

@@ -9,11 +9,11 @@ import { HttpTransport, TripleClient } from "../sdk/client/index.ts";
 import { Query } from "../sdk/shared/query.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { newId } from "../sdk/shared/transaction.ts";
-import { DEMO_TEAM, DEMO_USER, OTHER_USER, schema, Team, Todo, User } from "./shared/schema.ts";
+import { DEMO_TEAM, DEMO_USER, OTHER_USER, app, Member, memberId, Todo, User } from "./shared/schema.ts";
 
 const api = process.env.SMOKE_API ?? "http://localhost:3000/api";
 const connect = () =>
-  new TripleClient({ schema, transport: new HttpTransport(api) });
+  new TripleClient({ app, transport: new HttpTransport(api) });
 
 const myTodos = Query.from(Todo)
   .where("owner", { _id: DEMO_USER })
@@ -95,7 +95,7 @@ log("unrelated write", `notifications ${quiet} → ${notifications} (user/name i
 await client.transact((tx) => tx.delete(id));
 log("delete", `${todos.data.length} todos, row gone: ${row() === undefined}`);
 
-// §4.5: a create missing a required field is refused — passes policy (owner is
+// §4.5: a create missing a required field is refused — passes the rules (owner is
 // me), fails the schema guarantee (no `completed`)
 const partial = await client
   .transact((tx) => {
@@ -107,10 +107,10 @@ const partial = await client
   .catch((error: Error) => error.message);
 log("required field", partial);
 
-// policy: another user's data never arrives
+// rules: another user's data never arrives
 const everything = JSON.stringify(client.snapshot());
 log(
-  "policy",
+  "rules",
   `Ada's todo in the cache: ${everything.includes("Ada's private todo")}, ` +
     `${client.size} of the server's triples cached`,
 );
@@ -149,14 +149,6 @@ const wrongEntity = await client
   .catch((error: Error) => error.message);
 log("wrong entity", wrongEntity);
 
-// §4.5 + §9.1: deleting a user other subjects still require is refused —
-// referential integrity from required refs plus authoritative delete
-const refInt = await client
-  .transact((tx) => tx.delete(DEMO_USER))
-  .then(() => "ALLOWED")
-  .catch((error: Error) => error.message);
-log("ref integrity", refInt);
-
 // §11.4: rows keep object identity across re-runs when unchanged
 const [rowA, rowB] = [todos.data[0]!, todos.data[1]!];
 await client.transact((tx) => (tx.edit(Todo, rowB._id).completed = !rowB.completed));
@@ -165,14 +157,27 @@ log("row identity", `untouched row kept identity: ${rowA2 === rowA}`);
 
 // §10.6: leaving the team is a permission change — and it arrives as a delta.
 // The synthesized removes clean everything membership granted out of the cache.
-await client.transact((tx) => tx.edit(Team, DEMO_TEAM).member.remove({ _id: DEMO_USER }));
+await client.transact((tx) => tx.delete(memberId(DEMO_TEAM, DEMO_USER)));
 log("leave team", `${teamTodos.data.length} team todos left — revocation reached the cache live`);
 
 const rejoin = await client
-  .transact((tx) => tx.edit(Team, DEMO_TEAM).member.push({ _id: DEMO_USER }))
+  .transact((tx) => {
+    tx.edit(Member, memberId(DEMO_TEAM, DEMO_USER)).team = { _id: DEMO_TEAM };
+    tx.edit(Member, memberId(DEMO_TEAM, DEMO_USER)).user = { _id: DEMO_USER };
+  })
   .then(() => "ALLOWED")
   .catch((error: Error) => error.message);
 log("rejoin", `${rejoin} — you cannot grant yourself back in`);
+
+// §4.5 + §9.1: deleting a user other subjects still require is refused —
+// referential integrity from required refs plus authoritative delete. After
+// leaving the team: while a membership row names the user, the delete would
+// also clear that row's `user`, and the member rules refuse that first.
+const refInt = await client
+  .transact((tx) => tx.delete(DEMO_USER))
+  .then(() => "ALLOWED")
+  .catch((error: Error) => error.message);
+log("ref integrity", refInt);
 
 // §13: presence and the ephemeral fast path
 await settle();

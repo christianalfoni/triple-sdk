@@ -5,20 +5,19 @@
  * an unknown hash is an error. There is no path that evaluates a string.
  *
  * Watches with the same hash, the same args, and the same access class share
- * one execution. The class is what the policy reads: `where({ field: me })`
+ * one execution. The class is what the rules read: `where({ field: me })`
  * binds the actor, a `pick` binds the link keys — the teams they belong to.
  * A function that reads `me` from its context is also keyed by the caller.
- * A closure `Policy` is the escape hatch: unshared, and it wins when it is installed.
  *
  * A commit probes the topic index by hash: (E), (E, A), (A, V), (Model, A),
  * and — only for that attribute — the sorted ranges. One write re-runs each
  * matching execution once. The new result is sent only when it changed.
  */
 
-import { createReadFilter, canSeeSubject, type Policy } from "./policy.ts";
+import type { Guard } from "./guard.ts";
 import { accessAllows, accessGrants } from "../shared/access.ts";
 import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
-import { subjectEntityName, type AppSchema } from "../shared/schema.ts";
+import { FieldBuilder, collectionName, isMany, manyTarget, refTarget, subjectEntityName, type BuiltSchema } from "../shared/schema.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
@@ -35,8 +34,12 @@ import {
   defaultFnLimits,
   encodedInRange,
   executeFunctionQuery,
+  collectionsNamed,
   executionKey,
   hashResult,
+  perCallerModels,
+  reachesPerCaller,
+  setReachedModels,
   parseWireHash,
   keyAV,
   keyAVA,
@@ -56,8 +59,9 @@ import {
 
 export type FnServer = {
   readonly storage: StorageAdapter;
-  readonly policy?: Policy;
-  readonly app: AppSchema;
+  /** Every access check the server makes. Absent when the app has no rules. */
+  readonly guard?: Guard;
+  readonly built: BuiltSchema;
   readonly acceptedSchemas: ReadonlySet<string>;
   /** Commit any writes that arrived while a re-run was in progress. */
   flushPending?: () => void;
@@ -78,10 +82,11 @@ type Exec = {
   query: AnyFunctionQuery;
   pointKeys: string[];
   ranges: SealedReadSet["ranges"];
+  /** The run's keys before widening, when it widened and they were few enough to ship. */
+  exact?: readonly string[];
   result: unknown;
   resultJson: string;
   triples: Triple[];
-  factsKey: string;
   version: number;
   /** Recent triple sets, oldest first, so a cursor still in the window diffs. */
   history: { version: number; triples: Triple[] }[];
@@ -421,6 +426,7 @@ export class FunctionQueryHost {
         reset: true,
         triples: exec.triples,
         covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
+        ...(exec.exact ? { exact: [...exec.exact] } : {}),
       });
     }
   }
@@ -443,14 +449,16 @@ export class FunctionQueryHost {
     exec.pointKeys = [...out.read.keys];
     exec.ranges = out.read.ranges;
     exec.widened = out.read.widened;
+    if (out.read.exact) exec.exact = out.read.exact;
+    else delete exec.exact;
     const resultChanged = out.resultJson !== exec.resultJson;
-    const facts = factKey(out.triples);
-    const factsChanged = facts !== exec.factsKey;
-    const previous = exec.triples;
+    // The exact difference, once: whether the facts changed, and what to send.
+    // A sorted copy of the whole set just to compare it cost a sort per re-run.
+    const diff = diffTriples(exec.triples, out.triples);
+    const factsChanged = diff.added.length > 0 || diff.removed.length > 0;
     exec.result = out.result;
     exec.resultJson = out.resultJson;
     exec.triples = out.triples;
-    exec.factsKey = facts;
     exec.version = version;
     exec.snapshot = undefined;
     if (factsChanged) {
@@ -463,7 +471,6 @@ export class FunctionQueryHost {
       return;
     }
     if (resultChanged) this.stats.delivered++;
-    const diff = diffTriples(previous, out.triples);
     if (profiling) profileAdd("diffHash", performance.now() - diffedAt);
     const message: FnUpdateMessage = {
       kind: "fn",
@@ -473,6 +480,7 @@ export class FunctionQueryHost {
       cursor: version,
       resultHash: hashResult(out.resultJson),
       covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
+      ...(exec.exact ? { exact: [...exec.exact] } : {}),
       reset: false,
       ...(resultChanged ? { result: out.result } : {}),
       ...(factsChanged ? { added: diff.added, removed: diff.removed } : {}),
@@ -485,18 +493,32 @@ export class FunctionQueryHost {
     // Nothing is watching. A seed still walks every triple through the store,
     // and that scan holds the event loop until it finishes.
     if (this.#byKey.size === 0 && this.#ranges.size === 0) return out;
+    // A row's (attribute, value) pairs, from the store and from this commit,
+    // gathered once per written entity. Asking the store and walking the whole
+    // commit once per changed attribute was quadratic in the commit's size.
+    const pairs = new Map<Id, Set<string>>();
+    const pairsOf = (entity: Id): Set<string> => {
+      let found = pairs.get(entity);
+      if (found) return found;
+      found = new Set();
+      for (const [, predicate, value] of this.server.storage.match([entity, undefined, undefined])) {
+        found.add(`${predicate}\u0000${encodeValue(value)}`);
+      }
+      pairs.set(entity, found);
+      return found;
+    };
+    for (const triple of [...delta.added, ...delta.removed]) {
+      pairsOf(triple[0]).add(`${triple[1]}\u0000${encodeValue(triple[2])}`);
+    }
     for (const change of writeChanges(delta)) {
       this.#collect(out, KEY_ALL);
       this.#collect(out, keyE(change.entity));
       this.#collect(out, keyEA(change.entity, change.attribute));
       this.#collect(out, keyMA(change.attribute));
       for (const value of change.values) this.#collect(out, keyAV(change.attribute, value));
-      for (const [, predicate, value] of this.server.storage.match([change.entity, undefined, undefined])) {
-        this.#collect(out, keyAVA(predicate, encodeValue(value), change.attribute));
-      }
-      for (const triple of [...delta.added, ...delta.removed]) {
-        if (triple[0] !== change.entity) continue;
-        this.#collect(out, keyAVA(triple[1], encodeValue(triple[2]), change.attribute));
+      for (const pair of pairsOf(change.entity)) {
+        const split = pair.indexOf("\u0000");
+        this.#collect(out, keyAVA(pair.slice(0, split), pair.slice(split + 1), change.attribute));
       }
       const ranges = this.#ranges.get(change.attribute);
       if (!ranges) continue;
@@ -632,10 +654,10 @@ export class FunctionQueryHost {
       query,
       pointKeys: [...out.read.keys],
       ranges: out.read.ranges,
+      ...(out.read.exact ? { exact: out.read.exact } : {}),
       result: out.result,
       resultJson: out.resultJson,
       triples: out.triples,
-      factsKey: factKey(out.triples),
       version: this.server.storage.version,
       history: [{ version: this.server.storage.version, triples: out.triples }],
       widened: out.read.widened,
@@ -660,13 +682,14 @@ export class FunctionQueryHost {
         query,
         args,
         store: this.server.storage,
-        schema: this.server.app,
+        schema: this.server.built,
         limits: this.#limits,
         widen: true,
-        access: (log) => this.#access(log, actor),
+        access: (log) => this.#access(log, actor, query),
         actor,
         cache,
         written,
+        shared: !query.readsMe,
       });
       if (this.server.storage.version === version) return out;
     }
@@ -676,20 +699,25 @@ export class FunctionQueryHost {
     );
   }
 
-  #access(log: Parameters<typeof recordingReadable>[1], actor: Id) {
-    const policy = this.server.policy;
+  #access(log: Parameters<typeof recordingReadable>[1], actor: Id, query?: AnyFunctionQuery) {
     const recording: Readable = recordingReadable(this.server.storage, log);
-    if (policy) {
-      const filter = createReadFilter(recording, policy, actor);
-      return {
-        canSee: (subject: Id) => canSeeSubject(recording, policy, actor, subject),
-        allow: (triple: Triple) => filter(triple),
-      };
-    }
+    // A run shared between callers must not meet a row whose read rules answer
+    // per caller: the source reading said it could not, so if it does, the
+    // run fails instead of answering for everyone.
+    const accessKey = this.#grants.get(actor)?.key ?? "";
+    const forbidden =
+      query && !query.readsMe && !reachesPerCaller(query, accessKey) ? new Set(perCallerModels(accessKey)) : undefined;
     return {
       actor,
       canSee: (subject: Id) => {
-        const entity = this.server.app.entities[subjectEntityName(subject)];
+        const name = subjectEntityName(subject);
+        if (forbidden?.has(name)) {
+          throw new FnQueryError(
+            "failed",
+            `Function query "${query!.hash}" reached ${name}, whose read rules answer per caller, in a run shared between callers.`,
+          );
+        }
+        const entity = this.server.built.entities[name];
         if (!entity) return false;
         return accessAllows(recording, entity, actor, subject);
       },
@@ -720,11 +748,7 @@ export class FunctionQueryHost {
   }
 
   #computeGrants(actor: Id): { key: string; deps: SealedReadSet } {
-    // A closure policy can branch on anything it reads. It is not a class.
-    if (this.server.policy) {
-      return { key: `closure:${actor}`, deps: { keys: new Set(), ranges: [], widened: false } };
-    }
-    return accessGrants(this.server.storage, this.server.app, actor);
+    return accessGrants(this.server.storage, this.server.built, actor);
   }
 
   #require(hash: string): AnyFunctionQuery {
@@ -733,6 +757,7 @@ export class FunctionQueryHost {
       throw new SchemaMismatchError();
     }
     const query = this.#registry.get(parsed.ast);
+    if (query) this.#reach(query);
     if (!query) {
       throw new FnQueryError(
         "unknown_query",
@@ -741,6 +766,59 @@ export class FunctionQueryHost {
     }
     return query;
   }
+
+  /**
+   * Which models this query can reach on the schema the server runs: the
+   * collections its source names, and every model a ref or relation leads to
+   * from those. A query that cannot reach a per-caller model shares its run.
+   */
+  #reach(query: AnyFunctionQuery): void {
+    const built = this.server.built;
+    if (this.#reachedOn.get(query) === built) return;
+    this.#reachedOn.set(query, built);
+    const named = collectionsNamed(query.fn);
+    if (named === "all") {
+      setReachedModels(query, "all");
+      return;
+    }
+    const byCollection = new Map<string, string>();
+    const byEntity = new Map<object, string>();
+    for (const [name, entity] of Object.entries(built.entities)) {
+      byCollection.set(collectionName(name), name);
+      byEntity.set(entity, name);
+    }
+    const reached = new Set<string>();
+    const queue: string[] = [];
+    for (const collection of named) {
+      const name = byCollection.get(collection);
+      if (name === undefined) {
+        setReachedModels(query, "all");
+        return;
+      }
+      queue.push(name);
+    }
+    while (queue.length > 0) {
+      const name = queue.pop()!;
+      if (reached.has(name)) continue;
+      reached.add(name);
+      const entity = built.entities[name];
+      if (!entity) continue;
+      for (const builder of Object.values(entity)) {
+        const target = isMany(builder) ? manyTarget(builder) : builder instanceof FieldBuilder ? refTarget(builder) : undefined;
+        if (!target) continue;
+        const next = byEntity.get(target);
+        // A target this schema does not hold under a name: assume anything.
+        if (next === undefined) {
+          setReachedModels(query, "all");
+          return;
+        }
+        queue.push(next);
+      }
+    }
+    setReachedModels(query, reached);
+  }
+
+  readonly #reachedOn = new WeakMap<object, object>();
 
   #checkSchema(schema: string): void {
     if (!this.server.acceptedSchemas.has(schema)) throw new SchemaMismatchError();
@@ -818,6 +896,7 @@ export class FunctionQueryHost {
       resultHash: hashResult(exec.resultJson),
       covered,
       ...(exec.widened ? { widened: true } : {}),
+      ...(exec.exact ? { exact: [...exec.exact] } : {}),
     };
     if (since === exec.version) return { ...base, reset: false, added: [], removed: [] };
     const from = since === undefined ? undefined : exec.history.find((snap) => snap.version === since);
@@ -854,6 +933,7 @@ export class FunctionQueryHost {
       reset: true,
       triples: out.triples,
       ...(out.read.widened ? { widened: true } : {}),
+      ...(out.read.exact ? { exact: [...out.read.exact] } : {}),
     };
   }
 }
@@ -869,10 +949,6 @@ function actorFrom(exec: Exec): Id {
 }
 
 const FACT_HISTORY = 8;
-
-function factKey(triples: Triple[]): string {
-  return triples.map(tripleKey).sort().join("\n");
-}
 
 function diffTriples(prev: Triple[], next: Triple[]): { added: Triple[]; removed: Triple[] } {
   const before = new Map(prev.map((triple) => [tripleKey(triple), triple]));

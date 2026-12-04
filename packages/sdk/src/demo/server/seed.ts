@@ -1,15 +1,24 @@
 import type { TripleServer } from "../../sdk/server/server.ts";
-import { DEMO_TEAM, DEMO_USER, OTHER_USER, Team, Todo, User } from "../shared/schema.ts";
+import { DEMO_AUTH, DEMO_TEAM, DEMO_USER, memberId, OTHER_AUTH, OTHER_USER, Member, Team, Todo, User, app } from "../shared/schema.ts";
 
 export function seed(server: TripleServer): void {
   const tx = server.transaction();
 
+  // The callers. In production the server writes these from a verified token
+  // with `server.auth.upsert`; the seed writes them in the same transaction.
+  tx.edit(app.$Auth, DEMO_AUTH).email = "christian@demo.test";
+  tx.edit(app.$Auth, OTHER_AUTH).email = "ada@demo.test";
+
   tx.edit(User, DEMO_USER).name = "Christian";
+  tx.edit(User, DEMO_USER).auth = { _id: DEMO_AUTH };
   tx.edit(User, OTHER_USER).name = "Ada";
+  tx.edit(User, OTHER_USER).auth = { _id: OTHER_AUTH };
 
   tx.edit(Team, DEMO_TEAM).name = "Platform";
-  tx.edit(Team, DEMO_TEAM).member.push({ _id: DEMO_USER });
-  tx.edit(Team, DEMO_TEAM).member.push({ _id: OTHER_USER });
+  tx.edit(Member, memberId(DEMO_TEAM, DEMO_USER)).team = { _id: DEMO_TEAM };
+  tx.edit(Member, memberId(DEMO_TEAM, DEMO_USER)).user = { _id: DEMO_USER };
+  tx.edit(Member, memberId(DEMO_TEAM, OTHER_USER)).team = { _id: DEMO_TEAM };
+  tx.edit(Member, memberId(DEMO_TEAM, OTHER_USER)).user = { _id: OTHER_USER };
 
   tx.create(Todo, {
     text: "Understand what a triple is",

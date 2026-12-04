@@ -93,7 +93,7 @@ await timed("whereId (1 of 20k)", 20, () =>
   q(toPayload(Query.from(Todo).whereId("todo_b7").select({ text: true }) as never)));
 await timed("ordered window, 50 of 20k", 20, () =>
   q(toPayload(Query.from(Todo).where("owner", { _id: DEMO_USER }).orderBy("text").limit(50).select({ text: true }) as never)));
-await timed("1k rows, policy-filtered", 10, () =>
+await timed("1k rows, rules-filtered", 10, () =>
   q(toPayload(Query.from(Todo).where("owner", { _id: DEMO_USER }).whereGreater("text", "task 19000").select({ text: true, completed: true }) as never)));
 await timed("write round-trip (3 triples, ack)", 20, () =>
   transact(`w${Math.random()}`, [
