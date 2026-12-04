@@ -883,6 +883,12 @@ export class TripleClient {
       view: () => this.#view(),
       empty: () => this.#confirmed.size === 0 && this.#pending.length === 0,
       pendingCount: () => this.#pending.length,
+      pendingOverlaps: (read) =>
+        this.#pending.some((entry) =>
+          overlapsReadSet(read, entry.delta, (entity, predicate) =>
+            this.#view().match([entity, predicate, undefined]).map((triple) => encodeValue(triple[2])),
+          ),
+        ),
       connect: () => this.connect(),
       request: (message) => {
         const send = this.#transport.fn;

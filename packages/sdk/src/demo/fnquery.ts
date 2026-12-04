@@ -15,9 +15,11 @@ import { TripleServer } from "../sdk/server/server.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import {
   FnQueryError,
+  coveredKeys,
   defineRegistry,
   overlapsReadSet,
   Query,
+  readSetFromCovered,
   wireHash,
   type SealedReadSet,
 } from "../sdk/shared/fnquery.ts";
@@ -155,6 +157,7 @@ async function main(): Promise<void> {
   await testRowCondition();
   await testNestedWhere();
   await testCoverage();
+  await testFirstPaint();
   await testMutations();
   await testCollab();
   console.log("\nfunction queries: all checks passed");
@@ -1639,6 +1642,245 @@ async function testCoverage(): Promise<void> {
   await testWarm(server);
   await testReconnect(server);
   await testPersistence(server);
+}
+
+async function testFirstPaint(): Promise<void> {
+  const parsed = readSetFromCovered(
+    ["ea\u0000issue_a1\u0000issue/status", "rg\u0000issue/updatedAt\u0000\u000010\u000020\u0000"],
+    true,
+  );
+  check(
+    "a range key is restored as a range",
+    parsed.ranges.length === 1 &&
+      parsed.ranges[0]?.predicate === "issue/updatedAt" &&
+      parsed.ranges[0]?.gte === "10" &&
+      parsed.ranges[0]?.lt === "20" &&
+      parsed.ranges[0]?.gt === undefined &&
+      parsed.ranges[0]?.lte === undefined &&
+      parsed.widened === true,
+  );
+  check(
+    "a point key stays a point",
+    parsed.keys.has("ea\u0000issue_a1\u0000issue/status") && parsed.keys.size === 1,
+  );
+  check(
+    "covered keys round-trip",
+    JSON.stringify(coveredKeys(parsed)) ===
+      JSON.stringify(["ea\u0000issue_a1\u0000issue/status", "rg\u0000issue/updatedAt\u0000\u000010\u000020\u0000"].sort()),
+  );
+
+  let runs = 0;
+  const counted = app.query(async (db, { auth }) => {
+    runs++;
+    const open = await db.issues.where({ owner: auth?._id, status: Query.not("done") });
+    return open.length;
+  });
+  const server = serverFor({
+    registry: defineRegistry({
+      [counted.hash]: counted,
+      [inWindow.hash]: inWindow,
+    }),
+  });
+  seed(server);
+
+  const held = { fn: false, write: false };
+  const fnWaiters: (() => void)[] = [];
+  const writeWaiters: (() => void)[] = [];
+  const client = new TripleClient({
+    schema,
+    actor: "user_a",
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => {
+        if (held.write) await new Promise<void>((resolve) => writeWaiters.push(resolve));
+        return server.transact(message, "user_a");
+      },
+      broadcast: async () => {},
+      fn: async (message) => {
+        if (held.fn) await new Promise<void>((resolve) => fnWaiters.push(resolve));
+        return message.watch
+          ? server.functions.watch(message, "user_a")
+          : server.functions.run(message, "user_a");
+      },
+      fnUnwatch: async (message) => {
+        server.functions.unwatch(message, "user_a");
+      },
+      deltas: () => () => {},
+    },
+  });
+
+  const cold = client.watch(counted);
+  await cold.ready;
+  check(
+    "a cold watch paints the server result",
+    cold.status === "confirmed" && cold.data === 2,
+    `${cold.status} ${String(cold.data)} ${cold.error?.message ?? ""}`,
+  );
+  check("a cold watch does not re-run on the client", runs === 1, String(runs));
+  check(
+    "the server triples are stored",
+    cold.facts.length > 0 && client.snapshot().some((triple) => triple[0] === "issue_a1"),
+    String(cold.facts.length),
+  );
+  check(
+    "the stored cover rebuilds the same keys",
+    JSON.stringify(coveredKeys(readSetFromCovered(cold.syncedKeys))) === JSON.stringify([...cold.syncedKeys].sort()),
+  );
+
+  const beforeSecond = runs;
+  held.fn = true;
+  const second = client.watch(counted);
+  await second.ready;
+  check(
+    "a covered watch still answers locally",
+    second.status === "local" && second.data === 2,
+    `${second.status} ${String(second.data)}`,
+  );
+  check("that local answer is one execution", runs === beforeSecond + 1, String(runs));
+  held.fn = false;
+  for (const release of fnWaiters.splice(0)) release();
+  for (let i = 0; i < 40 && second.status !== "confirmed"; i++) await Promise.resolve();
+  check("the second watch then paints the server result", second.status === "confirmed" && second.data === 2);
+  check("painting the second watch does not re-run", runs === beforeSecond + 1, String(runs));
+
+  held.write = true;
+  const closing = client.transact((tx) => {
+    tx.edit(Issue, "issue_a1").status = "done";
+  });
+  await flush();
+  check("a painted watch applies a later optimistic write", cold.data === 1 && second.data === 1, `${cold.data} ${second.data}`);
+  check("the optimistic result stays local", cold.status === "local" && second.status === "local", `${cold.status} ${second.status}`);
+  for (const release of writeWaiters.splice(0)) release();
+  held.write = false;
+  await closing;
+  await flush();
+  check("the ack keeps the optimistic count", cold.data === 1 && second.data === 1, `${cold.status} ${cold.data} ${second.data}`);
+
+  const titled = new TripleClient({
+    schema,
+    actor: "user_a",
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => {
+        if (held.write) await new Promise<void>((resolve) => writeWaiters.push(resolve));
+        return { kind: "reject" as const, mutationId: message.mutationId, reason: "no" };
+      },
+      broadcast: async () => {},
+      fn: async (message) => {
+        if (held.fn) await new Promise<void>((resolve) => fnWaiters.push(resolve));
+        return message.watch
+          ? server.functions.watch(message, "user_a")
+          : server.functions.run(message, "user_a");
+      },
+      fnUnwatch: async (message) => {
+        server.functions.unwatch(message, "user_a");
+      },
+      deltas: () => () => {},
+    },
+  });
+  held.fn = true;
+  held.write = true;
+  const beforeTitle = runs;
+  const titleWatch = titled.watch(counted);
+  const titleWrite = titled.transact((tx) => {
+    tx.edit(Issue, "issue_a1").title = "Renamed";
+  });
+  await flush();
+  held.fn = false;
+  for (const release of fnWaiters.splice(0)) release();
+  await titleWatch.ready;
+  check(
+    "a title write does not force the first re-run",
+    titleWatch.status === "confirmed" && titleWatch.data === 1 && runs === beforeTitle,
+    `${titleWatch.status} ${String(titleWatch.data)} runs ${runs} before ${beforeTitle}`,
+  );
+  held.write = false;
+  for (const release of writeWaiters.splice(0)) release();
+  await catches(titleWrite);
+
+  const overlapping = new TripleClient({
+    schema,
+    actor: "user_a",
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async () => new Promise(() => {}),
+      broadcast: async () => {},
+      fn: async (message) => {
+        if (held.fn) await new Promise<void>((resolve) => fnWaiters.push(resolve));
+        return message.watch
+          ? server.functions.watch(message, "user_a")
+          : server.functions.run(message, "user_a");
+      },
+      fnUnwatch: async (message) => {
+        server.functions.unwatch(message, "user_a");
+      },
+      deltas: () => () => {},
+    },
+  });
+  const warmed = overlapping.watch(counted);
+  await warmed.ready;
+  held.fn = true;
+  const during = overlapping.watch(counted);
+  await during.ready;
+  check("the in-flight watch is local", during.status === "local" && during.data === 1, `${during.status} ${during.data}`);
+  const stuck = overlapping.transact((tx) => {
+    tx.edit(Issue, "issue_a3").status = "done";
+  });
+  await flush();
+  check("the optimistic write lands before the server", during.data === 0, String(during.data));
+  const afterOptimistic = runs;
+  held.fn = false;
+  for (const release of fnWaiters.splice(0)) release();
+  for (let i = 0; i < 40 && runs === afterOptimistic; i++) await Promise.resolve();
+  await flush();
+  check(
+    "a pending status write keeps the local re-run",
+    during.status === "local" && during.data === 0 && runs > afterOptimistic,
+    `${during.status} ${String(during.data)} runs ${runs} after ${afterOptimistic}`,
+  );
+  void stuck;
+
+  const ranged = client.watch(inWindow);
+  await ranged.ready;
+  check(
+    "a range watch paints the server rows",
+    ranged.status === "confirmed" && JSON.stringify(ranged.data) === JSON.stringify(["issue_a2", "issue_b1"]),
+    `${ranged.status} ${JSON.stringify(ranged.data)}`,
+  );
+  check(
+    "the range key was restored",
+    (ranged.readSet()?.ranges.length ?? 0) > 0 &&
+      JSON.stringify(coveredKeys(readSetFromCovered(ranged.syncedKeys))) === JSON.stringify([...ranged.syncedKeys].sort()),
+  );
+  held.write = true;
+  const moving = client.transact((tx) => {
+    tx.edit(Issue, "issue_a1").updatedAt = 15;
+  });
+  await flush();
+  check(
+    "a painted range watch sees a local write",
+    ranged.status === "local" && JSON.stringify(ranged.data) === JSON.stringify(["issue_a1", "issue_a2", "issue_b1"]),
+    `${ranged.status} ${JSON.stringify(ranged.data)}`,
+  );
+  held.write = false;
+  for (const release of writeWaiters.splice(0)) release();
+  await moving;
+  await flush();
+  check(
+    "the range ack keeps the new window",
+    JSON.stringify(ranged.data) === JSON.stringify(["issue_a1", "issue_a2", "issue_b1"]),
+    `${ranged.status} ${JSON.stringify(ranged.data)}`,
+  );
+
+  cold.close();
+  second.close();
+  ranged.close();
+  titleWatch.close();
+  warmed.close();
+  during.close();
+  client.disconnect();
+  titled.disconnect();
+  overlapping.disconnect();
 }
 
 async function testGrace(server: TripleServer): Promise<void> {

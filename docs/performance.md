@@ -87,7 +87,22 @@ Joining a stream does not message the other streams. Presence notifies only the 
 | 5,000 | 1,164.59 ms | 1,248.03 ms | 4.20 ms | 6.20 ms | 1 | 23.82 | 458.2 MB | 481.5 MB | 1,250 / 1,250 |
 | 10,000 | 2,120.47 ms | 2,238.77 ms | 10.27 ms | 56.65 ms | 1 | 144.98 | 605.2 MB | 609.0 MB | 2,500 / 2,500 |
 
-Node v22.23.5, on the machine that produced this file. `yjs` is installed for collaborative text and is not on this path. Every subscriber became ready. Every team-0 sample updated. Re-runs stay 1 because the 50 members of the written team share one execution. The table below is a different machine: one GitHub-hosted runner.
+Node v22.23.5, on the faster machine that produced the table above. `yjs` is installed for collaborative text and is not on this path. Every subscriber became ready. Every team-0 sample updated. Re-runs stay 1 because the 50 members of the written team share one execution. The table below is a different machine: one GitHub-hosted runner.
+
+### Painting the first result
+
+A watch's first server response is painted onto the client when no pending mutation overlaps that read set. The triples are still stored, so a later local run and an offline open see them. A pending mutation that overlaps the read set still re-runs the query locally, and the optimistic value stays.
+
+Same herd, measured again on this machine (Node v22.23.5), one process per size. Wall is the time from the start of the subscribe loop until every `ready` promise has settled. Executions count entries into the query function, on the server and on the client. Confirmed is watches at `confirmed` whose value is 25. Before, the client re-ran the query on the synced triples. After, it paints the server result.
+
+| subscribers | wall before | wall after | p50 before | p50 after | p99 before | p99 after | executions before | executions after | confirmed before | confirmed after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 186.35 ms | 171.03 ms | 180.53 ms | 164.85 ms | 184.00 ms | 168.48 ms | 120 | 20 | 100 | 100 |
+| 1,000 | 4,195.92 ms | 4,299.05 ms | 4,166.77 ms | 4,272.06 ms | 4,191.34 ms | 4,293.50 ms | 1,020 | 20 | 1,000 | 1,000 |
+| 5,000 | 98,976.94 ms | 95,410.86 ms | 98,859.81 ms | 95,292.86 ms | 98,963.78 ms | 95,395.02 ms | 5,020 | 20 | 5,000 | 5,000 |
+| 10,000 | 421,102.21 ms | 410,951.94 ms | 420,903.04 ms | 410,734.42 ms | 421,081.17 ms | 410,930.94 ms | 20 | 20 | 0 | 0 |
+
+At 100, 1,000, and 5,000 every watch confirmed with the right count. The query runs 20 times, once per team. At 5,000 that is about 3.6 seconds less wall than the re-run, out of about 99 seconds. The rest is opening the clients and storing the synced triples. At 1,000 the two walls differ by about 100 ms, inside the run-to-run spread. At 10,000 the server query reads 20,001 triples, past the limit of 20,000, and every watch settles on that error. Confirmed stays 0. The server raises before a result exists, so the execution count stays at the 20 server attempts.
 
 ### Same runner, one-write herd
 
