@@ -21,7 +21,6 @@ import type { AckMessage, MutateMessage, RejectMessage } from "../shared/protoco
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import { subjectEntityName } from "../shared/schema.ts";
 import type { Id, Readable, Triple } from "../shared/types.ts";
-import { createReadFilter } from "./policy.ts";
 import type { TripleServer } from "./server.ts";
 import { tracePhase } from "./writetrace.ts";
 
@@ -200,10 +199,6 @@ export class MutationHost {
   #visible(subject: Id, actor: Id, view: Readable = this.server.storage): boolean {
     const triples = view.match([subject, undefined, undefined]);
     if (triples.length === 0) return true;
-    if (this.server.policy) {
-      const filter = createReadFilter(view, this.server.policy, actor);
-      return triples.some((triple) => filter(triple));
-    }
     const entity = this.server.built.entities[subjectEntityName(subject)];
     if (!entity) return false;
     return accessAllows(view, entity, actor, subject);

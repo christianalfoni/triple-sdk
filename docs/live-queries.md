@@ -6,11 +6,11 @@ The access class is what the caller's roles read. A membership role (`"team.memb
 
 A membership change recomputes the class and moves that caller's watches. Joining a team delivers the rows. Leaving drops them. The people who were already on the destination class do not re-run just because someone joined, unless the write also overlaps the query's own read set.
 
-No rules and no closure policy means one class for everyone: `*`. Same args, one execution.
+No rules means one class for everyone: `*`. Same args, one execution.
 
 ## What does not share
 
-A closure `Policy` is per caller. The class is `closure:<caller>`. The server cannot see that two closures would have returned the same rows, so it does not try. If a policy is installed, the roles are not consulted.
+A read list with a callback (`(row, { auth }) => boolean`) is per caller, like a direct role. The server cannot see that two callers would get the same rows from a function, so it does not try. The class is per app, so one such list puts every query of the app on per-caller runs.
 
 Different args are different executions. A function that may read `auth` is keyed by the caller as well, so Ada and Bea do not share it even when their grants match. The server decides this from the function's parameters before it runs, and errs toward "reads": a function is shared only when it has no context parameter, destructures one without `auth`, or names one (`_ctx`) its body never uses. If a shared run touches `auth` anyway, the run fails instead of answering for everyone.
 

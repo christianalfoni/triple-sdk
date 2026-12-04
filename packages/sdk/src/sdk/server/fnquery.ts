@@ -5,17 +5,15 @@
  * an unknown hash is an error. There is no path that evaluates a string.
  *
  * Watches with the same hash, the same args, and the same access class share
- * one execution. The class is what the policy reads: `where({ field: me })`
+ * one execution. The class is what the rules read: `where({ field: me })`
  * binds the actor, a `pick` binds the link keys — the teams they belong to.
  * A function that reads `me` from its context is also keyed by the caller.
- * A closure `Policy` is the escape hatch: unshared, and it wins when it is installed.
  *
  * A commit probes the topic index by hash: (E), (E, A), (A, V), (Model, A),
  * and — only for that attribute — the sorted ranges. One write re-runs each
  * matching execution once. The new result is sent only when it changed.
  */
 
-import { createReadFilter, createSubjectFilter, type Policy } from "./policy.ts";
 import type { Guard } from "./guard.ts";
 import { accessAllows, accessGrants } from "../shared/access.ts";
 import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
@@ -57,7 +55,6 @@ import {
 
 export type FnServer = {
   readonly storage: StorageAdapter;
-  readonly policy?: Policy;
   /** Every access check the server makes. Absent when the app has no rules. */
   readonly guard?: Guard;
   readonly built: BuiltSchema;
@@ -699,16 +696,7 @@ export class FunctionQueryHost {
   }
 
   #access(log: Parameters<typeof recordingReadable>[1], actor: Id) {
-    const policy = this.server.policy;
     const recording: Readable = recordingReadable(this.server.storage, log);
-    if (policy) {
-      const filter = createReadFilter(recording, policy, actor);
-      const canSee = createSubjectFilter(recording, policy, actor);
-      return {
-        canSee,
-        allow: (triple: Triple) => filter(triple),
-      };
-    }
     return {
       actor,
       canSee: (subject: Id) => {
@@ -743,10 +731,6 @@ export class FunctionQueryHost {
   }
 
   #computeGrants(actor: Id): { key: string; deps: SealedReadSet } {
-    // A closure policy can branch on anything it reads. It is not a class.
-    if (this.server.policy) {
-      return { key: `closure:${actor}`, deps: { keys: new Set(), ranges: [], widened: false } };
-    }
     return accessGrants(this.server.storage, this.server.built, actor);
   }
 

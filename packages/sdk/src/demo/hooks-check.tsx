@@ -21,13 +21,14 @@ const { TripleClient } = await import("../sdk/client/client.ts");
 const { createHooks } = await import("../sdk/client/react.ts");
 const { Query } = await import("../sdk/shared/query.ts");
 const { Transaction } = await import("../sdk/shared/transaction.ts");
-const { app, Todo, User, DEMO_USER } = await import("./shared/schema.ts");
-const { policy } = await import("./server/policy.ts");
+const { app, Todo, User, DEMO_AUTH, DEMO_USER } = await import("./shared/schema.ts");
 type Transport = import("../sdk/client/transport.ts").Transport;
 
-const server = new TripleServer({ app, policy, storage: new MemoryStorage() });
+const server = new TripleServer({ app, storage: new MemoryStorage() });
 const seed = new Transaction(server.schema, server.storage);
+seed.edit(app.$Auth, DEMO_AUTH).email = "christian@demo.test";
 seed.edit(User, DEMO_USER).name = "Christian";
+seed.edit(User, DEMO_USER).auth = { _id: DEMO_AUTH };
 seed.edit(Todo, "todo_h1").text = "hook it up";
 seed.edit(Todo, "todo_h1").completed = false;
 seed.edit(Todo, "todo_h1").owner = { _id: DEMO_USER };
@@ -37,11 +38,11 @@ seed.edit(Todo, "todo_h2").owner = { _id: DEMO_USER };
 server.commit(seed);
 
 const transport: Transport = {
-  query: async (message) => server.query(message, DEMO_USER),
-  transact: async (message) => server.transact(message, DEMO_USER),
+  query: async (message) => server.query(message, DEMO_AUTH),
+  transact: async (message) => server.transact(message, DEMO_AUTH),
   broadcast: async () => {},
   deltas: (getSince, onMessage) =>
-    server.subscribe(DEMO_USER, onMessage, getSince() > 0 ? getSince() : undefined),
+    server.subscribe(DEMO_AUTH, onMessage, getSince() > 0 ? getSince() : undefined),
 };
 const client = new TripleClient({ app, transport });
 client.connect();

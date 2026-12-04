@@ -39,16 +39,16 @@ These numbers are from `pnpm --filter triple-sdk fn:bench` in this tree, in one 
 
 The function number is shared server executions, not client renders. Main's number is client `rematerialize` calls. A title write re-runs every main query that selected `title`. The function did not read `title`, so it does not re-run.
 
-## Access class versus a closure
+## Access class versus a read callback
 
 1,000 subscribers across 20 teams, 50 per team, each watching their team's issues. The write is a title change on one team.
 
 | system | re-runs | ms / write |
 | --- | ---: | ---: |
 | membership role `team.members.user.auth` | 1 | 2.57 |
-| closure policy, per actor | 50 | 24.15 |
+| read callback `(row) => row.team !== undefined` | 50 | 24.15 |
 
-The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. The access class turns those 50 into one execution. The closure cannot, because the server will not guess that two functions agree.
+The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. The access class turns those 50 into one execution. The callback cannot, because the server will not guess that a function answers the same for two callers. These rows were measured with the closure policy that callbacks replaced; `pnpm fn:bench` on this machine in December 2026, with the callback, gave the same shape: 1 re-run in 1.18 ms against 50 in 8.08 ms.
 
 ## Time to first result
 

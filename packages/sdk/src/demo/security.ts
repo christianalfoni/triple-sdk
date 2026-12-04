@@ -868,6 +868,174 @@ async function testCompareRoles(): Promise<void> {
   check("…and the docs, through the ref", seen.includes(JSON.stringify(["Plan"])), seen.join(" "));
 }
 
+/** A role path through a `.multiple()` ref holds for every item, not only the first. */
+async function testMultipleRefRole(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const Team = AppSchema.from({ name: Schema.string(), member: Schema.ref(User).multiple() })
+    .roles({ member: "member.auth" })
+    .rules({ read: ["member"], update: ["member"] });
+  const app = AppSchema.build({ user: User, team: Team });
+  const names = app.query(async (db) => (await db.teams.where({ name: "Platform" })).length);
+  const server = new TripleServer({ app, queries: defineRegistry({ [names.hash]: names }) });
+  server.auth.upsert("a", { isAdmin: false });
+  server.auth.upsert("b", { isAdmin: false });
+  server.auth.upsert("c", { isAdmin: false });
+  const seed = server.transaction();
+  for (const who of ["a", "b", "c"]) {
+    seed.edit(User, `user_${who}`).name = who;
+    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+  }
+  const team = seed.edit(Team, "team_1");
+  team.name = "Platform";
+  team.member.push({ _id: "user_a" });
+  team.member.push({ _id: "user_b" });
+  server.commit(seed);
+  const watch = async (actor: string) =>
+    (await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: names.hash, args: {}, watch: true }, actor)).result;
+  check("multiple ref: the first member sees the team", (await watch("$Auth_a")) === 1);
+  check("…the second member does too", (await watch("$Auth_b")) === 1);
+  check("…and a non-member does not", (await watch("$Auth_c")) === 0);
+}
+
+/**
+ * A callback in a rules list: the rule a role cannot say. Here a document is
+ * readable when its clearance is at most the caller's level, which no path or
+ * comparison expresses (it is a less-than, against a number on the sign-in).
+ */
+async function testRuleCallbacks(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean(), level: Schema.number() } });
+  const Doc = AppSchema.from({ title: Schema.string(), clearance: Schema.number(), status: Schema.string() })
+    .roles({ admin: "$auth.isAdmin" })
+    .rules({
+      read: ["admin", (row, { auth }) => auth !== null && (row.clearance ?? 0) <= auth.level],
+      update: [
+        (row, { auth, after }) => auth !== null && (row.clearance ?? 0) <= auth.level && after?.status !== "archived",
+      ],
+    });
+  const Broken = AppSchema.from({ title: Schema.string() }).rules({
+    read: [
+      () => {
+        throw new Error("a bug in a rule");
+      },
+    ],
+  });
+  const app = AppSchema.build({ doc: Doc, broken: Broken });
+  const titles = app.query(async (db) => (await db.docs.where({ status: "open" }).select({ title: true })).map((row) => row.title).sort());
+  const brokenCount = app.query(async (db) => (await db.brokens.where({ title: "x" })).length);
+  const edit = app.mutation(async (db, _ctx, args: { id: string; title: string; status: string }) => {
+    await db.docs.update(args.id, { title: args.title, status: args.status });
+  });
+  const server = new TripleServer({
+    app,
+    queries: defineRegistry({ [titles.hash]: titles, [brokenCount.hash]: brokenCount }),
+    mutations: defineMutations({ [edit.hash]: edit }),
+  });
+  server.auth.upsert("low", { isAdmin: false, level: 1 });
+  server.auth.upsert("high", { isAdmin: false, level: 5 });
+  const seed = server.transaction();
+  for (const [id, title, clearance] of [["doc_public", "Public", 0], ["doc_secret", "Secret", 3]] as const) {
+    const doc = seed.edit(Doc, id);
+    doc.title = title;
+    doc.clearance = clearance;
+    doc.status = "open";
+  }
+  seed.edit(Broken, "broken_1").title = "x";
+  server.commit(seed);
+
+  const watch = (hash: string, actor: string) =>
+    server.functions.watch({ kind: "fn", schema: app.schema.hash, hash, args: {}, watch: true }, actor);
+  check("callback: level 1 sees the public doc only", JSON.stringify((await watch(titles.hash, "$Auth_low")).result) === JSON.stringify(["Public"]));
+  check("…level 5 sees both", JSON.stringify((await watch(titles.hash, "$Auth_high")).result) === JSON.stringify(["Public", "Secret"]));
+  check("a callback that throws denies", (await watch(brokenCount.hash, "$Auth_low")).result === 0);
+
+  // Same flags, different answers: the two callers cannot share a run.
+  server.functions.resetStats();
+  const retitle = server.transaction();
+  retitle.edit(Doc, "doc_public").title = "Public, again";
+  server.commit(retitle);
+  await server.functions.idle();
+  check("a read callback is checked per caller: one re-run each", server.functions.stats.runs === 2, `${server.functions.stats.runs} re-runs`);
+
+  // The stream: a write to the secret doc reaches level 5, not level 1.
+  const got = new Map<string, Triple[]>([["$Auth_low", []], ["$Auth_high", []]]);
+  for (const actor of got.keys()) {
+    server.subscribe(actor, (message: StreamMessage) => {
+      if (message.kind === "delta") got.get(actor)!.push(...message.delta.added);
+    });
+  }
+  const secret = server.transaction();
+  secret.edit(Doc, "doc_secret").title = "Secret, revised";
+  server.commit(secret);
+  await tick();
+  check("the stream sends the secret doc to level 5", has(got.get("$Auth_high")!, "doc/title"));
+  check("…and not to level 1", !has(got.get("$Auth_low")!, "doc/title"), JSON.stringify(got.get("$Auth_low")));
+
+  const run = (actor: string, args: { id: string; title: string; status: string }, n: number) =>
+    server.mutations.run(
+      { kind: "mutate", schema: app.schema.hash, hash: edit.hash, args, seed: { now: n, nonce: `0000cb${n}` }, mutationId: `cb${n}` },
+      actor,
+    );
+  check("level 1 cannot edit the secret doc", (await run("$Auth_low", { id: "doc_secret", title: "mine", status: "open" }, 1)).kind === "reject");
+  check("level 5 can", (await run("$Auth_high", { id: "doc_secret", title: "ours", status: "open" }, 2)).kind === "ack");
+  check("a write callback sees the row as it lands: archiving is refused", (await run("$Auth_high", { id: "doc_secret", title: "ours", status: "archived" }, 3)).kind === "reject");
+
+  // `level` is not named by any role, but a callback reads it: raising it
+  // changes what the caller sees.
+  const frames: unknown[] = [];
+  server.functions.attach("$Auth_low", (message: StreamMessage) => {
+    if (message.kind === "fn") frames.push((message as { result?: unknown }).result);
+  });
+  server.auth.upsert("low", { isAdmin: false, level: 5 });
+  await server.functions.idle();
+  await tick();
+  const seen = frames.map((frame) => JSON.stringify(frame));
+  check("raising an auth field a callback reads shows the secret doc", seen.includes(JSON.stringify(["Public, again", "ours"])), seen.join(" "));
+
+  // The callback's source text is part of the schema's fingerprint. A value
+  // it closes over is not: only the text is hashed.
+  const hashOf = (read: (row: { clearance?: number }, context: { auth: { level: number } | null }) => boolean) => {
+    const Other = Schema.configure({ auth: { level: Schema.number() } });
+    const Page = Other.from({ clearance: Schema.number() }).rules({ read: [read] });
+    return Other.build({ page: Page }).schema.hash;
+  };
+  const below = hashOf((row, { auth }) => (row.clearance ?? 0) < (auth?.level ?? 0));
+  const atMost = hashOf((row, { auth }) => (row.clearance ?? 0) <= (auth?.level ?? 0));
+  check("a different callback body is a different schema", below !== atMost, `${below} ${atMost}`);
+  let refused = "";
+  try {
+    AppSchema.from({ title: Schema.string() }).rules({ read: [42 as never] });
+  } catch (cause) {
+    refused = cause instanceof Error ? cause.message : String(cause);
+  }
+  // A callback only in a write list leaves reads shared.
+  {
+    const WriteSchema = Schema.configure({ auth: { orgId: Schema.string(), email: Schema.string() } });
+    const Ticket = WriteSchema.from({ title: Schema.string(), orgId: Schema.string() })
+      .roles({ sameOrg: ["$auth.orgId", "=", "orgId"] })
+      .rules({ read: ["sameOrg"], update: [(row, { auth }) => auth?.orgId === row.orgId] });
+    const writeApp = WriteSchema.build({ ticket: Ticket });
+    const count = writeApp.query(async (db) => (await db.tickets.where({ orgId: "acme" }).select({ title: true })).map((row) => row.title));
+    const writeServer = new TripleServer({ app: writeApp, queries: defineRegistry({ [count.hash]: count }) });
+    writeServer.auth.upsert("ann", { orgId: "acme", email: "ann@acme.test" });
+    writeServer.auth.upsert("amy", { orgId: "acme", email: "amy@acme.test" });
+    const ticketSeed = writeServer.transaction();
+    ticketSeed.edit(Ticket, "ticket_1").title = "One";
+    ticketSeed.edit(Ticket, "ticket_1").orgId = "acme";
+    writeServer.commit(ticketSeed);
+    for (const actor of ["$Auth_ann", "$Auth_amy"]) {
+      await writeServer.functions.watch({ kind: "fn", schema: writeApp.schema.hash, hash: count.hash, args: {}, watch: true }, actor);
+    }
+    writeServer.functions.resetStats();
+    const again = writeServer.transaction();
+    again.edit(Ticket, "ticket_1").title = "One, again";
+    writeServer.commit(again);
+    await writeServer.functions.idle();
+    check("a callback only in a write list keeps reads shared", writeServer.functions.stats.runs === 1, `${writeServer.functions.stats.runs} re-runs`);
+  }
+  check("a rules entry that is not a name, clause or callback is refused", refused.includes("=> boolean"), refused);
+}
+
 /**
  * `after`: what must hold on the row as a write leaves it. Ada may move her
  * issue only to a team she is in, and its status only moves forward.
@@ -1041,6 +1209,8 @@ export async function testSecurity(): Promise<void> {
   await testAfterConditions();
   await testMutationWhere();
   await testCompareRef();
+  await testRuleCallbacks();
+  await testMultipleRefRole();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

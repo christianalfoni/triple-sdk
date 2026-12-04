@@ -17,13 +17,26 @@ import { Transaction } from "../sdk/shared/transaction.ts";
 import { Schema, type FieldBuilder } from "../sdk/shared/schema.ts";
 import { Query, runQuery } from "../sdk/shared/query.ts";
 import { tripleKey } from "../sdk/shared/value.ts";
-import { policy } from "./server/policy.ts";
-import { Team, Todo, User, app as demoApp } from "./shared/schema.ts";
+import { Member, Team, Todo, User, app as demoApp, memberId } from "./shared/schema.ts";
 import { TripleClient } from "../sdk/client/client.ts";
 import type { Transport } from "../sdk/client/transport.ts";
 import type { DeltaMessage } from "../sdk/shared/protocol.ts";
 
 const AppSchema = Schema.configure();
+
+/** A demo user and the `$Auth` row it signs in as. The caller is `$Auth_<name>`. */
+function seedUser(tx: Transaction, name: string, display: string): string {
+  const auth = `$Auth_${name}`;
+  tx.edit(demoApp.$Auth, auth).email = `${name}@demo.test`;
+  tx.edit(User, `user_${name}`).name = display;
+  tx.edit(User, `user_${name}`).auth = { _id: auth };
+  return auth;
+}
+
+function seedMember(tx: Transaction, team: string, user: string): void {
+  tx.edit(Member, memberId(team, user)).team = { _id: team };
+  tx.edit(Member, memberId(team, user)).user = { _id: user };
+}
 
 // Deterministic PRNG so a failure is reproducible.
 let seed = 42;
@@ -33,13 +46,12 @@ const pick = <T>(xs: T[]): T => xs[Math.floor(rnd() * xs.length)]!;
 function run(label: string, storage: StorageAdapter, retainLog?: number): void {
   const server = new TripleServer({
     app: demoApp,
-    policy,
     storage,
     ...(retainLog !== undefined ? { retainLog } : {}),
   });
-  const actor = "user_inv";
+  const user = "user_inv";
   const boot = new Transaction(server.schema, server.storage);
-  boot.edit(User, actor).name = "Invariant";
+  const actor = seedUser(boot, "inv", "Invariant");
   server.commit(boot);
 
   const alive: string[] = [];
@@ -53,7 +65,7 @@ function run(label: string, storage: StorageAdapter, retainLog?: number): void {
       const id = `todo_inv${created++}`;
       tx.edit(Todo, id).text = `t${i}`;
       tx.edit(Todo, id).completed = false;
-      tx.edit(Todo, id).owner = { _id: actor };
+      tx.edit(Todo, id).owner = { _id: user };
       alive.push(id);
     } else if (roll < 0.55) {
       tx.edit(Todo, pick(alive)).text = `renamed ${i}`;
@@ -174,16 +186,16 @@ for (const ext of ["", "-wal", "-shm"]) rmSync(dbPath + ext, { force: true });
 // empty envelope — but the envelope names no author: who wrote something you
 // cannot see is not yours to know either. The push is the turn after the commit.
 await new Promise<void>((resolve) => {
-  const server = new TripleServer({ app: demoApp, policy });
+  const server = new TripleServer({ app: demoApp });
   const received: DeltaMessage[] = [];
-  server.subscribe("user_outsider", (message) => {
+  server.subscribe("$Auth_outsider", (message) => {
     if (message.kind === "delta") received.push(message);
   });
   const secret = server.transaction();
   secret.edit(Todo, "todo_secret").text = "mine alone";
   secret.edit(Todo, "todo_secret").completed = false;
   secret.edit(Todo, "todo_secret").owner = { _id: "user_owner" };
-  server.commit(secret, "user_owner");
+  server.commit(secret, "$Auth_owner");
   setImmediate(() => {
     const envelope = received[0];
     const versionOnly =
@@ -223,13 +235,13 @@ await new Promise<void>((resolve) => {
 // owner's team todo (the field override), but renaming it stays owner-only
 // (the entity rule).
 {
-  const server = new TripleServer({ app: demoApp, policy, storage: new MemoryStorage() });
+  const server = new TripleServer({ app: demoApp, storage: new MemoryStorage() });
   const seedTx = new Transaction(server.schema, server.storage);
-  seedTx.edit(User, "user_owner").name = "Owner";
-  seedTx.edit(User, "user_mate").name = "Mate";
+  seedUser(seedTx, "owner", "Owner");
+  const mate = seedUser(seedTx, "mate", "Mate");
   seedTx.edit(Team, "team_t").name = "T";
-  seedTx.edit(Team, "team_t").member.push({ _id: "user_owner" });
-  seedTx.edit(Team, "team_t").member.push({ _id: "user_mate" });
+  seedMember(seedTx, "team_t", "user_owner");
+  seedMember(seedTx, "team_t", "user_mate");
   seedTx.edit(Todo, "todo_shared").text = "shared work";
   seedTx.edit(Todo, "todo_shared").completed = false;
   seedTx.edit(Todo, "todo_shared").owner = { _id: "user_owner" };
@@ -241,7 +253,7 @@ await new Promise<void>((resolve) => {
     build(tx);
     return server.transact(
       { kind: "transact", schema: server.schemaHash, mutationId, operations: tx.build().operations },
-      "user_mate",
+      mate,
     );
   };
   const toggle = asMate("ov1", (tx) => (tx.edit(Todo, "todo_shared").completed = true));
@@ -256,13 +268,13 @@ await new Promise<void>((resolve) => {
 // §10.6 — visibility repair on CATCH-UP: a revocation that happens while a
 // client is OFFLINE reaches it at reconnect — evicted by id, never by value.
 await (async () => {
-  const server = new TripleServer({ app: demoApp, policy, storage: new MemoryStorage() });
+  const server = new TripleServer({ app: demoApp, storage: new MemoryStorage() });
   const seedTx = new Transaction(server.schema, server.storage);
-  seedTx.edit(User, "user_owner2").name = "Owner";
-  seedTx.edit(User, "user_mate2").name = "Mate";
+  const owner = seedUser(seedTx, "owner2", "Owner");
+  const mateAuth = seedUser(seedTx, "mate2", "Mate");
   seedTx.edit(Team, "team_r").name = "R";
-  seedTx.edit(Team, "team_r").member.push({ _id: "user_owner2" });
-  seedTx.edit(Team, "team_r").member.push({ _id: "user_mate2" });
+  seedMember(seedTx, "team_r", "user_owner2");
+  seedMember(seedTx, "team_r", "user_mate2");
   seedTx.edit(Todo, "todo_secret").text = "the roadmap";
   seedTx.edit(Todo, "todo_secret").completed = false;
   seedTx.edit(Todo, "todo_secret").owner = { _id: "user_owner2" };
@@ -277,7 +289,7 @@ await (async () => {
       server.subscribe(actor, onMessage, getSince() > 0 ? getSince() : undefined),
   });
 
-  const mate = new TripleClient({ app: demoApp, transport: inProcess("user_mate2") });
+  const mate = new TripleClient({ app: demoApp, transport: inProcess(mateAuth) });
   mate.connect();
   const live = mate.watch(
     Query.from(Todo).where("team", { _id: "team_r" }).select({ text: true }),
@@ -290,8 +302,8 @@ await (async () => {
 
   mate.disconnect(); // offline…
   const revoke = new Transaction(server.schema, server.storage);
-  revoke.edit(Team, "team_r").member.remove({ _id: "user_mate2" });
-  server.commit(revoke, "user_owner2");
+  revoke.delete(memberId("team_r", "user_mate2"));
+  server.commit(revoke, owner);
   mate.connect(); // …and back, with a cursor from before the revocation
 
   const rows = (): number => live.data.length;

@@ -358,7 +358,28 @@ type ClauseBase<R, E extends EntityDef> = {
 /** A read entry: roles and a where on the row. No `after`: a read has no row "as it lands". */
 export type RuleClause<R, E extends EntityDef> = ClauseBase<R, E> & { readonly after?: never };
 
-export type RuleTerm<R, E extends EntityDef> = RoleNames<R> | RuleClause<R, E>;
+/** The row a rule callback is given: its own fields, refs as `{ _id }`. A field the row does not have is undefined. */
+export type RuleRow<E> = { readonly _id: string } & {
+  readonly [K in keyof E as E[K] extends FieldBuilder<FieldType, boolean, boolean, unknown, unknown> ? K : never]?: ValueOfField<E[K]>;
+};
+
+/**
+ * A rule the roles cannot say, as a function of the row and the caller:
+ * `(row, { auth }) => row.title.startsWith(auth.prefix)`. It allows when it
+ * returns true. A write list's callback is also given `after`, the row as
+ * the write leaves it.
+ *
+ * The engine cannot read a function, so it cannot tell that two callers get
+ * the same answer: a read list with a callback is checked per caller, and a
+ * query whose app has one is not shared between callers. Prefer roles; use a
+ * callback for the rule a role cannot express.
+ */
+export type RuleCallback<E, A> = (
+  row: RuleRow<E>,
+  context: { readonly auth: AuthFieldsOf<A> | null; readonly after?: RuleRow<E> },
+) => boolean;
+
+export type RuleTerm<R, E extends EntityDef, A = {}> = RoleNames<R> | RuleClause<R, E> | RuleCallback<E, A>;
 
 /**
  * A write entry. `roles` and `where` are judged on the row before the write
@@ -366,18 +387,21 @@ export type RuleTerm<R, E extends EntityDef> = RoleNames<R> | RuleClause<R, E>;
  * an issue only to a team you are in: `{ roles: ["owner"], after: { roles: ["teammate"] } }`.
  * A status that only moves forward: `{ where: { status: "open" }, after: { where: { status: ["open", "done"] } } }`.
  */
-export type WriteTerm<R, E extends EntityDef> = RoleNames<R> | (ClauseBase<R, E> & { readonly after?: ClauseBase<R, E> });
+export type WriteTerm<R, E extends EntityDef, A = {}> =
+  | RoleNames<R>
+  | (ClauseBase<R, E> & { readonly after?: ClauseBase<R, E> })
+  | RuleCallback<E, A>;
 
-/** Each verb is a list of role names and row clauses. Any entry allows. */
-export type RuleList<R extends Record<string, unknown>, E extends EntityDef> = {
-  read?: readonly RuleTerm<R, E>[];
-  create?: readonly WriteTerm<R, E>[];
-  update?: readonly WriteTerm<R, E>[];
-  delete?: readonly RuleTerm<R, E>[];
+/** Each verb is a list of role names, row clauses and callbacks. Any entry allows. */
+export type RuleList<R extends Record<string, unknown>, E extends EntityDef, A = {}> = {
+  read?: readonly RuleTerm<R, E, A>[];
+  create?: readonly WriteTerm<R, E, A>[];
+  update?: readonly WriteTerm<R, E, A>[];
+  delete?: readonly RuleTerm<R, E, A>[];
   fields?: {
     [field: string]: {
-      read?: readonly RuleTerm<R, E>[];
-      write?: readonly WriteTerm<R, E>[];
+      read?: readonly RuleTerm<R, E, A>[];
+      write?: readonly WriteTerm<R, E, A>[];
     };
   };
 };
@@ -411,13 +435,13 @@ type AuthFieldsOf<A> = {
   readonly [K in keyof A]: OptionalField<A[K]> extends true ? ValueOfField<A[K]> | undefined : ValueOfField<A[K]>;
 };
 
-type Ruled<F extends EntityDef, R extends Record<string, unknown>> = F & {
-  rules<const Spec extends RuleList<R, F>>(spec: Spec): F & ListMarks<Spec>;
+type Ruled<F extends EntityDef, R extends Record<string, unknown>, A> = F & {
+  rules<const Spec extends RuleList<R, F, A>>(spec: Spec): F & ListMarks<Spec>;
 };
 
 export type AuthModel<F extends EntityDef, A> = F & {
-  roles<const R extends Record<string, RoleValue<F, A>>>(spec: R): Ruled<F, R>;
-  rules<const Spec extends RuleList<Record<string, never>, F>>(spec: Spec): F & ListMarks<Spec>;
+  roles<const R extends Record<string, RoleValue<F, A>>>(spec: R): Ruled<F, R, A>;
+  rules<const Spec extends RuleList<Record<string, never>, F, A>>(spec: Spec): F & ListMarks<Spec>;
 };
 
 export function modelRoles(entity: EntityDef): Readonly<Record<string, RoleSpec>> | undefined {
@@ -609,8 +633,22 @@ function checkFields(fields: EntityDef): void {
 /** A role name, or every named role plus a row `where`. */
 type ClauseInput = { readonly roles?: readonly string[]; readonly where?: Readonly<Record<string, unknown>> };
 
-/** A role name, or a clause. In a write list a clause may add `after`: what must hold on the row as it lands. */
-export type RuleTermInput = string | (ClauseInput & { readonly after?: ClauseInput });
+/** A rule callback as the engine calls it. */
+export type RuleCallbackInput = (
+  row: { readonly _id: string; readonly [field: string]: unknown },
+  context: { readonly auth: { readonly _id: string; readonly [field: string]: unknown } | null; readonly after?: { readonly _id: string; readonly [field: string]: unknown } },
+) => boolean;
+
+/** A role name, a clause, or a callback. In a write list a clause may add `after`: what must hold on the row as it lands. */
+export type RuleTermInput = string | (ClauseInput & { readonly after?: ClauseInput }) | RuleCallbackInput;
+
+/** Does any list in these rules hold a callback? */
+export function hasCallback(list: RuleListInput, reads = false): boolean {
+  const groups: (readonly RuleTermInput[] | undefined)[] = reads
+    ? [list.read, ...Object.values(list.fields ?? {}).map((bits) => bits?.read)]
+    : [list.read, list.create, list.update, list.delete, ...Object.values(list.fields ?? {}).flatMap((bits) => [bits?.read, bits?.write])];
+  return groups.some((terms) => terms?.some((term) => typeof term === "function") === true);
+}
 
 export type RuleListInput = {
   read?: readonly RuleTermInput[];
@@ -662,12 +700,13 @@ function assertRoleCheck(value: unknown, known: Readonly<Record<string, unknown>
 }
 
 function assertTerm(term: unknown, known: Readonly<Record<string, unknown>>, where: string, after: boolean): void {
+  if (typeof term === "function") return;
   if (typeof term === "string") {
     if (!(term in known)) throw new Error(`rules().${where} names an unknown role "${term}".`);
     return;
   }
   if (term === null || typeof term !== "object" || Array.isArray(term)) {
-    throw new Error(`rules().${where} takes a role name or { roles, where }.`);
+    throw new Error(`rules().${where} takes a role name, { roles, where }, or (row, { auth }) => boolean.`);
   }
   const clause = term as { roles?: unknown; where?: unknown; after?: unknown };
   for (const key of Object.keys(clause)) {
@@ -714,7 +753,10 @@ function compileRuleList(spec: RuleListInput): RuleFn {
     throw new Error("A rule list is evaluated by the engine, against the row.");
   };
   Object.defineProperty(fn, "list", { value: spec });
-  Object.defineProperty(fn, "toString", { value: () => `rules(${JSON.stringify(spec)})` });
+  // A callback is part of the schema's fingerprint by its source text: two
+  // builds that differ in a rule body are different generations.
+  const text = JSON.stringify(spec, (_key, value: unknown) => (typeof value === "function" ? `fn:${String(value)}` : value));
+  Object.defineProperty(fn, "toString", { value: () => `rules(${text})` });
   return fn;
 }
 

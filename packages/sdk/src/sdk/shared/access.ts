@@ -27,6 +27,7 @@ import {
   predicateOf,
   refTarget,
   ruleList,
+  hasCallback,
   type EntityDef,
   type RuleDecision,
   type RuleFn,
@@ -89,6 +90,8 @@ export function accessGrants(
     const reads = [list?.read, ...Object.values(list?.fields ?? {}).map((bits) => bits?.read)];
     for (const terms of reads) {
       if (!terms || grantedByFlags(terms, role)) continue;
+      // A callback can answer differently for every caller.
+      if (terms.some((term) => typeof term === "function")) direct = true;
       for (const roleName of rolesNamed(terms)) {
         const path = roles?.[roleName];
         if (path === undefined) continue;
@@ -278,7 +281,7 @@ function visibilityPaths(entity: EntityDef): DependencyPath[] {
   const reads = [list?.read, ...Object.values(list?.fields ?? {}).map((bits) => bits?.read)];
   for (const terms of reads) {
     for (const term of terms ?? []) {
-      if (typeof term !== "string" && term.where) paths.push(...wherePaths(entity, term.where, []));
+      if (typeof term === "object" && term.where) paths.push(...wherePaths(entity, term.where, []));
     }
   }
   dependencyPaths.set(entity, paths);
@@ -334,8 +337,7 @@ function rootsAlong(path: DependencyPath, triples: readonly Triple[], pre: Reada
             if (step.kind === "ref") {
               for (const [parent] of store.match([undefined, step.predicate, { _id: id }])) next.add(parent);
             } else {
-              const parent = refId(point(store, id, step.predicate));
-              if (parent) next.add(parent);
+              for (const parent of refIds(store, id, step.predicate)) next.add(parent);
             }
           }
         }
@@ -414,7 +416,8 @@ export function uniformAccess(
   };
   for (const term of list.read) {
     // A where reads the row, so a clause with one is asked per row.
-    if (typeof term !== "string" && term.where) continue;
+    // A callback reads the row too.
+    if (typeof term === "function" || (typeof term === "object" && term.where)) continue;
     const names = typeof term === "string" ? [term] : (term.roles ?? []);
     if (names.length > 0 && names.every(holdsForAll)) return true;
   }
@@ -430,6 +433,19 @@ export function flagFields(entities: Record<string, EntityDef>): ReadonlySet<str
   const cached = flagFieldCache.get(entities);
   if (cached) return cached;
   const fields = new Set<string>();
+  // A read callback is given the whole auth row, so any field of it can
+  // change what a caller may see. A write callback is asked at each write,
+  // against the auth row as it is then, so it changes nothing here.
+  const callbacks = Object.values(entities).some((entity) => {
+    const fn = modelRules(entity);
+    const list = fn ? ruleList(fn) : undefined;
+    return list !== undefined && hasCallback(list, true);
+  });
+  if (callbacks) {
+    for (const [field, builder] of Object.entries(entities["$Auth"] ?? {})) {
+      if (builder instanceof FieldBuilder) fields.add(field);
+    }
+  }
   for (const entity of Object.values(entities)) {
     for (const path of Object.values(modelRoles(entity) ?? {})) {
       // Flags, and the auth side of a comparison: both are values on the auth
@@ -506,7 +522,7 @@ function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id, afte
     : undefined;
   const list = ruleList(fn);
   const decision = list
-    ? decideList(store, entity, list, role, subject, after && afterRole ? { store: after, role: afterRole } : undefined)
+    ? decideList(store, entity, list, role, subject, auth, after && afterRole ? { store: after, role: afterRole } : undefined)
     : fn({ auth, role, row: rowOf(store, entity, subject) }) ?? {};
   if (decisions.size > 50_000) decisions.clear();
   decisions.set(key, decision);
@@ -605,6 +621,9 @@ export function signatureFor(
   const flags = flagFields(entities);
   const authRows: Id[] = [];
   const holderSets: Set<string>[] = [];
+  // A row whose read rules hold a callback is filtered for each caller: two
+  // people with the same flags and roles may still get different answers.
+  let perCaller = false;
   for (const subject of subjects) {
     const name = subjectEntityName(subject);
     if (name === "$Auth") {
@@ -613,6 +632,8 @@ export function signatureFor(
     }
     const entity = entities[name];
     if (!entity || !modelRules(entity)) continue;
+    const list = ruleList(modelRules(entity)!);
+    if (list && hasCallback(list, true)) perCaller = true;
     for (const role of Object.values(modelRoles(entity) ?? {})) {
       const compiled = compileRole(entity, role);
       if (compiled.kind !== "path") continue;
@@ -625,7 +646,7 @@ export function signatureFor(
     let bits = "";
     for (const subject of authRows) bits += subject === authId ? "1" : "0";
     for (const holders of holderSets) bits += authId !== undefined && holders.has(authId) ? "1" : "0";
-    return `${flagText(auth, flags)}\u0000${bits}`;
+    return `${flagText(auth, flags)}\u0000${bits}${perCaller ? `\u0000${actor}` : ""}`;
   };
 }
 
@@ -683,8 +704,7 @@ function cachedHolders(store: Readable, path: CompiledPath, subject: Id): Set<st
     const next = new Set<string>();
     for (const id of ids) {
       if (step.kind === "ref") {
-        const target = refId(point(store, id, step.predicate));
-        if (target) next.add(target);
+        for (const target of refIds(store, id, step.predicate)) next.add(target);
       } else {
         for (const [child] of store.match([undefined, step.predicate, { _id: id }])) next.add(child);
       }
@@ -693,8 +713,7 @@ function cachedHolders(store: Readable, path: CompiledPath, subject: Id): Set<st
   }
   const holders = new Set<string>();
   for (const id of ids) {
-    const auth = refId(point(store, id, path.authPredicate));
-    if (auth) holders.add(auth);
+    for (const auth of refIds(store, id, path.authPredicate)) holders.add(auth);
   }
   cache.set(key, holders);
   return holders;
@@ -746,8 +765,7 @@ function forwardToMany(store: Readable, path: CompiledPath, subject: Id, manyAt:
     if (!step || step.kind !== "ref") return new Set();
     const next = new Set<string>();
     for (const id of ids) {
-      const value = refId(point(store, id, step.predicate));
-      if (value) next.add(value);
+      for (const value of refIds(store, id, step.predicate)) next.add(value);
     }
     ids = next;
     if (ids.size === 0) return ids;
@@ -761,8 +779,7 @@ function holdsForward(store: Readable, path: CompiledPath, authId: Id, subject: 
     const next = new Set<string>();
     if (step.kind === "ref") {
       for (const id of ids) {
-        const value = refId(point(store, id, step.predicate));
-        if (value) next.add(value);
+        for (const value of refIds(store, id, step.predicate)) next.add(value);
       }
     } else {
       for (const id of ids) {
@@ -773,7 +790,7 @@ function holdsForward(store: Readable, path: CompiledPath, authId: Id, subject: 
     if (ids.size === 0) return false;
   }
   for (const id of ids) {
-    if (refId(point(store, id, path.authPredicate)) === authId) return true;
+    if (refIds(store, id, path.authPredicate).includes(authId)) return true;
   }
   return false;
 }
@@ -804,8 +821,7 @@ function anchorIds(store: Readable, path: CompiledPath, authId: Id, deps?: Set<s
     } else {
       for (const id of ids) {
         deps?.add(keyEA(id, step.predicate));
-        const value = refId(point(store, id, step.predicate));
-        if (value) next.add(value);
+        for (const value of refIds(store, id, step.predicate)) next.add(value);
       }
     }
     ids = next;
@@ -865,8 +881,7 @@ function compareHolds(store: Readable, role: CompiledCompare, auth: AuthSnap, su
   for (const step of role.steps) {
     const next: Id[] = [];
     for (const id of ids) {
-      const target = refId(point(store, id, step.predicate));
-      if (target) next.push(target);
+      for (const target of refIds(store, id, step.predicate)) next.push(target);
     }
     ids = next;
   }
@@ -918,6 +933,19 @@ function compilePath(root: EntityDef, path: string): CompiledPath {
   return { kind: "path", steps, authPredicate: last.predicate };
 }
 
+/**
+ * Every ref a field holds. A `.multiple()` ref stores one triple per item, so a
+ * role path through it follows each one, as the reverse walk does.
+ */
+function refIds(store: Readable, subject: Id, predicate: string): string[] {
+  const out: string[] = [];
+  for (const [, , value] of store.match([subject, predicate, undefined])) {
+    const id = refId(value);
+    if (id) out.push(id);
+  }
+  return out;
+}
+
 function point(store: Readable, subject: Id, predicate: string): Value | undefined {
   return store.match([subject, predicate, undefined])[0]?.[2];
 }
@@ -952,7 +980,7 @@ export function assertRolePaths(entities: Record<string, EntityDef>): void {
 /** A clause grants from auth booleans alone when every role it names is a flag that holds. A where is ignored here. */
 /** The role names a verb list mentions, as plain entries or inside a clause. */
 function rolesNamed(terms: readonly RuleTermInput[]): string[] {
-  return terms.flatMap((term) => (typeof term === "string" ? [term] : [...(term.roles ?? [])]));
+  return terms.flatMap((term) => (typeof term === "string" ? [term] : typeof term === "function" ? [] : [...(term.roles ?? [])]));
 }
 
 function grantedByFlags(
@@ -961,6 +989,7 @@ function grantedByFlags(
 ): boolean {
   if (!terms) return false;
   return terms.some((term) => {
+    if (typeof term === "function") return false;
     const names = typeof term === "string" ? [term] : term.roles;
     if (!names || names.length === 0) return false;
     return names.every((name) => role[name] === true);
@@ -976,9 +1005,10 @@ function decideList(
   list: RuleListInput,
   role: Readonly<Record<string, boolean>>,
   subject: Id,
+  auth: AuthSnap,
   after?: AfterState,
 ): RuleDecision {
-  const allow = (terms: readonly RuleTermInput[]) => terms.some((term) => termAllows(store, entity, subject, term, role, after));
+  const allow = (terms: readonly RuleTermInput[]) => terms.some((term) => termAllows(store, entity, subject, term, role, auth, after));
   // Each verb is decided when it is read, once: a read check never decides
   // `update`, so it never resolves the roles only `update` names.
   const verbs = (bits: Record<string, readonly RuleTermInput[] | undefined>) =>
@@ -1035,9 +1065,20 @@ function termAllows(
   subject: Id,
   term: RuleTermInput,
   role: Readonly<Record<string, boolean>>,
+  auth: AuthSnap,
   after?: AfterState,
 ): boolean {
   if (typeof term === "string") return role[term] === true;
+  if (typeof term === "function") {
+    // The row is read through the store, so a query's read set records the
+    // fields the callback looked at. Only `true` allows; a throw denies.
+    try {
+      const context = after ? { auth, after: rowOf(after.store, entity, subject) } : { auth };
+      return term(rowOf(store, entity, subject), context) === true;
+    } catch {
+      return false;
+    }
+  }
   const names = term.roles ?? [];
   if (!names.every((name) => role[name] === true)) return false;
   if (term.where && !rowWhere(store, entity, subject, term.where)) return false;
@@ -1158,7 +1199,7 @@ function assertWhereFields(entity: EntityDef, list: RuleListInput): void {
   }
   for (const terms of groups) {
     for (const term of terms ?? []) {
-      if (typeof term !== "string" && term.where) assertWhereShape(entity, term.where);
+      if (typeof term === "object" && term.where) assertWhereShape(entity, term.where);
     }
   }
 }

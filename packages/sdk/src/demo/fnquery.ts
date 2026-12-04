@@ -10,7 +10,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { TripleClient, indexedDbPersistence, memoryPersistence, type Transport } from "../sdk/client/index.ts";
-import { definePolicy } from "../sdk/server/policy.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import {
@@ -31,9 +30,8 @@ import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import { tripleKey } from "../sdk/shared/value.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { renderRegistry, transformQueryModule } from "../sdk/fn/extract.ts";
-import { policy as demoPolicy } from "./server/policy.ts";
 import { seed as demoSeed } from "./server/seed.ts";
-import { app as demoApp } from "./shared/schema.ts";
+import { DEMO_AUTH, app as demoApp } from "./shared/schema.ts";
 import { Issue, User, app, schema } from "./fn/schema.ts";
 import { openForMe } from "./fn/queries.ts";
 import { testMutations } from "./fnmutate.ts";
@@ -71,33 +69,89 @@ const ownerNames = app.query(async (db, { auth }) => {
   return names;
 });
 
-const Policy = definePolicy({ actor: User });
-const policy = Policy.build(schema, {
-  user: Policy.from(User, {
-    read: () => true,
-    create: () => true,
-    update: () => true,
-    delete: () => true,
-  }),
-  issue: Policy.from(Issue, {
-    fields: { owner: true },
-    read: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
-    create: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
-    update: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
-    delete: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
-  }),
+// The same shape as ./fn/schema.ts, with a caller: each user points at the
+// `$Auth` row it signs in as, and an issue is its owner's alone. Users have no
+// `.rules()`, so they stay public. The wire predicates (issue/title, user/name)
+// are the same as the open app's.
+const Guarded = Schema.configure({ auth: { name: Schema.string() }, rawWrites: true });
+const GuardedUser = Guarded.from({
+  name: Schema.string(),
+  auth: Schema.ref("$Auth"),
 });
+const GuardedIssue = Guarded.from({
+  title: Schema.string(),
+  status: Schema.string(),
+  note: Schema.string().optional(),
+  owner: Schema.ref(GuardedUser),
+  updatedAt: Schema.number(),
+})
+  .roles({ owner: "owner.auth" })
+  .rules({ read: ["owner"], update: ["owner"] });
+const guardedApp = Guarded.build({ user: GuardedUser, issue: GuardedIssue });
+
+// The callers of the guarded app. Its user ids stay user_a / user_b in data.
+const AUTH_A = "$Auth_a";
+const AUTH_B = "$Auth_b";
+
+const guardedOpenCount = guardedApp.query(async (db, { auth }) => {
+  if (!auth) return 0;
+  const open = await db.issues.where({ owner: { auth }, status: Query.not("done") });
+  return open.length;
+});
+
+const guardedStatusOf = guardedApp.query(async (db, _ctx, args: { id: string }) => {
+  const issue = await db.issues.get(args.id);
+  return issue ? issue.status : null;
+});
+
+const guardedOpenForMe = guardedApp.query(async (db, { auth }) => {
+  if (!auth) return [];
+  const open = await db.issues.where({ owner: { auth }, status: Query.not("done") }).select({ title: true, status: true });
+  return open.map((issue) => ({ title: issue.title, status: issue.status }));
+});
+
+function guardedServer(): TripleServer {
+  return new TripleServer({
+    app: guardedApp,
+    queries: defineRegistry({
+      [guardedOpenCount.hash]: guardedOpenCount,
+      [guardedStatusOf.hash]: guardedStatusOf,
+      [guardedOpenForMe.hash]: guardedOpenForMe,
+    }),
+  });
+}
+
+/** The same rows as `seed`, plus the `$Auth` rows the users point at. */
+function seedGuarded(server: TripleServer): void {
+  const tx = server.transaction();
+  tx.edit(guardedApp.$Auth, AUTH_A).name = "a";
+  tx.edit(guardedApp.$Auth, AUTH_B).name = "b";
+  tx.edit(GuardedUser, "user_a").name = "Ada";
+  tx.edit(GuardedUser, "user_a").auth = { _id: AUTH_A };
+  tx.edit(GuardedUser, "user_b").name = "Bea";
+  tx.edit(GuardedUser, "user_b").auth = { _id: AUTH_B };
+  for (const [id, owner, title, status, updatedAt] of ISSUES) {
+    const issue = tx.edit(GuardedIssue, id);
+    issue.title = title;
+    issue.status = status;
+    issue.owner = { _id: owner };
+    issue.updatedAt = updatedAt;
+  }
+  server.commit(tx);
+}
+
+function guardedReq(hash: string, args: Record<string, unknown>, watch = false) {
+  return { ...req(hash, args, watch), schema: guardedApp.schema.hash };
+}
 
 function serverFor(options: {
   storage?: StorageAdapter;
-  withPolicy?: boolean;
   limits?: { maxReads?: number; maxMs?: number; maxKeys?: number };
   registry?: ReturnType<typeof defineRegistry>;
 }): TripleServer {
   return new TripleServer({
     app,
     storage: options.storage,
-    ...(options.withPolicy ? { policy } : {}),
     queries: options.registry ?? defineRegistry({
       [openForMe.hash]: openForMe,
       [openCount.hash]: openCount,
@@ -110,17 +164,18 @@ function serverFor(options: {
   });
 }
 
+const ISSUES: readonly [string, string, string, string, number][] = [
+  ["issue_a1", "user_a", "Ship it", "open", 5],
+  ["issue_a2", "user_a", "Wait", "done", 15],
+  ["issue_a3", "user_a", "Later", "open", 50],
+  ["issue_b1", "user_b", "Bea's", "open", 12],
+];
+
 function seed(server: TripleServer): void {
   const tx = server.transaction();
   tx.edit(User, "user_a").name = "Ada";
   tx.edit(User, "user_b").name = "Bea";
-  const rows: [string, string, string, string, number][] = [
-    ["issue_a1", "user_a", "Ship it", "open", 5],
-    ["issue_a2", "user_a", "Wait", "done", 15],
-    ["issue_a3", "user_a", "Later", "open", 50],
-    ["issue_b1", "user_b", "Bea's", "open", 12],
-  ];
-  for (const [id, owner, title, status, updatedAt] of rows) {
+  for (const [id, owner, title, status, updatedAt] of ISSUES) {
     const issue = tx.edit(Issue, id);
     issue.title = title;
     issue.status = status;
@@ -147,7 +202,7 @@ async function main(): Promise<void> {
   await testGroup();
   await testLimits();
   await testAccess();
-  await testDemoPolicy();
+  await testDemoRules();
   await testShare();
   await testClient();
   await testSqliteAgrees();
@@ -387,50 +442,50 @@ async function testLimits(): Promise<void> {
 }
 
 async function testAccess(): Promise<void> {
-  const server = serverFor({ withPolicy: true });
-  seed(server);
-  const own = await server.functions.run(req(openCount.hash, {}), "user_a");
+  const server = guardedServer();
+  seedGuarded(server);
+  const own = await server.functions.run(guardedReq(guardedOpenCount.hash, {}), AUTH_A);
   check("owner sees open issues", own.result === 2);
-  const other = await server.functions.run(req(openCount.hash, {}), "user_b");
+  const other = await server.functions.run(guardedReq(guardedOpenCount.hash, {}), AUTH_B);
   check("the other caller sees only their own", other.result === 1, JSON.stringify(other.result));
 
-  const hidden = await server.functions.run(req(statusOf.hash, { id: "issue_a1" }), "user_b");
+  const hidden = await server.functions.run(guardedReq(guardedStatusOf.hash, { id: "issue_a1" }), AUTH_B);
   check("get past the read rule is null", hidden.result === null);
 
   server.functions.resetStats();
-  const watched = await server.functions.watch(req(openCount.hash, {}, true), "user_a");
-  check("policy does not record unread attributes", watched.result === 2);
+  const watched = await server.functions.watch(guardedReq(guardedOpenCount.hash, {}, true), AUTH_A);
+  check("rules do not record unread attributes", watched.result === 2);
   server.functions.resetStats();
-  rename("issue_a1", "Still shipping", server);
+  const tx = server.transaction();
+  tx.edit(GuardedIssue, "issue_a1").title = "Still shipping";
+  server.commit(tx);
   await settle(server);
-  check("title write stays quiet under policy", server.functions.stats.runs === 0, String(server.functions.stats.runs));
+  check("title write stays quiet under rules", server.functions.stats.runs === 0, String(server.functions.stats.runs));
 }
 
-async function testDemoPolicy(): Promise<void> {
+async function testDemoRules(): Promise<void> {
   const texts = demoApp.query(async (db) => {
     const rows = await db.todos.where({});
     return rows.map((todo) => todo.text).sort();
   });
   const server = new TripleServer({
     app: demoApp,
-    policy: demoPolicy,
     queries: defineRegistry({ [texts.hash]: texts }),
   });
   demoSeed(server);
   const result = await server.functions.run(
     { kind: "fn", schema: server.schemaHash, hash: texts.hash, args: {} },
-    "user_christian",
+    DEMO_AUTH,
   );
   const titles = result.result as string[];
-  check("demo policy hides the private todo", !titles.includes("Ada's private todo"), titles.join(" | "));
-  check("demo policy keeps the team todo", titles.includes("Decide on the traversal design"));
+  check("demo rules hide the private todo", !titles.includes("Ada's private todo"), titles.join(" | "));
+  check("demo rules keep the team todo", titles.includes("Decide on the traversal design"));
 
   const [subject] = server.storage.match([undefined, "todo/text", "Ada's private todo"])[0] ?? [];
   check("private id is in the store", typeof subject === "string");
   const one = demoApp.query(async (db, _ctx, args: { id: string }) => db.todos.get(args.id));
   const server2 = new TripleServer({
     app: demoApp,
-    policy: demoPolicy,
     queries: defineRegistry({ [one.hash]: one }),
   });
   // The second server has its own storage; re-seed.
@@ -438,7 +493,7 @@ async function testDemoPolicy(): Promise<void> {
   const [id] = server2.storage.match([undefined, "todo/text", "Ada's private todo"])[0] ?? [];
   const hidden = await server2.functions.run(
     { kind: "fn", schema: server2.schemaHash, hash: one.hash, args: { id: id! } },
-    "user_christian",
+    DEMO_AUTH,
   );
   check("demo get of a private todo is null", hidden.result === null);
 }
@@ -453,28 +508,28 @@ async function testShare(): Promise<void> {
   flip.edit(Issue, "issue_a1").status = "done";
   open.commit(flip);
   await settle(open);
-  check("no policy: two callers share one re-run", open.functions.stats.runs === 1, String(open.functions.stats.runs));
+  check("no rules: two callers share one re-run", open.functions.stats.runs === 1, String(open.functions.stats.runs));
 
-  const closed = serverFor({ withPolicy: true });
-  seed(closed);
-  await closed.functions.watch(req(openCount.hash, {}, true), "user_a");
-  await closed.functions.watch(req(openCount.hash, {}, true), "user_a");
+  const closed = guardedServer();
+  seedGuarded(closed);
+  await closed.functions.watch(guardedReq(guardedOpenCount.hash, {}, true), AUTH_A);
+  await closed.functions.watch(guardedReq(guardedOpenCount.hash, {}, true), AUTH_A);
   closed.functions.resetStats();
   const again = closed.transaction();
-  again.edit(Issue, "issue_a3").status = "done";
+  again.edit(GuardedIssue, "issue_a3").status = "done";
   closed.commit(again);
   await settle(closed);
   check("same actor shares one re-run", closed.functions.stats.runs === 1, String(closed.functions.stats.runs));
 
-  const split = serverFor({ withPolicy: true });
-  seed(split);
-  await split.functions.watch(req(openCount.hash, {}, true), "user_a");
-  await split.functions.watch(req(openCount.hash, {}, true), "user_b");
+  const split = guardedServer();
+  seedGuarded(split);
+  await split.functions.watch(guardedReq(guardedOpenCount.hash, {}, true), AUTH_A);
+  await split.functions.watch(guardedReq(guardedOpenCount.hash, {}, true), AUTH_B);
   split.functions.resetStats();
   const third = split.transaction();
   // Owner is the attribute both reads scanned. A status write would not overlap
   // the caller who was filtered out before touching status.
-  third.edit(Issue, "issue_a1").owner = { _id: "user_b" };
+  third.edit(GuardedIssue, "issue_a1").owner = { _id: "user_b" };
   split.commit(third);
   await settle(split);
   check("two actors re-run separately", split.functions.stats.runs === 2, String(split.functions.stats.runs));
@@ -2353,8 +2408,8 @@ async function testSchemaChange(): Promise<void> {
 }
 
 async function testUnreadableResync(): Promise<void> {
-  const server = serverFor({ withPolicy: true });
-  seed(server);
+  const server = guardedServer();
+  seedGuarded(server);
   let releaseNet: () => void = () => {};
   const gate = new Promise<void>((resolve) => {
     releaseNet = resolve;
@@ -2365,6 +2420,9 @@ async function testUnreadableResync(): Promise<void> {
     version: 9,
     epoch: 4,
     triples: [
+      // The owner's auth link, so the local run can match `owner: { auth }`.
+      ["user_a", "user/auth", { _id: AUTH_A }],
+      ["user_b", "user/auth", { _id: AUTH_B }],
       ["issue_a1", "issue/title", "Ship it"],
       ["issue_a1", "issue/status", "open"],
       ["issue_a1", "issue/owner", { _id: "user_a" }],
@@ -2377,20 +2435,20 @@ async function testUnreadableResync(): Promise<void> {
     covered: ["old"],
   });
   const reader = new TripleClient({
-    app,
-    auth: "user_a",
+    app: guardedApp,
+    auth: AUTH_A,
     persistence: cache,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
-      transact: async (message) => server.transact(message, "user_a"),
+      query: async (message) => server.query(message, AUTH_A),
+      transact: async (message) => server.transact(message, AUTH_A),
       broadcast: async () => {},
       fn: async (message) => {
         seen.push(message);
         await gate;
-        return server.functions.watch(message, "user_a");
+        return server.functions.watch(message, AUTH_A);
       },
       fnUnwatch: async (message) => {
-        server.functions.unwatch(message, "user_a");
+        server.functions.unwatch(message, AUTH_A);
       },
       deltas: () => () => {},
     },
@@ -2401,7 +2459,7 @@ async function testUnreadableResync(): Promise<void> {
     reader.snapshot().some((triple) => triple[0] === "issue_a1") &&
       reader.snapshot().some((triple) => triple[0] === "issue_b1"),
   );
-  const live = reader.watch(openForMe);
+  const live = reader.watch(guardedOpenForMe);
   await settled(() => live.data !== undefined && seen.length === 1);
   const painted = live.data as { title: string }[] | undefined;
   check(

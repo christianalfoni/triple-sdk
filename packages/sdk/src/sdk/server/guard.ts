@@ -3,8 +3,7 @@
  * row, or make a write, and which rows a write may have moved in or out of
  * someone's view.
  *
- * Two implementations answer it. A closure `Policy` (the escape hatch), and the
- * `.roles()` / `.rules()` on the models. Every path the server has — function
+ * The `.roles()` / `.rules()` on the models answer it. Every path the server has — function
  * queries, declarative queries, raw transacts, the delta stream, catch-up
  * replay, collaborative text, ephemeral broadcasts — asks the guard, so a rule
  * written on a model holds on all of them.
@@ -22,10 +21,9 @@ import {
 } from "../shared/access.ts";
 import { modelRules, subjectEntityName, type BuiltSchema } from "../shared/schema.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
-import { canSeeSubject, checkWrite, createFilterFactory, type Policy } from "./policy.ts";
 
 export type Guard = {
-  readonly kind: "policy" | "roles";
+  readonly kind: "roles";
   /**
    * One factory per store state, shared across callers: fan-out builds one for
    * the state before a write and one for after, then asks it per subscriber.
@@ -58,36 +56,6 @@ export type Guard = {
     signature: (actor: Id) => string;
   };
 };
-
-export function policyGuard(policy: Policy): Guard {
-  return {
-    kind: "policy",
-    filterFactory: (store) => createFilterFactory(store, policy),
-    canSee: (store, actor, subject) => canSeeSubject(store, policy, actor, subject),
-    checkWrite: (store, actor, delta, deleted) => checkWrite(store, policy, actor, delta, deleted),
-    affected(delta, pre, post) {
-      const affected = new Set<Id>();
-      for (const [subject, predicate] of [...delta.added, ...delta.removed]) {
-        const paths = policy.dependencies.get(predicate);
-        if (!paths) continue;
-        for (const path of paths) {
-          let level = new Set<Id>([subject]);
-          for (let i = path.length - 1; i >= 0; i--) {
-            const refPredicate = path[i]!;
-            const next = new Set<Id>();
-            for (const mid of level) {
-              for (const [s] of pre.match([undefined, refPredicate, { _id: mid }])) next.add(s);
-              for (const [s] of post.match([undefined, refPredicate, { _id: mid }])) next.add(s);
-            }
-            level = next;
-          }
-          for (const root of level) affected.add(root);
-        }
-      }
-      return affected;
-    },
-  };
-}
 
 /**
  * The roles on the models, as a guard. Undefined when no model has rules: an

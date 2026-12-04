@@ -79,8 +79,24 @@ db.issues.get(id).select({
 
 `true` reads one triple. A nested object follows a ref or a many-relation. The result type is that shape. A field with its own read rule is `T | undefined`. Fields you leave out are not in the read set, so a write to one of them does not re-run the query.
 
-## Closure policies
+## Callbacks
 
-`Policy.build` is the escape hatch for a rule a path cannot say. It is a function, so two actors cannot be proved equivalent, and executions are not shared across them. When a policy is installed it wins: the roles are not consulted.
+A rules list can hold a function, for the rule a role cannot say. It gets the row's own fields and the caller's auth row, and it allows when it returns `true`:
 
-The cost is in [Performance](performance.md): at 1,000 subscribers a shared role re-ran once, and the same write behind a closure re-ran once per subscriber.
+```ts
+const Doc = AppSchema.from({ title: Schema.string(), clearance: Schema.number(), status: Schema.string() })
+  .roles({ admin: "$auth.isAdmin" })
+  .rules({
+    read: ["admin", (row, { auth }) => auth !== null && (row.clearance ?? 0) <= auth.level],
+    update: [(row, { auth, after }) => auth !== null && (row.clearance ?? 0) <= auth.level && after?.status !== "archived"],
+  });
+```
+
+- `row` is the row's own fields, refs as `{ _id }`. Every field may be `undefined`. Related rows are not loaded: a rule about another row is a role.
+- `auth` is the caller's auth row, or `null` when there is no caller.
+- A write list's callback also gets `after`, the row as the write leaves it. A create is judged on the row as it lands.
+- A callback that throws denies.
+- The client runs it too, before it shows a write. The server's check is the one that counts.
+- The schema fingerprint includes the callback's source text. A value the callback closes over is not part of it.
+
+The cost: the engine cannot read a function, so it cannot tell that two callers get the same answer. A read list with a callback makes the app's queries per caller, as a direct role like `owner.auth` does, and the live stream filters rows of that model per subscriber. Any auth field can change a read callback's answer, so with one in the app, changing any field of an auth row re-checks that caller. In [Performance](performance.md), 1,000 subscribers: a membership role re-ran once, and a read callback re-ran once for each of the 50 members of the team that was written. A callback only in a write list costs nothing on reads.

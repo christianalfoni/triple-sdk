@@ -7,7 +7,7 @@
  */
 
 import { assertRolePaths, flagFields } from "../shared/access.ts";
-import { policyGuard, rolesGuard, type Guard } from "./guard.ts";
+import { rolesGuard, type Guard } from "./guard.ts";
 import { authSubject, isAuthPredicate, isAuthSubject, shareAuthMemory } from "../shared/auth.ts";
 import { ConnectionAuth } from "./auth.ts";
 import { mergeCollabUpdate, collabPlainText } from "../shared/collab.ts";
@@ -23,7 +23,6 @@ import {
 import { MemoryStorage, type StorageAdapter } from "../shared/storage.ts";
 import { collectPayloadTriples } from "../shared/query.ts";
 import { compileOperations, Transaction } from "../shared/transaction.ts";
-import type { Policy } from "./policy.ts";
 import type { Id } from "../shared/types.ts";
 import {
   SchemaMismatchError,
@@ -52,12 +51,6 @@ import type { QueryRegistry, FnLimits } from "../shared/fnquery.ts";
 export type TripleServerOptions<A extends AnyApp = AnyApp> = {
   /** The app — `Schema.configure(...).build({...})`, the same object clients hold. */
   app: A;
-  /**
-   * The access rules, assembled by `Policy.build(schema, { … })` from one
-   * `Policy.from(Entity, …)` per entity (SPEC §10) — coverage is checked there,
-   * at compile time. Omit for a wide-open dev server. Clients never see rules.
-   */
-  policy?: Policy;
   /** Defaults to in-memory. Swap for SQLite/Postgres behind the same interface (§5). */
   storage?: StorageAdapter;
   /**
@@ -117,8 +110,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
   readonly mutations: MutationHost;
   /** Auth rows for live connections, and `upsert` / `delete` from a verified token. */
   readonly auth: ConnectionAuth<AuthOf<A>>;
-  policy?: Policy;
-  /** Every access check: the closure policy when one is installed, the roles otherwise. */
+  /** Every access check: the roles and rules on the models. */
   #guard: Guard | undefined;
 
   /** The access checks this server makes. Undefined when the app has no rules. */
@@ -153,13 +145,13 @@ export class TripleServer<A extends AnyApp = AnyApp> {
   }
 
   /**
-   * §7.3 — swap the schema (and policy) IN PLACE: the storage, the log, the
+   * §7.3 — swap the schema (and its rules) IN PLACE: the storage, the log, the
    * epoch and every open stream stay. Subscribers get a fresh `hello` naming the
    * new generation and what it still accepts, so a client on a compatible
    * generation keeps working and one that is not freezes (§7.3). This is how a
    * running server takes a new schema without a restart.
    */
-  reload(options: Pick<TripleServerOptions<A>, "app" | "policy" | "compatibleSchemas">): void {
+  reload(options: Pick<TripleServerOptions<A>, "app" | "compatibleSchemas">): void {
     this.#adopt(options);
     for (const subscriber of this.#subscribers) {
       subscriber.send({
@@ -172,19 +164,12 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     }
   }
 
-  #adopt(options: Pick<TripleServerOptions<A>, "app" | "policy" | "compatibleSchemas">): void {
+  #adopt(options: Pick<TripleServerOptions<A>, "app" | "compatibleSchemas">): void {
     const app = options.app.schema;
     this.built = app;
-    if (options.policy && options.policy.app !== app) {
-      throw new Error(
-        "This policy was built from a DIFFERENT schema — Policy.build(app.schema, …) " +
-          "must be given the schema of the app this server runs.",
-      );
-    }
     this.schema = app.flat;
-    this.policy = options.policy;
-    // One guard answers every path. A closure policy wins over the roles.
-    this.#guard = options.policy ? policyGuard(options.policy) : rolesGuard(app);
+    // One guard answers every path.
+    this.#guard = rolesGuard(app);
     this.schemaHash = app.hash;
     assertRolePaths(app.entities);
     this.acceptedSchemas = new Set([this.schemaHash, ...(options.compatibleSchemas ?? [])]);

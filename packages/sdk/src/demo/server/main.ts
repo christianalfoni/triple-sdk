@@ -4,12 +4,11 @@
 // everything rides on: state and history can never disagree), persists the epoch
 // with the data, and survives restarts — reconnecting clients replay the log.
 // Measured: writes 0.13ms, windowed queries 1.4ms, ~5k writes/sec fanning out
-// live to 500 subscribers, all with full policy on.
+// live to 500 subscribers, all with the rules on.
 import { createServer } from "node:http";
 import { SqliteStorage, TripleServer } from "../../sdk/server/index.ts";
 import { createHttpHandler } from "../../sdk/server/http.ts";
-import { DEMO_USER, app } from "../shared/schema.ts";
-import { policy } from "./policy.ts";
+import { DEMO_AUTH, app } from "../shared/schema.ts";
 import { seed } from "./seed.ts";
 
 const PORT = 3000;
@@ -18,10 +17,11 @@ const PORT = 3000;
 // and reconnecting clients replay the log instead of resyncing. Default: in-memory.
 const storage = process.env.RDF_DB ? new SqliteStorage(process.env.RDF_DB) : undefined;
 
-const triples = new TripleServer({ app, policy, ...(storage ? { storage } : {}) });
+const triples = new TripleServer({ app, ...(storage ? { storage } : {}) });
 if (triples.storage.version === 0) seed(triples);
 
-const resolveAuth = () => DEMO_USER;
+// The demo signs everyone in as Christian's auth row; production verifies a token here.
+const resolveAuth = () => DEMO_AUTH;
 
 const http = createServer(createHttpHandler(triples, resolveAuth));
 

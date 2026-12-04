@@ -794,9 +794,9 @@ touch — a false positive, never a missed update.
 hash, the same args, and the same access class. The class is the query
 grant from `.query()`: `where({ field: me })` binds the actor id, a `pick` binds the sorted link
 keys (the teams they belong to). A membership change recomputes the class and
-moves that caller's watches onto it. A closure `Policy` is the escape hatch —
-it can express rules `.query()` cannot, and it is not shared across actors. If
-one is installed it wins, and the query grant is not consulted. `.access()` is
+moves that caller's watches onto it. A rule callback is the escape hatch —
+it can express rules a role cannot, and a read list with one is not shared
+across actors (§10). `.access()` is
 a deprecated alias of `.query()`. The new result is
 sent only when its canonical JSON changed. The facts the function read are
 sent when those changed, so the client can re-run locally.
@@ -840,8 +840,7 @@ wins and the client rebases.
 path mints the same values. A different path is the server's result.
 
 `.mutate()` is the mutate grant. Omit it and writes use the query grant. `.write()` is a deprecated alias. An explicit
-empty list denies every write. A closure `Policy` still wins when one is
-installed. A rejection removes the optimistic delta and throws
+empty list denies every write. A rejection removes the optimistic delta and throws
 `MutationRejected`. A dropped connection queues `{ hash, args, seed }` and
 replays that call. The seed is the idempotency key: the server remembers the
 last 128 successful calls per actor and returns the original ack instead of
@@ -1200,44 +1199,47 @@ instead of the verb being inferred from what remains.
 ## 10. Permissions
 
 ```ts
-// a check is any (ctx) => boolean|undefined, inline — only an explicit `true`
-// grants, so optional chains deny naturally when a ref is absent
+const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean(), level: Schema.number() } })
 
-export const todoPolicy = Policy.from(Todo, {
-  fields: {
-    owner: true,                  // depth 1 — field comparison
-    team: { member: true },       // depth 2 — traversal along the ref
-  },
-  read:   (ctx) => ctx.fields.owner?.id === ctx.actor ||
-                   ctx.fields.team?.member.some((m) => m.id === ctx.actor),
-  create: (ctx) => ctx.fields.owner?.id === ctx.actor,  // fields = ONCE IT LANDS (§10.4)
-  update: (ctx) => ctx.fields.owner?.id === ctx.actor,
-  delete: (ctx) => ctx.fields.owner?.id === ctx.actor,
-  overrides: { notes: { read: (ctx) => ctx.fields.owner?.id === ctx.actor } },
+const Todo = AppSchema.from({
+  text: Schema.string(),
+  clearance: Schema.number(),
+  owner: Schema.ref(User),
+  team: Schema.ref(Team).optional(),
 })
+  .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .rules({
+    read: ["owner", "teammate", "admin"],
+    update: ["owner", "admin"],
+    fields: {
+      text: { read: ["owner", "teammate", (row, { auth }) => (row.clearance ?? 0) <= (auth?.level ?? -1)] },
+    },
+  })
 
-const policy = Policy.build(app.schema, { user: userPolicy, team: teamPolicy, todo: todoPolicy })
-new TripleServer({ app, policy })
-// coverage is the KEYS: every entity name is a required property, so omitting
-// one is an ordinary missing-property error naming the gap
+new TripleServer({ app })
 ```
 
-Rules attach to the **entity** — one `read` rule and three write verbs — because that
-is the granularity policies actually have. Per-field `fields.read` overrides cover the
-exception: a field more private than the rest of its entity. Checks are ordinary app
-code, not SDK vocabulary — the demo writes every one inline. Per-field `overrides`
-give a single field a stricter read than its entity. Server only —
-`TripleClient` never takes a policy and never needs one, because what it receives is
-already filtered.
+Rules live on the model, next to its fields. A role is data the engine reads:
+a path that ends on `$Auth`, a boolean on the auth row, or a comparison of an
+auth field with a row field. A verb list is role names, `{ roles, where, after }`
+clauses, and callbacks. Any entry allows; an omitted verb denies; no `.rules()`
+is public. Server and client take the same `app`. The client's checks only
+decide what it paints before the server answers.
 
-Each policy is standalone and mentions only its own entity; `Policy.build(schema,
-{ … })` takes one per entity KEYED BY the registry names — omitting one entity, or
-a verb from a rule, is a compile error: deny-by-default enforced by the type system
-rather than by remembering. The from/build pairing mirrors the schema side. The
-boundary is total: the schema module contains no policy concepts at all — policies
-import the schema, never the reverse — and `Policy.build` verifies each key's
-policy was built from that very entity (object identity), while `TripleServer`
-verifies the policy was built from the very schema it runs.
+A callback, `(row, { auth, after }) => boolean`, is the escape hatch for a rule
+a role cannot say. It sees the row's own fields and the caller's auth row, and
+`after` in a write list. The engine cannot read it, so a read list with one is
+checked per caller and its queries are not shared (§6.11).
+
+> **History.** Until December 2026 the escape hatch was a separate closure
+> `Policy` (`definePolicy`, `Policy.from`, `Policy.build`, `new TripleServer({ policy })`)
+> that replaced the roles for the whole server. It was removed for the callback
+> above, which keeps every other model on roles. §10.1–10.3 and §10.7 describe
+> that policy and are kept as the record of why it looked the way it did. §10.4–10.6
+> still hold, with the model's rules in place of the policy: writes are judged
+> per subject and verb (create on the row as it lands, update and delete on the
+> row before, `after` on the row as it lands), the check is inside the scan, and
+> visibility follows the role paths and where clauses (`visibilityRoots`).
 
 ### 10.1 Shape is shared, policy is not
 
