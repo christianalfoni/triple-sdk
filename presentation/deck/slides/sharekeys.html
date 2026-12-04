@@ -1,0 +1,18 @@
+<section id="sharekeys" data-transition="fade" style="gap:28px">
+<div class="head">
+<p class="eyebrow">Mechanisms · what can be shared</p>
+<h2>Shared when the answer depends on something many people have</h2>
+</div>
+<p class="lead">One query, <span class="c">db.issues.where({ team: "team_web" })</span>, asked by Ada. Every rule below involves who is asking. What matters is what about her the answer depends on.</p>
+<table class="tbl" style="font-size:24px">
+<tr class="hrow"><th style="width:34%">Read rule on Issue</th><th style="width:26%">The answer depends on</th><th style="width:18%">Ada’s key</th><th>Ada shares with</th></tr>
+<tr><td class="mono">"$auth.isAdmin"</td><td>one boolean</td><td class="mono">isAdmin=false</td><td>every non-admin</td></tr>
+<tr><td class="mono">["$auth.orgId", "=", "orgId"]</td><td>her org</td><td class="mono">orgId=acme</td><td>everyone in acme</td></tr>
+<tr><td class="mono">"team.members.user.auth"</td><td>her teams</td><td class="mono">teams=team_web</td><td>her 50 teammates</td></tr>
+<tr class="win"><td class="mono">"owner.auth"</td><td>whether she owns each row</td><td class="mono">her id</td><td>nobody</td></tr>
+<tr class="win"><td class="mono">(row, { auth }) =&gt; …</td><td>unknown: a function</td><td class="mono">her id</td><td>nobody</td></tr>
+<tr><td class="mono">(row) =&gt; row.status !== "draft"</td><td>nothing about her</td><td class="mono">none</td><td>everyone</td></tr>
+</table>
+<p class="small">A per-person rule only splits the queries that can reach its model. A query on teams still shares when issues have an owner rule.</p>
+<aside>This is the question behind sharing. A shared run is one execution whose result goes to several people, and it is only safe when they would all get the same answer. So the server needs a key that is equal for people who would get the same answer. Every rule here involves the person asking, so "uses auth" is not the dividing line. The dividing line is whether the answer can be described by something many people have in common. A flag like isAdmin is one boolean: all non-admins share. A comparison like orgId groups by the org. Membership, which also ends on $Auth, groups by the set of teams the server looks up for her, so teammates share. owner.auth is different: every issue has its own owner, so the only thing that groups Ada with anyone is her own id, a group of one. A callback that takes auth is opaque, so her id is the only safe key. A callback that only looks at the row depends on nothing about her, so everyone shares. And the per-person cases only apply to queries that can reach that model: the server reads which models a query names and follows its refs.</aside>
+</section>
