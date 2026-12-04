@@ -31,7 +31,7 @@ Each model only takes its own ids: `db.issues.update(userId, …)` is refused.
 
 ## Who may write
 
-The rules are checked on the server for every write, and on the client before the optimistic paint when `auth` is set, with the same function. Each row is judged in the state it exists in:
+The rules are checked on the server for every write. The client runs the same function before the optimistic paint when `auth` is set, and a local denial only skips the paint (see Authorization). Each row is judged in the state it exists in:
 
 - **create**: the row as it lands. The model's `create` list, or `update` when `create` is omitted.
 - **update**: the row as it is before the write. A teammate cannot make themselves an issue's owner, because the issue they edit is not theirs. The owner can still hand it to someone else.
@@ -51,11 +51,9 @@ There is no multi-writer optimistic concurrency control. The server does not com
 
 ## Authorization
 
-With no closure policy, each field in the delta is checked against that field's write list, or against the model's write list when the field has none. The check sees the row after the write, except for a delete, which uses the model write list on the row before it. A failure is `MutationRejected` with `code: "access"`. The optimistic delta is removed and watches re-run on the previous rows.
+The server checks every write with the rules in "Who may write" above, through the same guard every other path uses. With a closure policy installed, that policy's `checkWrite` is the check, and the model rules are not consulted. A failure is `MutationRejected` with `code: "access"`, the optimistic delta is removed, and watches re-run on the previous rows.
 
-With a closure policy installed, that policy's `checkWrite` is the check, and the model rules are not consulted. The same rule as queries.
-
-The client does not enforce write rules itself. Its cache is partial, so a missing membership triple would look like a denial. The server decides, and a denial rolls the paint back.
+The client runs the same check before it paints. Its cache is partial, so a membership row the client never synced can make an allowed write look denied. A local denial therefore only skips the optimistic paint: the write is still sent, and the server's answer is the one that counts.
 
 ## Errors
 

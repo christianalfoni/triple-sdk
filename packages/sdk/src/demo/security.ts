@@ -539,6 +539,35 @@ async function testCachedRows(): Promise<void> {
   check("a row turned into a draft leaves the teammate's re-run", frames.length > 0 && !last.includes("Slow query"), last.slice(0, 200));
 }
 
+/**
+ * The client's cache is partial. A write its local check cannot allow — the
+ * membership row that grants it was never synced — must still reach the
+ * server, which decides. It is just not painted first.
+ */
+async function testPartialCacheWrite(): Promise<void> {
+  const { app, server, setStatus } = issueApp();
+  const transport: Transport = {
+    query: async (message) => server.query(message, "$Auth_bea"),
+    transact: async (message) => server.transact(message, "$Auth_bea"),
+    broadcast: async () => {},
+    mutate: async (message) => server.mutations.run(message, "$Auth_bea"),
+    deltas: () => () => {},
+  };
+  const client = new TripleClient({ app, transport, auth: "$Auth_bea" });
+  await client.ready;
+  check("the client holds none of the rows", client.size === 0);
+  let outcome: unknown;
+  try {
+    await client.mutate(setStatus, { id: "issue_1", status: "done" });
+    outcome = "sent";
+  } catch (cause) {
+    outcome = cause instanceof Error ? cause.message : String(cause);
+  }
+  check("a write the partial cache cannot allow still reaches the server", outcome === "sent", String(outcome));
+  const status = server.storage.match(["issue_1", "issue/status", undefined])[0]?.[2];
+  check("…and the server's answer stands", status === "done", String(status));
+}
+
 export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
@@ -553,6 +582,7 @@ export async function testSecurity(): Promise<void> {
   await testCreateIds();
   await testCacheOwner();
   await testCachedRows();
+  await testPartialCacheWrite();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

@@ -1180,21 +1180,36 @@ export class TripleClient {
     };
     const mutationId = `m${++this.#mutationCounter}`;
     let local: Awaited<ReturnType<typeof executeMutation>> | undefined;
-    try {
-      local = await executeMutation({
+    // The local write check runs on a partial cache: the membership row that
+    // grants a write may never have been synced here. A local denial only
+    // means "do not paint it first". The write still goes to the server,
+    // which decides.
+    let paint = true;
+    const run = (actor: Id | undefined) =>
+      executeMutation({
         mutation: fn as AnyFunctionMutation,
         args,
         store: this.#view(),
         schema: this.#app,
         seed,
-        actor: this.#actor,
+        ...(actor !== undefined ? { actor } : {}),
       });
+    try {
+      try {
+        local = await run(this.#actor);
+      } catch (cause) {
+        if (!(cause instanceof MutationRejected) || cause.code !== "access") throw cause;
+        local = await run(undefined);
+        paint = false;
+      }
     } catch (cause) {
       if (cause instanceof MutationRejected) throw cause;
       throw new MutationRejected("failed", cause instanceof Error ? cause.message : String(cause));
     }
-    this.#pending.push({ mutationId, delta: local.delta });
-    this.#notify(local.delta);
+    if (paint) {
+      this.#pending.push({ mutationId, delta: local.delta });
+      this.#notify(local.delta);
+    }
 
     const call = {
       hash: wireHash(fn.hash, this.#schemaHash),
