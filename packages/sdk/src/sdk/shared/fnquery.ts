@@ -250,9 +250,16 @@ export function keyAVA(filter: string, encoded: string, read: string): string {
 
 export type EncodedRange = { gt?: string; gte?: string; lt?: string; lte?: string };
 
+/**
+ * A range in a read set. With a `scope`, it only counts on rows that hold
+ * that equality: `updatedAt >= t` on the rows with `team = team_7`, so a
+ * recent write on another team's row does not wake the run.
+ */
+export type RangeKey = EncodedRange & { predicate: string; scope?: { filter: string; value: string } };
+
 export type SealedReadSet = {
   keys: ReadonlySet<string>;
-  ranges: readonly (EncodedRange & { predicate: string })[];
+  ranges: readonly RangeKey[];
   widened: boolean;
   /**
    * When `widened`: the keys as read, before widening, if there are at most
@@ -330,6 +337,18 @@ function avaOverlaps(
   return false;
 }
 
+function holdsScope(
+  scope: { filter: string; value: string },
+  change: WriteChange,
+  delta: Delta,
+  lookup: (entity: string, predicate: string) => readonly string[],
+): boolean {
+  if (lookup(change.entity, scope.filter).includes(scope.value)) return true;
+  return [...delta.added, ...delta.removed].some(
+    (triple) => triple[0] === change.entity && triple[1] === scope.filter && encodeValue(triple[2]) === scope.value,
+  );
+}
+
 function sameMultiset(left: string[], right: string[]): boolean {
   if (left.length !== right.length) return false;
   const a = [...left].sort();
@@ -350,9 +369,8 @@ export function encodedInRange(encoded: string, range: EncodedRange): boolean {
 export function coveredKeys(read: SealedReadSet): string[] {
   const keys = [...read.keys];
   for (const range of read.ranges) {
-    keys.push(
-      ["rg", range.predicate, range.gt ?? "", range.gte ?? "", range.lt ?? "", range.lte ?? ""].join("\u0000"),
-    );
+    const bounds = [range.predicate, range.gt ?? "", range.gte ?? "", range.lt ?? "", range.lte ?? ""];
+    keys.push((range.scope ? ["rs", range.scope.filter, range.scope.value, ...bounds] : ["rg", ...bounds]).join("\u0000"));
   }
   keys.sort();
   return keys;
@@ -365,10 +383,12 @@ export function coveredKeys(read: SealedReadSet): string[] {
  */
 export function readSetFromCovered(covered: readonly string[] | undefined, widened = false): SealedReadSet {
   const keys = new Set<string>();
-  const ranges: (EncodedRange & { predicate: string })[] = [];
+  const ranges: RangeKey[] = [];
   for (const key of covered ?? []) {
-    if (key.startsWith("rg\u0000")) {
-      const parts = key.split("\u0000");
+    if (key.startsWith("rg\u0000") || key.startsWith("rs\u0000")) {
+      const scoped = key.startsWith("rs\u0000");
+      const all = key.split("\u0000");
+      const parts = scoped ? ["rg", ...all.slice(3)] : all;
       const predicate = parts[1];
       if (!predicate) continue;
       const gt = parts[2] ?? "";
@@ -377,6 +397,7 @@ export function readSetFromCovered(covered: readonly string[] | undefined, widen
       const lte = parts[5] ?? "";
       ranges.push({
         predicate,
+        ...(scoped ? { scope: { filter: all[1] ?? "", value: all[2] ?? "" } } : {}),
         ...(gt ? { gt } : {}),
         ...(gte ? { gte } : {}),
         ...(lt ? { lt } : {}),
@@ -408,7 +429,10 @@ export function overlapsReadSet(
     if (lookup && avaOverlaps(read, change, delta, lookup)) return true;
     for (const range of read.ranges) {
       if (range.predicate !== change.attribute) continue;
-      if (change.values.some((value) => encodedInRange(value, range))) return true;
+      if (!change.values.some((value) => encodedInRange(value, range))) continue;
+      // A scoped range needs the written row to hold the scope; without a
+      // way to look that up, count it as a hit.
+      if (!range.scope || !lookup || holdsScope(range.scope, change, delta, lookup)) return true;
     }
   }
   return false;
@@ -429,7 +453,7 @@ type Point =
  */
 export class ReadCapture {
   readonly points = new Map<string, Point>();
-  ranges: (EncodedRange & { predicate: string })[] = [];
+  ranges: RangeKey[] = [];
   readonly shipped = new Map<string, Triple>();
   /** Entities whose row was enumerated (`ownKeys`), so (E) covers every attribute. */
   readonly fullEntities = new Set<string>();
@@ -523,9 +547,9 @@ export class ReadCapture {
     this.points.set(KEY_ALL, { kind: "all" });
   }
 
-  recordRange(predicate: string, range: EncodedRange): void {
+  recordRange(predicate: string, range: EncodedRange, scope?: { filter: string; value: string }): void {
     if (this.#covered(predicate)) return;
-    this.ranges.push({ predicate, ...range });
+    this.ranges.push({ predicate, ...range, ...(scope ? { scope } : {}) });
   }
 
   noteField(id: string, predicate: string, triples: Triple[]): void {
@@ -1243,7 +1267,12 @@ class QueryDb {
       : equalities;
     const reused = this.#reuse(cacheKey, equalities, reuseAlso);
     if (reused) {
-      if (plan) for (const check of plan.checks) this.log.noteScoped(plan.drive.predicate, plan.drive.encoded, check.predicate);
+      if (plan) {
+        for (const check of plan.checks) this.log.noteScoped(plan.drive.predicate, plan.drive.encoded, check.predicate);
+        for (const [field, bound] of plan.ranges) {
+          this.log.recordRange(predicateOf(entity, field), encodeBound(bound), { filter: plan.drive.predicate, value: plan.drive.encoded });
+        }
+      }
       return { idList: reused, equalities, keyEqualities, negative, fromCache: true };
     }
 
@@ -1255,6 +1284,7 @@ class QueryDb {
       if (plan) {
         ids = this.#equality(plan.drive.predicate, plan.drive.value);
         for (const check of plan.checks) ids = this.#check(ids, plan.drive, check);
+        for (const [field, bound] of plan.ranges) ids = this.#checkRange(ids, plan.drive, predicateOf(entity, field), bound);
         rest = positive.filter(([field]) => !plan.fields.has(field));
       }
       for (const [field, expected] of rest) {
@@ -1310,27 +1340,51 @@ class QueryDb {
   #plan<E extends EntityDef>(
     entity: E,
     positive: [string, unknown][],
-  ): { drive: PlanStep; checks: PlanStep[]; fields: Set<string> } | undefined {
+  ): { drive: PlanStep; checks: PlanStep[]; ranges: [string, Bound<unknown>][]; fields: Set<string> } | undefined {
     const plain = positive.filter(
       ([, expected]) => !Array.isArray(expected) && !isBound(expected) && expected !== undefined && expected !== null,
     );
-    if (plain.length < 2) return undefined;
+    // A range beside an equality is checked on the equality's rows.
+    const ranges = positive.filter(([, expected]) => isBound(expected)) as [string, Bound<unknown>][];
+    if (plain.length === 0 || plain.length + ranges.length < 2) return undefined;
     const steps = plain.map(([field, expected]) => {
       const predicate = predicateOf(entity, field);
       return { field, predicate, encoded: encodeValue(expected as Value), value: expected as Value, rows: 0 };
     });
-    const fields = new Set(steps.map((step) => step.field));
+    const fields = new Set([...steps.map((step) => step.field), ...ranges.map(([field]) => field)]);
     if (this.knows) {
       // The client follows the server's choice, which its covered keys show.
       const drive = steps.find((step) => this.knows!(keyAV(step.predicate, step.encoded)));
       if (!drive) return undefined;
-      return { drive, checks: steps.filter((step) => step !== drive), fields };
+      return { drive, checks: steps.filter((step) => step !== drive), ranges, fields };
     }
     if (!this.base.count) return undefined;
     const cap = this.log.limits.maxReads + 1;
     for (const step of steps) step.rows = this.base.count(step.predicate, step.encoded, cap);
     steps.sort((a, b) => a.rows - b.rows);
-    return { drive: steps[0]!, checks: steps.slice(1), fields };
+    return { drive: steps[0]!, checks: steps.slice(1), ranges, fields };
+  }
+
+  /** Keep the ids whose field is in the range: one batched read of that field for the ids. */
+  #checkRange(ids: Set<string>, drive: PlanStep, predicate: string, bound: Bound<unknown>): Set<string> {
+    const range = encodeBound(bound);
+    this.log.recordRange(predicate, range, { filter: drive.predicate, value: drive.encoded });
+    const list = [...ids];
+    const triples =
+      list.length === 0
+        ? []
+        : this.base.matchSubjects
+          ? this.base.matchSubjects(list, predicate)
+          : list.flatMap((id) => this.base.match([id, predicate, undefined]));
+    this.log.charge(triples.length);
+    const next = new Set<string>();
+    for (const triple of triples) {
+      if (this.access.allow && !this.access.allow(triple)) continue;
+      if (!encodedInRange(encodeValue(triple[2]), range)) continue;
+      next.add(triple[0]);
+      this.log.rememberCandidate(triple);
+    }
+    return next;
   }
 
   /** Keep the ids that also hold `check`: one point lookup per row, batched where the store can. */
@@ -1591,11 +1645,7 @@ class QueryDb {
   }
 
   #range(predicate: string, bound: Bound<unknown>): Set<string> {
-    const range: EncodedRange = {};
-    if (bound.gt !== undefined) range.gt = encodeValue(bound.gt as Value);
-    if (bound.gte !== undefined) range.gte = encodeValue(bound.gte as Value);
-    if (bound.lt !== undefined) range.lt = encodeValue(bound.lt as Value);
-    if (bound.lte !== undefined) range.lte = encodeValue(bound.lte as Value);
+    const range = encodeBound(bound);
     this.log.recordRange(predicate, range);
     const triples = readRange(this.base, predicate, range);
     this.log.charge(triples.length);
@@ -1932,6 +1982,15 @@ function intersect(left: Set<string>, right: Set<string>): Set<string> {
 // `any` so a registry can hold queries whose args differ. The function
 // parameter is checked at each call site, not through the registry.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+function encodeBound(bound: Bound<unknown>): EncodedRange {
+  const range: EncodedRange = {};
+  if (bound.gt !== undefined) range.gt = encodeValue(bound.gt as Value);
+  if (bound.gte !== undefined) range.gte = encodeValue(bound.gte as Value);
+  if (bound.lt !== undefined) range.lt = encodeValue(bound.lt as Value);
+  if (bound.lte !== undefined) range.lte = encodeValue(bound.lte as Value);
+  return range;
+}
+
 /** How a find is ordered and cut, from `.orderBy()` and `.limit()`. */
 type FindOrder = { field?: string; direction?: "asc" | "desc"; limit?: number };
 

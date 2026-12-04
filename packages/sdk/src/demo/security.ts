@@ -949,6 +949,38 @@ async function testLocalPlan(): Promise<void> {
   }
 }
 
+/** A range beside an equality is checked on the equality's rows and scoped to it in the read set. */
+async function testScopedRange(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.string(), updatedAt: Schema.number() });
+  const app = AppSchema.build({ issue: Issue });
+  const recent = app.query(async (db) =>
+    (await db.issues.where({ team: "web", updatedAt: { gte: 50 } }).select({ title: true })).map((row) => row.title).sort(),
+  );
+  const server = new TripleServer({ app, queries: defineRegistry({ [recent.hash]: recent }) });
+  server.auth.upsert("ada", { isAdmin: false });
+  const seed = server.transaction();
+  for (let i = 0; i < 20; i++) {
+    const issue = seed.edit(Issue, `issue_${i}`);
+    issue.title = `Issue ${i}`;
+    issue.team = i < 10 ? "web" : "api";
+    issue.updatedAt = (i % 10) * 10;
+  }
+  server.commit(seed);
+  const first = await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: recent.hash, args: {}, watch: true }, "$Auth_ada");
+  check("range + equality: the team's recent issues", JSON.stringify(first.result) === JSON.stringify(["Issue 5", "Issue 6", "Issue 7", "Issue 8", "Issue 9"]), JSON.stringify(first.result));
+  const reruns = async (id: string, value: number) => {
+    server.functions.resetStats();
+    const tx = server.transaction();
+    tx.edit(Issue, id).updatedAt = value;
+    server.commit(tx);
+    await server.functions.idle();
+    return server.functions.stats.runs;
+  };
+  check("a recent write on another team does not wake it", (await reruns("issue_15", 99)) === 0);
+  check("a recent write on its own team does", (await reruns("issue_1", 99)) === 1);
+}
+
 /** `.orderBy(field, dir).limit(n)`: the cut is made before rows load, and a row moving into it wakes the run. */
 async function testOrderLimit(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
@@ -1477,6 +1509,7 @@ export async function testSecurity(): Promise<void> {
   await testPerQuerySharing();
   await testOrderLimit();
   await testLocalPlan();
+  await testScopedRange();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

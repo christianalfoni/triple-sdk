@@ -49,7 +49,7 @@ import {
   type FindCache,
   recordingReadable,
   writeChanges,
-  type EncodedRange,
+  type RangeKey,
   type ExecutedQuery,
   type FnLimits,
   type AnyFunctionQuery,
@@ -107,7 +107,7 @@ export class FunctionQueryHost {
   /** One in-flight run per execution. Later watchers attach to it instead of starting another. */
   readonly #starting = new Map<string, Promise<Exec>>();
   readonly #byKey = new Map<string, Set<Exec>>();
-  readonly #ranges = new Map<string, { exec: Exec; range: EncodedRange }[]>();
+  readonly #ranges = new Map<string, { exec: Exec; range: RangeKey }[]>();
   readonly #sends = new Map<Id, Set<Send>>();
   readonly #latest = new Map<string, FnUpdateMessage>();
   #inflight = 0;
@@ -523,7 +523,11 @@ export class FunctionQueryHost {
       const ranges = this.#ranges.get(change.attribute);
       if (!ranges) continue;
       for (const entry of ranges) {
-        if (change.values.some((value) => encodedInRange(value, entry.range))) out.add(entry.exec);
+        if (!change.values.some((value) => encodedInRange(value, entry.range))) continue;
+        // A scoped range wakes only on a row that holds its scope equality.
+        const scope = entry.range.scope;
+        if (scope && !pairsOf(change.entity).has(`${scope.filter}\u0000${scope.value}`)) continue;
+        out.add(entry.exec);
       }
     }
     return out;
