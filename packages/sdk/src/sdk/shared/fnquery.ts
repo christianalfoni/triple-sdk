@@ -930,7 +930,8 @@ type StoredValue<B> = B extends FieldBuilder<never, true, boolean, unknown>
 type Guarded<E, K, T> = ReadGuarded<E, K> extends true ? T | undefined : T;
 
 /** The result of `.select`. Only the keys you named, with field read rules as `| undefined`. */
-export type Selected<E, S> = {
+/** The fields a `select` names, and `_id`, which every row carries. */
+export type Selected<E, S> = { readonly _id: string } & {
   [K in keyof S & keyof E as S[K] extends false | undefined ? never : K]: SelectedValue<E, K, S[K]>;
 };
 
@@ -1172,7 +1173,7 @@ class QueryDb {
       }
     } else if (deferred) {
       order = deferred;
-      idList = this.#ordered(entity, idList, selected.keyEqualities, selected.negative, order);
+      idList = this.#ordered(entity, idList, selected.keyEqualities, selected.negative, order, selected.equalities);
       if (!selected.fromCache) {
         // Only the rows that made the cut are loaded.
         prefetched = this.#prefetch(entity, idList, selected.wanted);
@@ -1202,6 +1203,7 @@ class QueryDb {
     keyEqualities: { predicate: string; encoded: string }[],
     negative: [string, unknown][],
     order: FindOrder,
+    equalities: { predicate: string; encoded: string }[] = keyEqualities,
   ): string[] {
     const record = (predicate: string) => {
       if (keyEqualities.length === 0) this.log.noteAttribute(predicate);
@@ -1253,7 +1255,20 @@ class QueryDb {
         return a < b ? -1 : a > b ? 1 : 0;
       });
     }
-    return order.limit === undefined ? kept : kept.slice(0, order.limit);
+    if (order.limit === undefined) return kept;
+    // Rows the caller may not see must not use up the limit: `limit(1)` is the
+    // first row they can see, not the first row there is. A team-scoped find
+    // has one answer for every row; otherwise each row is asked, in order,
+    // until the limit is filled.
+    const uniform = this.#uniformGrant(entity, equalities, kept);
+    if (uniform === false) return [];
+    if (uniform === true || !this.access.canSee) return kept.slice(0, order.limit);
+    const cut: string[] = [];
+    for (const id of kept) {
+      if (cut.length >= order.limit) break;
+      if (this.#visibleTo(id)) cut.push(id);
+    }
+    return cut;
   }
 
   /**
@@ -1337,8 +1352,25 @@ class QueryDb {
     // a write can only move the written rows in or out of the list.
     const patch =
       semis.length === 0 && nests.length === 0 ? (id: string) => this.#rowPasses(entity, id, positive, negative) : undefined;
-    const reused = nestCandidate ? undefined : this.#reuse(cacheKey, equalities, reuseAlso, patch);
+    // A cached list is reused only for a where on the row's own fields: a
+    // relation filter or a nested ref records its keys while it looks rows up,
+    // and a reused list never looks them up.
+    const selfContained = semis.length === 0 && nests.length === 0;
+    const reused = nestCandidate || !selfContained ? undefined : this.#reuse(cacheKey, equalities, reuseAlso, patch);
     if (reused) {
+      // The keys a fresh lookup records, recorded here too: without them the
+      // next write to an IN list or a range field would not wake this run.
+      for (const [field, expected] of positive) {
+        if (plan?.fields.has(field)) continue;
+        const predicate = predicateOf(entity, field);
+        if (Array.isArray(expected)) {
+          for (const value of expected) {
+            if (value !== undefined && value !== null) this.log.noteEquality(predicate, encodeValue(value as Value));
+          }
+        } else if (isBound(expected)) {
+          this.log.recordRange(predicate, encodeBound(expected));
+        }
+      }
       if (plan) {
         for (const check of plan.checks) this.log.noteScoped(plan.drive.predicate, plan.drive.encoded, check.predicate);
         for (const [field, bound] of plan.ranges) {
@@ -1393,7 +1425,15 @@ class QueryDb {
       if (prefetched) {
         for (const [id, grouped] of prefetched) this.cache.rows.set(id, grouped);
       } else {
+        // A probe of a list field returns only the values that matched, not
+        // the field: `tags = "api"` does not say which other tags the row has.
+        const lists = new Set(
+          Object.entries(entity)
+            .filter(([, builder]) => builder instanceof FieldBuilder && builder.field.multiple)
+            .map(([field]) => predicateOf(entity, field)),
+        );
         for (const equality of equalities) {
+          if (lists.has(equality.predicate)) continue;
           const triples = this.#probed.get(`${equality.predicate}\u0000${equality.encoded}`) ?? [];
           const byId = new Map<string, Triple[]>();
           for (const triple of triples) {
@@ -1409,8 +1449,11 @@ class QueryDb {
               this.cache.rows.set(id, (row = new Map()));
               PARTIAL.set(row, new Set());
             }
+            // A field the row already holds stays as it is.
+            const loaded = PARTIAL.get(row);
+            if (!loaded || loaded.has(equality.predicate)) continue;
             row.set(equality.predicate, list);
-            PARTIAL.get(row)?.add(equality.predicate);
+            loaded.add(equality.predicate);
           }
         }
       }
@@ -1567,7 +1610,12 @@ class QueryDb {
   #filterNot<E extends EntityDef>(rows: EntityRow<E>[], negative: [string, unknown][]): EntityRow<E>[] {
     if (negative.length === 0) return rows;
     return rows.filter((row) =>
-      negative.every(([field, excluded]) => !holds((row as Record<string, unknown>)[field] as Value, excluded)),
+      negative.every(([field, excluded]) => {
+        // A list field excludes the row when any of its values matches.
+        const value = (row as Record<string, unknown>)[field];
+        const values = Array.isArray(value) ? (value as Value[]) : [value as Value];
+        return !values.some((item) => holds(item, excluded));
+      }),
     );
   }
 
@@ -2028,7 +2076,8 @@ async function projectRow(
   row: { _id: string },
   shape: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
-  const out: Record<string, unknown> = {};
+  // Every row carries its id, selected or not.
+  const out: Record<string, unknown> = { _id: row._id };
   const record = row as Record<string, unknown>;
   for (const [key, spec] of Object.entries(shape)) {
     if (spec === false || spec === undefined) continue;
@@ -2064,11 +2113,14 @@ async function projectRow(
 
 function coerceCmp(entity: EntityDef, field: string, value: unknown, me: Id): unknown {
   if (isNotCmp(value)) return { not: coerceCmp(entity, field, value.not, me) };
-  if (isBound(value) || Array.isArray(value)) return value;
   const builder = entity[field];
-  if (builder instanceof FieldBuilder && builder.field.type === "ref" && value === me) {
-    return { _id: me };
-  }
+  const isRefField = builder instanceof FieldBuilder && builder.field.type === "ref";
+  // A ref is stored as `{ _id }`. The types accept a plain id for it, so a
+  // string means that id, alone or in a list; compared as a string it matched
+  // nothing.
+  if (Array.isArray(value)) return isRefField ? value.map((item) => coerceCmp(entity, field, item, me)) : value;
+  if (isBound(value)) return value;
+  if (isRefField && typeof value === "string") return { _id: value };
   const identity = identityOf(value);
   if (builder instanceof FieldBuilder && builder.field.type === "ref" && identity !== undefined) {
     return { _id: identity };

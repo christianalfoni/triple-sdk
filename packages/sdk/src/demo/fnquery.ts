@@ -997,8 +997,8 @@ async function testFieldRules(): Promise<void> {
   const ownerView = await server.functions.run(request, "$Auth_owner");
   const teamView = await server.functions.run(request, "$Auth_team");
   const adminView = await server.functions.run(request, "$Auth_admin");
-  check("the owner reads notes", JSON.stringify(ownerView.result) === JSON.stringify({ notes: "private", status: "open", title: "Secret title" }), JSON.stringify(ownerView.result));
-  check("a teammate does not receive notes", JSON.stringify(teamView.result) === JSON.stringify({ status: "open", title: "Secret title" }), JSON.stringify(teamView.result));
+  check("the owner reads notes", JSON.stringify(ownerView.result) === JSON.stringify({ _id: "issue_1", notes: "private", status: "open", title: "Secret title" }), JSON.stringify(ownerView.result));
+  check("a teammate does not receive notes", JSON.stringify(teamView.result) === JSON.stringify({ _id: "issue_1", status: "open", title: "Secret title" }), JSON.stringify(teamView.result));
   check("an admin reads notes", (adminView.result as { notes?: string }).notes === "private");
 
   const named = await server.functions.run(
