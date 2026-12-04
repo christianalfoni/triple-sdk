@@ -8,11 +8,13 @@ import { Schema } from "@triplit/client";
  * whole ready budget, with the connection open and no error.
  */
 const sameTeam = ["team", "=", "$session.team"] as const;
+/** A member row is readable by the user it names. */
+const ownMembership = ["user", "=", "$session.sub"] as const;
 
 export const triplitSchema = {
   issues: {
     schema: Schema.Schema({
-      id: Schema.String(),
+      id: Schema.Id(),
       team: Schema.String(),
       title: Schema.String(),
       status: Schema.String(),
@@ -26,13 +28,13 @@ export const triplitSchema = {
   },
   members: {
     schema: Schema.Schema({
-      id: Schema.String(),
+      id: Schema.Id(),
       team: Schema.String(),
       user: Schema.String(),
     }),
     permissions: {
       authenticated: {
-        read: { filter: [["user", "=", "$session.sub"]] },
+        read: { filter: [ownMembership] },
       },
     },
   },

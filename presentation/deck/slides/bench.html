@@ -8,27 +8,27 @@
 <p class="kicker">A · TEAM FROM THE SIGN-IN (TRIPLIT’S RULE)</p>
 <table class="tbl" style="font-size:24px">
 <tr class="hrow"><th style="width:44%"></th><th style="width:28%">triple-sdk</th><th>Triplit</th></tr>
-<tr><td>Typical update</td><td><b>26.31 ms</b></td><td>93.98 ms</td></tr>
-<tr><td>Slowest 1%</td><td><b>40.86 ms</b></td><td>114.78 ms</td></tr>
-<tr><td>Typical, 15 ms delay</td><td>115.30 ms</td><td><b>104.79 ms</b></td></tr>
-<tr><td>Burst kept up</td><td>808 / 808</td><td>807 / 807</td></tr>
-<tr><td>Server memory, peak</td><td>311 MB</td><td><b>182 MB</b></td></tr>
+<tr><td>Typical update</td><td><b>26.36 ms</b></td><td>93.48 ms</td></tr>
+<tr><td>Slowest 1%</td><td><b>39.25 ms</b></td><td>112.43 ms</td></tr>
+<tr><td>Typical, 15 ms delay</td><td><b>57.09 ms</b></td><td>108.14 ms</td></tr>
+<tr><td>Burst kept up</td><td>806 / 806</td><td>806 / 806</td></tr>
+<tr><td>Server memory, peak</td><td>346 MB</td><td><b>185 MB</b></td></tr>
 </table>
-<p class="cs">Same rule: about 3.5× faster without delay. With delay Triplit edges ahead: the delay should add about 30 ms and adds 89 ms for us, 11 ms for Triplit. Not explained yet.</p>
+<p class="cs">Same rule: about 3.5× faster typical, and about 1.9× faster with 15 ms of delay each way.</p>
 </div>
 <div class="card" style="padding:20px 28px; gap:12px">
 <p class="kicker o">B · TEAM FROM MEMBERSHIP ROWS</p>
 <table class="tbl" style="font-size:24px">
 <tr class="hrow"><th style="width:44%"></th><th style="width:28%">triple-sdk</th><th>Convex</th></tr>
-<tr><td>Typical update</td><td><b>26.24 ms</b></td><td>154.34 ms</td></tr>
-<tr><td>Slowest 1%</td><td><b>41.18 ms</b></td><td>208.72 ms</td></tr>
-<tr><td>Typical, 15 ms delay</td><td><b>62.04 ms</b></td><td>169.09 ms</td></tr>
-<tr><td>Burst kept up</td><td><b>807 / 807</b></td><td>609 / 806</td></tr>
-<tr><td>Server memory, peak</td><td><b>298 MB</b></td><td>1,226 MB</td></tr>
+<tr><td>Typical update</td><td><b>26.41 ms</b></td><td>142.19 ms</td></tr>
+<tr><td>Slowest 1%</td><td><b>44.17 ms</b></td><td>217.41 ms</td></tr>
+<tr><td>Typical, 15 ms delay</td><td><b>56.82 ms</b></td><td>171.88 ms</td></tr>
+<tr><td>Burst kept up</td><td><b>807 / 807</b></td><td>597 / 807</td></tr>
+<tr><td>Server memory, peak</td><td><b>350 MB</b></td><td>1,403 MB</td></tr>
 </table>
-<p class="cs">Same kind of check: about 6× faster typical, and Convex fell behind on the burst.</p>
+<p class="cs">Same kind of check: about 5× faster typical, and Convex fell behind on the burst.</p>
 </div>
 </div>
-<p class="small">Run 47373228804, middle of three, GitHub runner. Durability differs: we fsync every commit; Triplit’s SQLite fsyncs at checkpoint, and its writer confirms locally, not with a server ack. Triplit uses less memory because it updates one stored result per query in place; we re-run the query. Our live data is about 45 MB.</p>
-<aside>Two like-for-like pairs, from GitHub Actions run 47373228804, the middle of three runs. Pair A is the same rule as Triplit's, the team taken from the sign-in, team = $session.team; ours is the role ["$auth.teamId", "=", "team"]. Without network delay we are about three and a half times faster: 26.31 against 93.98 ms typical, 40.86 against 114.78 ms for the slowest 1%. With 15 ms of delay each way Triplit is a little ahead, 104.79 against 115.30 ms. The delay should add about 30 ms to any system, one trip from the writer to the server and one from the server to the reader. It added 11 ms to Triplit and 15 ms to Convex, 36 ms to our membership setup and 89 ms to our sign-in setup. That extra is ours, it does not show with one subscriber, and it is not explained yet. Pair B is the membership check, which Convex's queries also do with a members index: about six times faster typical, 26.24 against 154.34 ms, and Convex confirmed 609 of 806 burst writes. Since the previous run our typical update went from 42 to 26 ms and the slowest 1% from 70 to 41 ms: the query planner means one write re-runs only the watches it can change, and each re-run allocates about a third of what it did. Memory is now a true peak for everyone; ours used to be the end-of-run reading. Triplit uses less because it keeps one result per distinct query and applies a write to it in place; we re-run the query. With 200 watches our live data after a garbage collection is about 45 MB, the rest of the peak is garbage not yet collected. Durability is not identical: we fsync per commit; Triplit fsyncs at checkpoint and its writer's confirm is a local return. Source: docs/performance.md, Sustained load.</aside>
+<p class="small">Run 47392000601, median of three, GitHub runner. Durability differs: we fsync every commit; Triplit’s SQLite fsyncs at checkpoint, and its writer confirms locally, not with a server ack. Triplit uses less memory because it updates one stored result per query in place; we re-run the query. Our live data is about 45 MB.</p>
+<aside>Two like-for-like pairs, from GitHub Actions run 47392000601, the median of three runs. Pair A is the same rule as Triplit's, the team taken from the sign-in, team = $session.team; ours is the role ["$auth.teamId", "=", "team"]. We are about three and a half times faster typical, 26.36 against 93.48 ms, and 39.25 against 112.43 ms for the slowest 1%. With 15 ms of delay each way we are now ahead too, 57.09 against 108.14 ms. That row used to be Triplit's: the delay added 89 ms to our sign-in setup, because every member of a team connects as the same sign-in, and every update for it went to all ten of their connections, whole lists included. Updates now go only to the connections that watch that query, and a list update sends the changed rows. The delay now adds about 30 ms, as it should. Pair B is the membership check, which Convex's queries also do with a members index: about five times faster typical, 26.41 against 142.19 ms, and Convex confirmed 597 of 807 burst writes. Our slowest 1% had spikes of 130 to 340 ms in some runs; the bench found the server stalling for 100 to 370 ms, and the stall was SQLite's checkpoint running inside a commit on the main thread. It now runs on a worker thread, and no measured window has a stall over 50 ms. Memory: Triplit uses less because it keeps one result per distinct query and applies a write to it in place; we re-run the query. With 200 watches our live data after a garbage collection is about 45 MB, the rest of the peak is garbage not yet collected, and the checkpoint worker adds about 10 to 15 MB. Durability is not identical: we fsync per commit; Triplit fsyncs at checkpoint and its writer's confirm is a local return. Source: docs/performance.md, Sustained load.</aside>
 </section>

@@ -6,6 +6,13 @@
  * both — the atomicity the interface demands, now enforced by the database.
  * `synchronous = FULL` makes a commit wait for the WAL to be flushed.
  *
+ * Checkpoints, which copy the WAL back into the database file and fsync it,
+ * run on a worker thread with its own connection. SQLite's default runs one
+ * inside whichever commit pushes the WAL past 1,000 pages, on the main
+ * thread: on a Linux CI runner that commit took 100 to 370 ms, and every
+ * update and confirmation waited behind it. Moving it does not change
+ * durability; each commit still waits for its own WAL flush.
+ *
  * `node:sqlite` is synchronous, which is why this adapter exists before Postgres:
  * it slots into the synchronous StorageAdapter contract untouched. Postgres forces
  * the async-adapter refactor (§11.1).
@@ -17,15 +24,37 @@
  */
 
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import type { StorageAdapter } from "../shared/storage.ts";
 import { isEmptyDelta } from "../shared/types.ts";
 import type { Delta, Id, LogEntry, Pattern, Triple } from "../shared/types.ts";
 import { decodeValue, encodeValue } from "../shared/value.ts";
 import { tracePhase } from "./writetrace.ts";
 
+/** Runs in the checkpoint worker: a PASSIVE checkpoint every second, which never blocks writers. */
+const CHECKPOINTER = `
+const { DatabaseSync } = require("node:sqlite");
+const { parentPort, workerData } = require("node:worker_threads");
+const db = new DatabaseSync(workerData.path);
+db.exec("PRAGMA busy_timeout = 1000");
+const timer = setInterval(() => {
+  const began = performance.now();
+  try {
+    db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+  } catch {}
+  parentPort.postMessage(performance.now() - began);
+}, workerData.everyMs);
+parentPort.on("message", () => {
+  clearInterval(timer);
+  db.close();
+  parentPort.close();
+});
+`;
+
 export class SqliteStorage implements StorageAdapter {
   readonly #db: DatabaseSync;
   readonly epoch: number;
+  readonly #checkpointer: Worker | undefined;
 
   readonly #stmt: Record<string, StatementSync>;
 
@@ -48,6 +77,26 @@ export class SqliteStorage implements StorageAdapter {
       );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
+    // A database in memory has no WAL to checkpoint.
+    if (path !== ":memory:" && path !== "") {
+      // SQLite's own checkpoint stays as a backstop, at 10,000 pages (about
+      // 40 MB) instead of 1,000, for a burst the worker has not caught up on.
+      // A WAL grown by a burst is cut back to 4 MB once it is reused.
+      this.#db.exec("PRAGMA wal_autocheckpoint = 10000; PRAGMA journal_size_limit = 4194304");
+      const worker = new Worker(CHECKPOINTER, { eval: true, workerData: { path, everyMs: 1_000 } });
+      worker.on("message", (ms: number) => tracePhase("checkpoint", ms));
+      // A failed checkpointer leaves the WAL growing, not the data wrong.
+      // Hand checkpoints back to SQLite's own.
+      worker.on("error", () => {
+        try {
+          this.#db.exec("PRAGMA wal_autocheckpoint = 1000");
+        } catch {
+          // Already closed.
+        }
+      });
+      worker.unref();
+      this.#checkpointer = worker;
+    }
 
     this.#stmt = {
       metaGet: this.#db.prepare("SELECT value FROM meta WHERE key = ?"),
@@ -305,6 +354,7 @@ export class SqliteStorage implements StorageAdapter {
   }
 
   close(): void {
+    this.#checkpointer?.postMessage("stop");
     this.#db.close();
   }
 }

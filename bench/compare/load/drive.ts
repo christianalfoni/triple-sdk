@@ -4,7 +4,7 @@
  * tc-netem proxy. Three runs. No estimated numbers.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { cpus } from "node:os";
 import { connect } from "node:net";
 import { dirname, resolve } from "node:path";
@@ -62,7 +62,53 @@ type RunRow = {
   note: string;
   /** Phase timings from the triple-sdk server, when WRITE_TRACE is on. */
   trace?: Record<string, number>;
+  /** The server's longest pauses in this run: garbage collection and event-loop lag, in ms. */
+  pauses?: { gcMax: number; gcP99: number; gcN: number; lagMax: number; lagP99: number; walMax: number; checkpointMax: number; stalls?: StallPhases };
 };
+
+/** Stalls over 50 ms in one run, by phase: how many, and the longest. */
+type StallPhases = Record<"connect" | "warmup" | "measured" | "after", { n: number; max: number }>;
+
+/**
+ * The triple-sdk server appends each stall over 50 ms to this file, and the
+ * driver appends a marker when a run's clients start connecting and when it
+ * says go. Together they place every stall on the run's timeline.
+ */
+let stallLog: string | undefined;
+let stallRun = 0;
+
+function stallCell(phase: { n: number; max: number } | undefined): string {
+  if (!phase) return "";
+  return phase.n === 0 ? "0" : `${phase.n} (${round(phase.max)} ms)`;
+}
+
+function mark(event: "connect" | "go"): void {
+  if (stallLog) appendFileSync(stallLog, `${Date.now()} ${event} ${stallRun}\n`);
+}
+
+/** Sort one run's stalls into phases: connecting, warmup, the measured window, after it. */
+function stallPhases(file: string, run: number): StallPhases {
+  const phases: StallPhases = { connect: { n: 0, max: 0 }, warmup: { n: 0, max: 0 }, measured: { n: 0, max: 0 }, after: { n: 0, max: 0 } };
+  if (!existsSync(file)) return phases;
+  let inRun = false;
+  let go: number | undefined;
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    const [at, event, value] = line.split(" ");
+    if (event === "connect") {
+      inRun = Number(value) === run;
+      go = undefined;
+    } else if (event === "go" && inRun) {
+      go = Number(at);
+    } else if (event === "stall" && inRun) {
+      const ms = Number(value);
+      const since = go === undefined ? -1 : Number(at) - go;
+      const phase = since < 0 ? "connect" : since < WARMUP_MS ? "warmup" : since < WARMUP_MS + DURATION_MS ? "measured" : "after";
+      phases[phase].n++;
+      phases[phase].max = Math.max(phases[phase].max, ms);
+    }
+  }
+  return phases;
+}
 
 const FAST = { WRITE_EVERY_MS: "50", DURATION_MS: "8000", WARMUP_MS: "2000", OPEN_LOOP: "1" };
 const children = new Set<ChildProcess>();
@@ -149,9 +195,10 @@ async function waitReady(child: ChildProcess, needle: string, ms: number): Promi
   throw new Error(`not ready: ${bag.text().slice(-1500)}`);
 }
 
-async function serverStat(): Promise<{ cpuMs: number; rssMb: number; trace?: Record<string, number> }> {
+/** `take` also clears the server's trace, so the next read covers only what follows. */
+async function serverStat(take = false): Promise<{ cpuMs: number; rssMb: number; trace?: Record<string, number> }> {
   try {
-    const response = await fetch("http://127.0.0.1:8788/stat", { signal: AbortSignal.timeout(2_000) });
+    const response = await fetch(`http://127.0.0.1:8788/stat${take ? "?take=1" : ""}`, { signal: AbortSignal.timeout(2_000) });
     const body = (await response.json()) as { cpuMs?: number; rssMb?: number; trace?: Record<string, number> };
     return { cpuMs: body.cpuMs ?? 0, rssMb: body.rssMb ?? 0, trace: body.trace };
   } catch {
@@ -250,6 +297,7 @@ function summarize(samples: Sample[], cpuMs: number, rssMb: number, base: Omit<R
 async function workers(system: string, baseUrl: string, goFile: string, extra: Record<string, string> = {}): Promise<Sample[]> {
   mkdirSync(dirname(goFile), { recursive: true });
   rmSync(goFile, { force: true });
+  mark("connect");
   const kids = Array.from({ length: WORKERS }, (_, worker) => {
     const child = tsx("../../bench/compare/load/worker.ts", {
       WORKER: String(worker),
@@ -276,6 +324,7 @@ async function workers(system: string, baseUrl: string, goFile: string, extra: R
     for (const kid of kids) kid.child.kill("SIGTERM");
     throw new Error(kids.map(({ bag }) => bag.text().slice(-400)).join("\n"));
   }
+  mark("go");
   writeFileSync(goFile, "go\n");
   await Promise.all(
     kids.map(
@@ -306,10 +355,14 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
   rmSync(db, { force: true });
   rmSync(`${db}-wal`, { force: true });
   rmSync(`${db}-shm`, { force: true });
+  mkdirSync(outDir, { recursive: true });
+  stallLog = resolve(outDir, `stalls-${grant}-${profile}.log`);
+  rmSync(stallLog, { force: true });
   const server = tsx("../../bench/compare/load/triple-serve.ts", {
     PORT: "8788",
     TRIPLE_DB: db,
     GRANT: grant,
+    STALL_LOG: stallLog,
   });
   const note = "SQLite on disk, journal_mode=WAL, synchronous=FULL. WebSocket. Four client processes. 20 teams × 500 issues. 200 subscribers. 4 writers, one every 500ms, for 12s after 4s warmup.";
   const system = grant === "claim" ? "triple-sdk claim" : "triple-sdk";
@@ -317,7 +370,8 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
     await waitReady(server, "ready ", 60_000);
     const rows: RunRow[] = [];
     for (let run = 1; run <= RUNS; run++) {
-      const before = await serverStat();
+      stallRun = run;
+      const before = await serverStat(true);
       const rss: number[] = [];
       // The server reports its own RSS: `server.pid` is the pnpm wrapper that
       // started it, whose memory this used to sample instead.
@@ -332,18 +386,31 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
       });
       clearInterval(sampler);
       const after = await serverStat();
-      rows.push(
-        summarize(samples, Math.max(0, after.cpuMs - before.cpuMs), Math.max(...rss, after.rssMb, 0), {
-          system,
-          profile,
-          run,
-          version: process.version,
-          subscribers: SUBSCRIBERS,
-          issues: TEAMS * PER_TEAM,
-          note,
-        }),
-      );
+      const row = summarize(samples, Math.max(0, after.cpuMs - before.cpuMs), Math.max(...rss, after.rssMb, 0), {
+        system,
+        profile,
+        run,
+        version: process.version,
+        subscribers: SUBSCRIBERS,
+        issues: TEAMS * PER_TEAM,
+        note,
+      });
+      const t = after.trace;
+      if (t) {
+        row.pauses = {
+          gcMax: t.gcMax ?? 0,
+          gcP99: t.gcP99 ?? 0,
+          gcN: t.gcN ?? 0,
+          lagMax: t.lagMax ?? 0,
+          lagP99: t.lagP99 ?? 0,
+          walMax: t.walMax ?? 0,
+          checkpointMax: t.checkpointMax ?? 0,
+          stalls: stallLog ? stallPhases(stallLog, run) : undefined,
+        };
+      }
+      rows.push(row);
     }
+    stallRun = 0;
     if (profile === "loopback") {
       await fetch("http://127.0.0.1:8788/stat?take=1").catch(() => undefined);
       const before = await serverStat();
@@ -378,6 +445,7 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
       },
     ];
   } finally {
+    stallLog = undefined;
     server.kill("SIGTERM");
   }
 }
@@ -407,7 +475,7 @@ async function deployConvex(): Promise<void> {
   await runKill("npx", ["convex", "codegen", "--typecheck", "disable"], 120_000, env, compare);
   await runKill("npx", ["convex", "dev", "--once", "--typecheck", "disable", "--tail-logs", "disable"], 180_000, env, compare);
   const { ConvexHttpClient } = await import("convex/browser");
-  const { anyApi } = await import("convex/server");
+  const { api: anyApi } = await import("../convex-api.ts");
   const http = new ConvexHttpClient("http://127.0.0.1:3210");
   for (let team = 0; team < TEAMS; team++) {
     for (let start = 0; start < PER_TEAM; start += 100) {
@@ -655,6 +723,26 @@ function markdown(rows: RunRow[]): string {
     );
   }
   lines.push(
+    "### Server pauses",
+    "",
+    "triple-sdk only, per run. `gc` is the longest garbage-collection pause. `lag` is the longest time a 10 ms timer fired late, which is how long the event loop was stalled. A stall delays every update and confirmation queued behind it.",
+    "",
+    "Stalls over 50 ms are also placed on the run's timeline, as count (longest): while the clients connect and register their watches, in the warmup, in the measured window, and after it. Only the measured window feeds the latency columns.",
+    "",
+    "`commit` is the longest SQLite COMMIT, on the main thread. `checkpoint` is the longest WAL checkpoint, which runs on a worker thread.",
+    "",
+    "| system | profile | run | p99 | confirm p99 | longest gc | gc pauses | longest lag | lag p99 | longest commit | longest checkpoint | stalls: connect | warmup | measured | after |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+  );
+  for (const row of rows) {
+    if (!row.pauses) continue;
+    const p = row.pauses;
+    lines.push(
+      `| ${row.system} | ${row.profile} | ${row.run} | ${row.p99 ?? ""} ms | ${row.confirmP99 ?? ""} ms | ${round(p.gcMax)} ms | ${p.gcN} | ${round(p.lagMax)} ms | ${round(p.lagP99)} ms | ${round(p.walMax)} ms | ${round(p.checkpointMax)} ms | ${stallCell(p.stalls?.connect)} | ${stallCell(p.stalls?.warmup)} | ${stallCell(p.stalls?.measured)} | ${stallCell(p.stalls?.after)} |`,
+    );
+  }
+  lines.push(
+    "",
     "### Failures",
     "",
   );

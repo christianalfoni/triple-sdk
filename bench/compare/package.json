@@ -3,7 +3,6 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@rocicorp/zero": "1.12.0",
     "@triplit/client": "1.0.50",
     "convex": "1.51.0"
   }

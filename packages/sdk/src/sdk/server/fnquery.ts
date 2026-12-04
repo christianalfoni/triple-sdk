@@ -37,6 +37,7 @@ import {
   collectionsNamed,
   executionKey,
   hashResult,
+  resultSplice,
   perCallerModels,
   reachesPerCaller,
   setReachedModels,
@@ -86,6 +87,8 @@ type Exec = {
   exact?: readonly string[];
   result: unknown;
   resultJson: string;
+  /** Each row's canonical JSON when the result is an array, so the next re-run can send just the changed rows. */
+  elements?: string[];
   triples: Triple[];
   version: number;
   /**
@@ -167,11 +170,21 @@ export class FunctionQueryHost {
     }
   }
 
+  /**
+   * A connection closed. Its watches are released as if it had unwatched each
+   * one: a client that just goes away (a closed tab, a dropped network) sends
+   * no unwatch, and its executions used to stay cached for good.
+   */
   detach(actor: Id, send: Send): void {
     const sends = this.#sends.get(actor);
-    if (!sends) return;
-    sends.delete(send);
-    if (sends.size === 0) this.#sends.delete(actor);
+    if (sends) {
+      sends.delete(send);
+      if (sends.size === 0) this.#sends.delete(actor);
+    }
+    const watched = this.#watching.get(send);
+    if (!watched) return;
+    this.#watching.delete(send);
+    for (const [subKey, count] of watched) this.#drop(actor, subKey, count);
   }
 
   async run(message: FnRequestMessage, actor: Id): Promise<FnResultMessage> {
@@ -182,11 +195,29 @@ export class FunctionQueryHost {
     return this.#resultFrom(query.hash, key, this.server.storage.version, out);
   }
 
-  async watch(message: FnRequestMessage, actor: Id): Promise<FnResultMessage> {
+  /**
+   * Which queries each connection watches, by query hash and args, counted.
+   * Updates go to an actor's connections that watch the query: one person on
+   * three tabs is one actor, and each tab used to receive every other tab's
+   * updates. A connection that never registers (`via` absent) still gets all
+   * of its actor's updates.
+   */
+  readonly #watching = new WeakMap<Send, Map<string, number>>();
+
+  /** Connections whose client said it applies row patches. The rest get whole results. */
+  readonly #patchable = new WeakSet<Send>();
+
+  async watch(message: FnRequestMessage, actor: Id, via?: Send): Promise<FnResultMessage> {
     const { query, args, argsKey: argsKeyValue, accessKey } = this.#parse(message, actor);
     let subs = this.#subs.get(actor);
     if (!subs) this.#subs.set(actor, (subs = new Map()));
     const subKey = `${query.hash}\u0000${argsKeyValue}`;
+    if (via && message.patches) this.#patchable.add(via);
+    if (via) {
+      let watched = this.#watching.get(via);
+      if (!watched) this.#watching.set(via, (watched = new Map()));
+      watched.set(subKey, (watched.get(subKey) ?? 0) + 1);
+    }
     const sub = subs.get(subKey);
     const resuming = message.resume === true && sub !== undefined;
     if (resuming) {
@@ -210,22 +241,34 @@ export class FunctionQueryHost {
     return this.#handoff(exec, message.since);
   }
 
-  unwatch(message: FnUnwatchMessage, actor: Id): void {
+  unwatch(message: FnUnwatchMessage, actor: Id, via?: Send): void {
     this.#checkSchema(message.schema);
     const parsed = parseWireHash(message.hash);
     if (parsed.schema && !this.server.acceptedSchemas.has(parsed.schema)) return;
     const args = assertJsonArgs(message.args);
     const query = this.#registry.get(parsed.ast);
     if (!query) return;
-    const accessKey = this.#grants.get(actor)?.key ?? this.#computeGrants(actor).key;
     const subKey = `${query.hash}\u0000${argsKey(args)}`;
+    const watched = via ? this.#watching.get(via) : undefined;
+    if (watched?.has(subKey)) {
+      const left = watched.get(subKey)! - 1;
+      if (left > 0) watched.set(subKey, left);
+      else watched.delete(subKey);
+    }
+    this.#drop(actor, subKey, 1);
+  }
+
+  /** Release `count` of an actor's watches of one query, and its execution when none are left. */
+  #drop(actor: Id, subKey: string, count: number): void {
     const subs = this.#subs.get(actor);
     const sub = subs?.get(subKey);
-    if (!sub) return;
-    sub.count--;
-    if (sub.count <= 0) subs!.delete(subKey);
-    this.#release(actor, sub, accessKey, 1);
-    if (subs && subs.size === 0) {
+    if (!subs || !sub) return;
+    const accessKey = this.#grants.get(actor)?.key ?? this.#computeGrants(actor).key;
+    const taken = Math.min(count, sub.count);
+    sub.count -= taken;
+    if (sub.count <= 0) subs.delete(subKey);
+    this.#release(actor, sub, accessKey, taken);
+    if (subs.size === 0) {
       this.#subs.delete(actor);
       this.#dropGrant(actor);
     }
@@ -457,12 +500,15 @@ export class FunctionQueryHost {
     if (out.read.exact) exec.exact = out.read.exact;
     else delete exec.exact;
     const resultChanged = out.resultJson !== exec.resultJson;
+    const previousJson = exec.resultJson;
+    const previousElements = exec.elements;
     // The exact difference, once: whether the facts changed, and what to send.
     // A sorted copy of the whole set just to compare it cost a sort per re-run.
     const diff = diffTriples(exec.triples, out.triples);
     const factsChanged = diff.added.length > 0 || diff.removed.length > 0;
     exec.result = out.result;
     exec.resultJson = out.resultJson;
+    exec.elements = out.elements;
     exec.triples = out.triples;
     exec.version = version;
     exec.snapshot = undefined;
@@ -487,7 +533,7 @@ export class FunctionQueryHost {
       covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
       ...(exec.exact ? { exact: [...exec.exact] } : {}),
       reset: false,
-      ...(resultChanged ? { result: out.result } : {}),
+      ...(resultChanged ? resultChange(previousJson, previousElements, out) : {}),
       ...(factsChanged ? { added: diff.added, removed: diff.removed } : {}),
     };
     this.#deliverAll(exec, message);
@@ -666,6 +712,7 @@ export class FunctionQueryHost {
       ...(out.read.exact ? { exact: out.read.exact } : {}),
       result: out.result,
       resultJson: out.resultJson,
+      ...(out.elements ? { elements: out.elements } : {}),
       triples: out.triples,
       version: this.server.storage.version,
       history: [{ version: this.server.storage.version, added: [], removed: [] }],
@@ -844,33 +891,42 @@ export class FunctionQueryHost {
   #deliverAll(exec: Exec, message: FnUpdateMessage, only?: Id): void {
     const profiling = profileOn();
     const targets: Id[] = only ? [only] : [...exec.actors.keys()];
-    let encoded: string | undefined;
+    const subKey = `${exec.query.hash}\u0000${exec.argsKey}`;
+    // A patch goes to connections that apply patches; the rest get the whole
+    // result, as before.
+    const whole: FnUpdateMessage | undefined = message.patch ? withoutPatch(message, exec.result) : undefined;
+    const encodedFor = new Map<FnUpdateMessage, string>();
     let encodeMs = 0;
-    const frame = (): string => {
-      if (encoded !== undefined) return encoded;
+    const frame = (which: FnUpdateMessage): string => {
+      const known = encodedFor.get(which);
+      if (known !== undefined) return known;
       const started = performance.now();
-      encoded = JSON.stringify(message);
+      const text = encodeUpdate(which, exec);
+      encodedFor.set(which, text);
       encodeMs += performance.now() - started;
       tracePhase("fnEncode", encodeMs);
-      return encoded;
+      return text;
     };
     let callbackMs = 0;
     let callbacks = 0;
     for (const actor of targets) {
       const sends = this.#sends.get(actor);
       if (!sends || sends.size === 0) {
-        this.#latest.set(`${actor}\u0000${exec.id}`, message);
+        this.#latest.set(`${actor}\u0000${exec.id}`, whole ?? message);
         continue;
       }
-      const bytes = frame();
-      this.stats.bytes += bytes.length * sends.size;
       for (const send of sends) {
+        const watched = this.#watching.get(send);
+        if (watched && !watched.has(subKey)) continue;
+        const which = whole && !this.#patchable.has(send) ? whole : message;
+        const bytes = frame(which);
+        this.stats.bytes += bytes.length;
         if (profiling) {
           const started = performance.now();
-          send(message, bytes);
+          send(which, bytes);
           callbackMs += performance.now() - started;
         } else {
-          send(message, bytes);
+          send(which, bytes);
         }
         callbacks++;
       }
@@ -960,6 +1016,43 @@ function actorFrom(exec: Exec): Id {
 const FACT_HISTORY = 8;
 
 const NO_CHANGE = { added: [] as Triple[], removed: [] as Triple[] };
+
+/** The same update with the whole result instead of a patch. */
+function withoutPatch(message: FnUpdateMessage, result: unknown): FnUpdateMessage {
+  const { patch: _patch, ...rest } = message;
+  return { ...rest, result };
+}
+
+/**
+ * An update's frame. A whole result is written as the string the run already
+ * encoded, not encoded a second time from the parsed copy.
+ */
+function encodeUpdate(message: FnUpdateMessage, exec: { result: unknown; resultJson: string }): string {
+  if (message.result === undefined || message.result !== exec.result) return JSON.stringify(message);
+  const { result: _result, ...rest } = message;
+  const head = JSON.stringify(rest);
+  return `${head.slice(0, -1)},"result":${exec.resultJson}}`;
+}
+
+/**
+ * How a changed result travels: the whole result, or, for an array, just the
+ * rows that changed since the previous one. One changed title in a 500-row
+ * list was a 20 KB frame; larger than TCP sends in its first round trip after
+ * a pause, it cost every list watcher an extra round trip under latency.
+ * A patch that would not be much smaller than the result is not sent.
+ */
+function resultChange(
+  previousJson: string,
+  previousElements: readonly string[] | undefined,
+  out: { result: unknown; resultJson: string; elements?: string[] },
+): { result: unknown } | { patch: NonNullable<FnUpdateMessage["patch"]> } {
+  if (!previousElements || !out.elements || !Array.isArray(out.result)) return { result: out.result };
+  const { at, remove, insert } = resultSplice(previousElements, out.elements);
+  let bytes = 0;
+  for (let i = at; i < at + insert; i++) bytes += out.elements[i]!.length + 1;
+  if (bytes * 2 > out.resultJson.length) return { result: out.result };
+  return { patch: { base: hashResult(previousJson), at, remove, insert: out.result.slice(at, at + insert) } };
+}
 
 /** The net change across consecutive versions: a triple added then removed is neither. */
 function composeChanges(steps: readonly { added: Triple[]; removed: Triple[] }[]): { added: Triple[]; removed: Triple[] } {

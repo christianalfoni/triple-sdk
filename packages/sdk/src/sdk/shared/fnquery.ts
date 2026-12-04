@@ -2421,6 +2421,8 @@ export function defineRegistry(
 export type ExecutedQuery = {
   result: unknown;
   resultJson: string;
+  /** When the result is an array: each element's canonical JSON, so a re-run can send only the rows that changed. */
+  elements?: string[];
   triples: Triple[];
   read: SealedReadSet;
 };
@@ -2497,8 +2499,14 @@ export async function executeFunctionQuery(options: {
   }
   log.check();
   let resultJson: string;
+  let elements: string[] | undefined;
   try {
-    resultJson = canonicalJson(returned);
+    if (Array.isArray(returned)) {
+      elements = returned.map((entry) => encodeCanonical(entry, false) ?? "null");
+      resultJson = `[${elements.join(",")}]`;
+    } else {
+      resultJson = canonicalJson(returned);
+    }
   } catch (cause) {
     const detail = cause instanceof Error ? cause.message : String(cause);
     throw new FnQueryError(
@@ -2510,9 +2518,36 @@ export async function executeFunctionQuery(options: {
   return {
     result: JSON.parse(resultJson) as unknown,
     resultJson,
+    ...(elements ? { elements } : {}),
     triples: [...log.shipped.values()],
     read,
   };
+}
+
+/**
+ * The span of an array result that changed between two runs, from each
+ * element's canonical JSON: the rows before the first difference and after the
+ * last one stay. `at` is where to splice, `remove` how many old rows go,
+ * `insert` how many new rows come in from `next`.
+ */
+export function resultSplice(prev: readonly string[], next: readonly string[]): { at: number; remove: number; insert: number } {
+  let at = 0;
+  const shortest = Math.min(prev.length, next.length);
+  while (at < shortest && prev[at] === next[at]) at++;
+  let tail = 0;
+  while (tail < shortest - at && prev[prev.length - 1 - tail] === next[next.length - 1 - tail]) tail++;
+  return { at, remove: prev.length - at - tail, insert: next.length - at - tail };
+}
+
+/**
+ * Apply a row patch to the previous result. The caller checks the hash of
+ * what comes out against the message's `resultHash`.
+ */
+export function applyResultPatch(prev: unknown, patch: { at: number; remove: number; insert: unknown[] }): unknown[] | undefined {
+  if (!Array.isArray(prev) || patch.at > prev.length || patch.at + patch.remove > prev.length) return undefined;
+  const next = prev.slice();
+  next.splice(patch.at, patch.remove, ...patch.insert);
+  return next;
 }
 
 import { FunctionMutation } from "./fnmutate.ts";

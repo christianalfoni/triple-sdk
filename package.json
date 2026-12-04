@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "typecheck": "pnpm -r typecheck",
+    "typecheck": "pnpm -r typecheck && pnpm typecheck:bench",
+    "typecheck:bench": "pnpm --filter triple-sdk exec tsc -p ../../bench/compare/tsconfig.json",
     "smoke": "pnpm --filter triple-sdk smoke",
     "invariant": "pnpm --filter triple-sdk invariant",
     "bench": "pnpm --filter triple-sdk bench",

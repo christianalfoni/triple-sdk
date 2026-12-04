@@ -2,7 +2,7 @@
 
 import { defineMutations } from "../../../packages/sdk/src/sdk/shared/fnmutate.ts";
 import { Query, defineRegistry } from "../../../packages/sdk/src/sdk/shared/fnquery.ts";
-import { Schema } from "../../../packages/sdk/src/sdk/shared/schema.ts";
+import { Schema, type FieldBuilder, type ManyBuilder } from "../../../packages/sdk/src/sdk/shared/schema.ts";
 import type { Ref } from "../../../packages/sdk/src/sdk/shared/types.ts";
 
 export const TEAMS = 20;
@@ -17,12 +17,18 @@ export const RUNS = 3;
 
 const auth = Schema.configure({ auth: { isAdmin: Schema.boolean(), teamId: Schema.string().optional() } });
 const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
-const Team = auth.from({
+// Team and Member refer to each other, so each side is typed explicitly.
+type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
+type MemberFields = {
+  team: FieldBuilder<"ref", false, false, TeamFields>;
+  user: FieldBuilder<"ref", false, false, typeof User>;
+};
+const Team: TeamFields = auth.from({
   name: Schema.string(),
-  members: Schema.many(() => Member, "team"),
+  members: Schema.many((): MemberFields => Member, "team"),
 });
-export const Member = auth.from({
-  team: Schema.ref(Team),
+export const Member: MemberFields = auth.from({
+  team: Schema.ref((): TeamFields => Team),
   user: Schema.ref(User),
 });
 export const Issue = auth.from({

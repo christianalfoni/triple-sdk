@@ -1078,6 +1078,244 @@ async function testReuseStaleness(): Promise<void> {
   check("a write into an IN list shows the row", JSON.stringify(latest.get(listed.hash)) === JSON.stringify(["Issue 2"]), JSON.stringify(latest.get(listed.hash)));
 }
 
+/** Two connections of one actor (two tabs) each get only the updates of the queries they watch. */
+async function testPerConnectionUpdates(): Promise<void> {
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => row.title));
+  const count = app.query(async (db) => (await db.issues.where({ status: "open" })).length);
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles, [count.hash]: count }) });
+  const seed = server.transaction();
+  seed.edit(Issue, "issue_1").title = "One";
+  seed.edit(Issue, "issue_1").status = "open";
+  server.commit(seed);
+  const heard = { a: [] as string[], b: [] as string[] };
+  const sendA = (message: StreamMessage) => {
+    if (message.kind === "fn") heard.a.push((message as { hash: string }).hash);
+  };
+  const sendB = (message: StreamMessage) => {
+    if (message.kind === "fn") heard.b.push((message as { hash: string }).hash);
+  };
+  server.subscribe("user_a", sendA);
+  server.subscribe("user_a", sendB);
+  await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true }, "user_a", sendA);
+  await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: count.hash, args: {}, watch: true }, "user_a", sendB);
+  const write = server.transaction();
+  write.edit(Issue, "issue_2").title = "Two";
+  write.edit(Issue, "issue_2").status = "open";
+  server.commit(write);
+  await server.functions.idle();
+  await tick();
+  check("one tab gets its list update only", heard.a.length > 0 && heard.a.every((hash) => hash.startsWith(titles.hash)), heard.a.join(","));
+  check("…and the other its count update only", heard.b.length > 0 && heard.b.every((hash) => hash.startsWith(count.hash)), heard.b.join(","));
+}
+
+/**
+ * A connection that closes without unwatching releases its watches. Before,
+ * only an unwatch message did, so every closed tab left its executions cached
+ * and re-running on writes for as long as the server lived.
+ */
+async function testDisconnectReleases(): Promise<void> {
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => row.title));
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const write = (id: string) => {
+    const tx = server.transaction();
+    tx.edit(Issue, id).title = id;
+    tx.edit(Issue, id).status = "open";
+    server.commit(tx);
+  };
+  write("issue_1");
+  const sendA = (_message: StreamMessage) => {};
+  const sendB = (_message: StreamMessage) => {};
+  const stopA = server.subscribe("user_a", sendA);
+  const stopB = server.subscribe("user_a", sendB);
+  const request = { kind: "fn" as const, schema: app.schema.hash, hash: titles.hash, args: {}, watch: true };
+  await server.functions.watch(request, "user_a", sendA);
+  await server.functions.watch(request, "user_a", sendB);
+
+  stopA();
+  server.functions.resetStats();
+  write("issue_2");
+  await server.functions.idle();
+  check("one closed tab does not stop the other tab's watch", server.functions.stats.runs > 0, String(server.functions.stats.runs));
+
+  stopB();
+  server.functions.resetStats();
+  write("issue_3");
+  await server.functions.idle();
+  check("with every tab closed, a write re-runs nothing", server.functions.stats.runs === 0, String(server.functions.stats.runs));
+}
+
+/**
+ * A client process that exits closes its side of the TCP connection without a
+ * WebSocket close frame. The server used to keep such a half-open connection,
+ * and every query it watched, until its next write to it failed.
+ */
+async function testHalfOpenSocketReleases(): Promise<void> {
+  const { listenTripleSockets } = await import("../sdk/server/ws.ts");
+  const { connect } = await import("node:net");
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => row.title));
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const write = (id: string) => {
+    const tx = server.transaction();
+    tx.edit(Issue, id).title = id;
+    tx.edit(Issue, id).status = "open";
+    server.commit(tx);
+  };
+  write("issue_1");
+  const port = 40_000 + Math.floor(Math.random() * 10_000);
+  const listener = await listenTripleSockets(server, port);
+  // A client-to-server text frame, masked with a zero key so the payload is unchanged.
+  const frame = (text: string) => {
+    const payload = Buffer.from(text);
+    const head = payload.length < 126 ? Buffer.from([0x81, 0x80 | payload.length]) : Buffer.from([0x81, 0x80 | 126, payload.length >> 8, payload.length & 0xff]);
+    return Buffer.concat([head, Buffer.alloc(4), payload]);
+  };
+  const socket = connect(port, "127.0.0.1");
+  let received = "";
+  socket.on("data", (chunk) => (received += chunk.toString("latin1")));
+  await new Promise((done) => socket.once("connect", done));
+  socket.write(`GET /api/ws?actor=user_a HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+  socket.write(frame(JSON.stringify({ op: "subscribe" })));
+  socket.write(frame(JSON.stringify({ op: "fn", id: 1, body: { kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true } })));
+  for (let i = 0; i < 100 && !received.includes('"op":"reply"'); i++) await new Promise((done) => setTimeout(done, 10));
+  check("a raw socket watches a query", received.includes('"op":"reply"'));
+
+  server.functions.resetStats();
+  write("issue_2");
+  await server.functions.idle();
+  check("…which re-runs on a write while connected", server.functions.stats.runs > 0, String(server.functions.stats.runs));
+
+  socket.end();
+  await new Promise((done) => setTimeout(done, 100));
+  server.functions.resetStats();
+  write("issue_3");
+  await server.functions.idle();
+  check("after the client ends its side of TCP, a write re-runs nothing", server.functions.stats.runs === 0, String(server.functions.stats.runs));
+  socket.destroy();
+  await listener.close();
+}
+
+/**
+ * Over a real WebSocket, a list watch receives row patches, not the whole list,
+ * and its result stays equal to an uncached run through edits, inserts and
+ * removals. A raw in-process subscriber that never asked for patches still
+ * gets whole results.
+ */
+async function testResultPatches(): Promise<void> {
+  const { listenTripleSockets } = await import("../sdk/server/ws.ts");
+  const { WebSocketTransport } = await import("../sdk/client/transport.ts");
+  const AppSchema = Schema.configure({ rawWrites: true });
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const open = app.query(async (db) => (await db.issues.where({ status: "open" })).map((row) => ({ id: row._id, title: row.title })));
+  const server = new TripleServer({ app, queries: defineRegistry({ [open.hash]: open }) });
+  const seed = server.transaction();
+  for (let i = 0; i < 200; i++) {
+    seed.edit(Issue, `issue_${String(i).padStart(3, "0")}`).title = `Issue ${i} with a reasonably long title`;
+    seed.edit(Issue, `issue_${String(i).padStart(3, "0")}`).status = "open";
+  }
+  server.commit(seed);
+  const port = 40_000 + Math.floor(Math.random() * 10_000);
+  const listener = await listenTripleSockets(server, port);
+  const raw: unknown[] = [];
+  server.subscribe("user_raw", (message: StreamMessage) => {
+    if (message.kind === "fn") raw.push(message);
+  });
+  await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: open.hash, args: {}, watch: true }, "user_raw");
+  const transport = new WebSocketTransport(`ws://127.0.0.1:${port}/api/ws?actor=user_a`);
+  const client = new TripleClient({ app, transport });
+  client.connect();
+  const live = client.watch(open);
+  await live.ready;
+  const fresh = async () => (await executeFunctionQuery({ query: open, args: {}, store: server.storage, schema: app.schema })).result;
+  let mismatches = 0;
+  const writes: ((tx: ReturnType<typeof server.transaction>) => void)[] = [
+    (tx) => { tx.edit(Issue, "issue_010").title = "Changed in the middle"; },
+    (tx) => { tx.edit(Issue, "issue_500").title = "A new row"; tx.edit(Issue, "issue_500").status = "open"; },
+    (tx) => { tx.edit(Issue, "issue_000").status = "done"; },
+    (tx) => { tx.edit(Issue, "issue_100").status = "done"; tx.edit(Issue, "issue_150").title = "Two at once"; },
+  ];
+  const before = server.functions.stats.bytes;
+  for (const write of writes) {
+    const tx = server.transaction();
+    write(tx);
+    server.commit(tx);
+    await server.functions.idle();
+    for (let i = 0; i < 50 && JSON.stringify(live.data) !== JSON.stringify(await fresh()); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    if (JSON.stringify(live.data) !== JSON.stringify(await fresh())) mismatches++;
+  }
+  // The raw subscriber's whole results are counted too; take them out.
+  const rawBytes = (raw as object[]).reduce((sum, message) => sum + JSON.stringify(message).length, 0);
+  const sent = server.functions.stats.bytes - before - rawBytes;
+  check("a patched list stays equal to an uncached run", mismatches === 0, `${mismatches} of ${writes.length}`);
+  const fullSize = JSON.stringify(await fresh()).length;
+  check("…and the updates are far smaller than whole lists", sent < (fullSize * writes.length) / 2, `${sent} bytes for ${writes.length} writes; one whole list is ${fullSize}`);
+  const rawWhole = (raw as { result?: unknown; patch?: unknown }[]).filter((message) => message.patch === undefined && message.result !== undefined);
+  check("a subscriber that never asked for patches gets whole results", rawWhole.length >= writes.length && (raw as { patch?: unknown }[]).every((message) => message.patch === undefined));
+  client.disconnect();
+  await listener.close();
+}
+
+/** A patch that does not fit the client's last result makes the watch fetch the whole result again. */
+async function testPatchMismatch(): Promise<void> {
+  const AppSchema = Schema.configure({ rawWrites: true });
+  const Issue = AppSchema.from({ title: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ title: ["A", "B", "C"] })).map((row) => row.title).sort());
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const seed = server.transaction();
+  for (const title of ["A", "B"]) seed.edit(Issue, `issue_${title}`).title = title;
+  server.commit(seed);
+  let push: ((message: StreamMessage) => void) | undefined;
+  let requests = 0;
+  const client = new TripleClient({
+    app,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => server.transact(message, "user_a"),
+      broadcast: async () => {},
+      fn: async (message) => {
+        requests++;
+        return message.watch ? server.functions.watch(message, "user_a") : server.functions.run(message, "user_a");
+      },
+      fnUnwatch: async (message) => server.functions.unwatch(message, "user_a"),
+      deltas: (_since, onMessage) => {
+        push = onMessage;
+        return () => {};
+      },
+    },
+  });
+  client.connect();
+  const live = client.watch(titles);
+  await live.ready;
+  const before = requests;
+  // The server meanwhile has a third row; the patch claims a base the client never had.
+  const add = server.transaction();
+  add.edit(Issue, "issue_C").title = "C";
+  server.commit(add);
+  await server.functions.idle();
+  const truth = (await server.functions.run({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {} }, "user_a")) as { argsKey: string; resultHash: string; version: number };
+  push?.({
+    kind: "fn",
+    hash: titles.hash,
+    argsKey: truth.argsKey,
+    version: truth.version,
+    cursor: truth.version,
+    resultHash: truth.resultHash,
+    patch: { base: "not-the-clients-base", at: 2, remove: 0, insert: ["C"] },
+  } as unknown as StreamMessage);
+  for (let i = 0; i < 50 && JSON.stringify(live.data) !== JSON.stringify(["A", "B", "C"]); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  check("a patch on the wrong base fetches the whole result again", requests > before && JSON.stringify(live.data) === JSON.stringify(["A", "B", "C"]), `${requests - before} requests, ${JSON.stringify(live.data)}`);
+}
+
 /** A range beside an equality is checked on the equality's rows and scoped to it in the read set. */
 async function testScopedRange(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
@@ -1642,6 +1880,11 @@ export async function testSecurity(): Promise<void> {
   await testStringOrder();
   await testNestFirst();
   await testReuseStaleness();
+  await testPerConnectionUpdates();
+  await testDisconnectReleases();
+  await testHalfOpenSocketReleases();
+  await testResultPatches();
+  await testPatchMismatch();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

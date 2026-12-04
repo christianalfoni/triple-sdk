@@ -276,7 +276,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
 
 async function convex(watches: Watch[], closes: (() => void)[]): Promise<void> {
   const { ConvexClient } = await import("convex/browser");
-  const { anyApi } = await import("convex/server");
+  const { api: anyApi } = await import("../convex-api.ts");
   const url = base;
   const clients: InstanceType<typeof ConvexClient>[] = [];
   let writerClient: InstanceType<typeof ConvexClient> | undefined;
@@ -341,7 +341,8 @@ function populated(kind: Watch["kind"], text: string): boolean {
 
 async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> {
   const { TriplitClient } = await import("@triplit/client");
-  const clients = [];
+  // Kept to disconnect them at the end, and to report a stuck connection.
+  const clients: { disconnect(): void; connectionStatus: string }[] = [];
   const syncErrors: string[] = [];
   for (const index of mine) {
     const team = `team_${teamOf(index)}`;
@@ -362,7 +363,9 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
         (row: unknown) => {
           text = JSON.stringify(row ?? null);
         },
-        (error: Error) => syncErrors.push(`user_${index} ${error.message}`),
+        (error: Error) => {
+          syncErrors.push(`user_${index} ${error.message}`);
+        },
       );
     } else {
       const query = client.query("issues").Where("team", "=", team);
@@ -378,7 +381,9 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
           })
           .join("\n");
         }
-      }, (error: Error) => syncErrors.push(`user_${index} ${error.message}`));
+      }, (error: Error) => {
+        syncErrors.push(`user_${index} ${error.message}`);
+      });
     }
     watches.push({ kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => text });
     clients.push(client);
