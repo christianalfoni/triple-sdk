@@ -29,6 +29,10 @@ section {
   color: #121826;
   display: flex;
   flex-direction: column;
+  /* Content sits in the middle of the slide, not stuck to the top. "safe"
+     falls back to the top when a slide is taller than the frame, so its
+     title is never the part cut off. */
+  justify-content: safe center;
   gap: 40px;
   box-sizing: border-box;
 }
