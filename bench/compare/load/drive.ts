@@ -473,7 +473,7 @@ async function deployConvex(): Promise<void> {
   await runKill("npx", ["convex", "codegen", "--typecheck", "disable"], 120_000, env, compare);
   await runKill("npx", ["convex", "dev", "--once", "--typecheck", "disable", "--tail-logs", "disable"], 180_000, env, compare);
   const { ConvexHttpClient } = await import("convex/browser");
-  const { anyApi } = await import("convex/server");
+  const { api: anyApi } = await import("../convex-api.ts");
   const http = new ConvexHttpClient("http://127.0.0.1:3210");
   for (let team = 0; team < TEAMS; team++) {
     for (let start = 0; start < PER_TEAM; start += 100) {

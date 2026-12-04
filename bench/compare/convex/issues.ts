@@ -1,4 +1,17 @@
-import { mutation, query } from "./_generated/server.js";
+import {
+  mutationGeneric,
+  queryGeneric,
+  type DataModelFromSchemaDefinition,
+  type MutationBuilder,
+  type QueryBuilder,
+} from "convex/server";
+import type schema from "./schema.ts";
+
+// What `./_generated/server.js` would export, built here so the functions
+// typecheck without the Convex CLI's codegen, which needs a running backend.
+type DataModel = DataModelFromSchemaDefinition<typeof schema>;
+const query: QueryBuilder<DataModel, "public"> = queryGeneric;
+const mutation: MutationBuilder<DataModel, "public"> = mutationGeneric;
 import { v } from "convex/values";
 
 const TEAMS = 20;

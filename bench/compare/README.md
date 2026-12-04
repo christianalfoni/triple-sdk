@@ -1,29 +1,53 @@
-# Head-to-head workload
+# Sustained-load comparison
 
-One issue tracker, the same shape for every system that actually starts.
-
-- 20 teams, 25 open issues each.
-- N subscribers. Subscriber `i` belongs to team `i % 20` and watches that team's open issues.
-- One warmup write, then five measured writes.
-- Time to first result is the whole herd becoming ready, p50 and p99 across subscribers.
-- Write latency is p50 and p99 across the subscribers of the team that was written.
-- Memory is the harness heap after subscribe, and the container's memory when the system runs in Docker.
-
-triple-sdk is an in-process function call. There is no socket and no Postgres. Convex, Zero, Electric, and Triplit run from `docker-compose.yml` when Docker is available. A system that does not start is an error row. Nothing is estimated.
+One issue tracker under steady writes, run against triple-sdk, Convex (self-hosted) and Triplit. Every number is measured. A system that does not start is an error row. Nothing is estimated.
 
 ```
 pnpm bench:compare
 ```
 
-That times triple-sdk at 100, 1,000, and 5,000. If `docker info` succeeds it also starts the compose file and times the other systems at 100 and 1,000, and at 5,000 only when the 1,000 run stayed under 800 MB. `--local` skips Docker. `--docker` is the same as the default when Docker is up, and records the failure when it is not.
+That runs `load/drive.ts`. Convex and Triplit start from `docker-compose.yml` when `docker info` succeeds. Without Docker, only triple-sdk runs.
+
+## The workload
+
+- 20 teams × 500 issues (10,000 issues), and 200 users, each a member of one team.
+- 200 subscribers in 4 Node worker processes. Each watches one of three shapes for its team: the open count, the issue list, or one issue.
+- 4 writers (the users of teams 0 to 3) each write once every 500 ms, for 12 s after a 4 s warmup. Only the 12 s window is measured.
+- Latency is from a write to each subscriber seeing it. The confirm columns are a write's own round trip.
+- 3 runs per system and profile. The table shows the median of the runs.
+
+## Profiles
+
+- **loopback**: clients and server on one machine.
+- **netem**: through a proxy that adds about 15 ms ± 5 ms each way (about 30 ms extra round trip), using `tc netem` in the `delay` container.
+- **loopback-fast**: one open-loop probe, a write every 50 ms for 8 s after 2 s of warmup (about 80 writes/s), without waiting for the previous confirm. Not a saturation curve.
+
+## Systems
+
+- **triple-sdk**: `load/triple-serve.ts`, SQLite with WAL and `synchronous=FULL`, so every commit waits for an fsync. Run twice: the read rule checks team membership rows (`triple-sdk`), or the team comes from the sign-in (`triple-sdk claim`), as Triplit's rule does.
+- **Convex**: the self-hosted image. The functions are `convex/issues.ts`, and each client presents an RS256 JWT.
+- **Triplit**: the server image pinned by digest in `docker-compose.yml`, with `@triplit/client` 1.0.50. The schema and permissions are `load/triplit-schema.ts`, and each client presents a user token.
+
+The summary's "Still not the same" section lists what differs between the three, such as durability settings and concurrency caps.
+
+## Output
+
+`results/` holds:
+
+- `summary.md`: the tables, a write breakdown, and a "Server pauses" table.
+- `results.json`: one row per run.
+- `stalls-*.log`: each triple-sdk event-loop stall over 50 ms, with markers for when a run's clients connected and when the measured run started.
+
+"Server pauses" lists, for each triple-sdk run, its longest garbage-collection pause, its longest event-loop stall, and how many stalls over 50 ms fell while clients connected, in the warmup, in the measured window, and after it.
+
+## CI
+
+GitHub Actions workflow `bench-compare` runs on `workflow_dispatch`, and on a pull request when the `bench-compare` label is added. It uploads `results/` and writes `summary.md` to the job summary.
+
+## Typecheck
 
 ```
-pnpm bench:compare -- --local --triple-sizes 100,1000
-pnpm bench:compare -- --docker --sizes 100,1000 --triple-sizes 100,1000,5000
+pnpm typecheck:bench
 ```
 
-Pinned images are in `docker-compose.yml`: Postgres 16.8, Electric 1.8.1, Zero 1.12.0, Triplit server 1.0.50 (the newest server tag with a matching `@triplit/client` release). Convex's self-host compose publishes `latest`; the run records the digest it pulled. The clients are pinned in `bench/compare/package.json`.
-
-GitHub Actions workflow `bench-compare` runs the Docker path on `workflow_dispatch`, and on a pull request when the `bench-compare` label is added. It uploads `bench/compare/results/` and writes `summary.md` to the job summary.
-
-InstantDB has no official image on Docker Hub (the lookup is in `run.ts`). No container is started.
+The bench runs through `tsx`, which does not check types, so this is the only check. `pnpm typecheck` includes it. `convex-api.ts` types the Convex client calls from `convex/issues.ts`, so a wrong function name or argument fails here instead of in a run.
