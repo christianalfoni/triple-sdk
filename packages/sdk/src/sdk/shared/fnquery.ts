@@ -161,21 +161,43 @@ function encodeCanonical(value: unknown, top: boolean): string | undefined {
     if (!Number.isFinite(value)) throw new Error("non-finite number");
     return JSON.stringify(value === 0 ? 0 : value);
   }
+  // Built by appending to one string: a result of 500 rows ran through an
+  // array, a map and a join per row, every re-run.
   if (Array.isArray(value)) {
-    return `[${value.map((entry) => encodeCanonical(entry, false) ?? "null").join(",")}]`;
+    let out = "[";
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) out += ",";
+      out += encodeCanonical(value[i], false) ?? "null";
+    }
+    return `${out}]`;
   }
   if (typeof value === "object") {
     const record = value as Record<string, unknown>;
     const keys = Object.keys(record).sort();
-    const body: string[] = [];
+    let out = "{";
+    let first = true;
     for (const key of keys) {
       const encoded = encodeCanonical(record[key], false);
       if (encoded === undefined) continue;
-      body.push(`${JSON.stringify(key)}:${encoded}`);
+      out += first ? quotedKey(key) : `,${quotedKey(key)}`;
+      out += `:${encoded}`;
+      first = false;
     }
-    return `{${body.join(",")}}`;
+    return `${out}}`;
   }
   throw new Error(`cannot encode ${typeof value}`);
+}
+
+const quotedKeys = new Map<string, string>();
+
+/** A JSON-quoted object key. Result rows repeat the same few keys, so they are quoted once. */
+function quotedKey(key: string): string {
+  let quoted = quotedKeys.get(key);
+  if (quoted === undefined) {
+    quoted = JSON.stringify(key);
+    if (quotedKeys.size < 10_000) quotedKeys.set(key, quoted);
+  }
+  return quoted;
 }
 
 export function assertJsonArgs(value: unknown): Record<string, unknown> {
@@ -1185,6 +1207,14 @@ class QueryDb {
       if (keyEqualities.length === 0) this.log.noteAttribute(predicate);
       else for (const equality of keyEqualities) this.log.noteScoped(equality.predicate, equality.encoded, predicate);
     };
+    const triplesOf = (predicate: string): Triple[] => {
+      record(predicate);
+      const triples = this.base.matchSubjects
+        ? this.base.matchSubjects(ids, predicate)
+        : ids.flatMap((id) => this.base.match([id, predicate, undefined]));
+      this.log.charge(triples.length);
+      return triples;
+    };
     const read = (predicate: string): Map<string, Value> => {
       record(predicate);
       const triples = this.base.matchSubjects
@@ -1200,8 +1230,13 @@ class QueryDb {
     };
     let kept = ids;
     for (const [field, excluded] of negative) {
-      const values = read(predicateOf(entity, field));
-      kept = kept.filter((id) => !holds(values.get(id), excluded));
+      // Only the ids to drop are kept, not every row's value.
+      const dropped = new Set<string>();
+      for (const triple of triplesOf(predicateOf(entity, field))) {
+        if (this.access.allow && !this.access.allow(triple)) continue;
+        if (holds(triple[2], excluded)) dropped.add(triple[0]);
+      }
+      if (dropped.size > 0) kept = kept.filter((id) => !dropped.has(id));
     }
     if (order.field) {
       const values = read(predicateOf(entity, order.field));
