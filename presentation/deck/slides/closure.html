@@ -1,0 +1,21 @@
+<section id="closure" data-transition="fade" style="gap:32px">
+<div class="head">
+<p class="eyebrow">Mechanisms · the escape hatch</p>
+<h2>Closure policies can’t be shared</h2>
+</div>
+<div class="row" style="align-items:flex-start">
+<p class="code" style="line-height:1.3; flex:1"><span class="cm">// roles: data the engine can read</span><br>Issue<br>&#160;&#160;.<span class="fn">roles</span>({<br>&#160;&#160;&#160;&#160;owner: <span class="st">"owner.auth"</span>,<br>&#160;&#160;&#160;&#160;teammate: <span class="st">"team.members.user.auth"</span>,<br>&#160;&#160;})<br>&#160;&#160;.<span class="fn">rules</span>({<br>&#160;&#160;&#160;&#160;read: [<span class="st">"owner"</span>, <span class="st">"teammate"</span>],<br>&#160;&#160;&#160;&#160;update: [<span class="st">"owner"</span>],<br>&#160;&#160;});</p>
+<p class="code" style="line-height:1.3; flex:1.36"><span class="cm">// closure policy: a function the engine can only run</span><br><span class="kw">const</span> Policy = <span class="fn">definePolicy</span>({ actor: User });<br><span class="kw">const</span> issuePolicy = Policy.<span class="fn">from</span>(Issue, {<br>&#160;&#160;fields: { owner: <span class="kw">true</span>, team: { member: <span class="kw">true</span> } },<br>&#160;&#160;read: (ctx) =&gt;<br>&#160;&#160;&#160;&#160;ctx.fields.owner?._id === ctx.actor._id ||<br>&#160;&#160;&#160;&#160;ctx.fields.team?.member<br>&#160;&#160;&#160;&#160;&#160;&#160;.<span class="fn">some</span>((m) =&gt; m._id === ctx.actor._id),<br>&#160;&#160;update: (ctx) =&gt; ctx.fields.owner?._id === ctx.actor._id,<br>});<br><span class="kw">new</span> <span class="fn">TripleServer</span>({ app, policy:<br>&#160;&#160;Policy.<span class="fn">build</span>(app.schema, { issue: issuePolicy, … }) });</p>
+</div>
+<div class="row">
+<div class="card cool" style="padding:24px 32px">
+<p class="kicker">ROLES · 1 RUN, 2.57 MS</p>
+<p class="cs">The server can read the roles, so it can tell that 50 teammates on team_web get the same answer. It runs the query once.</p>
+</div>
+<div class="card warm" style="padding:24px 32px">
+<p class="kicker o">CLOSURE POLICY · 50 RUNS, 24.15 MS</p>
+<p class="cs">A function is opaque: the server can’t know two people get the same answer without running it for each. Use it for rules a path can’t say; prefer roles otherwise.</p>
+</div>
+</div>
+<aside>The same rule written two ways. Left: roles, which are data. The engine can follow owner.auth and team.members.user.auth itself, so it can work out that all 50 members of team_web resolve to the same thing and share one run. Right: a closure policy, adapted from the repo's demo in packages/sdk/src/demo/server/policy.ts. definePolicy({ actor: User }) means the rules run as a User: ctx.actor is the caller's own User record. fields declares what the function may look at; ctx.fields is typed from that selection, and reaching for anything else is a compile error. In the demo, Team has member: Schema.ref(User).multiple(), which is why the code says team.member. A rule may return undefined; only an explicit true grants. create and delete are written like update in the demo: the same owner check. update sees ctx.fields as the row is now, and ctx.after as it lands. Policy.build takes one policy per entity, deny by default. The point: a function can express any JavaScript, but the server cannot know two people get the same answer without running it for each of them. So with 1,000 subscribers in 20 teams and one team written, roles re-ran once in 2.57 ms and the same rule as a closure re-ran 50 times in 24.15 ms (docs/performance.md, access class versus a closure, in one process). Use a closure policy for rules a path cannot say; prefer roles otherwise.</aside>
+</section>
