@@ -43,7 +43,7 @@ for (let team = 0; team < TEAMS; team++) {
     const issue = tx.edit(claim ? IssueClaim : Issue, `issue_${team}_${index}`);
     issue.title = `Issue ${team}.${index}`;
     issue.status = "open";
-    issue.team = { id: `team_${team}` };
+    issue.team = { _id: `team_${team}` };
   }
 }
 for (let index = 0; index < SUBSCRIBERS; index++) {
@@ -51,10 +51,10 @@ for (let index = 0; index < SUBSCRIBERS; index++) {
   const user = `user_${index}`;
   tx.edit(Auth, `$Auth_${index}`).isAdmin = false;
   tx.edit(UserModel, user).name = user;
-  tx.edit(UserModel, user).auth = { id: `$Auth_${index}` };
+  tx.edit(UserModel, user).auth = { _id: `$Auth_${index}` };
   const member = tx.edit(Member, `member_${index}`);
-  member.team = { id: `team_${team}` };
-  member.user = { id: user };
+  member.team = { _id: `team_${team}` };
+  member.user = { _id: user };
 }
 if (claim) {
   for (let team = 0; team < TEAMS; team++) {

@@ -22,19 +22,19 @@ export const schema = Schema.build({ user: User, todo: Todo });
 declare const tx: Transaction;
 
 /** create: one typed object; requireds required, optionals optional. */
-tx.create(Todo, { text: "x", completed: false, owner: { id: "user_1" } });
-tx.create(Todo, { text: "x", completed: false, owner: { id: "user_1" }, tags: ["a"] });
+tx.create(Todo, { text: "x", completed: false, owner: { _id: "user_1" } });
+tx.create(Todo, { text: "x", completed: false, owner: { _id: "user_1" }, tags: ["a"] });
 
 // @ts-expect-error — `completed` is required: forgetting it does not compile
-tx.create(Todo, { text: "x", owner: { id: "user_1" } });
+tx.create(Todo, { text: "x", owner: { _id: "user_1" } });
 
 // @ts-expect-error — wrong value type for `text`
-tx.create(Todo, { text: 4, completed: false, owner: { id: "user_1" } });
+tx.create(Todo, { text: 4, completed: false, owner: { _id: "user_1" } });
 
 /** edit: property writes, typed like the schema. */
 const draft = tx.edit(Todo, "todo_1");
 draft.completed = true;
-draft.team = { id: "user_2" };
+draft.team = { _id: "user_2" };
 draft.team = undefined; // optional → clearing compiles
 draft.tags.push("urgent");
 draft.tags.remove("q3");

@@ -29,7 +29,7 @@ const app = auth.define({ User, Issue });
 export const schema = app.schema;
 ```
 
-`.roles()` names a path that ends on a `$Auth` ref, or a boolean on the auth row. `"owner.auth"` holds when that id is `$auth.id`. `"$auth.isAdmin"` holds when the boolean is true. `.rules({ read: ["owner"] })` allows the verb when any listed role holds. A function of `$auth`, `role`, and `row` is the fallback. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
+`.roles()` names a path that ends on a `$Auth` ref, or a boolean on the auth row. `"owner.auth"` holds when that id is `auth._id`. `"$auth.isAdmin"` holds when the boolean is true. `.rules({ read: ["owner"] })` allows the verb when any listed role holds. `read: (role) => role.owner && role.admin` is the fallback, and that function sees roles only. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
 
 ## A query
 
@@ -37,25 +37,21 @@ export const schema = app.schema;
 import { Query } from "triple-sdk/fn";
 import type { Ref } from "triple-sdk/types";
 
-export const openForMe = app.query(async (db, { $auth }) => {
-  if (!$auth) return [];
-  const mine = await db.users.where({ auth: { id: $auth.id } });
-  const me = mine[0];
-  if (!me) return [];
-  const open = await db.issues.where({ owner: { id: me.id }, status: Query.not("done") }).select({ title: true, status: true });
+export const openForMe = app.query(async (db, { auth }) => {
+  const open = await db.issues.where({ owner: { auth }, status: Query.not("done") }).select({ title: true, status: true });
   return open.map((row) => ({ title: row.title, status: row.status }));
 });
 ```
 
-`where` is an indexed read. `select` reads only those fields. `$auth` is the signed-in caller, taken from the connection, and it is null when the connection has no caller. `Query.not("done")` stays on that index. On the server, a row the caller may not see is absent.
+`where` is an indexed read. `select` reads only those fields. `auth` is the signed-in caller, taken from the connection, and it is null when the connection has no caller. Passing that object compares `User.auth` by `_id`. A null auth matches nothing. `Query.not("done")` stays on that index. On the server, a row the caller may not see is absent. `_id` is assigned by the system.
 
 ## A mutation
 
 ```ts
-export const closeIssue = app.mutation(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) => {
-  const issue = await db.issues.get(id);
+export const closeIssue = app.mutation(async (db, _ctx, { issueId }: { issueId: string }) => {
+  const issue = await db.issues.get(issueId);
   if (!issue || issue.status === "done") return;
-  await db.issues.update(id, { status: "done", closedAt: db.now() });
+  await db.issues.update(issueId, { status: "done", closedAt: db.now() });
 });
 ```
 
@@ -102,7 +98,7 @@ live.subscribe((rows) => {
   // rows is undefined while the read is provisional
 });
 
-await client.mutate(closeIssue, { id });
+await client.mutate(closeIssue, { issueId });
 ```
 
 `open` stays open for the life of the app, so the triples are local before a screen asks. `live.status` is `local`, `confirmed`, `provisional`, `loading`, `error`, or `outdated`. See [Local-first and offline](local-first.md).

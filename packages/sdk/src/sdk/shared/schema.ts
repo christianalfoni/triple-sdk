@@ -219,7 +219,7 @@ export type Entities = Record<string, EntityDef>;
  * Roles and rules live on the model. A role is either a field path that ends
  * on a `$Auth` ref (`"author.auth"`) or a boolean on the auth row
  * (`"$auth.isAdmin"`). `.rules({ read: ["author"] })` allows a verb when any
- * listed role holds. A function of `$auth`, `role`, and `row` is the fallback.
+ * listed role holds. A function of `auth`, `role`, and `row` is the fallback.
  * No `.rules()` means the model is public.
  */
 const ROLES = Symbol("roles");
@@ -240,9 +240,9 @@ export type RuleDecision = {
 };
 
 export type RuleFn = (ctx: {
-  $auth: { readonly id: string; readonly [field: string]: unknown } | null;
+  auth: { readonly _id: string; readonly [field: string]: unknown } | null;
   role: Readonly<Record<string, boolean>>;
-  row: { readonly id: string; readonly [field: string]: unknown };
+  row: { readonly _id: string; readonly [field: string]: unknown };
 }) => RuleDecision;
 
 export type NotCmp = { readonly not: string | number | boolean | readonly (string | number | boolean)[] };
@@ -258,10 +258,6 @@ export function isNotCmp(value: unknown): value is NotCmp {
 
 type ModelKey<E> = {
   [K in keyof E]-?: E[K] extends AnyFieldBuilder | AnyMany ? K & string : never;
-}[keyof E];
-
-type StoredKey<E> = {
-  [K in keyof E]-?: E[K] extends AnyFieldBuilder ? K & string : never;
 }[keyof E];
 
 type RefKey<E> = {
@@ -304,23 +300,23 @@ export type RoleValue<E, A> = AuthPath<E> | AuthFlag<A>;
 
 type RoleNames<R> = keyof R & string;
 
-/** The default rule: each verb is the role names that allow it. Any match allows. */
+/** The default rule: each verb is the role names that allow it, or a function of those roles. Any match allows. */
 export type RuleList<R extends Record<string, string>> = {
-  read?: readonly RoleNames<R>[];
-  create?: readonly RoleNames<R>[];
-  update?: readonly RoleNames<R>[];
-  delete?: readonly RoleNames<R>[];
+  read?: RoleCheck<R>;
+  create?: RoleCheck<R>;
+  update?: RoleCheck<R>;
+  delete?: RoleCheck<R>;
   fields?: {
     [field: string]: {
-      read?: readonly RoleNames<R>[];
-      write?: readonly RoleNames<R>[];
+      read?: RoleCheck<R>;
+      write?: RoleCheck<R>;
     };
   };
 };
 
 type ListedReadKeys<Spec> = Spec extends { fields?: infer Fields }
   ? {
-      [K in keyof Fields]: Fields[K] extends { read: readonly string[] } ? K & string : never;
+      [K in keyof Fields]: Fields[K] extends { read: unknown } ? K & string : never;
     }[keyof Fields]
   : never;
 
@@ -352,29 +348,24 @@ type OptionalField<B> = B extends FieldBuilder<FieldType, boolean, infer O, unkn
   : false;
 
 type AuthFieldsOf<A> = {
-  readonly id: string;
+  readonly _id: string;
 } & {
   readonly [K in keyof A]: OptionalField<A[K]> extends true ? ValueOfField<A[K]> | undefined : ValueOfField<A[K]>;
 };
 
-export type RuleContext<E, R, A> = {
-  readonly $auth: AuthFieldsOf<A> | null;
-  readonly role: { readonly [K in keyof R]: boolean };
-  readonly row: { readonly id: string } & {
-    readonly [K in StoredKey<E>]?: unknown;
-  };
-};
+export type RoleMap<R> = { readonly [K in keyof R]: boolean };
 
-type Ruled<F, R extends Record<string, string>, A> = F & {
-  rules<const D extends RuleDecision>(fn: (ctx: RuleContext<F, R, A>) => D): F & FieldMarks<D>;
+/** A verb lists role names, or a function of those roles. It does not see the row. */
+export type RoleCheck<R> = readonly RoleNames<R>[] | ((role: RoleMap<R>) => boolean);
+
+type Ruled<F, R extends Record<string, string>> = F & {
+  rules<const D extends RuleDecision>(fn: (role: RoleMap<R>) => D): F & FieldMarks<D>;
   rules<const Spec extends RuleList<R>>(spec: Spec): F & ListMarks<Spec>;
 };
 
 export type AuthModel<F, A> = F & {
-  roles<const R extends Record<string, RoleValue<F, A>>>(spec: R): Ruled<F, R, A>;
-  rules<const D extends RuleDecision>(
-    fn: (ctx: RuleContext<F, Record<string, never>, A>) => D,
-  ): F & FieldMarks<D>;
+  roles<const R extends Record<string, RoleValue<F, A>>>(spec: R): Ruled<F, R>;
+  rules<const D extends RuleDecision>(fn: (role: RoleMap<Record<string, never>>) => D): F & FieldMarks<D>;
 };
 
 export function modelRoles(entity: EntityDef): Readonly<Record<string, string>> | undefined {
@@ -404,14 +395,14 @@ type Uncap<S extends string> = S extends `${infer Head}${infer Tail}` ? `${Lower
 export type Collection<S extends string> = Plural<Uncap<S>>;
 
 /** Models grouped by `Schema.define`, plus the built schema and its functions. */
-export type Defined<Es extends Entities, Auth = { readonly id: string }> = {
+export type Defined<Es extends Entities, Auth = { readonly _id: string }> = {
   readonly schema: AppSchema<Es>;
   query<Args extends object, Result>(
-    fn: (db: QuerySets<Es>, ctx: { readonly $auth: Auth | null }, args: Args) => Result | Promise<Result>,
+    fn: (db: QuerySets<Es>, ctx: { readonly auth: Auth | null }, args: Args) => Result | Promise<Result>,
     hash?: string,
   ): FunctionQuery<Args, Result>;
   mutation<Args extends object, Result>(
-    fn: (db: MutSets<Es>, ctx: { readonly $auth: Auth | null }, args: Args) => Result | Promise<Result>,
+    fn: (db: MutSets<Es>, ctx: { readonly auth: Auth | null }, args: Args) => Result | Promise<Result>,
     hash?: string,
   ): FunctionMutation<Args, Result, MutSets<Es>>;
 } & Es;
@@ -534,15 +525,17 @@ function checkFields(fields: EntityDef): void {
   }
 }
 
+type RoleEntry = readonly string[] | ((role: Readonly<Record<string, boolean>>) => boolean);
+
 type RuleListInput = {
-  read?: readonly string[];
-  create?: readonly string[];
-  update?: readonly string[];
-  delete?: readonly string[];
-  fields?: Record<string, { read?: readonly string[]; write?: readonly string[] } | undefined>;
+  read?: RoleEntry;
+  create?: RoleEntry;
+  update?: RoleEntry;
+  delete?: RoleEntry;
+  fields?: Record<string, { read?: RoleEntry; write?: RoleEntry } | undefined>;
 };
 
-/** A field path (`author.auth`) or one boolean on the auth row (`$auth.isAdmin`). */
+/** A field path (`author.auth`) or one boolean on the auth row (`auth.isAdmin`). */
 function isRoleValue(path: string): boolean {
   if (path.startsWith("$auth.")) return /^\$auth\.[A-Za-z_][A-Za-z0-9_]*$/.test(path);
   return /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(path);
@@ -559,38 +552,62 @@ function assertRoleNames(list: readonly string[] | undefined, known: Readonly<Re
 }
 
 function assertRuleList(spec: RuleListInput, known: Readonly<Record<string, string>>): void {
-  for (const verb of ["read", "create", "update", "delete"] as const) assertRoleNames(spec[verb], known, verb);
+  for (const verb of ["read", "create", "update", "delete"] as const) assertRoleCheck(spec[verb], known, verb);
   for (const [field, bits] of Object.entries(spec.fields ?? {})) {
-    assertRoleNames(bits?.read, known, `fields.${field}.read`);
-    assertRoleNames(bits?.write, known, `fields.${field}.write`);
+    assertRoleCheck(bits?.read, known, `fields.${field}.read`);
+    assertRoleCheck(bits?.write, known, `fields.${field}.write`);
   }
+}
+
+function assertRoleCheck(value: unknown, known: Readonly<Record<string, string>>, where: string): void {
+  if (typeof value === "function" || value === undefined) return;
+  assertRoleNames(value as readonly string[] | undefined, known, where);
 }
 
 /** An omitted verb stays omitted, so `update` still covers create and delete. */
 function compileRuleList(spec: RuleListInput): RuleFn {
-  const anyOf = (names: readonly string[] | undefined, role: Readonly<Record<string, boolean>>) =>
-    names?.some((name) => role[name] === true) ?? false;
+  const holds = (entry: RoleEntry | undefined, role: Readonly<Record<string, boolean>>) => {
+    if (typeof entry === "function") return entry(role) === true;
+    return entry?.some((name) => role[name] === true) ?? false;
+  };
   const fn: RuleFn = ({ role }) => {
     const decision: RuleDecision = {};
-    if (spec.read) decision.read = anyOf(spec.read, role);
-    if (spec.create) decision.create = anyOf(spec.create, role);
-    if (spec.update) decision.update = anyOf(spec.update, role);
-    if (spec.delete) decision.delete = anyOf(spec.delete, role);
+    if (spec.read) decision.read = holds(spec.read, role);
+    if (spec.create) decision.create = holds(spec.create, role);
+    if (spec.update) decision.update = holds(spec.update, role);
+    if (spec.delete) decision.delete = holds(spec.delete, role);
     if (spec.fields) {
       const fields: NonNullable<RuleDecision["fields"]> = {};
       for (const [field, bits] of Object.entries(spec.fields)) {
         const out: { read?: boolean; write?: boolean } = {};
-        if (bits?.read) out.read = anyOf(bits.read, role);
-        if (bits?.write) out.write = anyOf(bits.write, role);
+        if (bits?.read) out.read = holds(bits.read, role);
+        if (bits?.write) out.write = holds(bits.write, role);
         fields[field] = out;
       }
       decision.fields = fields;
     }
     return decision;
   };
-  const printed = `rules(${JSON.stringify(spec)})`;
-  Object.defineProperty(fn, "toString", { value: () => printed });
+  Object.defineProperty(fn, "toString", { value: () => `rules(${printRuleList(spec)})` });
   return fn;
+}
+
+function printRuleList(spec: RuleListInput): string {
+  const verb = (entry: RoleEntry | undefined) => (typeof entry === "function" ? entry.toString() : entry);
+  return JSON.stringify({
+    read: verb(spec.read),
+    create: verb(spec.create),
+    update: verb(spec.update),
+    delete: verb(spec.delete),
+    fields: spec.fields
+      ? Object.fromEntries(
+          Object.entries(spec.fields).map(([field, bits]) => [
+            field,
+            { read: verb(bits?.read), write: verb(bits?.write) },
+          ]),
+        )
+      : undefined,
+  });
 }
 
 function assertAuthField(name: string, builder: unknown): void {
@@ -658,20 +675,23 @@ export const Schema = {
       assertAuthField(name, builder);
     }
     const authFields = { ...fields };
-    const self: RuleFn = ({ $auth, row }) => ({ read: $auth?.id === row.id });
+    const self: RuleFn = ({ auth, row }) => ({ read: auth?._id === row._id });
     Object.defineProperty(authFields, RULES, { value: self, enumerable: false });
     Object.defineProperty(authFields, FACTORY, { value: factory });
 
     const from = <F extends EntityDef>(modelFields: F): AuthModel<F, A> => {
       checkFields(modelFields);
       const attachRules = (known: Readonly<Record<string, string>>) => {
-        const rules = (spec: RuleFn | RuleListInput) => {
+        const rules = (spec: ((role: Readonly<Record<string, boolean>>) => RuleDecision) | RuleListInput) => {
           if (typeof spec === "function") {
-            Object.defineProperty(modelFields, RULES, { value: spec, enumerable: false, configurable: true });
+            const user = spec;
+            const wrapped: RuleFn = ({ role }) => user(role) ?? {};
+            Object.defineProperty(wrapped, "toString", { value: () => user.toString() });
+            Object.defineProperty(modelFields, RULES, { value: wrapped, enumerable: false, configurable: true });
             return modelFields;
           }
           if (spec === null || typeof spec !== "object" || Array.isArray(spec)) {
-            throw new Error("rules() takes { read: [\"owner\"] } or a function of { $auth, role, row }.");
+            throw new Error("rules() takes { read: [\"owner\"] } or a function of the roles.");
           }
           assertRuleList(spec, known);
           Object.defineProperty(modelFields, RULES, {
@@ -945,7 +965,7 @@ function matchesType(
     case "ref":
       return (
         typeof value === "object" && value !== null &&
-        typeof (value as { id?: unknown }).id === "string" &&
+        typeof (value as { _id?: unknown })._id === "string" &&
         Object.keys(value).length === 1
       );
     case "object": {

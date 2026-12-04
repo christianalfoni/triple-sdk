@@ -1146,9 +1146,7 @@ export class TripleClient {
     this.#assertCurrent();
     const seed: MutationSeed = {
       now: Date.now(),
-      nonce: Math.floor(Math.random() * 0xffffffff)
-        .toString(16)
-        .padStart(8, "0"),
+      nonce: mintNonce(),
     };
     const mutationId = `m${++this.#mutationCounter}`;
     let local: Awaited<ReturnType<typeof executeMutation>> | undefined;
@@ -1438,7 +1436,7 @@ export class LiveQuery<
     const last = this.data[this.data.length - 1];
     if (order === undefined || last === undefined) return undefined;
     const value = (last as Record<string, unknown>)[resultKey(order.predicate)];
-    return { value: value ?? null, id: last.id } as this["cursor"];
+    return { value: value ?? null, id: last._id } as this["cursor"];
   }
 
   constructor(client: TripleClient, query: QueryBuilder<E, Sel, K>) {
@@ -1499,10 +1497,10 @@ export class LiveQuery<
 
     for (const row of fresh) {
       const fingerprint = JSON.stringify(row);
-      const previous = this.#rows.get(row.id);
+      const previous = this.#rows.get(row._id);
       const kept = previous && previous.fingerprint === fingerprint ? previous.row : row;
-      rows.set(row.id, { fingerprint, row: kept });
-      sequence.push(row.id + "\u0000" + fingerprint);
+      rows.set(row._id, { fingerprint, row: kept });
+      sequence.push(row._id + "\u0000" + fingerprint);
       next.push(kept);
     }
 
@@ -1654,4 +1652,13 @@ function diffFacts(
     hold.push(triple);
   }
   return { next, hold, release };
+}
+
+/** 12 hex chars from Web Crypto. Same call in the browser and in Node. */
+function mintNonce(): string {
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  let hex = "";
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+  return hex;
 }

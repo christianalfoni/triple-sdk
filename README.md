@@ -32,8 +32,8 @@ const Issue = schema.from({
   comments: Schema.many(() => Comment, "issue"),
 })
   .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
-  .rules(({ role, row }) => ({
-    read: role.owner || (role.teammate && row.status !== "draft") || role.admin,
+  .rules((role) => ({
+    read: role.owner || role.teammate || role.admin,
     update: role.owner || role.admin,
     fields: {
       notes: { read: role.owner || role.admin },
@@ -48,19 +48,18 @@ const Comment = schema.from({ body: Schema.string(), author: Schema.ref(User), i
 export const app = schema.define({ User, Team, Member, Issue, Comment });
 export const schema = app.schema;
 
-export const openForMe = app.query(async (db, { $auth }) => {
-  if (!$auth) return [];
-  return db.issues
-    .where({ owner: { auth: $auth.id }, status: Query.not("done") })
-    .select({ title: true, status: true });
-});
+export const openForMe = app.query(async (db, { auth }) =>
+  db.issues
+    .where({ owner: { auth }, status: Query.not("done") })
+    .select({ title: true, status: true }),
+);
 
-export const myTeams = app.query(async (db, { $auth }) => {
-  if (!$auth) return [];
-  const mine = await db.users.where({ auth: { id: $auth.id } });
+export const myTeams = app.query(async (db, { auth }) => {
+  if (!auth) return [];
+  const mine = await db.users.where({ auth: { _id: auth._id } });
   const me = mine[0];
   if (!me) return [];
-  return db.teams.where({ members: { user: { id: me.id } } }).select({ name: true, members: { user: { name: true } } });
+  return db.teams.where({ members: { user: { _id: me._id } } }).select({ name: true, members: { user: { name: true } } });
 });
 
 export const issueDetail = app.query(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) =>
@@ -71,47 +70,47 @@ export const issueDetail = app.query(async (db, _ctx, { id }: { id: Ref<typeof I
     comments: { body: true, author: { name: true } },
   }));
 
-export const closeIssue = app.mutation(async (db, _ctx, { id }: { id: Ref<typeof Issue> }) => {
-  await db.issues.update(id, { status: "done" });
+export const closeIssue = app.mutation(async (db, _ctx, { issueId }: { issueId: string }) => {
+  await db.issues.update(issueId, { status: "done" });
 });
 
-export const addComment = app.mutation(async (db, { $auth }, args: { issue: Ref<typeof Issue>; body: string; author: Ref<typeof User> }) => {
-  if (!$auth) return;
+export const addComment = app.mutation(async (db, { auth }, args: { issue: Ref<typeof Issue>; body: string; author: Ref<typeof User> }) => {
+  if (!auth) return;
   await db.comments.create({ issue: args.issue, body: args.body, author: args.author });
 });
 
 const client = new TripleClient({ schema, transport });
 client.watch(openForMe);
 client.watch(issueDetail, { id });
-await client.mutate(closeIssue, { id });
+await client.mutate(closeIssue, { issueId });
 ```
 
 A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each side. TypeScript cannot infer it. That is the same constraint a mutual `Schema.ref` already has, and the compiling version is `packages/sdk/src/sdk/shared/roles.type-test.ts`. `app.query` and `app.mutation` type `db` from the models passed to `Schema.define`. `Query.not` is the only negation, and it belongs in `where`. A `oneOf` rejects a literal outside the enum. `Query.from(Todo)` is still the declarative query, a different entry point.
 
 | Form | What it allows | Shared execution |
 | --- | --- | --- |
-| `"owner.auth"` | The path ends on a `$Auth` ref. It holds when that id is `$auth.id` | Keyed by the caller, unless an auth boolean alone grants the read |
+| `"owner.auth"` | The path ends on a `$Auth` ref. It holds when that id is `auth._id` | Keyed by the caller, unless an auth boolean alone grants the read |
 | `"team.members.user.auth"` | The path ends on `$Auth` through the member rows | Keyed by the team ids |
 | `"$auth.isAdmin"` | A boolean on the auth row. It holds when the field is true | Callers with the same auth fields share one run |
-| `row.status !== "draft"` | The function form reads the row | Each row is checked |
+| `read: (role) => role.owner && role.teammate` | The function form combines roles. It does not see the row | Same key as the array form |
 | no `.rules()` | Anyone can read and write | Yes |
 | omitted verb | The verb is denied. `update` covers create and delete when those are omitted | |
 | `fields.notes.read` | Stricter than the row. Absent callers get `string \| undefined`, and the triple is not loaded | |
 | `fields.status.write` | That field's own write bit. A teammate can set status and cannot set title | |
 
-`.rules({ read: ["owner", "admin"] })` allows the verb when any listed role holds. A path that stops before `$Auth`, or a non-boolean `$auth` field, is a type error, and the server throws when it starts. The function form `.rules(({ $auth, role, row }) => ...)` is there when the decision reads the row, as Issue does for drafts. No `.rules()` means the model is public. A delete uses `delete` when the rule returns it, and `update` otherwise. A create or update checks each field you set: a field with its own write bit uses that bit, and every other field uses `update`. Clients cannot write `$Auth`. The server writes it from the verified token with `server.auth.upsert(id, fields)`.
+`.rules({ read: ["owner", "admin"] })` allows the verb when any listed role holds. A path that stops before `$Auth`, or a non-boolean `auth` field, is a type error, and the server throws when it starts. The function form `.rules((role) => ...)` and `read: (role) => role.owner && role.teammate` combine roles. The function does not receive the row. No `.rules()` means the model is public. A delete uses `delete` when the rule returns it, and `update` otherwise. A create or update checks each field you set: a field with its own write bit uses that bit, and every other field uses `update`. Clients cannot write `$Auth`. The server writes it from the verified token with `server.auth.upsert(id, fields)`.
 
-`select` names the fields. `true` is one triple. A nested object follows a ref or a `Schema.many`. Only those fields enter the read set, so a change to a field you did not select does not re-run the query. A field read rule applies inside the select.
+`select` names the fields. `true` is one triple. A nested object follows a ref or a `Schema.many`. Only those fields enter the read set, so a change to a field you did not select does not re-run the query. A field read rule applies inside the select. `_id` is on every row and every ref. The system assigns it, and a patch cannot set it. `where({ owner: { auth } })` compares the auth object by that id. A mutation stores a ref as `{ _id }` whether the caller passed a string or an object that has `_id`.
 
 `client.watch` paints from local data when every key that run read is already here (`local`, then `confirmed`). A key that was never synced stays `provisional` instead of flashing an empty list. `client.mutate` applies on the client first, so the watch moves before the server answers. The server runs the mutation once, in one transaction, and its result replaces the optimistic one.
 
 ## Best of both
 
-Convex is the use case: queries and mutations are functions, the run records what it read, and that read set is what makes a screen live. Identity comes from the connection (`ctx.auth` there, `$auth` here). The client calls a named function by hash. Mutations are deterministic, so a retry is the same write.
+Convex is the use case: queries and mutations are functions, the run records what it read, and that read set is what makes a screen live. Identity comes from the connection (`ctx.auth` there, `auth` here). The client calls a named function by hash. Mutations are deterministic, so a retry is the same write.
 
 Triplit is the approach: a typed schema, relations, and the database doing the work. Triplit's `Select` names attributes and `Include` follows a relationship. Our `select` nests both. `where` and `Schema.many` are index lookups. The same function runs on the client against rows already here, which is the optimistic half Triplit is built around.
 
-What neither gives you is the part in the example above. Convex checks auth in code, once per query, and a query that reads the caller is a run per subscriber. Triplit has collection permissions — a role from the token, and a filter such as `['authorId', '=', '$token.sub']` — and [says attribute-level access control is not supported yet](https://www.triplit.dev/docs/schemas/permissions). Roles here are typed paths that end on `$Auth` (`"team.members.user.auth"`), compared with `$auth.id`, or a boolean on that row (`"$auth.isAdmin"`). Callers with the same auth fields and the same resolved paths share one execution. A field you did not select is not in the read set.
+What neither gives you is the part in the example above. Convex checks auth in code, once per query, and a query that reads the caller is a run per subscriber. Triplit has collection permissions — a role from the token, and a filter such as `['authorId', '=', '$token.sub']` — and [says attribute-level access control is not supported yet](https://www.triplit.dev/docs/schemas/permissions). Roles here are typed paths that end on `$Auth` (`"team.members.user.auth"`), compared with `auth._id`, or a boolean on that row (`"$auth.isAdmin"`). Callers with the same auth fields and the same resolved paths share one execution. A field you did not select is not in the read set.
 
 ## Benchmark
 

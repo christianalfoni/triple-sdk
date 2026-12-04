@@ -248,6 +248,7 @@ function walkValue(value: unknown, segments: string[]): unknown {
 /** Refs (anything with an id) become their id; lists normalize elementwise. */
 function normalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(normalize);
+  if (value !== null && typeof value === "object" && "_id" in value) return (value as { _id: unknown })._id;
   if (value !== null && typeof value === "object" && "id" in value) return (value as { id: unknown }).id;
   return value;
 }

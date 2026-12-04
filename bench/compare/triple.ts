@@ -63,7 +63,7 @@ function seed(server: TripleServer, subscribers: number): void {
       const issue = tx.edit(Issue, `issue_${team}_${index}`);
       issue.title = `Issue ${team}.${index}`;
       issue.status = "open";
-      issue.team = { id: `team_${team}` };
+      issue.team = { _id: `team_${team}` };
     }
   }
   for (let index = 0; index < subscribers; index++) {
@@ -71,10 +71,10 @@ function seed(server: TripleServer, subscribers: number): void {
     const user = `user_${index}`;
     tx.edit(app.$Auth, `$Auth_${index}`).isAdmin = false;
     tx.edit(User, user).name = user;
-    tx.edit(User, user).auth = { id: `$Auth_${index}` };
+    tx.edit(User, user).auth = { _id: `$Auth_${index}` };
     const member = tx.edit(Member, `member_${index}`);
-    member.team = { id: `team_${team}` };
-    member.user = { id: user };
+    member.team = { _id: `team_${team}` };
+    member.user = { _id: user };
   }
   server.commit(tx);
 }
@@ -127,7 +127,7 @@ async function measure(subscribers: number): Promise<void> {
     const client = new TripleClient({ schema, transport: transport(server, actor) });
     client.connect();
     const started = performance.now();
-    const live = client.watch(openCount, { team: { id: `team_${team}` } });
+    const live = client.watch(openCount, { team: { _id: `team_${team}` } });
     void live.ready.then(() => first.push(performance.now() - started));
     clients.push(client);
     lives.push(live);

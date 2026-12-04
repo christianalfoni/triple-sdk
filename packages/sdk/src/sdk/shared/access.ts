@@ -2,7 +2,7 @@
  * Roles and rules.
  *
  * A role is an explicit path that ends on a `$Auth` ref (`"author.auth"`,
- * `"team.members.user.auth"`), compared with `$auth.id`, or `"$auth.isAdmin"`
+ * `"team.members.user.auth"`), compared with `auth._id`, or `"$auth.isAdmin"`
  * when that auth field is boolean. There is no search past the last segment.
  * Callers with the same auth fields and the same resolved many-paths share
  * one execution. A direct path adds the caller id only when the auth booleans
@@ -67,7 +67,7 @@ export function accessGrants(
     }
     let open = false;
     try {
-      open = fn({ $auth: auth, role, row: { id: "" } }).read === true;
+      open = fn({ auth, role, row: { _id: "" } }).read === true;
     } catch {
       open = false;
     }
@@ -159,7 +159,7 @@ export function uniformAccess(
 function authFields(auth: AuthSnap): string {
   if (!auth) return "auth:none";
   const fields = Object.keys(auth)
-    .filter((key) => key !== "id")
+    .filter((key) => key !== "_id")
     .sort()
     .map((key) => `${key}=${JSON.stringify(auth[key])}`);
   return `auth:${fields.join(",")}`;
@@ -186,20 +186,20 @@ function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id): Rul
     role[name] =
       compiled.kind === "flag"
         ? auth?.[compiled.field] === true
-        : auth?.id
-          ? holds(store, compiled, auth.id, subject)
+        : auth?._id
+          ? holds(store, compiled, auth._id, subject)
           : false;
   }
-  const decision = fn({ $auth: auth, role, row: rowOf(store, entity, subject) }) ?? {};
+  const decision = fn({ auth, role, row: rowOf(store, entity, subject) }) ?? {};
   if (decisions.size > 4096) decisions.clear();
   decisions.set(key, decision);
   return decision;
 }
 
-function rowOf(store: Readable, entity: EntityDef, subject: Id): { id: string; [field: string]: unknown } {
-  return new Proxy({ id: subject } as { id: string; [field: string]: unknown }, {
+function rowOf(store: Readable, entity: EntityDef, subject: Id): { _id: string; [field: string]: unknown } {
+  return new Proxy({ _id: subject } as { _id: string; [field: string]: unknown }, {
     get(target, key) {
-      if (key === "id") return subject;
+      if (key === "_id") return subject;
       if (typeof key !== "string" || key === "then") return undefined;
       const builder = entity[key];
       if (!(builder instanceof FieldBuilder)) return target[key];
@@ -220,7 +220,7 @@ function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): bo
       }
     } else {
       for (const id of ids) {
-        for (const [child] of store.match([undefined, step.predicate, { id }])) next.add(child);
+        for (const [child] of store.match([undefined, step.predicate, { _id: id }])) next.add(child);
       }
     }
     ids = next;
@@ -235,17 +235,17 @@ function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): bo
 /** The ids just above the many-hop: the teams a caller belongs to, not every row. */
 function anchorIds(store: Readable, path: CompiledPath, authId: Id, deps?: Set<string>): Set<string> {
   const manyAt = path.steps.findIndex((step) => step.kind === "many");
-  const encoded = encodeValue({ id: authId });
+  const encoded = encodeValue({ _id: authId });
   deps?.add(keyAV(path.authPredicate, encoded));
   let ids = new Set<string>();
-  for (const [subject] of store.match([undefined, path.authPredicate, { id: authId }])) ids.add(subject);
+  for (const [subject] of store.match([undefined, path.authPredicate, { _id: authId }])) ids.add(subject);
   for (let index = path.steps.length - 1; index > manyAt; index--) {
     const step = path.steps[index]!;
     const next = new Set<string>();
     if (step.kind !== "ref") continue;
     for (const id of ids) {
-      deps?.add(keyAV(step.predicate, encodeValue({ id })));
-      for (const [parent] of store.match([undefined, step.predicate, { id }])) next.add(parent);
+      deps?.add(keyAV(step.predicate, encodeValue({ _id: id })));
+      for (const [parent] of store.match([undefined, step.predicate, { _id: id }])) next.add(parent);
     }
     ids = next;
   }
@@ -316,7 +316,7 @@ function point(store: Readable, subject: Id, predicate: string): Value | undefin
 
 function refId(value: Value | undefined): string | undefined {
   if (typeof value === "string") return value;
-  if (value !== undefined && isRef(value)) return value.id;
+  if (value !== undefined && isRef(value)) return value._id;
   return undefined;
 }
 

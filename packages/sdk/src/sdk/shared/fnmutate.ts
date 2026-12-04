@@ -45,7 +45,7 @@ export class MutationRejected extends Error {
 
 export type MutationSeed = { now: number; nonce: string };
 
-export type MutationRow<E extends EntityDef> = { readonly id: string } & {
+export type MutationRow<E extends EntityDef> = { readonly _id: string } & {
   [K in keyof E as E[K] extends AnyFieldBuilder ? K : never]: E[K] extends FieldBuilder<
     FieldType,
     true,
@@ -58,9 +58,11 @@ export type MutationRow<E extends EntityDef> = { readonly id: string } & {
       : ValueOfField<E[K]>;
 };
 
-type Writable<B> = B extends FieldBuilder<"ref", boolean, boolean, unknown> ? Ref | Id : ValueOfField<B>;
+type RefInput = Id | { readonly _id: string; readonly [key: string]: unknown };
 
-/** A patch. A ref accepts the caller's id, which is a string, or a `{ id }`. */
+type Writable<B> = B extends FieldBuilder<"ref", boolean, boolean, unknown> ? RefInput : ValueOfField<B>;
+
+/** A patch. A ref accepts an id string or any object whose `_id` is that id. Only the id is stored. */
 type PatchOf<E extends EntityDef> = Partial<{
   [K in keyof E as E[K] extends AnyFieldBuilder ? K : never]: E[K] extends FieldBuilder<
     FieldType,
@@ -77,9 +79,9 @@ type PatchOf<E extends EntityDef> = Partial<{
  * writes. `now` and `id` are pure functions of the seed.
  */
 export type MutDb = {
-  get<E extends EntityDef>(id: Ref<E> | Id): Promise<MutationRow<E> | null>;
-  set<E extends EntityDef>(id: Ref<E> | Id, patch: PatchOf<E>): Promise<void>;
-  remove(id: Ref | Id): Promise<void>;
+  get<E extends EntityDef>(id: RefInput): Promise<MutationRow<E> | null>;
+  set<E extends EntityDef>(id: RefInput, patch: PatchOf<E>): Promise<void>;
+  remove(id: RefInput): Promise<void>;
   now(): number;
   id<E extends EntityDef>(entity: E): Ref<E>;
 };
@@ -115,10 +117,10 @@ type MutModels<Es> = {
 };
 
 type MutModel<E extends EntityDef> = {
-  get(id: Ref<E> | Id): Promise<MutationRow<E> | null>;
-  update(id: Ref<E> | Id, patch: PatchOf<E>): Promise<void>;
+  get(id: RefInput): Promise<MutationRow<E> | null>;
+  update(id: RefInput, patch: PatchOf<E>): Promise<void>;
   create(data: PatchOf<E> & Record<string, unknown>): Promise<Ref<E>>;
-  remove(id: Ref<E> | Id): Promise<void>;
+  remove(id: RefInput): Promise<void>;
 };
 
 /** `db` in a mutation: `db.issues.update`, plus `db.now()` and `db.id()`. */
@@ -215,6 +217,7 @@ export async function executeMutation(options: {
       if (!entity) throw new MutationRejected("invalid", `No entity named "${name}".`);
       const draft = tx.edit(entity, subject) as unknown as Record<string, unknown>;
       for (const [field, value] of Object.entries(patch)) {
+        if (field === "_id") throw new MutationRejected("invalid", "The id is assigned by the system.");
         if (value === undefined) continue;
         const builder = entity[field];
         if (!(builder instanceof FieldBuilder)) {
@@ -256,7 +259,7 @@ export async function executeMutation(options: {
     id(entity) {
       const id = `${entityName(entity)}_${options.seed.nonce}_${minted++}`;
       subjects.add(id);
-      return { id } as Ref<typeof entity>;
+      return { _id: id } as Ref<typeof entity>;
     },
   };
 
@@ -279,7 +282,7 @@ export async function executeMutation(options: {
   try {
     returned = await options.mutation.fn(
       db as never,
-      { $auth: callerAuth(options.store, options.schema.entities, options.actor) },
+      { auth: callerAuth(options.store, options.schema.entities, options.actor) },
       options.args as never,
     );
   } catch (cause) {
@@ -342,8 +345,8 @@ export function subjectWriteAllowed(
   return writeAllows(store, entity, actor, subject);
 }
 
-function subjectOf(id: Ref | Id): Id {
-  return typeof id === "string" ? id : id.id;
+function subjectOf(id: Ref | Id | { readonly _id: string }): Id {
+  return typeof id === "string" ? id : id._id;
 }
 
 function rowFrom<E extends EntityDef>(store: Readable, schema: AppSchema, subject: Id): MutationRow<E> | null {
@@ -352,7 +355,7 @@ function rowFrom<E extends EntityDef>(store: Readable, schema: AppSchema, subjec
   const name = subjectEntityName(subject);
   const entity = schema.entities[name];
   if (!entity) throw new MutationRejected("invalid", `No entity named "${name}".`);
-  const row: Record<string, unknown> = { id: subject };
+  const row: Record<string, unknown> = { _id: subject };
   for (const [field, builder] of eachField(entity)) {
     const values = triples.filter((triple) => triple[1] === predicateOf(entity, field)).map((triple) => triple[2]);
     if (builder.field.type === "collab") {

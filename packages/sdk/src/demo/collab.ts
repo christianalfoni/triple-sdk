@@ -47,7 +47,7 @@ function seed(server: TripleServer): void {
   tx.edit(User, "user_b").name = "Bea";
   const doc = tx.edit(Doc, "doc_1");
   doc.title = "Draft";
-  doc.owner = { id: "user_a" };
+  doc.owner = { _id: "user_a" };
   server.commit(tx);
 }
 
@@ -93,7 +93,7 @@ export async function testCollab(): Promise<void> {
     kind: "mutate" as const,
     schema: schema.hash,
     hash: bump.hash,
-    args: { id: { id: "doc_1" } },
+    args: { id: { _id: "doc_1" } },
     seed: { now: 5, nonce: "abc12345" },
     mutationId: "m-replay",
   };
@@ -105,8 +105,8 @@ export async function testCollab(): Promise<void> {
 
   const ada = clientFor(server, "user_a");
   const bea = clientFor(server, "user_b");
-  const titles = ada.watch(titleOf, { id: { id: "doc_1" } });
-  const bodies = ada.watch(bodyOf, { id: { id: "doc_1" } });
+  const titles = ada.watch(titleOf, { id: { _id: "doc_1" } });
+  const bodies = ada.watch(bodyOf, { id: { _id: "doc_1" } });
   await titles.ready;
   await bodies.ready;
   await server.functions.idle();
@@ -160,7 +160,7 @@ export async function testCollab(): Promise<void> {
       deltas: () => () => {},
     },
   });
-  const pending = waiting.mutate(bump, { id: { id: "doc_1" } });
+  const pending = waiting.mutate(bump, { id: { _id: "doc_1" } });
   for (let i = 0; i < 20 && waiting.pendingMutations.length === 0; i++) await Promise.resolve();
   check("a pending mutation is visible before the ack", waiting.pendingMutations.length === 1 && waiting.pendingMutations[0]?.queued === false);
   release();

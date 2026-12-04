@@ -39,7 +39,7 @@ function seed(server: TripleServer): void {
       const issue = tx.edit(Issue, `issue_${owner}_${index}`);
       issue.title = `Issue ${owner}.${index}`;
       issue.status = index % 5 === 0 ? "done" : "open";
-      issue.owner = { id: `user_${owner}` };
+      issue.owner = { _id: `user_${owner}` };
       issue.updatedAt = index;
     }
   }
@@ -90,7 +90,7 @@ async function benchMain(subscribers: number): Promise<void> {
     const client = new TripleClient({ schema, transport: mainTransport(server, `sub_${index}`) });
     client.connect();
     const live = client.watch(
-      Rows.from(Issue).where("owner", { id: owner }).select({ title: true, status: true }),
+      Rows.from(Issue).where("owner", { _id: owner }).select({ title: true, status: true }),
     );
     clients.push(client);
     ready.push(live.ready);
@@ -143,7 +143,7 @@ async function benchFn(subscribers: number): Promise<void> {
         kind: "fn",
         schema: schema.hash,
         hash: openCount.hash,
-        args: { owner: { id: owner } },
+        args: { owner: { _id: owner } },
         watch: true,
       },
       actor,
@@ -244,7 +244,7 @@ function seedTeams(server: TripleServer, subscribers: number): void {
       const issue = tx.edit(BenchIssue, `issue_${team}_${index}`);
       issue.title = `Issue ${team}.${index}`;
       issue.status = "open";
-      issue.team = { id: teamId };
+      issue.team = { _id: teamId };
     }
   }
   for (let index = 0; index < subscribers; index++) {
@@ -252,11 +252,11 @@ function seedTeams(server: TripleServer, subscribers: number): void {
     const user = `user_${index}`;
     tx.edit(accessApp.$Auth, `$Auth_${index}`).isAdmin = false;
     tx.edit(BenchUser, user).name = user;
-    tx.edit(BenchUser, user).auth = { id: `$Auth_${index}` };
+    tx.edit(BenchUser, user).auth = { _id: `$Auth_${index}` };
     const member = tx.edit(BenchMember, `member_${index}`);
-    member.team = { id: `team_${team}` };
-    member.user = { id: user };
-    tx.edit(BenchTeam, `team_${team}`).member.push({ id: user });
+    member.team = { _id: `team_${team}` };
+    member.user = { _id: user };
+    tx.edit(BenchTeam, `team_${team}`).member.push({ _id: user });
   }
   server.commit(tx);
 }
@@ -269,7 +269,7 @@ async function watchTeams(server: TripleServer, subscribers: number): Promise<vo
         kind: "fn",
         schema: accessSchema.hash,
         hash: teamTitles.hash,
-        args: { team: { id: `team_${team}` } },
+        args: { team: { _id: `team_${team}` } },
         watch: true,
       },
       `$Auth_${index}`,
@@ -327,7 +327,7 @@ async function benchPerActor(subscribers: number): Promise<void> {
     }),
     issue: Policy.from(BenchIssue, {
       fields: { team: true },
-      read: (ctx) => ctx.fields.team?.id !== undefined,
+      read: (ctx) => ctx.fields.team?._id !== undefined,
       create: () => true,
       update: () => true,
       delete: () => true,
@@ -376,7 +376,7 @@ await benchCoverage();
 async function benchCoverage(): Promise<void> {
   const server = new TripleServer({ schema, queries: registry });
   seed(server);
-  const owner = { owner: { id: "user_0" } };
+  const owner = { owner: { _id: "user_0" } };
   let wireBytes = 0;
   const transportFor = (actor: string): Transport => ({
     query: async (message) => server.query(message, actor),
@@ -461,7 +461,7 @@ async function benchMutations(): Promise<void> {
         kind: "fn",
         schema: schema.hash,
         hash: openCount.hash,
-        args: { owner: { id: "user_0" } },
+        args: { owner: { _id: "user_0" } },
         watch: true,
       },
       actor,
@@ -475,7 +475,7 @@ async function benchMutations(): Promise<void> {
       kind: "mutate",
       schema: schema.hash,
       hash: closeOne.hash,
-      args: { id: { id: "issue_0_1" } },
+      args: { id: { _id: "issue_0_1" } },
       seed: { now: 1, nonce: "abc123" },
       mutationId: "bench",
     },
@@ -510,11 +510,11 @@ async function benchMutations(): Promise<void> {
       deltas: () => () => {},
     },
   });
-  const live = client.watch(openCount, { owner: { id: "user_0" } });
+  const live = client.watch(openCount, { owner: { _id: "user_0" } });
   await live.ready;
   const before = live.data;
   const optimisticStart = performance.now();
-  const pending = client.mutate(closeOne, { id: { id: "issue_0_2" } });
+  const pending = client.mutate(closeOne, { id: { _id: "issue_0_2" } });
   for (let i = 0; i < 40 && live.data === before; i++) await Promise.resolve();
   const optimisticMs = performance.now() - optimisticStart;
   release();

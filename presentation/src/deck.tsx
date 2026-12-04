@@ -4,6 +4,7 @@ import {
   Database,
   EyeOff,
   FileCode,
+  Files,
   FileText,
   Loader,
   Monitor,
@@ -150,39 +151,41 @@ function Problem() {
 }
 
 function TriplesVsDocuments() {
-  const document = `{
-  "issues": [
-    {
-      "id": "issue_17",
-      "title": "Fix login",
-      "status": "open",
-      "owner": { "id": "user_3", "name": "Ada" }
-    },
-    {
-      "id": "issue_18",
-      "title": "Slow query",
-      "status": "draft",
-      "owner": { "id": "user_9", "name": "Bea" }
-    }
-  ]
+  const tree = `{
+  "issues": [{
+    "id": "issue_17",
+    "title": "Fix login",
+    "status": "open",
+    "owner": { "id": "user_3", "name": "Ada" }
+  }],
+  "users": [{ "id": "user_3", "name": "Ada" }]
 }`;
+  const perRow = `issue_17
+{ "title": "Fix login",
+  "status": "open",
+  "ownerId": "user_3" }
+
+user_3
+{ "name": "Ada" }`;
   const facts: [string, string, string][] = [
     ["issue_17", "title", "Fix login"],
     ["issue_17", "status", "open"],
     ["issue_17", "owner", "user_3"],
     ["user_3", "name", "Ada"],
-    ["issue_18", "title", "Slow query"],
-    ["issue_18", "status", "draft"],
-    ["issue_18", "owner", "user_9"],
-    ["user_9", "name", "Bea"],
   ];
   return (
     <div className="frame">
-      <Head kicker="What a write contains" title="The same issues. A write is the tree, the row, or the field." />
-      <div className="compare three">
+      <Head kicker="What a write contains" title="The same issues. A write is the tree, the document, the row, or the field." />
+      <div className="compare four">
         <section>
-          <h3><FileText strokeWidth={1.4} className="rose" /> One document</h3>
-          <pre className="doc-block">{document}</pre>
+          <h3><FileText strokeWidth={1.4} className="rose" /> One document for all of it</h3>
+          <pre className="doc-block">{tree}</pre>
+          <p className="caption">A write replaces the whole value.</p>
+        </section>
+        <section>
+          <h3><Files strokeWidth={1.4} className="rose" /> One document per row</h3>
+          <pre className="doc-block">{perRow}</pre>
+          <p className="caption">A write replaces that document, including the fields that did not change.</p>
         </section>
         <section>
           <h3><Table strokeWidth={1.4} className="amber" /> One row per table</h3>
@@ -190,13 +193,11 @@ function TriplesVsDocuments() {
             <span className="mini-label">issue</span>
             <div className="mini-head cols4"><span>id</span><span>title</span><span>status</span><span>owner</span></div>
             <div className="mini-row cols4"><span>issue_17</span><span>Fix login</span><span>open</span><span>user_3</span></div>
-            <div className="mini-row cols4"><span>issue_18</span><span>Slow query</span><span>draft</span><span>user_9</span></div>
           </div>
           <div className="mini">
             <span className="mini-label">user</span>
             <div className="mini-head cols2"><span>id</span><span>name</span></div>
             <div className="mini-row cols2"><span>user_3</span><span>Ada</span></div>
-            <div className="mini-row cols2"><span>user_9</span><span>Bea</span></div>
           </div>
         </section>
         <section>
@@ -211,6 +212,7 @@ function TriplesVsDocuments() {
               </div>
             ))}
           </div>
+          <p className="caption">A write replaces the one field that changed.</p>
         </section>
       </div>
     </div>
@@ -225,7 +227,6 @@ function Store(step: number) {
     ["4", "Each field is its own commit", "A’s status and B’s title each replace one triple. A later status replaces the earlier status."],
     ["5", "A new field is a new predicate", "Adding notes adds issue/notes. The triples already stored stay as they are."],
   ];
-  const mark = (n: number) => (step === n ? true : undefined);
   return (
     <div className="frame tight">
       <Head kicker="The store" title="A field is its own triple. The query names which ones." />
@@ -241,30 +242,79 @@ function Store(step: number) {
             </li>
           ))}
         </ol>
-        <Code
-          dense
-          lines={[
-            { code: "db.issues.where({ status: \"open\" }).select({", focus: mark(0) },
-            { code: "  status: true, // (issue, status) is in the read set", focus: mark(0) },
-            { code: "  // title and notes are not selected", focus: mark(0) },
-            { code: "})", focus: mark(0) },
-            { code: "" },
-            { code: "// the subscription is the keys this run read", focus: mark(1) },
-            { code: "// (status, \"open\") and (issue_17, status)", focus: mark(1) },
-            { code: "// a title write is not one of those keys", focus: mark(1) },
-            { code: "" },
-            { code: "// where({ status: \"open\" }) is one index lookup", focus: mark(2) },
-            { code: "// on (status, \"open\"). Other fields are not read.", focus: mark(2) },
-            { code: "" },
-            { code: "// A commits status. B commits title.", focus: mark(3) },
-            { code: "// each commit replaces its own triple", focus: mark(3) },
-            { code: "// a later status replaces the earlier status", focus: mark(3) },
-            { code: "" },
-            { code: "// adding notes adds the predicate issue/notes", focus: mark(4) },
-            { code: "// existing triples are not rewritten", focus: mark(4) },
-          ]}
-        />
+        <StoreVisual step={step} />
       </div>
+    </div>
+  );
+}
+
+function StoreVisual({ step }: { step: number }) {
+  if (step === 0) {
+    return (
+      <div className="visual">
+        <Facts rows={[["issue_17", "status", "open", "on"], ["issue_18", "status", "open", "on"]]} />
+        <p className="caption">title and notes are not in this read.</p>
+      </div>
+    );
+  }
+  if (step === 1) {
+    return (
+      <div className="visual">
+        <div className="keys">
+          <span className="key"><b>read</b>(status, "open")</span>
+          <span className="key"><b>read</b>(issue_17, status)</span>
+          <span className="key"><b>read</b>(issue_18, status)</span>
+        </div>
+        <Facts rows={[["issue_17", "title", "Fix login", "miss"]]} />
+        <p className="caption">A title write is not one of those keys.</p>
+      </div>
+    );
+  }
+  if (step === 2) {
+    return (
+      <div className="visual">
+        <div className="keys">
+          <span className="key"><b>index</b>(status, "open")</span>
+          <span className="arrow">→</span>
+          <span className="key"><b>rows</b>issue_17, issue_18</span>
+        </div>
+        <p className="caption">title and notes are not read to find them.</p>
+      </div>
+    );
+  }
+  if (step === 3) {
+    return (
+      <div className="visual">
+        <Facts rows={[["issue_17", "status", "done", "on"], ["issue_18", "title", "Slow query", "on"]]} />
+        <p className="caption">Two commits. Each one replaces its own triple.</p>
+      </div>
+    );
+  }
+  return (
+    <div className="visual">
+      <Facts
+        rows={[
+          ["issue_17", "status", "open", ""],
+          ["issue_17", "title", "Fix login", ""],
+          ["issue_17", "notes", "after login", "on"],
+        ]}
+      />
+      <p className="caption">issue/notes is new. The triples already stored stay.</p>
+    </div>
+  );
+}
+
+function Facts({ rows }: { rows: [string, string, string, string][] }) {
+  return (
+    <div className="fact-table">
+      <div className="fact-head"><span>entity</span><span>attribute</span><span>value</span></div>
+      {rows.map(([entity, attribute, value, tone]) => (
+        <div className={tone ? `fact-row ${tone}` : "fact-row"} key={`${entity}-${attribute}`}>
+          <span>{entity}</span>
+          <span>{attribute}</span>
+          <span>{value}</span>
+        </div>
+      ))}
     </div>
   );
 }
@@ -306,7 +356,7 @@ function Roles() {
           { code: "  team: Schema.ref(Team)," },
           { code: "})" },
           { code: "  .roles({" },
-          { code: "    owner: \"author.auth\", // holds when that id is $auth.id" },
+          { code: "    owner: \"author.auth\", // holds when that id is auth._id" },
           { code: "    teammate: \"team.members.user.auth\"," },
           { code: "    admin: \"$auth.isAdmin\", // holds when the boolean is true" },
           { code: "  })" },
@@ -321,22 +371,21 @@ function Rules() {
     <div className="frame tight">
       <Head kicker="Rules" title="A verb lists the roles that allow it." />
       <Code
-        dense
         lines={[
-          { code: ".roles({ owner: \"author.auth\", teammate: \"team.members.user.auth\", admin: \"$auth.isAdmin\" })" },
+          { code: ".roles({" },
+          { code: "  owner: \"author.auth\"," },
+          { code: "  teammate: \"team.members.user.auth\"," },
+          { code: "  admin: \"$auth.isAdmin\"," },
+          { code: "})" },
           { code: ".rules({" },
-          { code: "  // any named role allows. an omitted verb denies." },
-          { code: "  // update covers create and delete." },
-          { code: "  read: [\"owner\", \"teammate\", \"admin\"]," },
-          { code: "  update: [\"owner\", \"admin\"]," },
+          { code: "  read: [\"owner\", \"teammate\", \"admin\"], // any one allows" },
+          { code: "  update: [\"owner\", \"admin\"], // also create and delete" },
           { code: "  fields: {" },
-          { code: "    // hidden: the triple is not loaded. The type is string | undefined." },
-          { code: "    notes: { read: [\"owner\", \"admin\"] }," },
-          { code: "    // a teammate may set status. title uses update." },
+          { code: "    notes: { read: [\"owner\", \"admin\"] }, // hidden: string | undefined" },
           { code: "    status: { write: [\"owner\", \"teammate\", \"admin\"] }," },
           { code: "  }," },
           { code: "})" },
-          { code: "// ({ $auth, role, row }) => ... is the fallback when the rule reads the row" },
+          { code: "// read: (role) => role.owner && role.teammate" },
         ]}
       />
     </div>
@@ -355,11 +404,11 @@ function QuerySelect(step: number) {
           { code: "// every key covered: the answer is local, before the server returns", focus: mark(0) },
           { code: "// the server runs the same function. That result is the authority.", focus: mark(1) },
           { code: "// the wire is { hash, args }. The server syncs the triples this run read.", focus: mark(1) },
-          { code: "export const openForMe = app.query(async (db, { $auth }) =>" },
-          { code: "  // $auth.id is the caller, from the connection" },
+          { code: "export const openForMe = app.query(async (db, { auth }) =>" },
+          { code: "  // auth is the caller. The object compares by _id." },
           { code: "  db.issues" },
-          { code: "    .where({ owner: { auth: $auth?.id }, status: Query.not(\"done\") })" },
-          { code: "    // User/auth is one index lookup, then Issue/owner for each match" },
+          { code: "    .where({ owner: { auth }, status: Query.not(\"done\") })" },
+          { code: "    // user/auth, then issue/owner for each matched id" },
           { code: "    .select({" },
           { code: "      title: true, // one triple. Unselected fields stay out of the read set." },
           { code: "      status: true," },
@@ -367,8 +416,8 @@ function QuerySelect(step: number) {
           { code: ");" },
           { code: "" },
           { code: "export const issueDetail = app.query(" },
-          { code: "  async (db, _ctx, { id }: { id: Ref<typeof Issue> }) =>" },
-          { code: "    db.issues.get(id).select({" },
+          { code: "  async (db, _ctx, { issueId }: { issueId: string }) =>" },
+          { code: "    db.issues.get(issueId).select({" },
           { code: "      title: true," },
           { code: "      status: true," },
           { code: "      notes: true, // field read rule: string | undefined, not loaded when denied" },
@@ -433,7 +482,6 @@ function Shared(step: number) {
     ["3", "One payload", "The result is stringified once."],
     ["4", "Every subscriber", "That same string is sent to each actor on the key."],
   ];
-  const mark = (n: number) => (step === n ? true : undefined);
   return (
     <div className="frame tight">
       <Head kicker="Sharing" title="Hash, args, and role inputs are one execution." />
@@ -449,23 +497,55 @@ function Shared(step: number) {
             </li>
           ))}
         </ol>
-        <Code
-          lines={[
-            { code: "// the execution key", focus: mark(0) },
-            { code: "hash + args + role inputs", focus: mark(0) },
-            { code: "// owner: \"author.auth\" is the caller id", focus: mark(0) },
-            { code: "// teammate: \"team.members.user.auth\" is the sorted team ids", focus: mark(0) },
-            { code: "// admin: \"$auth.isAdmin\". Same value, same execution.", focus: mark(0) },
-            { code: "// a function that reads $auth puts the caller in the key", focus: mark(0) },
-            { code: "// no .rules() is \"*\"", focus: mark(0) },
-            { code: "" },
-            { code: "// one run of the function for that key", focus: mark(1) },
-            { code: "" },
-            { code: "// one JSON.stringify of the result", focus: mark(2) },
-            { code: "" },
-            { code: "// the same string goes to every actor on that execution", focus: mark(3) },
-          ]}
-        />
+        <ShareVisual step={step} />
+      </div>
+    </div>
+  );
+}
+
+function ShareVisual({ step }: { step: number }) {
+  if (step === 0) {
+    return (
+      <div className="visual">
+        <div className="keys">
+          <span className="key"><b>hash</b>openForMe</span>
+          <span className="key"><b>args</b>{"{ }"}</span>
+          <span className="key"><b>roles</b>team_0</span>
+        </div>
+        <p className="caption">owner is the caller id. teammate is the sorted team ids. admin is $auth.isAdmin. A function that reads auth puts the caller in the key.</p>
+      </div>
+    );
+  }
+  if (step === 1) {
+    return (
+      <div className="visual">
+        <div className="keys">
+          <span className="key"><b>one run</b>openForMe · team_0</span>
+        </div>
+        <p className="caption">Ada and Bea are both on team_0, so this function runs once.</p>
+      </div>
+    );
+  }
+  if (step === 2) {
+    return (
+      <div className="visual">
+        <div className="keys">
+          <span className="key"><b>one string</b>{"[{ \"title\": \"Fix login\" }]"}</span>
+        </div>
+        <p className="caption">JSON.stringify runs once for that execution.</p>
+      </div>
+    );
+  }
+  return (
+    <div className="visual">
+      <div className="keys">
+        <span className="key"><b>payload</b>{"[{ \"title\": \"Fix login\" }]"}</span>
+      </div>
+      <span className="arrow">↓</span>
+      <div className="keys">
+        <span className="key"><b>Ada</b>same string</span>
+        <span className="key"><b>Bea</b>same string</span>
+        <span className="key"><b>Cy</b>same string</span>
       </div>
     </div>
   );
@@ -478,14 +558,14 @@ function MutationFn() {
       <Code
         lines={[
           { code: "export const closeIssue = app.mutation(" },
-          { code: "  async (db, _ctx, { id }: { id: Ref<typeof Issue> }) => {" },
-          { code: "    // $auth is _ctx.$auth, from the connection. id is the argument." },
-          { code: "    await db.issues.update(id, { status: \"done\" });" },
+          { code: "  async (db, _ctx, { issueId }: { issueId: string }) => {" },
+          { code: "    // the stored ref is { _id }. The caller sends the id." },
+          { code: "    await db.issues.update(issueId, { status: \"done\" });" },
           { code: "  }," },
           { code: ");" },
           { code: "" },
-          { code: "// client.mutate runs this on local rows. Watches move before the ack." },
-          { code: "// the server runs the same function in one transaction. That delta is stored." },
+          { code: "await client.mutate(closeIssue, { issueId });" },
+          { code: "// watches move before the ack. The server’s transaction is what is stored." },
           { code: "// denial: MutationRejected, code \"access\". The optimistic delta comes off." },
         ]}
       />
@@ -521,28 +601,28 @@ function Seed(step: number) {
           lines={[
             { code: "// once per client.mutate()", focus: mark(0) },
             { code: "// now: Date.now()", focus: mark(0) },
-            { code: "// nonce: Math.floor(Math.random() * 0xffffffff)", focus: mark(3) },
-            { code: "//   .toString(16).padStart(8, \"0\")", focus: mark(3) },
+            { code: "// nonce: crypto.getRandomValues(new Uint8Array(6))", focus: mark(0) },
+            { code: "//   → 12 hex chars", focus: mark(0) },
             { code: "// db.id() is Name_nonce_counter, starting at 0", focus: mark(1) },
             { code: "" },
-            { code: "export const addComments = app.mutation(async (db, _ctx, { issue }) => {", focus: mark(0) },
-            { code: "  await db.comments.create({ issue, body: \"First\" }); // _0", focus: mark(1) },
-            { code: "  await db.comments.create({ issue, body: \"Second\" }); // _1", focus: mark(1) },
+            { code: "export const addComments = app.mutation(async (db, _ctx, { issueId }) => {", focus: mark(0) },
+            { code: "  await db.comments.create({ issue: issueId, body: \"First\" }); // _0", focus: mark(1) },
+            { code: "  await db.comments.create({ issue: issueId, body: \"Second\" }); // _1", focus: mark(1) },
             { code: "});", focus: mark(0) },
             { code: "" },
-            { code: "await client.mutate(addComments, { issue });", focus: mark(0) },
-            { code: "// { now: 1733250000000, nonce: \"9f2c41ab\" }", focus: mark(0) },
-            { code: "// Comment_9f2c41ab_0", focus: mark(1) },
-            { code: "// Comment_9f2c41ab_1", focus: mark(1) },
+            { code: "await client.mutate(addComments, { issueId });", focus: mark(0) },
+            { code: "// { now: 1733250000000, nonce: \"9f2c41ab04e1\" }", focus: mark(0) },
+            { code: "// Comment_9f2c41ab04e1_0", focus: mark(1) },
+            { code: "// Comment_9f2c41ab04e1_1", focus: mark(1) },
             { code: "" },
-            { code: "await client.mutate(addComments, { issue });", focus: mark(2) },
-            { code: "// { now: 1733250001840, nonce: \"04ab19e2\" }", focus: mark(2) },
-            { code: "// Comment_04ab19e2_0", focus: mark(2) },
-            { code: "// Comment_04ab19e2_1", focus: mark(2) },
+            { code: "await client.mutate(addComments, { issueId });", focus: mark(2) },
+            { code: "// { now: 1733250001840, nonce: \"04ab19e2c8d3\" }", focus: mark(2) },
+            { code: "// Comment_04ab19e2c8d3_0", focus: mark(2) },
+            { code: "// Comment_04ab19e2c8d3_1", focus: mark(2) },
             { code: "" },
-            { code: "// retry of { now: 1733250000000, nonce: \"9f2c41ab\" }", focus: mark(3) },
+            { code: "// retry of { now: 1733250000000, nonce: \"9f2c41ab04e1\" }", focus: mark(3) },
             { code: "// returns the first ack. The function does not run.", focus: mark(3) },
-            { code: "// there is no Comment_9f2c41ab_2", focus: mark(3) },
+            { code: "// there is no Comment_9f2c41ab04e1_2", focus: mark(3) },
           ]}
         />
       </div>
@@ -667,7 +747,6 @@ function Offline(step: number) {
     ["3", "The outbox replays its seeds", "A write made before ready waits, then queues behind them."],
     ["4", "A schema change keeps what still fits", "Cursors are cleared. Every watch resyncs."],
   ];
-  const mark = (n: number) => (step === n ? true : undefined);
   return (
     <div className="frame tight">
       <Head kicker="Offline storage" title="What you can read offline is what a watch holds." />
@@ -683,33 +762,66 @@ function Offline(step: number) {
             </li>
           ))}
         </ol>
+        <OfflineVisual step={step} />
+      </div>
+    </div>
+  );
+}
+
+function OfflineVisual({ step }: { step: number }) {
+  if (step === 0) {
+    return (
+      <Code
+        lines={[
+          { code: "const client = new TripleClient({" },
+          { code: "  schema," },
+          { code: "  transport," },
+          { code: "  persistence: indexedDbPersistence({ name: \"app\" })," },
+          { code: "});" },
+          { code: "await client.ready;" },
+        ]}
+      />
+    );
+  }
+  if (step === 1) {
+    return (
+      <div className="visual">
         <Code
-          dense
           lines={[
-            { code: "const client = new TripleClient({", focus: mark(0) },
-            { code: "  schema,", focus: mark(0) },
-            { code: "  transport,", focus: mark(0) },
-            { code: "  persistence: indexedDbPersistence({ name: \"app\" }),", focus: mark(0) },
-            { code: "});", focus: mark(0) },
-            { code: "await client.ready; // one read: triples, outbox, cursors, meta", focus: mark(0) },
-            { code: "// later flushes put or delete one triple at a time", focus: mark(0) },
-            { code: "" },
-            { code: "const held = client.watch(openForMe); // refcount stays above 0", focus: mark(1) },
-            { code: "const screen = client.watch(openForMe);", focus: mark(1) },
-            { code: "screen.close();", focus: mark(1) },
-            { code: "// the last close waits fnGraceMs (200), then that triple is deleted", focus: mark(1) },
-            { code: "" },
-            { code: "// a reload awaits ready, then sends each outbox call", focus: mark(2) },
-            { code: "// with the seed it was queued with", focus: mark(2) },
-            { code: "" },
-            { code: "// schema hash differs: a triple stays when its field exists", focus: mark(3) },
-            { code: "// and the value still matches the type. The rest are dropped.", focus: mark(3) },
-            { code: "// covered keys and cursors are cleared, so every watch resyncs", focus: mark(3) },
-            { code: "// a row the server does not return is removed", focus: mark(3) },
-            { code: "// an outbox entry that still compiles is carried and replayed", focus: mark(3) },
+            { code: "const held = client.watch(openForMe);" },
+            { code: "const screen = client.watch(openForMe);" },
+            { code: "screen.close();" },
+            { code: "held.close();" },
           ]}
         />
+        <div className="keys">
+          <span className="key"><b>refcount</b>2 → 1 → 0</span>
+          <span className="key"><b>then</b>200ms, then delete</span>
+        </div>
       </div>
+    );
+  }
+  if (step === 2) {
+    return (
+      <div className="visual">
+        <div className="fact-table">
+          <div className="fact-head"><span>call</span><span>seed</span><span>when</span></div>
+          <div className="fact-row"><span>closeIssue</span><span>9f2c41ab04e1</span><span>queued</span></div>
+          <div className="fact-row on"><span>closeIssue</span><span>9f2c41ab04e1</span><span>replayed</span></div>
+        </div>
+        <p className="caption">A reload sends each queued call with the seed it already has.</p>
+      </div>
+    );
+  }
+  return (
+    <div className="visual">
+      <Facts
+        rows={[
+          ["issue_17", "title", "Fix login", "on"],
+          ["issue_17", "rank", "1", "miss"],
+        ]}
+      />
+      <p className="caption">title still fits, so it stays. rank is gone, so that triple is dropped. Cursors are cleared.</p>
     </div>
   );
 }

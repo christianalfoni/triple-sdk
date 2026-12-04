@@ -841,9 +841,9 @@ export class TripleServer {
           const refPredicate = path[i]!;
           const next = new Set<Id>();
           for (const mid of level) {
-            for (const [s] of this.storage.match([undefined, refPredicate, { id: mid }]))
+            for (const [s] of this.storage.match([undefined, refPredicate, { _id: mid }]))
               next.add(s);
-            for (const [s] of post.match([undefined, refPredicate, { id: mid }]))
+            for (const [s] of post.match([undefined, refPredicate, { _id: mid }]))
               next.add(s);
           }
           level = next;

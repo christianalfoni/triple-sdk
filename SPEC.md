@@ -56,7 +56,7 @@ at creation time, minted on the client (§8.4).
 ```ts
 type Id     = string                          // an entity id, e.g. "user_a1b2"
 type Value  = string | number | boolean | Ref // a literal, or a pointer
-type Ref    = { id: Id }                      // a pointer to another subject
+type Ref    = { readonly _id: Id }           // a pointer. `_id` is the only stored key
 type Triple = [subject: Id, predicate: Id, object: Value]
 ```
 
@@ -476,7 +476,7 @@ transport binding; everything above §5 is unchanged — DONE in `src/do/` +
 
 ```ts
 const myTodos = Query.from(Todo)              // rooted at an entity
-  .where("owner", { id: userId })             // ordered constraints, bare keys
+  .where("owner", { _id: userId })             // ordered constraints, bare keys
   .where("completed", false)
   .select({                                   // result shape
     text: true,
@@ -485,10 +485,10 @@ const myTodos = Query.from(Todo)              // rooted at an entity
   })
 
 client.query(myTodos)
-// [{ id: "todo_1",
+// [{ _id: "todo_1",
 //    text: "buy milk",
 //    tags: ["rdf", "basics"],
-//    owner: { id: "user_1", name: "Christian" } }]
+//    owner: { _id: "user_1", name: "Christian" } }]
 ```
 
 Builders are immutable, like `FieldBuilder` (§4): every method returns a new query, so
@@ -652,7 +652,7 @@ needed and no window wanted. Three rules keep it honest:
 
 ```ts
 Query.from(Team)
-  .where("member", { id: me })                    // roots FOUND by the query
+  .where("member", { _id: me })                    // roots FOUND by the query
   .select((team) => ({                            // ← the row being built, AS A REF
     name: true,
     todos: Query.from(Todo)
@@ -661,15 +661,15 @@ Query.from(Team)
       .orderBy("text").limit(5)                   // order it, window it — PER TEAM
       .select({ text: true }),
   }))
-// → { id, name: string, todos: { id, text: string }[] }[]  — one row per team
+// → { _id, name: string, todos: { _id, text: string }[] }[]  — one row per team
 ```
 
 The callback form of `.select()` receives the row being built as a **ref** —
-`{ id }`, exactly what a ref-valued `.where()` accepts — so the correlation is
+`{ _id }`, exactly what a ref-valued `.where()` accepts — so the correlation is
 written down, not implied: `where("team", team)` says "this todo's team IS this
 row". Unknown selection keys hold these subqueries; each yields an array of its
 rows on the result. **When the root is one id you already hold, you do not need
-this** — `Query.from(Todo).where("owner", { id: me })` is the forward spelling.
+this** — `Query.from(Todo).where("owner", { _id: me })` is the forward spelling.
 The join earns its keep when the QUERY finds the roots: "my teams, each with
 their todos" is otherwise N+1 queries stitched client-side — N subscriptions, N
 round trips, no single snapshot version. Here it is one round trip, one
@@ -737,7 +737,7 @@ Query.from(Todo).where("owner", me).whereBetween("text", "a", "m")  // inclusive
 ```ts
 Query.from(Todo).whereEither(
   (todo) => todo.where("owner", me).where("completed", false),
-  (todo) => todo.where("team", { id: teamId }),
+  (todo) => todo.where("team", { _id: teamId }),
 )
 ```
 
@@ -756,8 +756,8 @@ A query may be an ordinary async function instead of a `Query` builder. The
 same function runs on the server and on the client.
 
 ```ts
-export const openForMe = query<typeof schema>()(async (db, { $auth }) => {
-  const open = await db.issues.where({ owner: $auth?.id, status: not("done") });
+export const openForMe = query<typeof schema>()(async (db, { auth }) => {
+  const open = await db.issues.where({ owner: auth?._id, status: not("done") });
   return open.map(i => ({ id: i.id, title: i.title }));
 });
 
@@ -1158,7 +1158,7 @@ await client.transact((tx) => {
   const fresh = tx.create(Todo, {        // mints the id (§8.4); REQUIRED fields
     text: "ship it",                     // are REQUIRED — forgetting one is a
     completed: false,                    // compile error, not a §4.5 rejection
-    owner: { id: me },
+    owner: { _id: me },
   })
   fresh.tags.push("urgent")              // multiple → `add` intent
   fresh.tags.remove("q3")                // multiple → `remove` intent

@@ -32,16 +32,14 @@ export const Issue = auth.from({
 })
   .roles({ member: "team.members.user.auth" })
   .rules({ read: ["member"], update: ["member"] });
-/** Session claim: `$auth.teamId` is the team. No membership read. */
+/** The claim model uses the same membership role. A rule function only sees roles. */
 export const IssueClaim = auth.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
-}).rules(({ $auth, row }) => {
-  const team = row.team as { id?: string } | undefined;
-  const mine = team?.id !== undefined && team.id === $auth?.teamId;
-  return { read: mine, update: mine };
-});
+})
+  .roles({ member: "team.members.user.auth" })
+  .rules({ read: ["member"], update: ["member"] });
 const app = auth.define({ user: User, team: Team, member: Member, issue: Issue });
 const claimApp = auth.define({ user: User, team: Team, member: Member, issue: IssueClaim });
 export const Auth = app.$Auth;
@@ -63,7 +61,7 @@ export const openList = app.query(async (db, _ctx, args: { team: Ref<typeof Team
 export const issueDetail = app.query(async (db, _ctx, args: { id: string }) => {
   const row = await db.issues.get(args.id);
   if (!row) return null;
-  return { id: row.id, title: row.title, status: row.status };
+  return { id: row._id, title: row.title, status: row.status };
 });
 
 export const registry = defineRegistry({
@@ -85,7 +83,7 @@ export const claimList = claimApp.query(async (db, _ctx, args: { team: Ref<typeo
 export const claimDetail = claimApp.query(async (db, _ctx, args: { id: string }) => {
   const row = await db.issues.get(args.id);
   if (!row) return null;
-  return { id: row.id, title: row.title, status: row.status };
+  return { id: row._id, title: row.title, status: row.status };
 });
 
 export const claimRegistry = defineRegistry({

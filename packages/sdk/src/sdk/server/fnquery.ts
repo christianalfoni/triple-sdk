@@ -287,7 +287,7 @@ export class FunctionQueryHost {
     }
   }
 
-  /** An auth write changes what `$auth` is. Re-run every query on those connections. */
+  /** An auth write changes what `auth` is. Re-run every query on those connections. */
   async #refreshAuth(ids: readonly string[]): Promise<void> {
     const actors = new Set<string>();
     for (const id of ids) for (const actor of this.server.auth.actors(id)) actors.add(actor);

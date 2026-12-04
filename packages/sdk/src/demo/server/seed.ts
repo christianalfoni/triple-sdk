@@ -8,20 +8,20 @@ export function seed(server: TripleServer): void {
   tx.edit(User, OTHER_USER).name = "Ada";
 
   tx.edit(Team, DEMO_TEAM).name = "Platform";
-  tx.edit(Team, DEMO_TEAM).member.push({ id: DEMO_USER });
-  tx.edit(Team, DEMO_TEAM).member.push({ id: OTHER_USER });
+  tx.edit(Team, DEMO_TEAM).member.push({ _id: DEMO_USER });
+  tx.edit(Team, DEMO_TEAM).member.push({ _id: OTHER_USER });
 
   tx.create(Todo, {
     text: "Understand what a triple is",
     completed: true,
-    owner: { id: DEMO_USER },
+    owner: { _id: DEMO_USER },
     tags: ["rdf", "basics"],
   });
 
   tx.create(Todo, {
     text: "Build the query engine",
     completed: false,
-    owner: { id: DEMO_USER },
+    owner: { _id: DEMO_USER },
     tags: ["sdk"],
     position: { x: 120, y: 80 },
   });
@@ -29,14 +29,14 @@ export function seed(server: TripleServer): void {
   tx.create(Todo, {
     text: "Decide on the traversal design",
     completed: false,
-    owner: { id: OTHER_USER },
-    team: { id: DEMO_TEAM },
+    owner: { _id: OTHER_USER },
+    team: { _id: DEMO_TEAM },
   });
 
   tx.create(Todo, {
     text: "Ada's private todo",
     completed: false,
-    owner: { id: OTHER_USER },
+    owner: { _id: OTHER_USER },
   });
 
   server.commit(tx);

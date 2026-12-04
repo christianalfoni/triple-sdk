@@ -3,13 +3,13 @@
 A mutation is an async function, hashed and registered like a query. The client runs it for the optimistic paint. The server runs it again, inside one transaction, and that run is the one that is stored.
 
 ```ts
-export const closeIssue = mutation(async (db, { id }: { id: Ref<typeof Issue> }) => {
-  const issue = await db.get(id);
+export const closeIssue = app.mutation(async (db, _ctx, { issueId }: { issueId: string }) => {
+  const issue = await db.issues.get(issueId);
   if (!issue || issue.status === "done") return;
-  await db.set(id, { status: "done", closedAt: db.now() });
+  await db.issues.update(issueId, { status: "done", closedAt: db.now() });
 });
 
-await client.mutate(closeIssue, { id });
+await client.mutate(closeIssue, { issueId });
 ```
 
 `client.mutate` returns the function's return value. Online, that is the server's return value. Offline, it is the local one, and the call is queued.
@@ -24,7 +24,7 @@ await client.mutate(closeIssue, { id });
 | `db.now()` | The seed's timestamp. Every call in the run returns the same number. |
 | `db.id(Issue)` | An id derived from the seed and a counter: `issue_<nonce>_0`, then `_1`. |
 
-The client picks the seed (`now` and a hex `nonce`) and sends it with the hash and the args. The server uses that seed. A function that takes the same branches mints the same ids and the same timestamps, so the optimistic rows and the committed rows are the same rows.
+The client picks the seed (`now`, and a 12-character hex `nonce` from `crypto.getRandomValues`) and sends it with the hash and the args. A ref field accepts a string id or any object with `_id`, and the stored triple is `{ _id }` only. The server uses that seed. A function that takes the same branches mints the same ids and the same timestamps, so the optimistic rows and the committed rows are the same rows.
 
 If the server's reads differ — the issue was already closed, the owner changed — the branches differ. The server's delta is the one that commits. The ack also carries the post-commit triples of every subject the function read or wrote. The client replaces those subjects and drops the optimistic overlay in one step, so a server no-op does not flash the stale local value back and then forward again.
 

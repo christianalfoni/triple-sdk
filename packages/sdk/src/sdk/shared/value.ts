@@ -2,7 +2,7 @@
  * SPEC §1.1 (triple equality) and §2.2 (object keys).
  *
  * Triples are compared by VALUE, not reference. But a Set<Value> compares object
- * identity, so two separate `{ id: "user_1" }` objects would be two distinct members.
+ * identity, so two separate `{ _id: "user_1" }` objects would be two distinct members.
  *
  * Fix: every Value gets a unique, reversible string encoding, and the store's Sets
  * hold those strings instead of the raw values.
@@ -19,8 +19,8 @@ export function isRef(value: Value): value is Ref {
   return (
     typeof value === "object" &&
     value !== null &&
-    "id" in value &&
-    typeof (value as Ref).id === "string" &&
+    "_id" in value &&
+    typeof (value as Ref)._id === "string" &&
     Object.keys(value).length === 1
   );
 }
@@ -31,14 +31,14 @@ export function isRef(value: Value): value is Ref {
  *   "hello"        → 's:hello'
  *   42             → 'n:42'
  *   true           → 'b:true'
- *   { id: "u_1" }  → 'r:u_1'
+ *   { _id: "u_1" }  → 'r:u_1'
  *
  * The one-character tag keeps the string "42" and the number 42 distinct, which
  * matters because they are genuinely different triples.
  */
 export function encodeValue(value: Value): string {
   if (typeof value === "object") {
-    if (isRef(value)) return `r:${value.id}`;
+    if (isRef(value)) return `r:${value._id}`;
     // §4.7 — CANONICAL: keys sorted recursively, so two spellings of the same
     // object are the same value (set identity, POS bucket, wire dedupe).
     return `o:${canonicalJson(value)}`;
@@ -99,7 +99,7 @@ export function decodeValue(encoded: string): Value {
     case "b":
       return body === "true";
     case "r":
-      return { id: body };
+      return { _id: body };
     case "o":
       return JSON.parse(body) as Value;
     default:

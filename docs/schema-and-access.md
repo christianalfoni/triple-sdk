@@ -6,7 +6,7 @@
 title: Schema.string()                 // required string
 note: Schema.string().optional()       // string | undefined
 tags: Schema.string().multiple()       // string[]
-owner: Schema.ref(User)                // { id }
+owner: Schema.ref(User)                // { _id }
 members: Schema.ref(User).multiple()
 updatedAt: Schema.number()
 done: Schema.boolean()
@@ -44,11 +44,11 @@ const Issue = schema.from({
 const app = schema.define({ User, Issue });
 ```
 
-`Schema.withAuth` takes primitives only: string, number, boolean, `oneOf`. A ref there is a type error and a runtime error. It creates the `$Auth` entity, with an implicit `id`. `$auth` in a query or a rule is that row, or null when the connection has no caller. `$auth.id` is the caller. A User is ordinary app data whose `auth` ref points at `$Auth`.
+`Schema.withAuth` takes primitives only: string, number, boolean, `oneOf`. A ref there is a type error and a runtime error. It creates the `$Auth` entity. Every row has `_id`, assigned by the system and not writable. `auth` in a query is that row, or null when the connection has no caller. `auth._id` is the caller. The `$` prefix is only the role string `"$auth.isAdmin"`. A User is ordinary app data whose `auth` ref points at `$Auth`.
 
-A role is a path of field names that ends on a `$Auth` ref, or `"$auth.<field>"` for a boolean on the auth row. `"owner.auth"` walks the user and then `auth`, and holds when that id is `$auth.id`. `"team.members.user.auth"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, then the user, then `auth`. `"$auth.isAdmin"` holds when that boolean is true. A path that stops earlier, such as `"owner"`, is a type error. So is an unknown field or a field that is not boolean. The server throws the same errors when it starts. The path is not extended past its last segment.
+A role is a path of field names that ends on a `$Auth` ref, or `"$auth.<field>"` for a boolean on the auth row. `"owner.auth"` walks the user and then `auth`, and holds when that id is `auth._id`. `"team.members.user.auth"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, then the user, then `auth`. `"$auth.isAdmin"` holds when that boolean is true. A path that stops earlier, such as `"owner"`, is a type error. So is an unknown field or a field that is not boolean. The server throws the same errors when it starts. The path is not extended past its last segment.
 
-`.rules({ read: ["owner", "admin"], update: ["owner"] })` allows a verb when any named role holds. An omitted verb denies. `update` covers create and delete when those are omitted. A field read list that does not match hides the triple and types the value as `T | undefined`. A field with no read list stays visible once the row is readable. A field write list falls back to `update` when it is omitted. A function `.rules(({ $auth, role, row }) => ({ read: role.teammate && row.status !== "draft" }))` is the fallback when the decision reads the row.
+`.rules({ read: ["owner", "admin"], update: ["owner"] })` allows a verb when any named role holds. An omitted verb denies. `update` covers create and delete when those are omitted. A field read list that does not match hides the triple and types the value as `T | undefined`. A field with no read list stays visible once the row is readable. A field write list falls back to `update` when it is omitted. A function `.rules((role) => ({ read: role.owner && role.teammate }))` or `read: (role) => role.owner && role.teammate` combines roles. It does not receive the row, so a condition on a field such as `status` is not this form. A field with a read rule is typed `T | undefined` even when the schema field is required. `optional()` is a different fact: the writer may omit the value.
 
 No `.rules()` means anyone can read and write. That is the right default for a fixture and the wrong default for a user table.
 
@@ -60,7 +60,7 @@ Clients cannot write `$Auth`. `mutate` and `transact` reject it, and the mutatio
 
 `Schema.object({ x: Schema.number(), y: Schema.number() })` is one triple. Members are primitives. A mutation replaces the whole value. A partial object is a type error and a rejected write.
 
-`Schema.many(() => Member, "team")` stores nothing. It is the rows of Member whose `team` is this row, which is the index that field already has. It can appear in a role path, in `where({ members: { user: { id } } })` as a semi-join, and in `select`.
+`Schema.many(() => Member, "team")` stores nothing. It is the rows of Member whose `team` is this row, which is the index that field already has. It can appear in a role path, in `where({ members: { user: { _id } } })` as a semi-join, and in `select`.
 
 Rules are part of the schema fingerprint. Changing who may read or write is a new generation. See [Build step and versioning](build-and-versioning.md).
 

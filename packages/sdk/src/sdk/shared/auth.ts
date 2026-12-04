@@ -2,7 +2,7 @@
  * The caller's auth row.
  *
  * `$Auth` is a normal entity. The server keeps each connection's row in memory
- * so a rule can read `$auth.isAdmin` without putting that read in the query's
+ * so a rule can read `auth.isAdmin` without putting that read in the query's
  * read set. A commit that touches the row refreshes this copy and re-runs the
  * connection's queries.
  */
@@ -12,7 +12,7 @@ import type { Readable } from "./types.ts";
 
 export const AUTH_ENTITY = "$Auth";
 
-export type AuthSnap = { id: string; [field: string]: unknown } | null;
+export type AuthSnap = { readonly _id: string; [field: string]: unknown } | null;
 
 const memory = new WeakMap<object, Map<string, AuthSnap>>();
 
@@ -48,12 +48,12 @@ export function callerAuth(
   actor: string | undefined,
 ): AuthSnap {
   if (!actor) return null;
-  if (!entities[AUTH_ENTITY]) return { id: actor };
+  if (!entities[AUTH_ENTITY]) return { _id: actor };
   const cached = recallAuth(store, actor);
   if (cached !== undefined) return cached;
   // A connection has an id before its row is written. Fields arrive with the
   // row. `rememberAuth(..., null)` is how a delete clears that identity.
-  const snap = readAuth(store, entities[AUTH_ENTITY]!, actor) ?? { id: actor };
+  const snap = readAuth(store, entities[AUTH_ENTITY]!, actor) ?? { _id: actor };
   rememberAuth(store, actor, snap);
   return snap;
 }
@@ -61,7 +61,7 @@ export function callerAuth(
 export function readAuth(store: Readable, entity: EntityDef, actor: string): AuthSnap {
   const triples = store.match([actor, undefined, undefined]);
   if (triples.length === 0) return null;
-  const snap: { id: string; [field: string]: unknown } = { id: actor };
+  const snap: { _id: string; [field: string]: unknown } = { _id: actor };
   for (const [field] of eachField(entity)) {
     const value = triples.find((triple) => triple[1] === predicateOf(entity, field))?.[2];
     if (value !== undefined) snap[field] = value;

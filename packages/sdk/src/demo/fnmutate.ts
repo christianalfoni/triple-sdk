@@ -34,15 +34,15 @@ const closeIssue = app.mutation(async (db, _ctx, args: { id: Ref<typeof IssueM> 
 
 const mintIssue = app.mutation(async (db, _ctx, args: { owner: Ref<typeof UserM> }) => {
   const id = await db.issues.create({ title: "minted", status: "open", owner: args.owner });
-  return id.id;
+  return id._id;
 });
 
-const openCount = app.query(async (db, { $auth }) => {
-  if (!$auth) return 0;
-  const mine = await db.users.where({ auth: { id: $auth.id } });
+const openCount = app.query(async (db, { auth }) => {
+  if (!auth) return 0;
+  const mine = await db.users.where({ auth: { _id: auth._id } });
   const me = mine[0];
   if (!me) return 0;
-  const open = await db.issues.where({ owner: { id: me.id }, status: Query.not("done") });
+  const open = await db.issues.where({ owner: { _id: me._id }, status: Query.not("done") });
   return open.length;
 });
 
@@ -60,14 +60,14 @@ function server(): TripleServer {
   tx.edit(app.$Auth, "$Auth_a").isAdmin = false;
   tx.edit(app.$Auth, "$Auth_b").isAdmin = false;
   tx.edit(UserM, "user_a").name = "Ada";
-  tx.edit(UserM, "user_a").auth = { id: "$Auth_a" };
+  tx.edit(UserM, "user_a").auth = { _id: "$Auth_a" };
   tx.edit(UserM, "user_b").name = "Bea";
-  tx.edit(UserM, "user_b").auth = { id: "$Auth_b" };
+  tx.edit(UserM, "user_b").auth = { _id: "$Auth_b" };
   const issue = tx.edit(IssueM, "issue_a1");
   issue.title = "Ship it";
   issue.status = "open";
-  issue.owner = { id: "user_a" };
-  issue.assignee = { id: "user_b" };
+  issue.owner = { _id: "user_a" };
+  issue.assignee = { _id: "user_b" };
   created.commit(tx);
   return created;
 }
@@ -84,7 +84,7 @@ export async function testMutations(): Promise<void> {
       kind: "mutate",
       schema: schema.hash,
       hash: closeIssue.hash,
-      args: { id: { id: "issue_a1" } },
+      args: { id: { _id: "issue_a1" } },
       seed: { now: 2, nonce: "ff00ff00" },
       mutationId: "m3",
     },
@@ -111,7 +111,7 @@ export async function testMutations(): Promise<void> {
       kind: "mutate",
       schema: schema.hash,
       hash: closeIssue.hash,
-      args: { id: { id: "issue_a1" } },
+      args: { id: { _id: "issue_a1" } },
       seed,
       mutationId: "m1",
     },
@@ -123,7 +123,7 @@ export async function testMutations(): Promise<void> {
       kind: "mutate",
       schema: schema.hash,
       hash: closeIssue.hash,
-      args: { id: { id: "issue_a1" } },
+      args: { id: { _id: "issue_a1" } },
       seed: { now: seed.now, nonce: "99999999" },
       mutationId: "m2",
     },
@@ -136,14 +136,14 @@ export async function testMutations(): Promise<void> {
       kind: "mutate",
       schema: schema.hash,
       hash: mintIssue.hash,
-      args: { owner: { id: "user_a" } },
+      args: { owner: { _id: "user_a" } },
       seed: { now: seed.now, nonce: "cd34ef56" },
       mutationId: "m4",
     },
     "$Auth_a",
   );
   check(
-    "db.id is the seed",
+    "db._id is the seed",
     minted.kind === "ack" && minted.result === "issue_cd34ef56_0",
     JSON.stringify(minted.kind === "ack" ? minted.result : minted),
   );
@@ -190,7 +190,7 @@ async function testClientRoundTrip(): Promise<void> {
 
   block = true;
   const started = performance.now();
-  const closing = client.mutate(closeIssue, { id: { id: "issue_a1" } });
+  const closing = client.mutate(closeIssue, { id: { _id: "issue_a1" } });
   for (let i = 0; i < 40 && live.data !== 0; i++) await Promise.resolve();
   const optimisticMs = performance.now() - started;
   check("the optimistic write updates the watch before the server", live.data === 0, String(live.data));
@@ -225,7 +225,7 @@ async function testClientRoundTrip(): Promise<void> {
   check("reopened issue is visible to the owner", status.data === 1, String(status.data));
   let thrown: unknown;
   try {
-    await reader.mutate(closeIssue, { id: { id: "issue_a1" } });
+    await reader.mutate(closeIssue, { id: { _id: "issue_a1" } });
   } catch (cause) {
     thrown = cause;
   }
@@ -239,13 +239,20 @@ async function testClientRoundTrip(): Promise<void> {
   const offlineWatch = offlineClient.watch(openCount);
   await offlineWatch.ready;
   // The owner's issue is done from the first close. Mint offline so there is a queued call.
-  const mintedId = await offlineClient.mutate(mintIssue, { owner: { id: "user_a" } });
+  const owner = { _id: "user_a", name: "Ada" };
+  const mintedId = await offlineClient.mutate(mintIssue, { owner });
   check("an offline mutation keeps the local result", typeof mintedId === "string" && mintedId.includes("issue_"));
   check("the queued call is hash and args", calls.at(-1)?.hash === wireHash(mintIssue.hash, schema.hash));
   fail = false;
   await new Promise((resolve) => setTimeout(resolve, 1200));
   const stored = host.storage.match([mintedId as string, undefined, undefined]);
   check("the queued mutation replays on reconnect", stored.length > 0, mintedId as string);
+  const ownerTriple = host.storage.match([mintedId as string, "issue/owner", undefined]);
+  check(
+    "a mutation stores the ref id and nothing else",
+    JSON.stringify(ownerTriple[0]?.[2]) === JSON.stringify({ _id: "user_a" }),
+    JSON.stringify(ownerTriple[0]?.[2]),
+  );
 
   live.close();
   status.close();

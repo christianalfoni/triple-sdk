@@ -9,7 +9,7 @@
  *   await client.transact((tx) => {
  *     tx.edit(Todo, todoId).completed = true;    // set intent
  *     const fresh = tx.create(Todo, {            // typed: required fields REQUIRED
- *       text: "ship it", completed: false, owner: { id: me },
+ *       text: "ship it", completed: false, owner: { _id: me },
  *     });
  *     fresh.tags.push("urgent");                 // add intent
  *     fresh.tags.remove("q3");                   // remove intent
@@ -69,7 +69,7 @@ type MultiFieldKeys<F> = {
  * singles are `T | undefined` (assigning undefined CLEARS the field), multiples
  * are lists you mutate — `push`/`remove` — never reassign.
  */
-export type Draft<E extends EntityDef> = { readonly id: Id } & {
+export type Draft<E extends EntityDef> = { readonly _id: Id } & {
   [K in RequiredSingleKeys<E>]: ValueOfField<E[K]>;
 } & {
   [K in OptionalSingleKeys<E>]: ValueOfField<E[K]> | undefined;
@@ -121,7 +121,7 @@ export class Transaction {
     const tx = this;
     return new Proxy({} as Draft<E>, {
       get(_target, field) {
-        if (field === "id") return subject;
+        if (field === "_id") return subject;
         if (typeof field !== "string") return undefined;
         const predicate = predicateOf(entity, field);
         if (fieldOf(tx.schema, predicate).multiple) {
@@ -132,7 +132,7 @@ export class Transaction {
         return tx.#currentValues(subject, predicate)[0];
       },
       set(_target, field, value) {
-        if (typeof field !== "string" || field === "id") {
+        if (typeof field !== "string" || field === "_id") {
           throw new Error(`Cannot assign "${String(field)}" on a draft.`);
         }
         const predicate = predicateOf(entity, field);
@@ -197,6 +197,7 @@ export class Transaction {
   /** REPLACE intent: the §0.2 remove-half comes from the local view; the server
    * re-derives it authoritatively (§9.1). */
   #recordSet(subject: Id, predicate: string, value: Value): void {
+    value = storedValue(fieldOf(this.schema, predicate), value);
     validateValue(fieldOf(this.schema, predicate), value, predicate);
     this.#operations.push({ op: "set", subject, predicate, value });
     for (const [key, triple] of this.#added) {
@@ -209,6 +210,7 @@ export class Transaction {
   }
 
   #recordAdd(subject: Id, predicate: string, value: Value): void {
+    value = storedValue(fieldOf(this.schema, predicate), value);
     validateValue(fieldOf(this.schema, predicate), value, predicate);
     this.#operations.push({ op: "add", subject, predicate, value });
     this.#pushAdd([subject, predicate, value]);
@@ -273,7 +275,7 @@ export class Transaction {
     // here, and each is one POS lookup — the old full-store walk is gone, and an
     // object VALUE that merely contains an id can never be swept as a ref.
     for (const predicate of refPredicates(this.schema)) {
-      for (const triple of this.reader.match([undefined, predicate, { id: subject }])) {
+      for (const triple of this.reader.match([undefined, predicate, { _id: subject }])) {
         this.#pushRemove(triple);
       }
     }
@@ -312,6 +314,18 @@ export class Transaction {
  * Generated locally so an optimistic create needs no server round trip, and no id
  * reconciliation afterwards: the id the client chose IS the id the server stores.
  */
+/** A ref is stored as `{ _id }` only. A string or an entity object both mean that id. */
+function storedValue(field: { type: string | readonly string[] }, value: Value): Value {
+  const type = field.type;
+  const ref = type === "ref" || (Array.isArray(type) && type.includes("ref"));
+  if (!ref) return value;
+  if (typeof value === "string") return { _id: value };
+  if (typeof value === "object" && value !== null && typeof (value as { _id?: unknown })._id === "string") {
+    return { _id: (value as { _id: string })._id };
+  }
+  return value;
+}
+
 /** The predicates that can hold refs — the only ones a delete must sweep. */
 function refPredicates(schema: Schema): string[] {
   return Object.keys(schema).filter((predicate) => {
@@ -387,7 +401,7 @@ export function compileOperations(
       }
       // Schema-driven inbound-ref sweep (§4.7): one POS lookup per ref predicate.
       for (const predicate of refPredicates(schema)) {
-        for (const triple of current.match([undefined, predicate, { id: operation.subject }])) {
+        for (const triple of current.match([undefined, predicate, { _id: operation.subject }])) {
           pushRemove(triple);
         }
       }
@@ -395,8 +409,9 @@ export function compileOperations(
       continue;
     }
 
-    const { subject, predicate, value } = operation;
+    const { subject, predicate } = operation;
     const field = fieldOf(schema, predicate);
+    const value = storedValue(field, operation.value);
     validateValue(field, value, predicate);
     const entityName = predicate.slice(0, predicate.indexOf("/"));
     if (subjectEntityName(subject) !== entityName) {

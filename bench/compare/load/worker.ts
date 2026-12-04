@@ -189,7 +189,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
     client.connect();
     const kind = shapeOf(index);
     if (kind === "count") {
-      const live = client.watch(claim ? claimCount : openCount, { team: { id: `team_${team}` } });
+      const live = client.watch(claim ? claimCount : openCount, { team: { _id: `team_${team}` } });
       let ready = false;
       void live.ready.then(() => {
         ready = true;
@@ -203,7 +203,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
         read: () => (ready ? String(live.data ?? "") : ""),
       });
     } else if (kind === "list") {
-      const live = client.watch(claim ? claimList : openList, { team: { id: `team_${team}` } });
+      const live = client.watch(claim ? claimList : openList, { team: { _id: `team_${team}` } });
       let ready = false;
       void live.ready.then(() => {
         ready = true;

@@ -37,8 +37,8 @@ import { openForMe } from "./fn/queries.ts";
 import { testMutations } from "./fnmutate.ts";
 import { testCollab } from "./collab.ts";
 
-const openCount = app.query(async (db, { $auth }) => {
-  const open = await db.issues.where({ owner: $auth?.id, status: Query.not("done") });
+const openCount = app.query(async (db, { auth }) => {
+  const open = await db.issues.where({ owner: auth?._id, status: Query.not("done") });
   return open.length;
 });
 
@@ -49,7 +49,7 @@ const openByStatus = app.query(async (db) => {
 
 const inWindow = app.query(async (db) => {
   const rows = await db.issues.where({ updatedAt: { gte: 10, lt: 20 } });
-  return rows.map((issue) => issue.id).sort();
+  return rows.map((issue) => issue._id).sort();
 });
 
 const statusOf = app.query(async (db, _ctx, args: { id: string }) => {
@@ -57,8 +57,8 @@ const statusOf = app.query(async (db, _ctx, args: { id: string }) => {
   return issue ? issue.status : null;
 });
 
-const ownerNames = app.query(async (db, { $auth }) => {
-  const open = await db.issues.where({ owner: $auth?.id, status: Query.not("done") });
+const ownerNames = app.query(async (db, { auth }) => {
+  const open = await db.issues.where({ owner: auth?._id, status: Query.not("done") });
   const names: string[] = [];
   for (const issue of open) {
     const owner = await db.issues.follow(issue, "owner");
@@ -77,10 +77,10 @@ const policy = Policy.build(schema, {
   }),
   issue: Policy.from(Issue, {
     fields: { owner: true },
-    read: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
-    create: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
-    update: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
-    delete: (ctx) => ctx.fields.owner?.id === ctx.actor.id,
+    read: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
+    create: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
+    update: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
+    delete: (ctx) => ctx.fields.owner?._id === ctx.actor._id,
   }),
 });
 
@@ -120,7 +120,7 @@ function seed(server: TripleServer): void {
     const issue = tx.edit(Issue, id);
     issue.title = title;
     issue.status = status;
-    issue.owner = { id: owner };
+    issue.owner = { _id: owner };
     issue.updatedAt = updatedAt;
   }
   server.commit(tx);
@@ -464,7 +464,7 @@ async function testShare(): Promise<void> {
   const third = split.transaction();
   // Owner is the attribute both reads scanned. A status write would not overlap
   // the caller who was filtered out before touching status.
-  third.edit(Issue, "issue_a1").owner = { id: "user_b" };
+  third.edit(Issue, "issue_a1").owner = { _id: "user_b" };
   split.commit(third);
   await settle(split);
   check("two actors re-run separately", split.functions.stats.runs === 2, String(split.functions.stats.runs));
@@ -693,28 +693,28 @@ async function testAccessClass(): Promise<void> {
   tx.edit(accessApp.$Auth, "$Auth_b").isAdmin = false;
   tx.edit(accessApp.$Auth, "$Auth_c").isAdmin = false;
   tx.edit(AUser, "user_a").name = "Ada";
-  tx.edit(AUser, "user_a").auth = { id: "$Auth_a" };
+  tx.edit(AUser, "user_a").auth = { _id: "$Auth_a" };
   tx.edit(AUser, "user_b").name = "Bea";
-  tx.edit(AUser, "user_b").auth = { id: "$Auth_b" };
+  tx.edit(AUser, "user_b").auth = { _id: "$Auth_b" };
   tx.edit(AUser, "user_c").name = "Cy";
-  tx.edit(AUser, "user_c").auth = { id: "$Auth_c" };
+  tx.edit(AUser, "user_c").auth = { _id: "$Auth_c" };
   tx.edit(ATeam, "team_0").name = "Zero";
   tx.edit(ATeam, "team_1").name = "One";
-  tx.edit(AMember, "member_a").team = { id: "team_0" };
-  tx.edit(AMember, "member_a").user = { id: "user_a" };
-  tx.edit(AMember, "member_b").team = { id: "team_0" };
-  tx.edit(AMember, "member_b").user = { id: "user_b" };
+  tx.edit(AMember, "member_a").team = { _id: "team_0" };
+  tx.edit(AMember, "member_a").user = { _id: "user_a" };
+  tx.edit(AMember, "member_b").team = { _id: "team_0" };
+  tx.edit(AMember, "member_b").user = { _id: "user_b" };
   const issue = tx.edit(AIssue, "issue_0");
   issue.title = "Shared";
   issue.status = "open";
-  issue.team = { id: "team_0" };
+  issue.team = { _id: "team_0" };
   const other = tx.edit(AIssue, "issue_1");
   other.title = "Elsewhere";
   other.status = "open";
-  other.team = { id: "team_1" };
+  other.team = { _id: "team_1" };
   server.commit(tx);
 
-  const team = { id: "team_0" };
+  const team = { _id: "team_0" };
   const request = {
     kind: "fn" as const,
     schema: accessSchema.hash,
@@ -741,8 +741,8 @@ async function testAccessClass(): Promise<void> {
 
   server.functions.resetStats();
   const join = server.transaction();
-  join.edit(AMember, "member_c").team = { id: "team_0" };
-  join.edit(AMember, "member_c").user = { id: "user_c" };
+  join.edit(AMember, "member_c").team = { _id: "team_0" };
+  join.edit(AMember, "member_c").user = { _id: "user_c" };
   server.commit(join);
   await server.functions.idle();
   check(
@@ -752,7 +752,7 @@ async function testAccessClass(): Promise<void> {
   );
 
   const hidden = await server.functions.run(
-    { kind: "fn", schema: accessSchema.hash, hash: titles.hash, args: { team: { id: "team_1" } } },
+    { kind: "fn", schema: accessSchema.hash, hash: titles.hash, args: { team: { _id: "team_1" } } },
     "$Auth_a",
   );
   check("another team's issue stays hidden", JSON.stringify(hidden.result) === "[]", JSON.stringify(hidden.result));
@@ -766,27 +766,27 @@ async function testAccessClass(): Promise<void> {
   seedTx.edit(accessApp.$Auth, "$Auth_b").isAdmin = false;
   seedTx.edit(accessApp.$Auth, "$Auth_d").isAdmin = false;
   seedTx.edit(AUser, "user_a").name = "Ada";
-  seedTx.edit(AUser, "user_a").auth = { id: "$Auth_a" };
+  seedTx.edit(AUser, "user_a").auth = { _id: "$Auth_a" };
   seedTx.edit(AUser, "user_b").name = "Bea";
-  seedTx.edit(AUser, "user_b").auth = { id: "$Auth_b" };
+  seedTx.edit(AUser, "user_b").auth = { _id: "$Auth_b" };
   seedTx.edit(AUser, "user_d").name = "Dee";
-  seedTx.edit(AUser, "user_d").auth = { id: "$Auth_d" };
+  seedTx.edit(AUser, "user_d").auth = { _id: "$Auth_d" };
   seedTx.edit(ATeam, "team_0").name = "Zero";
   seedTx.edit(ATeam, "team_1").name = "One";
-  seedTx.edit(AMember, "member_a").team = { id: "team_0" };
-  seedTx.edit(AMember, "member_a").user = { id: "user_a" };
-  seedTx.edit(AMember, "member_b").team = { id: "team_0" };
-  seedTx.edit(AMember, "member_b").user = { id: "user_b" };
-  seedTx.edit(AMember, "member_d").team = { id: "team_1" };
-  seedTx.edit(AMember, "member_d").user = { id: "user_d" };
+  seedTx.edit(AMember, "member_a").team = { _id: "team_0" };
+  seedTx.edit(AMember, "member_a").user = { _id: "user_a" };
+  seedTx.edit(AMember, "member_b").team = { _id: "team_0" };
+  seedTx.edit(AMember, "member_b").user = { _id: "user_b" };
+  seedTx.edit(AMember, "member_d").team = { _id: "team_1" };
+  seedTx.edit(AMember, "member_d").user = { _id: "user_d" };
   const sharedIssue = seedTx.edit(AIssue, "issue_0");
   sharedIssue.title = "Shared";
   sharedIssue.status = "open";
-  sharedIssue.team = { id: "team_0" };
+  sharedIssue.team = { _id: "team_0" };
   const otherIssue = seedTx.edit(AIssue, "issue_1");
   otherIssue.title = "Elsewhere";
   otherIssue.status = "open";
-  otherIssue.team = { id: "team_1" };
+  otherIssue.team = { _id: "team_1" };
   fresh.commit(seedTx);
   await fresh.functions.idle();
   await new Promise((resolve) => setImmediate(resolve));
@@ -795,7 +795,7 @@ async function testAccessClass(): Promise<void> {
     kind: "fn" as const,
     schema: accessSchema.hash,
     hash: titles.hash,
-    args: { team: { id: team } },
+    args: { team: { _id: team } },
     watch: true,
   });
   await fresh.functions.watch(watchTeam("team_0"), "$Auth_a");
@@ -889,12 +889,12 @@ async function testFieldRules(): Promise<void> {
     const row = await db.issues.get(args.id).select({ title: true, notes: true, status: true });
     return row;
   });
-  const teams = fieldApp.query(async (db, { $auth }) => {
-    if (!$auth) return [];
-    const mine = await db.users.where({ auth: { id: $auth.id } });
+  const teams = fieldApp.query(async (db, { auth }) => {
+    if (!auth) return [];
+    const mine = await db.users.where({ auth: { _id: auth._id } });
     const me = mine[0];
     if (!me) return [];
-    const rows = await db.teams.where({ members: { user: { id: me.id } } }).select({ name: true });
+    const rows = await db.teams.where({ members: { user: { _id: me._id } } }).select({ name: true });
     return rows.map((row) => row.name);
   });
   const server = new TripleServer({
@@ -907,20 +907,20 @@ async function testFieldRules(): Promise<void> {
   tx.edit(fieldApp.$Auth, "$Auth_team").isAdmin = false;
   tx.edit(fieldApp.$Auth, "$Auth_admin").isAdmin = true;
   tx.edit(Owner, "user_owner").name = "Ada";
-  tx.edit(Owner, "user_owner").auth = { id: "$Auth_owner" };
+  tx.edit(Owner, "user_owner").auth = { _id: "$Auth_owner" };
   tx.edit(Owner, "user_team").name = "Bea";
-  tx.edit(Owner, "user_team").auth = { id: "$Auth_team" };
+  tx.edit(Owner, "user_team").auth = { _id: "$Auth_team" };
   tx.edit(Owner, "user_admin").name = "Cy";
-  tx.edit(Owner, "user_admin").auth = { id: "$Auth_admin" };
+  tx.edit(Owner, "user_admin").auth = { _id: "$Auth_admin" };
   tx.edit(Team, "team_1").name = "Platform";
-  tx.edit(Mate, "member_team").team = { id: "team_1" };
-  tx.edit(Mate, "member_team").user = { id: "user_team" };
+  tx.edit(Mate, "member_team").team = { _id: "team_1" };
+  tx.edit(Mate, "member_team").user = { _id: "user_team" };
   const issue = tx.edit(Item, "issue_1");
   issue.title = "Secret title";
   issue.status = "open";
   issue.notes = "private";
-  issue.owner = { id: "user_owner" };
-  issue.team = { id: "team_1" };
+  issue.owner = { _id: "user_owner" };
+  issue.team = { _id: "team_1" };
   server.commit(tx);
 
   const request = {
@@ -957,18 +957,18 @@ async function testFieldRules(): Promise<void> {
   copy.edit(fieldApp.$Auth, "$Auth_owner").isAdmin = false;
   copy.edit(fieldApp.$Auth, "$Auth_team").isAdmin = false;
   copy.edit(Owner, "user_owner").name = "Ada";
-  copy.edit(Owner, "user_owner").auth = { id: "$Auth_owner" };
+  copy.edit(Owner, "user_owner").auth = { _id: "$Auth_owner" };
   copy.edit(Owner, "user_team").name = "Bea";
-  copy.edit(Owner, "user_team").auth = { id: "$Auth_team" };
+  copy.edit(Owner, "user_team").auth = { _id: "$Auth_team" };
   copy.edit(Team, "team_1").name = "Platform";
-  copy.edit(Mate, "member_team").team = { id: "team_1" };
-  copy.edit(Mate, "member_team").user = { id: "user_team" };
+  copy.edit(Mate, "member_team").team = { _id: "team_1" };
+  copy.edit(Mate, "member_team").user = { _id: "user_team" };
   const copied = copy.edit(Item, "issue_1");
   copied.title = "Secret title";
   copied.status = "open";
   copied.notes = "private";
-  copied.owner = { id: "user_owner" };
-  copied.team = { id: "team_1" };
+  copied.owner = { _id: "user_owner" };
+  copied.team = { _id: "team_1" };
   host.commit(copy);
   const seed = { now: 5, nonce: "abcd1234" };
   const statusWrite = await host.mutations.run(
@@ -1006,10 +1006,10 @@ async function testAuth(): Promise<void> {
   server.auth.upsert("ada", { isAdmin: false });
   const tx = server.transaction();
   tx.edit(User, "User_ada").name = "Ada";
-  tx.edit(User, "User_ada").auth = { id: "$Auth_ada" };
+  tx.edit(User, "User_ada").auth = { _id: "$Auth_ada" };
   const note = tx.edit(Note, "Note_1");
   note.text = "hello";
-  note.author = { id: "User_ada" };
+  note.author = { _id: "User_ada" };
   note.meta = { x: 1, y: 2 };
   server.commit(tx);
 
@@ -1072,7 +1072,7 @@ async function testAuth(): Promise<void> {
   } catch {
     missingFlag = true;
   }
-  check("an unknown $auth field is rejected", missingFlag);
+  check("an unknown auth field is rejected", missingFlag);
 
   const labeled = Schema.withAuth({ label: Schema.string() });
   const Tagged = labeled.from({ name: Schema.string() }).roles({ tag: "$auth.label" } as never);
@@ -1083,11 +1083,11 @@ async function testAuth(): Promise<void> {
   } catch {
     stringFlag = true;
   }
-  check("a non-boolean $auth field is rejected", stringFlag);
+  check("a non-boolean auth field is rejected", stringFlag);
 
   const Draft = auth.from({ status: Schema.string(), author: Schema.ref(User) })
-    .roles({ author: "author.auth" })
-    .rules(({ role, row }) => ({ read: role.author && row.status !== "draft" }));
+    .roles({ author: "author.auth", admin: "$auth.isAdmin" })
+    .rules((role) => ({ read: role.author && role.admin }));
   const draftApp = auth.define({ User, Draft });
   const draftTitles = draftApp.query(async (db) => {
     const rows = await db.drafts.where({});
@@ -1100,22 +1100,32 @@ async function testAuth(): Promise<void> {
   draftServer.auth.upsert("ada", { isAdmin: false });
   const draftTx = draftServer.transaction();
   draftTx.edit(User, "User_ada").name = "Ada";
-  draftTx.edit(User, "User_ada").auth = { id: "$Auth_ada" };
+  draftTx.edit(User, "User_ada").auth = { _id: "$Auth_ada" };
   const hiddenDraft = draftTx.edit(Draft, "Draft_1");
   hiddenDraft.status = "draft";
-  hiddenDraft.author = { id: "User_ada" };
+  hiddenDraft.author = { _id: "User_ada" };
   const shown = draftTx.edit(Draft, "Draft_2");
   shown.status = "open";
-  shown.author = { id: "User_ada" };
+  shown.author = { _id: "User_ada" };
   draftServer.commit(draftTx);
   const draftView = await draftServer.functions.run(
     { kind: "fn", schema: draftApp.schema.hash, hash: draftTitles.hash, args: {} },
     "$Auth_ada",
   );
   check(
-    "a function rule can read the row",
-    JSON.stringify(draftView.result) === JSON.stringify(["open"]),
+    "a function rule sees roles, not the row",
+    JSON.stringify(draftView.result) === JSON.stringify([]),
     JSON.stringify(draftView.result),
+  );
+  draftServer.auth.upsert("ada", { isAdmin: true });
+  const asAdmin = await draftServer.functions.run(
+    { kind: "fn", schema: draftApp.schema.hash, hash: draftTitles.hash, args: {} },
+    "$Auth_ada",
+  );
+  check(
+    "author and admin together read both rows",
+    JSON.stringify(asAdmin.result) === JSON.stringify(["draft", "open"]),
+    JSON.stringify(asAdmin.result),
   );
 
   let foreign = false;
@@ -1192,16 +1202,16 @@ async function testNestedWhere(): Promise<void> {
     owner: Schema.ref(User),
   });
   const app = auth.define({ User, Issue });
-  const open = app.query(async (db, { $auth }) => {
-    const rows = await db.issues.where({ owner: { auth: $auth?.id }, status: Query.not("done") });
+  const open = app.query(async (db, { auth }) => {
+    const rows = await db.issues.where({ owner: { auth }, status: Query.not("done") });
     return rows.map((row) => row.title).sort();
   });
   const byId = app.query(async (db) => {
-    const rows = await db.issues.where({ owner: { id: "User_ada" } });
+    const rows = await db.issues.where({ owner: { _id: "User_ada" } });
     return rows.map((row) => row.title).sort();
   });
   const byAuth = app.query(async (db) => {
-    const rows = await db.issues.where({ owner: { auth: { id: "$Auth_ada" } } });
+    const rows = await db.issues.where({ owner: { auth: { _id: "$Auth_ada" } } });
     return rows.map((row) => row.title).sort();
   });
   const server = new TripleServer({
@@ -1212,15 +1222,15 @@ async function testNestedWhere(): Promise<void> {
   server.auth.upsert("bea", { isAdmin: false });
   const tx = server.transaction();
   tx.edit(User, "User_ada").name = "Ada";
-  tx.edit(User, "User_ada").auth = { id: "$Auth_ada" };
+  tx.edit(User, "User_ada").auth = { _id: "$Auth_ada" };
   const issue = tx.edit(Issue, "Issue_1");
   issue.title = "Mine";
   issue.status = "open";
-  issue.owner = { id: "User_ada" };
+  issue.owner = { _id: "User_ada" };
   const done = tx.edit(Issue, "Issue_2");
   done.title = "Closed";
   done.status = "done";
-  done.owner = { id: "User_ada" };
+  done.owner = { _id: "User_ada" };
   server.commit(tx);
 
   const request = {
@@ -1239,13 +1249,13 @@ async function testNestedWhere(): Promise<void> {
     { kind: "fn", schema: app.schema.hash, hash: byId.hash, args: {} },
     "$Auth_ada",
   );
-  check("owner: { id } is still the ref itself", JSON.stringify(direct.result) === JSON.stringify(["Closed", "Mine"]), JSON.stringify(direct.result));
+  check("owner: { _id } is still the ref itself", JSON.stringify(direct.result) === JSON.stringify(["Closed", "Mine"]), JSON.stringify(direct.result));
   const explicit = await server.functions.run(
     { kind: "fn", schema: app.schema.hash, hash: byAuth.hash, args: {} },
     "$Auth_ada",
   );
   check(
-    "owner.auth: { id } is the same lookup",
+    "owner.auth: { _id } is the same lookup",
     JSON.stringify(explicit.result) === JSON.stringify(["Closed", "Mine"]),
     JSON.stringify(explicit.result),
   );
@@ -1266,7 +1276,7 @@ async function testNestedWhere(): Promise<void> {
     if (message.kind === "fn" && message.result !== undefined) heard.push(message.result);
   });
   const move = server.transaction();
-  move.edit(User, "User_ada").auth = { id: "$Auth_bea" };
+  move.edit(User, "User_ada").auth = { _id: "$Auth_bea" };
   server.commit(move);
   await server.functions.idle();
   check(
@@ -1511,7 +1521,7 @@ async function testSchemaChange(): Promise<void> {
       ["item_1", "item/status", "open"],
       ["item_1", "item/status", "draft"],
       ["item_1", "item/notes", "old notes"],
-      ["item_1", "item/owner", { id: "who_1" }],
+      ["item_1", "item/owner", { _id: "who_1" }],
       ["item_1", "item/owner", "who_1"],
       ["item_2", "item/title", "Also"],
     ],
@@ -1538,7 +1548,7 @@ async function testSchemaChange(): Promise<void> {
     client.snapshot().some((triple) => triple[0] === subject && triple[1] === predicate && JSON.stringify(triple[2]) === JSON.stringify(value));
   check(
     "a field added keeps the old triples",
-    has("item_1", "item/title", "Keep") && has("item_2", "item/title", "Also") && has("item_1", "item/owner", { id: "who_1" }),
+    has("item_1", "item/title", "Keep") && has("item_2", "item/title", "Also") && has("item_1", "item/owner", { _id: "who_1" }),
   );
   check("a field removed drops only those triples", !has("item_1", "item/notes", "old notes") && has("item_1", "item/title", "Keep"));
   check("an enum narrowed drops invalid values", has("item_1", "item/status", "open") && !has("item_1", "item/status", "draft"));
@@ -1575,10 +1585,10 @@ async function testUnreadableResync(): Promise<void> {
     triples: [
       ["issue_a1", "issue/title", "Ship it"],
       ["issue_a1", "issue/status", "open"],
-      ["issue_a1", "issue/owner", { id: "user_a" }],
+      ["issue_a1", "issue/owner", { _id: "user_a" }],
       ["issue_b1", "issue/title", "Bea's"],
       ["issue_b1", "issue/status", "open"],
-      ["issue_b1", "issue/owner", { id: "user_b" }],
+      ["issue_b1", "issue/owner", { _id: "user_b" }],
     ],
     outbox: [],
     cursors: [["old", 9]],

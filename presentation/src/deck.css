@@ -347,6 +347,15 @@ h3 { font-size: var(--t-h3); line-height: 1.15; letter-spacing: -0.02em; }
 
 .compare.three { grid-template-columns: 1fr 1fr 1.05fr; gap: 1.8vw; }
 .compare.three h3 { font-size: 1.2rem; }
+.compare.four {
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 1.4vh 2vw;
+  align-items: start;
+}
+.compare.four h3 { font-size: 1.15rem; }
+.compare.four section { gap: 0.8vh; }
+.compare.four .doc-block { font-size: 0.68rem; line-height: 1.32; padding: 0.45rem 0.65rem; }
 .compare.three .fact-head,
 .compare.three .fact-row {
   grid-template-columns: 5.4rem 4.6rem 1fr;
@@ -501,6 +510,20 @@ h3 { font-size: var(--t-h3); line-height: 1.15; letter-spacing: -0.02em; }
 .fact-row span:nth-child(2) { color: #c6d4c2; }
 .fact-row span:nth-child(3) { color: #f4c58a; }
 .fact-row.on { background: var(--mint-soft); box-shadow: inset 3px 0 0 var(--mint); }
+.fact-row.miss { background: rgba(244, 160, 160, 0.12); box-shadow: inset 3px 0 0 var(--rose); }
+.visual { display: flex; flex-direction: column; gap: 1.1vh; min-width: 0; }
+.caption { margin: 0; color: var(--muted); font-size: 1.02rem; line-height: 1.35; }
+.keys { display: flex; flex-wrap: wrap; gap: 0.55rem; }
+.key {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.65rem 0.8rem;
+  background: var(--panel);
+  font-family: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  font-size: 0.85rem;
+}
+.key b { display: block; color: var(--mint); font-family: Inter, system-ui, sans-serif; font-size: 0.68rem; letter-spacing: 0.08em; text-transform: uppercase; font-weight: 650; margin-bottom: 0.2rem; }
+.arrow { color: var(--mint); font-size: 1.4rem; line-height: 1; }
 
 .story {
   flex: 1;
