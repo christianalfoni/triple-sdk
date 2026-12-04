@@ -115,20 +115,20 @@ What neither gives you is the part in the example above. Convex checks auth in c
 
 ## Benchmark
 
-Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. The middle of three runs, [run 47373228804](https://github.com/christianalfoni/triple-sdk/actions/runs/47373228804).
+Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. The median of three runs, [run 47392000601](https://github.com/christianalfoni/triple-sdk/actions/runs/47392000601).
 
 | | Typical update | Slowest 1% | With 15 ms delay each way | Burst writes kept up | Server memory |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| triple-sdk, membership | 26.24 ms | 41.18 ms | 62.04 ms | 807 / 807 | 298 MB |
-| triple-sdk, team from the sign-in | 26.31 ms | 40.86 ms | 115.30 ms | 808 / 808 | 311 MB |
-| Convex | 154.34 ms | 208.72 ms | 169.09 ms | 609 / 806 | 1,226 MB |
-| Triplit | 93.98 ms | 114.78 ms | 104.79 ms | 807 / 807 | 182 MB |
+| triple-sdk, membership | 26.41 ms | 44.17 ms | 56.82 ms | 807 / 807 | 350 MB |
+| triple-sdk, team from the sign-in | 26.36 ms | 39.25 ms | 57.09 ms | 806 / 806 | 346 MB |
+| Convex | 142.19 ms | 217.41 ms | 171.88 ms | 597 / 807 | 1,403 MB |
+| Triplit | 93.48 ms | 112.43 ms | 108.14 ms | 806 / 806 | 185 MB |
 
-Steady load is a write every 500 ms. Typical update and the slowest 1% are how long until another screen shows it. The delay column is that typical time when each message waits about 15 ms going out and again coming back. The slowest 1% on that delay was 153.76 ms (membership), 160.39 ms (sign-in), 233.63 ms (Convex), and 135.38 ms (Triplit). Membership compares with Convex, which checks membership the same way. The sign-in row is Triplit's rule, `team = $session.team`: faster without delay, slower with it, and that delay cost is not explained yet.
+Steady load is a write every 500 ms. Typical update and the slowest 1% are how long until another screen shows it. The delay column is that typical time when each message waits about 15 ms going out and again coming back. The slowest 1% on that delay was 154.15 ms (membership), 150.71 ms (sign-in), 246.76 ms (Convex), and 140.28 ms (Triplit). Membership compares with Convex, which checks membership the same way. The sign-in row is Triplit's rule, `team = $session.team`. The delay should add about 30 ms to any system, and now adds 30 to 31 ms to both of ours; it added 89 ms to the sign-in setup before updates went only to the connections that watch them.
 
 Burst is 4 users writing every 50 ms without waiting. Kept up is how many of those writes the server finished, out of how many were sent.
 
-Server memory is the peak during the steady test on this same run: for triple-sdk, the server process's own RSS sampled every 500 ms; for Convex and Triplit, the container's peak, which also counts the OS page cache. Triplit uses less memory than triple-sdk: it keeps one result per query and updates it in place on a write, where we re-run the query. Our live data after a garbage collection is about 45 MB; most of the peak is garbage not collected yet.
+Server memory is the peak during the steady test on this same run: for triple-sdk, the server process's own RSS sampled every 500 ms; for Convex and Triplit, the container's peak, which also counts the OS page cache. Triplit uses less memory than triple-sdk: it keeps one result per query and updates it in place on a write, where we re-run the query. Our live data after a garbage collection is about 45 MB; most of the peak is garbage not collected yet. The SQLite checkpoint runs on a worker thread, which adds about 10 to 15 MB: the first run of each setup, on a fresh process, peaked at 314 MB, against 299 to 305 MB before the worker.
 
 Triplit's SQLite adapter uses `synchronous=NORMAL`, which fsyncs at checkpoint. Triplit's confirm is a local return. Details are in [Performance](docs/performance.md#sustained-load).
 

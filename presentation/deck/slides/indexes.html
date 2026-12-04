@@ -27,6 +27,5 @@
 </table>
 </div>
 </div>
-<p class="lead">The attribute leads the AVE key, so every field of every model is indexed with no <span class="c">CREATE INDEX</span>. A where with two conditions looks up the rarer one and checks the other on its rows, like a compound index.</p>
 <aside>Two indexes over the same triples. EAV, entity-attribute-value, answers "give me this entity": load issue_17 in one scan. AVE, attribute-value-entity, answers "which entities have owner = Ada" or "status = open". Because the attribute comes first in AVE, this one index acts as an index on every field of every model: adding a field needs no CREATE INDEX. A where like team = web and status = open looks up whichever value has fewer rows, here the team, using the store's counts, and checks status on those rows. The live read set has the same shape: the team is a key and status is scoped to it, so a status write on another team does not wake the query. That is what a hand-written composite index on team and status would buy, without declaring one. A range on one field uses a sorted view of that attribute, built when first needed (the memory store). These two indexes also shape the read-set keys we will see later: an EAV read records (entity, attribute); an AVE lookup records (attribute, value).</aside>
 </section>
