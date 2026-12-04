@@ -1833,60 +1833,31 @@ class QueryDb {
     subject: string,
     grouped: Map<string, Triple[]>,
   ): EntityRow<E> {
-    const cache = new Map<string, unknown>();
-    const readField = (field: string): unknown => {
-      const hit = cache.get(field);
-      if (hit !== undefined || cache.has(field)) return hit;
+    // One handler object per row, with its methods on a shared prototype: a
+    // closure per trap per row was most of what a re-run allocated.
+    return new Proxy({ _id: subject }, new RowHandler(this.#rowAccess, entity, subject, grouped)) as unknown as EntityRow<E>;
+  }
+
+  /** What a row handler needs from this run, made once per run. */
+  readonly #rowAccess: RowAccess = {
+    read: (entity, subject, grouped, field) => {
       const builder = entity[field];
       if (!(builder instanceof FieldBuilder)) return undefined;
       const actor = this.access.actor;
-      if (actor && !fieldReadable(this.base, entity, actor, subject, field)) {
-        cache.set(field, undefined);
-        return undefined;
-      }
+      if (actor && !fieldReadable(this.base, entity, actor, subject, field)) return undefined;
       const predicate = predicateOf(entity, field);
       this.#complete(subject, grouped, predicate);
       const triples = grouped.get(predicate) ?? [];
       this.log.noteField(subject, predicate, triples);
-      const value = shapeField(builder, triples);
-      cache.set(field, value);
-      return value;
-    };
-    const log = this.log;
-    const row: Record<string, unknown> = { _id: subject };
-    return new Proxy(row, {
-      get(_target, prop) {
-        if (prop === "_id") return subject;
-        if (typeof prop !== "string") return undefined;
-        return readField(prop);
-      },
-      has(_target, prop) {
-        if (prop === "_id") return true;
-        if (typeof prop !== "string" || !(prop in entity)) return false;
-        readField(prop);
-        return true;
-      },
-      ownKeys: () => {
-        for (const field of fieldNames(entity)) this.#complete(subject, grouped, predicateOf(entity, field));
-        const triples: Triple[] = [];
-        for (const list of grouped.values()) triples.push(...list);
-        log.noteEntity(subject, triples);
-        return ["_id", ...fieldNames(entity)];
-      },
-      getOwnPropertyDescriptor(_target, prop) {
-        if (prop === "_id") {
-          return { configurable: true, enumerable: true, writable: false, value: subject };
-        }
-        if (typeof prop !== "string" || !(prop in entity)) return undefined;
-        return {
-          configurable: true,
-          enumerable: true,
-          writable: true,
-          value: readField(prop),
-        };
-      },
-    }) as EntityRow<E>;
-  }
+      return shapeField(builder, triples);
+    },
+    all: (entity, subject, grouped) => {
+      for (const field of fieldNames(entity)) this.#complete(subject, grouped, predicateOf(entity, field));
+      const triples: Triple[] = [];
+      for (const list of grouped.values()) triples.push(...list);
+      this.log.noteEntity(subject, triples);
+    },
+  };
 }
 
 function shapeField(builder: AnyFieldBuilder, triples: Triple[]): unknown {
@@ -2149,6 +2120,54 @@ function encodeBound(bound: Bound<unknown>): EncodedRange {
 
 /** How a find is ordered and cut, from `.orderBy()` and `.limit()`. */
 type FindOrder = { field?: string; direction?: "asc" | "desc"; limit?: number };
+
+type RowAccess = {
+  read(entity: EntityDef, subject: string, grouped: Map<string, Triple[]>, field: string): unknown;
+  all(entity: EntityDef, subject: string, grouped: Map<string, Triple[]>): void;
+};
+
+/** The traps of a row proxy. Each field is read and recorded once per row. */
+class RowHandler implements ProxyHandler<{ _id: string }> {
+  #values?: Map<string, unknown>;
+  constructor(
+    private readonly access: RowAccess,
+    private readonly entity: EntityDef,
+    private readonly subject: string,
+    private readonly grouped: Map<string, Triple[]>,
+  ) {}
+
+  #read(field: string): unknown {
+    const values = (this.#values ??= new Map());
+    if (values.has(field)) return values.get(field);
+    const value = this.access.read(this.entity, this.subject, this.grouped, field);
+    values.set(field, value);
+    return value;
+  }
+
+  get(_target: { _id: string }, prop: string | symbol): unknown {
+    if (prop === "_id") return this.subject;
+    if (typeof prop !== "string") return undefined;
+    return this.#read(prop);
+  }
+
+  has(_target: { _id: string }, prop: string | symbol): boolean {
+    if (prop === "_id") return true;
+    if (typeof prop !== "string" || !(prop in this.entity)) return false;
+    this.#read(prop);
+    return true;
+  }
+
+  ownKeys(): string[] {
+    this.access.all(this.entity, this.subject, this.grouped);
+    return ["_id", ...fieldNames(this.entity)];
+  }
+
+  getOwnPropertyDescriptor(_target: { _id: string }, prop: string | symbol): PropertyDescriptor | undefined {
+    if (prop === "_id") return { configurable: true, enumerable: true, writable: false, value: this.subject };
+    if (typeof prop !== "string" || !(prop in this.entity)) return undefined;
+    return { configurable: true, enumerable: true, writable: true, value: this.#read(prop) };
+  }
+}
 
 /** One plain equality of a find, with the store's row count for it. */
 type PlanStep = { field: string; predicate: string; encoded: string; value: Value; rows: number };
