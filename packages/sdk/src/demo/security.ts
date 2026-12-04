@@ -979,6 +979,31 @@ async function testMutationWhere(): Promise<void> {
   check("…and not rows the caller may not read", result(await run(countAll.hash, {})) === 2, String(result(await run(countAll.hash, {}))));
 }
 
+/** A comparison against a ref compares by id: the team from the sign-in, as Triplit's `team = $session.team`. */
+async function testCompareRef(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { teamId: Schema.string() } });
+  const Team = AppSchema.from({ name: Schema.string() });
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) })
+    .roles({ onTeam: ["$auth.teamId", "=", "team"] })
+    .rules({ read: ["onTeam"], update: ["onTeam"] });
+  const app = AppSchema.build({ team: Team, issue: Issue });
+  const titles = app.query(async (db, _ctx, args: { team: string }) =>
+    (await db.issues.where({ team: { _id: args.team } }).select({ title: true })).map((row) => row.title),
+  );
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  server.auth.upsert("web", { teamId: "team_web" });
+  server.auth.upsert("ops", { teamId: "team_ops" });
+  const seed = server.transaction();
+  for (const team of ["team_web", "team_ops"]) seed.edit(Team, team).name = team;
+  seed.edit(Issue, "issue_1").title = "Fix login";
+  seed.edit(Issue, "issue_1").team = { _id: "team_web" };
+  server.commit(seed);
+  const read = (actor: string) =>
+    server.functions.run({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: { team: "team_web" } }, actor);
+  check("a ref compares by id: team_web's caller sees its issue", JSON.stringify((await read("$Auth_web")).result) === JSON.stringify(["Fix login"]));
+  check("…and team_ops's does not", JSON.stringify((await read("$Auth_ops")).result) === JSON.stringify([]));
+}
+
 export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
@@ -1001,6 +1026,7 @@ export async function testSecurity(): Promise<void> {
   await testCompareRoles();
   await testAfterConditions();
   await testMutationWhere();
+  await testCompareRef();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

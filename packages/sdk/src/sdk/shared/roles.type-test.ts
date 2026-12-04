@@ -290,8 +290,10 @@ OrgSchema.from({ title: Schema.string(), orgId: Schema.string(), invited: Schema
 OrgSchema.from({ orgId: Schema.string() }).roles({ bad: ["$auth.tenant", "=", "orgId"] });
 // @ts-expect-error no such field on the row
 OrgSchema.from({ orgId: Schema.string() }).roles({ bad: ["$auth.orgId", "=", "tenantId"] });
-// @ts-expect-error a ref is not a plain field to compare
-OrgSchema.from({ project: Schema.ref(OrgProject) }).roles({ bad: ["$auth.orgId", "=", "project"] });
+// A ref compares by the id it points at.
+OrgSchema.from({ project: Schema.ref(OrgProject) }).roles({ inProject: ["$auth.orgId", "=", "project"] });
+// @ts-expect-error a collaborative text field cannot be compared
+OrgSchema.from({ body: Schema.collabText() }).roles({ bad: ["$auth.orgId", "=", "body"] });
 
 // `after` belongs to write lists only.
 OrgSchema.from({ orgId: Schema.string(), status: Schema.string() })

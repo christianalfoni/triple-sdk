@@ -32,14 +32,17 @@ export const Issue = auth.from({
 })
   .roles({ member: "team.members.user.auth" })
   .rules({ read: ["member"], update: ["member"] });
-/** The claim model uses the same membership role. A rule function only sees roles. */
+/**
+ * The claim model is Triplit's rule, `team = $session.team`: the team comes
+ * from the sign-in (`$auth.teamId`), with no membership rows read.
+ */
 export const IssueClaim = auth.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
 })
-  .roles({ member: "team.members.user.auth" })
-  .rules({ read: ["member"], update: ["member"] });
+  .roles({ onTeam: ["$auth.teamId", "=", "team"] })
+  .rules({ read: ["onTeam"], update: ["onTeam"] });
 export const app = auth.build({ user: User, team: Team, member: Member, issue: Issue });
 export const claimApp = auth.build({ user: User, team: Team, member: Member, issue: IssueClaim });
 export const Auth = app.$Auth;

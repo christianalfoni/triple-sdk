@@ -48,7 +48,7 @@ type CompiledPath = { kind: "path"; steps: Step[]; authPredicate: string };
  * `["$auth.orgId", "=", "project.orgId"]`: the auth field, the hops from the
  * row to the field compared (`steps`), and that field's predicate (`end`).
  */
-type CompiledCompare = { kind: "compare"; field: string; steps: Step[]; end: string };
+type CompiledCompare = { kind: "compare"; field: string; steps: Step[]; end: string; ref: boolean };
 
 type CompiledRole = CompiledPath | CompiledCompare | { kind: "flag"; field: string };
 
@@ -401,7 +401,8 @@ export function uniformAccess(
       const value = auth?.[compiled.field];
       if (value === undefined || value === null) return false;
       const equality = equalities.find((entry) => entry.predicate === compiled.end);
-      return equality !== undefined && equality.encoded === encodeValue(value as Value);
+      const expected = compiled.ref ? encodeValue({ _id: String(value) }) : encodeValue(value as Value);
+      return equality !== undefined && equality.encoded === expected;
     }
     if (!auth?._id) return false;
     const manyAt = compiled.steps.findIndex((step) => step.kind === "many");
@@ -777,10 +778,11 @@ function compileCompare(root: EntityDef, spec: readonly [string, "=", string]): 
   }
   const last = parts[parts.length - 1]!;
   const end = cursor[last];
-  if (!(end instanceof FieldBuilder) || typesOf(end).some((type) => type === "ref" || type === "object" || type === "collab")) {
-    throw new Error(`Role ${JSON.stringify(spec)}: "${last}" on ${safeName(cursor)} is not a plain field.`);
+  if (!(end instanceof FieldBuilder) || typesOf(end).some((type) => type === "object" || type === "collab")) {
+    throw new Error(`Role ${JSON.stringify(spec)}: "${last}" on ${safeName(cursor)} is not a plain field or a ref.`);
   }
-  return { kind: "compare", field, steps, end: predicateOf(cursor, last) };
+  // A ref at the end compares by the id it points at.
+  return { kind: "compare", field, steps, end: predicateOf(cursor, last), ref: typesOf(end).includes("ref") };
 }
 
 /** The caller's auth value equals the row's field, or one item of it when it is a list. */
@@ -798,7 +800,7 @@ function compareHolds(store: Readable, role: CompiledCompare, auth: AuthSnap, su
   }
   for (const id of ids) {
     for (const [, , held] of store.match([id, role.end, undefined])) {
-      if (sameValue(held, value)) return true;
+      if (role.ref ? refId(held) === value : sameValue(held, value)) return true;
     }
   }
   return false;

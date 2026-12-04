@@ -307,6 +307,7 @@ type ScalarKey<E> = {
 /**
  * A path to a plain field (string, number, boolean) on the row or on a row it
  * refs: `"orgId"`, `"project.orgId"`. A list field counts; it compares by item.
+ * A ref compares by its id: `"team"` equals `"$auth.teamId"` when it points at it.
  */
 export type FieldPath<E> = FieldStep<E, 6>;
 
@@ -314,6 +315,7 @@ type FieldStep<E, D extends Depth> = [D] extends [0]
   ? never
   :
       | ScalarKey<E>
+      | RefKey<E>
       | {
           [K in RefKey<E>]: E[K] extends FieldBuilder<"ref", boolean, boolean, infer R>
             ? R extends object
@@ -330,7 +332,8 @@ type AuthKey<A> = {
  * A role that holds when a field of the caller's auth row equals a field of
  * the row: `["$auth.orgId", "=", "orgId"]`, or through a ref,
  * `["$auth.orgId", "=", "project.orgId"]`. A list field on the row holds when
- * any item equals: `["$auth.email", "=", "invited"]`.
+ * any item equals: `["$auth.email", "=", "invited"]`. A ref compares by id:
+ * `["$auth.teamId", "=", "team"]`, the team taken from the sign-in.
  */
 export type AuthCompare<E, A> = readonly [`$auth.${AuthKey<A>}`, "=", FieldPath<E>];
 
