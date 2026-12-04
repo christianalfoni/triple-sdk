@@ -153,11 +153,11 @@ export class TripleServer<A extends AnyApp = AnyApp> {
   }
 
   /**
-   * §4.9 — swap the schema (and policy) IN PLACE: the storage, the log, the
+   * §7.3 — swap the schema (and policy) IN PLACE: the storage, the log, the
    * epoch and every open stream stay. Subscribers get a fresh `hello` naming the
    * new generation and what it still accepts, so a client on a compatible
    * generation keeps working and one that is not freezes (§7.3). This is how a
-   * workspace whose schema is data takes a new declaration without a restart.
+   * running server takes a new schema without a restart.
    */
   reload(options: Pick<TripleServerOptions<A>, "app" | "policy" | "compatibleSchemas">): void {
     this.#adopt(options);
