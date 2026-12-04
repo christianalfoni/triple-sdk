@@ -123,20 +123,22 @@ Wall below is the subscribe loop plus the wait until every `ready` settles. It d
 
 From 5,000 to 10,000 the wall goes from 824 ms to 1,403 ms. At 10,000 the subscribe loop is 348 ms of that 1,403 ms, and seeding is 173 ms that the ready clock does not include. They are the same metric as the 2.1 s table above, on this machine, with the per-subscriber walk gone. That earlier table tracks this one within about 1.7× at every size.
 
-### What the second is made of
+### What the server spends
 
-The query runs 20 times, once per team, and every later subscriber of that team is handed the same result object. A measured pass at 10,000 saw 9,980 followers share their team's frame. The frame is 3,367 bytes and 50 triples, built on the first subscriber of the team. Nothing re-encodes it per connection. There is no `setImmediate` per push. `connect()` was arming an outbox-drain timer even when the outbox was empty, one timer per client; an empty outbox no longer arms it.
+The number on the slide is server-side. Stubs call `functions.watch` and keep the frame. The clock starts at the first subscribe, after the seed commit has finished its follow-up, and stops when the last frame has been handed back. µs each is that span divided by the subscribers. Median of three runs, one process per size, Node v22.23.5.
 
-Server time below is a cold herd with no clients: each `functions.watch` awaited in turn, from the first call to the last frame returned. Leaders are the 20 watches that run the query. Followers are everyone after that, and µs each is their average. Handshake is `subscribe` alone: auth load, hello, attach. The wall is the in-process herd on a second server, loop plus wait, and it includes those clients applying the 50 triples on this one event loop. In a deployment that apply runs on each machine.
+| subscribers | server | accept | after the last subscribe | µs each |
+| --- | ---: | ---: | ---: | ---: |
+| 100 | 20.8 ms | 5.5 ms | 15.2 ms | 208 |
+| 1,000 | 36.8 ms | 20.0 ms | 16.8 ms | 36.8 |
+| 5,000 | 87.6 ms | 70.0 ms | 16.6 ms | 17.5 |
+| 10,000 | 144.4 ms | 118.4 ms | 26.0 ms | 14.4 |
 
-| subscribers | server | 20 queries | followers | µs each | handshake | loop | wait | wall |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 25.2 ms | 23.7 ms | 1.4 ms | 18.1 | 1.4 ms | 4.6 ms | 31.5 ms | 36.1 ms |
-| 1,000 | 39.8 ms | 21.8 ms | 17.8 ms | 18.2 | 2.6 ms | 30.3 ms | 108.1 ms | 138.4 ms |
-| 5,000 | 92.0 ms | 33.3 ms | 58.0 ms | 11.6 | 10.4 ms | 151.4 ms | 463.5 ms | 614.9 ms |
-| 10,000 | 172.4 ms | 59.0 ms | 112.3 ms | 11.2 | 18.0 ms | 236.6 ms | 1,365.7 ms | 1,602.3 ms |
+Accept is the synchronous part of each subscribe: parse the request, resolve the sharing key, register the grant. After the last subscribe is in, the remaining time is the 20 query executions and handing each stub its frame. That tail stays near 16 ms through 5,000 subscribers and is 26 ms at 10,000. From 5,000 to 10,000 the span grows by 56.8 ms, about 12 µs for each subscriber added. At 100 the average is 208 µs because those 20 queries sit inside a span shared by only 100 callers.
 
-At 10,000 the server is 172 ms. About 59 ms of that is the 20 queries. The other 112 ms is 11.2 µs per extra subscriber: resolve who the caller is, attach them to the execution that is already running, and return the frame. The handshake is 18 ms, 1.8 µs each. The remaining wait, about 1.2 s, is the 10,000 in-process clients inserting those triples into their own stores. A profile of 2,000 subscribers puts that ready path in `#applyFnSync` and `#holdFacts`. From 5,000 to 10,000 the server goes from 92 ms to 172 ms. The slide shows this server column.
+The query runs once per team. At 10,000, all 9,980 followers received their team's frame object. A CPU profile of that run samples about 96 ms inside `watch` (the clean wall above is 144 ms; the rest is garbage collection and delivering the promises). Of the sampled 96 ms, parsing and the sharing key are 71 ms. The reverse membership walk is 21 ms of that, reading each caller's auth row is 7 ms, and indexing the grant is 10 ms. Canonicalizing the args is 8 ms. Joining the in-flight execution is 9 ms. The 20 query bodies are 2 ms. Returning the cached frame is 1 ms.
+
+Two pieces of per-subscriber work were doing the same thing repeatedly. A follower rebuilt the covered-key list and rehashed the result, then threw that away because the snapshot was already current. The reply now returns that snapshot immediately. The args were also canonicalized again inside `#ensure` after `#parse` had just done it. The key is computed once and passed through. `connect()` was arming an outbox-drain timer even when the outbox was empty, one timer per client; an empty outbox no longer arms it. The slide shows this server span.
 
 ### Same runner, one-write herd
 
