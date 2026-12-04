@@ -235,6 +235,17 @@ Durability: triple-sdk uses SQLite, WAL, and `synchronous=FULL`, so every commit
 | 100 teams × 1,000, re-runs per title write | 100 (104.56 ms) | 1 (0.76 ms) |
 | 100 teams × 1,000, one run, SQLite | 27,250 reads, `read_limit` at default limits | 2,250 reads, 2.58 ms |
 
+Other shapes, 100 teams × 1,000, one machine, today against before:
+
+| Query | Before | After |
+| --- | --- | --- |
+| `where({ team, updatedAt: { gte } })`, SQLite | 11,500 reads, 7.0 ms | 2,500 reads, 1.62 ms |
+| `where({ team, status: Query.not("done") })`, SQLite | 6,000 reads, 6.72 ms | 4,000 reads, 2.99 ms |
+| `where({ team: { name }, status: "open" })`, SQLite | 27,251 reads, 16.23 ms | 2,251 reads, 2.41 ms |
+| Top 10 of a team by `updatedAt`, SQLite | sorted in JS: 5.18 ms, 3,000 triples sent | `orderBy` + `limit`: 1.68 ms, 20 triples sent |
+
+The one shape still slow is two common values with no rare side: `where({ status: "open", priority: "p0" })` across every team reads 55,000 triples and hits `read_limit`. Only a maintained composite index would help it, at a cost on every write.
+
 Before, each equality was its own read-set key, so `(issue/status, "open")` matched an open-issue write on any team, and the find fetched both id sets (1,000 for the team, 25,000 open) to intersect them. Now the equality with fewer rows drives, the others are checked on its rows and scoped to it in the read set. A fuzz test of 3,000 random writes against 9 executions found 0 writes that changed a result without waking its run. SQLite also no longer keeps an index on the value alone (`idx_o`): no read used it, and dropping it made a 500,000-triple file 70.3 → 46.7 MB and its bulk insert 2,885 → 1,730 ms.
 
 ## Access control on every path, and what it cost (December 2026)

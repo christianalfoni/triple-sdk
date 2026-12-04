@@ -970,6 +970,74 @@ async function testStringOrder(): Promise<void> {
   sqlite.close();
 }
 
+/** A nested ref beside an equality resolves first; the equality is checked on its rows and scoped to it. */
+async function testNestFirst(): Promise<void> {
+  const AppSchema = Schema.configure({ rawWrites: true });
+  const Team = AppSchema.from({ name: Schema.string() });
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team), status: Schema.string() });
+  const app = AppSchema.build({ team: Team, issue: Issue });
+  const webOpen = app.query(async (db) =>
+    (await db.issues.where({ team: { name: "Web" }, status: "open" }).select({ title: true })).map((row) => row.title).sort(),
+  );
+  const server = new TripleServer({ app, queries: defineRegistry({ [webOpen.hash]: webOpen }) });
+  const seed = server.transaction();
+  seed.edit(Team, "team_web").name = "Web";
+  seed.edit(Team, "team_api").name = "API";
+  for (let i = 0; i < 40; i++) {
+    const issue = seed.edit(Issue, `issue_${i}`);
+    issue.title = `Issue ${i}`;
+    issue.team = { _id: i < 4 ? "team_web" : "team_api" };
+    issue.status = i % 2 ? "open" : "done";
+  }
+  server.commit(seed);
+  const first = await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: webOpen.hash, args: {}, watch: true }, "user_a");
+  check("nested ref first: Web's open issues", JSON.stringify(first.result) === JSON.stringify(["Issue 1", "Issue 3"]), JSON.stringify(first.result));
+  const reruns = async (write: (tx: ReturnType<typeof server.transaction>) => void) => {
+    server.functions.resetStats();
+    const tx = server.transaction();
+    write(tx);
+    server.commit(tx);
+    await server.functions.idle();
+    return server.functions.stats.runs;
+  };
+  check("a status write on another team's issue does not wake it", (await reruns((tx) => { tx.edit(Issue, "issue_10").status = "done"; })) === 0);
+  check("one on Web's issue does", (await reruns((tx) => { tx.edit(Issue, "issue_0").status = "open"; })) === 1);
+  check("renaming the team does", (await reruns((tx) => { tx.edit(Team, "team_web").name = "Web platform"; })) === 1);
+
+  let held = false;
+  const waiting: (() => void)[] = [];
+  const client = new TripleClient({
+    app,
+    auth: "user_a",
+    fnGraceMs: 40,
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => server.transact(message, "user_a"),
+      broadcast: async () => {},
+      fn: async (message) => {
+        if (held) await new Promise<void>((resolve) => waiting.push(resolve));
+        return message.watch ? server.functions.watch(message, "user_a") : server.functions.run(message, "user_a");
+      },
+      fnUnwatch: async (message) => server.functions.unwatch(message, "user_a"),
+      deltas: () => () => {},
+    },
+  });
+  const restore = server.transaction();
+  restore.edit(Team, "team_web").name = "Web";
+  server.commit(restore);
+  // This transport does not deliver pushed updates, so the client must not
+  // join the execution before its re-run after the rename has landed.
+  await server.functions.idle();
+  const warmFirst = client.watch(webOpen);
+  await warmFirst.ready;
+  held = true;
+  const again = client.watch(webOpen);
+  const answered = await Promise.race([again.ready.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 500))]);
+  check("…and a warm client answers it locally while the server is held", answered && again.status === "local" && JSON.stringify(again.data) === JSON.stringify(warmFirst.data), `${again.status} ${JSON.stringify(again.data)}`);
+  held = false;
+  for (const release of waiting.splice(0)) release();
+}
+
 /** A range beside an equality is checked on the equality's rows and scoped to it in the read set. */
 async function testScopedRange(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
@@ -1532,6 +1600,7 @@ export async function testSecurity(): Promise<void> {
   await testLocalPlan();
   await testScopedRange();
   await testStringOrder();
+  await testNestFirst();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

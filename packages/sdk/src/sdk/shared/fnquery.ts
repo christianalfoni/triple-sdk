@@ -1277,10 +1277,14 @@ class QueryDb {
     // and check the others on those rows. The read set follows the same shape:
     // the driving equality is a key, the others are scoped to it.
     const plan = this.#plan(entity, positive);
-    const keyEqualities = plan
+    let keyEqualities = plan
       ? equalities.filter((equality) => equality.predicate === plan.drive.predicate && equality.encoded === plan.drive.encoded)
       : equalities;
-    const reused = this.#reuse(cacheKey, equalities, reuseAlso);
+    // A nested ref beside an equality may be resolved first and the equality
+    // checked on its rows (`#nestFirst`). That choice needs the nest's rows, so
+    // a cached id list cannot tell which keys to record: these finds run fresh.
+    const nestCandidate = !plan && nests.length > 0 && equalities.length > 0;
+    const reused = nestCandidate ? undefined : this.#reuse(cacheKey, equalities, reuseAlso);
     if (reused) {
       if (plan) {
         for (const check of plan.checks) this.log.noteScoped(plan.drive.predicate, plan.drive.encoded, check.predicate);
@@ -1296,11 +1300,21 @@ class QueryDb {
       ids = this.#scanAll(entity);
     } else {
       let rest = positive;
+      let nestsLeft = nests;
       if (plan) {
         ids = this.#equality(plan.drive.predicate, plan.drive.value);
         for (const check of plan.checks) ids = this.#check(ids, plan.drive, check);
         for (const [field, bound] of plan.ranges) ids = this.#checkRange(ids, plan.drive, predicateOf(entity, field), bound);
         rest = positive.filter(([field]) => !plan.fields.has(field));
+      } else if (nestCandidate) {
+        // The nested refs resolve first; equalities they make cheaper are checked on their rows.
+        const first = this.#nestFirst(entity, nests, positive, equalities);
+        ids = first.ids;
+        rest = positive.filter(([field]) => !first.checked.has(field));
+        nestsLeft = [];
+        if (first.scopes.length > 0) {
+          keyEqualities = [...equalities.filter((equality) => !first.checkedPredicates.has(equality.predicate)), ...first.scopes];
+        }
       }
       for (const [field, expected] of rest) {
         const matched = this.#constrain(predicateOf(entity, field), expected);
@@ -1310,7 +1324,7 @@ class QueryDb {
         const matched = this.#semi(entity, field, nested);
         ids = ids === undefined ? matched : intersect(ids, matched);
       }
-      for (const [field, nested] of nests) {
+      for (const [field, nested] of nestsLeft) {
         const matched = this.#refNest(entity, field, nested);
         ids = ids === undefined ? matched : intersect(ids, matched);
       }
@@ -1380,6 +1394,68 @@ class QueryDb {
     return { drive: steps[0]!, checks: steps.slice(1), ranges, fields };
   }
 
+  /**
+   * `where({ team: { name: "Web" }, status: "open" })`: resolve the nested
+   * ref first (one team, its 1,000 issues). Then each plain equality is either
+   * checked on those rows, scoped to the team in the read set, when that is
+   * fewer rows than the equality matches, or looked up and intersected as
+   * before. The client follows the choice the server's keys show.
+   */
+  #nestFirst<E extends EntityDef>(
+    entity: E,
+    nests: [string, Record<string, unknown>][],
+    positive: [string, unknown][],
+    equalities: { predicate: string; encoded: string }[],
+  ): { ids: Set<string>; checked: Set<string>; checkedPredicates: Set<string>; scopes: { predicate: string; encoded: string }[] } {
+    let ids: Set<string> | undefined;
+    const scopes: { predicate: string; encoded: string }[] = [];
+    for (const [field, nested] of nests) {
+      const targets: string[] = [];
+      const matched = this.#refNest(entity, field, nested, targets);
+      ids = ids === undefined ? matched : intersect(ids, matched);
+      const predicate = predicateOf(entity, field);
+      for (const id of targets) scopes.push({ predicate, encoded: encodeValue({ _id: id }) });
+    }
+    let found = ids ?? new Set<string>();
+    const checked = new Set<string>();
+    const checkedPredicates = new Set<string>();
+    if (scopes.length === 0) return { ids: found, checked, checkedPredicates, scopes };
+    const cap = this.log.limits.maxReads + 1;
+    for (const [field, expected] of positive) {
+      if (Array.isArray(expected) || isBound(expected) || expected === undefined || expected === null) continue;
+      const predicate = predicateOf(entity, field);
+      const encoded = encodeValue(expected as Value);
+      if (!equalities.some((equality) => equality.predicate === predicate && equality.encoded === encoded)) continue;
+      const scoped = scopes.some((scope) => this.knows?.(keyAVA(scope.predicate, scope.encoded, predicate)));
+      const checkHere = this.knows
+        ? scoped && !this.knows(keyAV(predicate, encoded))
+        : this.base.count !== undefined && found.size <= this.base.count(predicate, encoded, cap);
+      if (!checkHere) continue;
+      for (const scope of scopes) this.log.noteScoped(scope.predicate, scope.encoded, predicate);
+      const list = [...found];
+      const triples =
+        list.length === 0
+          ? []
+          : this.base.matchValueIn
+            ? this.base.matchValueIn(list, predicate, encoded)
+            : list.flatMap((id) => this.base.match([id, predicate, expected as Value]));
+      this.log.charge(triples.length);
+      const next = new Set<string>();
+      const kept: Triple[] = [];
+      for (const triple of triples) {
+        if (this.access.allow && !this.access.allow(triple)) continue;
+        next.add(triple[0]);
+        kept.push(triple);
+        this.log.rememberCandidate(triple);
+      }
+      this.#probed.set(`${predicate}\u0000${encoded}`, kept);
+      found = next;
+      checked.add(field);
+      checkedPredicates.add(predicate);
+    }
+    return { ids: found, checked, checkedPredicates, scopes: checked.size > 0 ? scopes : [] };
+  }
+
   /** Keep the ids whose field is in the range: one batched read of that field for the ids. */
   #checkRange(ids: Set<string>, drive: PlanStep, predicate: string, bound: Bound<unknown>): Set<string> {
     const range = encodeBound(bound);
@@ -1441,7 +1517,12 @@ class QueryDb {
    * matching the nested where. The target where is an index lookup, then the
    * ref predicate is an index lookup on those ids.
    */
-  #refNest<E extends EntityDef>(entity: E, field: string, nested: Record<string, unknown>): Set<string> {
+  #refNest<E extends EntityDef>(
+    entity: E,
+    field: string,
+    nested: Record<string, unknown>,
+    targets?: string[],
+  ): Set<string> {
     const builder = entity[field];
     if (!(builder instanceof FieldBuilder)) return new Set();
     const target = refTarget(builder);
@@ -1449,6 +1530,7 @@ class QueryDb {
     if (Object.values(nested).some((value) => isNotCmp(value))) {
       const rows = this.#find(target, nested);
       if (rows.length === 0) return new Set();
+      targets?.push(...rows.map((row) => row._id));
       return this.#constrain(
         predicateOf(entity, field),
         rows.map((row) => ({ _id: row._id })),
@@ -1466,6 +1548,7 @@ class QueryDb {
     }
     this.log.shipCandidates(selected.idList);
     if (selected.idList.length === 0) return new Set();
+    targets?.push(...selected.idList);
     return this.#constrain(
       predicateOf(entity, field),
       selected.idList.map((id) => ({ _id: id })),

@@ -26,6 +26,7 @@ Each entity is loaded with one EAV scan. A proxy records the fields the function
 | `db.teams.where({ members: { user: { _id } } })` | Semi-join through `Schema.many`. The related rows are an index lookup. |
 | `db.issues.where({ owner: { auth } })` | The ref is a where on User. The auth object compares by `_id`: one lookup on `user/auth`, then one on `issue/owner` per matched id. `{ _id }` is the ref itself. |
 | `db.issues.get(id).select({ title: true, notes: true })` | Only those fields. A field read rule makes the value `T \| undefined` and skips the triple. |
+| `db.issues.where({ team }).orderBy("updatedAt", "desc").limit(10)` | Sorted and cut before rows load. The sort field is read in one batch for the candidates, then only the 10 rows that make the cut load and are sent. A row without the field sorts last. `limit` without `orderBy` takes the first ids. |
 | `db.issues.where({})` | Every entity of that type. This warns, and widens to attribute keys. |
 | `db.issues.follow(issue, "owner")` | The target of a ref. A list of refs follows to a list. |
 
@@ -47,7 +48,14 @@ Replacing a triple with the same value is not a write. The lookup is skipped.
 
 Past `maxKeys` (default 256) the noisiest attribute's fine keys collapse to one `(Model, A)` key. That wakes on writes the function did not actually touch. It does not miss an update. A function that only read `status` still does not wake on `title` after widening, because `title` was never a key.
 
-This is finer than Convex's document read sets. Two plain equalities in one `find` behave like a compound index. `where({ team, status: "open" })` looks up whichever has fewer rows (`team`, from the store's counts) and checks `status` on those rows. The read set follows the same shape: `(issue/team, team_7)` is a key, and `status` is scoped to it, so a status write on another team's issue does not wake team 7's run. The counts only choose the order. A stale count costs speed, never a wrong row. The client's view, which includes pending writes, has no counts and looks up each equality, then intersects. The comparison is in [comparison.md](comparison.md).
+This is finer than Convex's document read sets. Several conditions in one `find` behave like a compound index. `where({ team, status: "open" })` looks up whichever has fewer rows (`team`, from the store's counts) and checks `status` on those rows. The read set follows the same shape: `(issue/team, team_7)` is a key, and `status` is scoped to it, so a status write on another team's issue does not wake team 7's run. The counts only choose the order. A stale count costs speed, never a wrong row. The same holds for the other conditions beside an equality:
+
+- a range (`updatedAt: { gte }`) is checked on the equality's rows, and its read-set range is scoped to the equality, so a recent write on another team does not wake the run;
+- a `Query.not` is checked on the equality's rows before they load;
+- a nested ref (`team: { name: "Web" }`) resolves first when it matches fewer rows than the equality, and the equality is checked on its rows, scoped to the team it found;
+- `orderBy` reads its field scoped to the equality, so a row moving into the cut wakes the run and another team's write does not.
+
+On the client, a local run starts from the condition the server started from, which the server's keys show, so it records the same keys and the watch still answers locally. Without the server's keys yet, it looks up each equality and intersects. The comparison is in [comparison.md](comparison.md).
 
 ## What is synced
 
