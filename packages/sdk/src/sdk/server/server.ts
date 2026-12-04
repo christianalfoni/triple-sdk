@@ -326,9 +326,9 @@ export class TripleServer<A extends AnyApp = AnyApp> {
         enqueuedAt: performance.now(),
         prepareMs,
       });
-      // Hold the flush a short moment so the other writers in this 50ms tick
-      // share one fsync and one re-run. A single writer was its own batch
-      // because the next write was not on the socket yet.
+      // Flush at the end of this turn. Writes that arrive while a flush and
+      // its re-runs are working queue up and share the next one, so batches
+      // grow with load instead of every write waiting out a fixed window.
       this.#armWalk();
     });
   }
@@ -475,9 +475,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
   #armWalk(): void {
     if (this.#walkArmed) return;
     this.#walkArmed = true;
-    setTimeout(() => {
-      setImmediate(() => this.#walk());
-    }, 10);
+    setImmediate(() => this.#walk());
   }
 
   #walk(): void {
