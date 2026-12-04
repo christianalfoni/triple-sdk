@@ -182,11 +182,25 @@ export class FunctionQueryHost {
     return this.#resultFrom(query.hash, key, this.server.storage.version, out);
   }
 
-  async watch(message: FnRequestMessage, actor: Id): Promise<FnResultMessage> {
+  /**
+   * Which queries each connection watches, by query hash and args, counted.
+   * Updates go to an actor's connections that watch the query: one person on
+   * three tabs is one actor, and each tab used to receive every other tab's
+   * updates. A connection that never registers (`via` absent) still gets all
+   * of its actor's updates.
+   */
+  readonly #watching = new WeakMap<Send, Map<string, number>>();
+
+  async watch(message: FnRequestMessage, actor: Id, via?: Send): Promise<FnResultMessage> {
     const { query, args, argsKey: argsKeyValue, accessKey } = this.#parse(message, actor);
     let subs = this.#subs.get(actor);
     if (!subs) this.#subs.set(actor, (subs = new Map()));
     const subKey = `${query.hash}\u0000${argsKeyValue}`;
+    if (via) {
+      let watched = this.#watching.get(via);
+      if (!watched) this.#watching.set(via, (watched = new Map()));
+      watched.set(subKey, (watched.get(subKey) ?? 0) + 1);
+    }
     const sub = subs.get(subKey);
     const resuming = message.resume === true && sub !== undefined;
     if (resuming) {
@@ -210,7 +224,7 @@ export class FunctionQueryHost {
     return this.#handoff(exec, message.since);
   }
 
-  unwatch(message: FnUnwatchMessage, actor: Id): void {
+  unwatch(message: FnUnwatchMessage, actor: Id, via?: Send): void {
     this.#checkSchema(message.schema);
     const parsed = parseWireHash(message.hash);
     if (parsed.schema && !this.server.acceptedSchemas.has(parsed.schema)) return;
@@ -219,6 +233,12 @@ export class FunctionQueryHost {
     if (!query) return;
     const accessKey = this.#grants.get(actor)?.key ?? this.#computeGrants(actor).key;
     const subKey = `${query.hash}\u0000${argsKey(args)}`;
+    const watched = via ? this.#watching.get(via) : undefined;
+    if (watched?.has(subKey)) {
+      const left = watched.get(subKey)! - 1;
+      if (left > 0) watched.set(subKey, left);
+      else watched.delete(subKey);
+    }
     const subs = this.#subs.get(actor);
     const sub = subs?.get(subKey);
     if (!sub) return;
@@ -844,6 +864,7 @@ export class FunctionQueryHost {
   #deliverAll(exec: Exec, message: FnUpdateMessage, only?: Id): void {
     const profiling = profileOn();
     const targets: Id[] = only ? [only] : [...exec.actors.keys()];
+    const subKey = `${exec.query.hash}\u0000${exec.argsKey}`;
     let encoded: string | undefined;
     let encodeMs = 0;
     const frame = (): string => {
@@ -863,8 +884,10 @@ export class FunctionQueryHost {
         continue;
       }
       const bytes = frame();
-      this.stats.bytes += bytes.length * sends.size;
       for (const send of sends) {
+        const watched = this.#watching.get(send);
+        if (watched && !watched.has(subKey)) continue;
+        this.stats.bytes += bytes.length;
         if (profiling) {
           const started = performance.now();
           send(message, bytes);

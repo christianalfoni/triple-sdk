@@ -1078,6 +1078,39 @@ async function testReuseStaleness(): Promise<void> {
   check("a write into an IN list shows the row", JSON.stringify(latest.get(listed.hash)) === JSON.stringify(["Issue 2"]), JSON.stringify(latest.get(listed.hash)));
 }
 
+/** Two connections of one actor (two tabs) each get only the updates of the queries they watch. */
+async function testPerConnectionUpdates(): Promise<void> {
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => row.title));
+  const count = app.query(async (db) => (await db.issues.where({ status: "open" })).length);
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles, [count.hash]: count }) });
+  const seed = server.transaction();
+  seed.edit(Issue, "issue_1").title = "One";
+  seed.edit(Issue, "issue_1").status = "open";
+  server.commit(seed);
+  const heard = { a: [] as string[], b: [] as string[] };
+  const sendA = (message: StreamMessage) => {
+    if (message.kind === "fn") heard.a.push((message as { hash: string }).hash);
+  };
+  const sendB = (message: StreamMessage) => {
+    if (message.kind === "fn") heard.b.push((message as { hash: string }).hash);
+  };
+  server.subscribe("user_a", sendA);
+  server.subscribe("user_a", sendB);
+  await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true }, "user_a", sendA);
+  await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: count.hash, args: {}, watch: true }, "user_a", sendB);
+  const write = server.transaction();
+  write.edit(Issue, "issue_2").title = "Two";
+  write.edit(Issue, "issue_2").status = "open";
+  server.commit(write);
+  await server.functions.idle();
+  await tick();
+  check("one tab gets its list update only", heard.a.length > 0 && heard.a.every((hash) => hash.startsWith(titles.hash)), heard.a.join(","));
+  check("…and the other its count update only", heard.b.length > 0 && heard.b.every((hash) => hash.startsWith(count.hash)), heard.b.join(","));
+}
+
 /** A range beside an equality is checked on the equality's rows and scoped to it in the read set. */
 async function testScopedRange(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
@@ -1642,6 +1675,7 @@ export async function testSecurity(): Promise<void> {
   await testStringOrder();
   await testNestFirst();
   await testReuseStaleness();
+  await testPerConnectionUpdates();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

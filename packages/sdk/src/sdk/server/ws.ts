@@ -119,8 +119,11 @@ export function listenTripleSockets(
     );
     sockets.add(socket);
     let unsubscribe: (() => void) | undefined;
+    // One send per connection: it is how the server tells this connection's
+    // watches from the actor's other connections.
+    const send: SocketSend = (message, encoded) => write(socket, message, encoded);
     const parser = createParser((text) => {
-      void onClient(server, actor, text, (message, encoded) => write(socket, message, encoded), (stop) => {
+      void onClient(server, actor, text, send, (stop) => {
         unsubscribe = stop;
       });
     });
@@ -183,12 +186,12 @@ async function onClient(
     }
     if (message.op === "fn") {
       const body = message.body as FnRequestMessage;
-      const result = body.watch ? await server.functions.watch(body, actor) : await server.functions.run(body, actor);
+      const result = body.watch ? await server.functions.watch(body, actor, send) : await server.functions.run(body, actor);
       send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
       return;
     }
     if (message.op === "unwatch") {
-      server.functions.unwatch(message.body as FnUnwatchMessage, actor);
+      server.functions.unwatch(message.body as FnUnwatchMessage, actor, send);
       return;
     }
     if (message.op === "transact") {
