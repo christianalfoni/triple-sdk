@@ -1,25 +1,12 @@
-<section id="retries" data-transition="fade">
+<section id="retries" data-transition="fade" style="gap:40px">
 <div class="head">
-<p class="eyebrow">Optimistic · retries and offline</p>
+<p class="eyebrow">Writing · retries and offline</p>
 <h2>A retry replays the same call</h2>
 </div>
-<div class="split">
-<ol class="steps">
-<li>Ada closes issue_17. The server commits, but the response is lost on a shaky connection.</li>
-<li>The client keeps the optimistic rows and queues <span class="c">{ hash, args, seed }</span> plus the local delta in the <b>outbox</b>, which lives in IndexedDB next to the cached triples.</li>
-<li>The stream reconnects with backoff and jitter, from 200 ms up to 30 s, and replays the outbox in order with the same seed.</li>
-<li>The server keys recent calls by <span class="c">nonce:now</span>, the last 128 per caller. It finds this one and returns the original ack. The function does not run again; the log does not grow.</li>
-</ol>
-<div class="col">
-<div class="card cool">
-<p class="kicker">SURVIVES A RELOAD</p>
-<p class="cs"><span class="c">await client.ready</span> restores the outbox for the same caller. Across a deploy, a queued call is re-stamped with the current schema; the server runs it or says why not.</p>
-</div>
-<div class="card warm">
-<p class="kicker o">NOT A CRDT</p>
-<p class="cs">Two clients offline do not merge fields. The second replay runs on the first commit and finds issue_17 already done.</p>
-</div>
-</div>
+<div class="flow"><div class="fstep"><p class="nm">1 · click</p><p class="nh">Reply lost</p><p class="nt">Ada closes issue_17. The server commits; the ack never arrives.</p></div><x-shape kind="arrow-right" class="farrow"></x-shape><div class="fstep"><p class="nm">2 · outbox</p><p class="nh">Call kept</p><p class="nt"><span class="c">{ hash, args, seed }</span> waits in IndexedDB.</p></div><x-shape kind="arrow-right" class="farrow"></x-shape><div class="fstep cool"><p class="nm">3 · reconnect</p><p class="nh">Replayed</p><p class="nt">Backoff 200 ms → 30 s, then the same call, same seed.</p></div><x-shape kind="arrow-right" class="farrow"></x-shape><div class="fstep"><p class="nm">4 · server</p><p class="nh">Same ack</p><p class="nt">The seed is a known call: no second run, nothing written twice.</p></div></div>
+<div class="row">
+<div class="card cool" style="padding:24px 32px"><p class="kicker">SURVIVES A RELOAD</p><p class="cs">The outbox is restored on start, and re-stamped if a deploy changed the schema.</p></div>
+<div class="card warm" style="padding:24px 32px"><p class="kicker o">NOT A CRDT</p><p class="cs">Two offline edits do not merge: the second replay runs on top of the first.</p></div>
 </div>
 <aside>The seed doubles as the idempotency key. Walk it: the click is committed, the response is lost. On reconnect the outbox replays the same hash, args and seed. The server keeps the last 128 successful calls per caller, keyed by nonce:now, and returns the stored ack: same return value, no second run. A different seed is a different call even with identical args. So a lost response plus a retry cannot close an issue twice or mint a second row. client.pendingMutations lists unacknowledged calls; client.syncStatus is connecting, live, reconnecting or offline. On reconnect each watch sends its cursor, so the resume is a diff when the cursor is in the last 8 snapshots. If a deploy changed the schema meanwhile, carried function calls are re-stamped with the current schema hash instead of freezing the client; the server runs them or rejects them, and a rejection reaches onRejected, never dropped silently. The docs are explicit that this is not offline-first: the queue exists so a blip does not lose a click.</aside>
 </section>

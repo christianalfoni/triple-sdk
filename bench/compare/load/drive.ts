@@ -168,15 +168,6 @@ function cpuOf(pid: number): number {
   }
 }
 
-function rssOf(pid: number): number {
-  try {
-    const text = readFileSync(`/proc/${pid}/status`, "utf8");
-    const match = text.match(/VmRSS:\s+(\d+)/);
-    return match ? Number(match[1]) / 1024 : 0;
-  } catch {
-    return 0;
-  }
-}
 
 function waitPort(port: number, ms: number): Promise<void> {
   const deadline = Date.now() + ms;
@@ -328,7 +319,13 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
     for (let run = 1; run <= RUNS; run++) {
       const before = await serverStat();
       const rss: number[] = [];
-      const sampler = setInterval(() => rss.push(rssOf(server.pid ?? 0)), 500);
+      // The server reports its own RSS: `server.pid` is the pnpm wrapper that
+      // started it, whose memory this used to sample instead.
+      const sampler = setInterval(() => {
+        void serverStat().then((stat) => {
+          if (stat.rssMb > 0) rss.push(stat.rssMb);
+        });
+      }, 500);
       const samples = await workers("triple", url, resolve(outDir, `go-${grant}-${profile}-${run}`), {
         COUNTER_BASE: String(20 + (run - 1) * 40),
         GRANT: grant,
@@ -642,7 +639,7 @@ function markdown(rows: RunRow[]): string {
     "",
     "### Still not the same",
     "",
-    "triple-sdk commits wait for a SQLite WAL flush (`journal_mode=WAL`, `synchronous=FULL`, so every commit fsyncs). Triplit's server SQLite adapter sets `journal_mode=WAL` and `synchronous=NORMAL`: in WAL mode that fsyncs at checkpoint, not on each commit, so a power loss can roll back recent commits. Convex's self-hosted `SqlitePersistence::new` does not set either pragma, so it keeps SQLite's default rollback journal and `synchronous=FULL` (an fsync of the journal on commit). This harness does not change their pragmas. Convex's query concurrency cap is raised from 16 to 2048, and mutations from the image default to 128. Each Convex client presents an RS256 JWT. The queries and the status mutation look up that user in the members table and refuse a team they are not in. Each Triplit client presents a user token whose `sub` is that user. The issues permission rule is an exists-check against members for that `sub` and the issue's team. The seed still uses a service token, which bypasses those rules. triple-sdk's query grant checks team membership the same way. The delayed profile is a proxy: about 15ms ± 5ms on the way out and again on the way back (~30ms extra RTT), not a delay on the server's own NIC. Dataset is 10,000 issues and 200 subscribers. A 100,000-issue herd with thousands of sockets did not fit the runner last time Convex was measured. The faster row is one 8s probe at 50ms between writes (about 80 writes/s), not a measured saturation point. Client processes are four Node workers for every system. triple-sdk CPU is the process.cpuUsage delta over the run, in milliseconds of user plus system time. Container CPU is the peak `docker stats` percentage during the run, and container RSS is the peak of those samples.",
+    "triple-sdk commits wait for a SQLite WAL flush (`journal_mode=WAL`, `synchronous=FULL`, so every commit fsyncs). Triplit's server SQLite adapter sets `journal_mode=WAL` and `synchronous=NORMAL`: in WAL mode that fsyncs at checkpoint, not on each commit, so a power loss can roll back recent commits. Convex's self-hosted `SqlitePersistence::new` does not set either pragma, so it keeps SQLite's default rollback journal and `synchronous=FULL` (an fsync of the journal on commit). This harness does not change their pragmas. Convex's query concurrency cap is raised from 16 to 2048, and mutations from the image default to 128. Each Convex client presents an RS256 JWT. The queries and the status mutation look up that user in the members table and refuse a team they are not in. Each Triplit client presents a user token whose `sub` is that user. The issues permission rule is an exists-check against members for that `sub` and the issue's team. The seed still uses a service token, which bypasses those rules. triple-sdk's query grant checks team membership the same way. The delayed profile is a proxy: about 15ms ± 5ms on the way out and again on the way back (~30ms extra RTT), not a delay on the server's own NIC. Dataset is 10,000 issues and 200 subscribers. A 100,000-issue herd with thousands of sockets did not fit the runner last time Convex was measured. The faster row is one 8s probe at 50ms between writes (about 80 writes/s), not a measured saturation point. Client processes are four Node workers for every system. triple-sdk CPU is the process.cpuUsage delta over the run, in milliseconds of user plus system time. Container CPU is the peak `docker stats` percentage during the run, and container RSS is the peak of those samples. triple-sdk RSS is the peak of the server's own `process.memoryUsage().rss`, read from its `/stat` endpoint every 500 ms and at the end of the run; it leaves out the OS page cache, which the container figure includes.",
     "",
     "### Write breakdown",
     "",

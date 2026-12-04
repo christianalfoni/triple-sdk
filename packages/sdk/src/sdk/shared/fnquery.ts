@@ -48,7 +48,7 @@ import { callerAuth } from "./auth.ts";
 import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
 import type { EntityResult, ValueOfField } from "./query.ts";
 import type { Delta, Id, Pattern, Readable, Ref, Triple, Value } from "./types.ts";
-import { isRef, encodeValue, tripleKey } from "./value.ts";
+import { compareEncoded, isRef, encodeValue, tripleKey } from "./value.ts";
 
 // -----------------------------------------------------------------------------
 // Errors, limits, hashing
@@ -161,21 +161,43 @@ function encodeCanonical(value: unknown, top: boolean): string | undefined {
     if (!Number.isFinite(value)) throw new Error("non-finite number");
     return JSON.stringify(value === 0 ? 0 : value);
   }
+  // Built by appending to one string: a result of 500 rows ran through an
+  // array, a map and a join per row, every re-run.
   if (Array.isArray(value)) {
-    return `[${value.map((entry) => encodeCanonical(entry, false) ?? "null").join(",")}]`;
+    let out = "[";
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) out += ",";
+      out += encodeCanonical(value[i], false) ?? "null";
+    }
+    return `${out}]`;
   }
   if (typeof value === "object") {
     const record = value as Record<string, unknown>;
     const keys = Object.keys(record).sort();
-    const body: string[] = [];
+    let out = "{";
+    let first = true;
     for (const key of keys) {
       const encoded = encodeCanonical(record[key], false);
       if (encoded === undefined) continue;
-      body.push(`${JSON.stringify(key)}:${encoded}`);
+      out += first ? quotedKey(key) : `,${quotedKey(key)}`;
+      out += `:${encoded}`;
+      first = false;
     }
-    return `{${body.join(",")}}`;
+    return `${out}}`;
   }
   throw new Error(`cannot encode ${typeof value}`);
+}
+
+const quotedKeys = new Map<string, string>();
+
+/** A JSON-quoted object key. Result rows repeat the same few keys, so they are quoted once. */
+function quotedKey(key: string): string {
+  let quoted = quotedKeys.get(key);
+  if (quoted === undefined) {
+    quoted = JSON.stringify(key);
+    if (quotedKeys.size < 10_000) quotedKeys.set(key, quoted);
+  }
+  return quoted;
 }
 
 export function assertJsonArgs(value: unknown): Record<string, unknown> {
@@ -250,9 +272,16 @@ export function keyAVA(filter: string, encoded: string, read: string): string {
 
 export type EncodedRange = { gt?: string; gte?: string; lt?: string; lte?: string };
 
+/**
+ * A range in a read set. With a `scope`, it only counts on rows that hold
+ * that equality: `updatedAt >= t` on the rows with `team = team_7`, so a
+ * recent write on another team's row does not wake the run.
+ */
+export type RangeKey = EncodedRange & { predicate: string; scope?: { filter: string; value: string } };
+
 export type SealedReadSet = {
   keys: ReadonlySet<string>;
-  ranges: readonly (EncodedRange & { predicate: string })[];
+  ranges: readonly RangeKey[];
   widened: boolean;
   /**
    * When `widened`: the keys as read, before widening, if there are at most
@@ -330,6 +359,18 @@ function avaOverlaps(
   return false;
 }
 
+function holdsScope(
+  scope: { filter: string; value: string },
+  change: WriteChange,
+  delta: Delta,
+  lookup: (entity: string, predicate: string) => readonly string[],
+): boolean {
+  if (lookup(change.entity, scope.filter).includes(scope.value)) return true;
+  return [...delta.added, ...delta.removed].some(
+    (triple) => triple[0] === change.entity && triple[1] === scope.filter && encodeValue(triple[2]) === scope.value,
+  );
+}
+
 function sameMultiset(left: string[], right: string[]): boolean {
   if (left.length !== right.length) return false;
   const a = [...left].sort();
@@ -339,10 +380,10 @@ function sameMultiset(left: string[], right: string[]): boolean {
 }
 
 export function encodedInRange(encoded: string, range: EncodedRange): boolean {
-  if (range.gt !== undefined && !(encoded > range.gt)) return false;
-  if (range.gte !== undefined && !(encoded >= range.gte)) return false;
-  if (range.lt !== undefined && !(encoded < range.lt)) return false;
-  if (range.lte !== undefined && !(encoded <= range.lte)) return false;
+  if (range.gt !== undefined && !(compareEncoded(encoded, range.gt) > 0)) return false;
+  if (range.gte !== undefined && !(compareEncoded(encoded, range.gte) >= 0)) return false;
+  if (range.lt !== undefined && !(compareEncoded(encoded, range.lt) < 0)) return false;
+  if (range.lte !== undefined && !(compareEncoded(encoded, range.lte) <= 0)) return false;
   return true;
 }
 
@@ -350,9 +391,8 @@ export function encodedInRange(encoded: string, range: EncodedRange): boolean {
 export function coveredKeys(read: SealedReadSet): string[] {
   const keys = [...read.keys];
   for (const range of read.ranges) {
-    keys.push(
-      ["rg", range.predicate, range.gt ?? "", range.gte ?? "", range.lt ?? "", range.lte ?? ""].join("\u0000"),
-    );
+    const bounds = [range.predicate, range.gt ?? "", range.gte ?? "", range.lt ?? "", range.lte ?? ""];
+    keys.push((range.scope ? ["rs", range.scope.filter, range.scope.value, ...bounds] : ["rg", ...bounds]).join("\u0000"));
   }
   keys.sort();
   return keys;
@@ -365,10 +405,12 @@ export function coveredKeys(read: SealedReadSet): string[] {
  */
 export function readSetFromCovered(covered: readonly string[] | undefined, widened = false): SealedReadSet {
   const keys = new Set<string>();
-  const ranges: (EncodedRange & { predicate: string })[] = [];
+  const ranges: RangeKey[] = [];
   for (const key of covered ?? []) {
-    if (key.startsWith("rg\u0000")) {
-      const parts = key.split("\u0000");
+    if (key.startsWith("rg\u0000") || key.startsWith("rs\u0000")) {
+      const scoped = key.startsWith("rs\u0000");
+      const all = key.split("\u0000");
+      const parts = scoped ? ["rg", ...all.slice(3)] : all;
       const predicate = parts[1];
       if (!predicate) continue;
       const gt = parts[2] ?? "";
@@ -377,6 +419,7 @@ export function readSetFromCovered(covered: readonly string[] | undefined, widen
       const lte = parts[5] ?? "";
       ranges.push({
         predicate,
+        ...(scoped ? { scope: { filter: all[1] ?? "", value: all[2] ?? "" } } : {}),
         ...(gt ? { gt } : {}),
         ...(gte ? { gte } : {}),
         ...(lt ? { lt } : {}),
@@ -408,7 +451,10 @@ export function overlapsReadSet(
     if (lookup && avaOverlaps(read, change, delta, lookup)) return true;
     for (const range of read.ranges) {
       if (range.predicate !== change.attribute) continue;
-      if (change.values.some((value) => encodedInRange(value, range))) return true;
+      if (!change.values.some((value) => encodedInRange(value, range))) continue;
+      // A scoped range needs the written row to hold the scope; without a
+      // way to look that up, count it as a hit.
+      if (!range.scope || !lookup || holdsScope(range.scope, change, delta, lookup)) return true;
     }
   }
   return false;
@@ -429,7 +475,7 @@ type Point =
  */
 export class ReadCapture {
   readonly points = new Map<string, Point>();
-  ranges: (EncodedRange & { predicate: string })[] = [];
+  ranges: RangeKey[] = [];
   readonly shipped = new Map<string, Triple>();
   /** Entities whose row was enumerated (`ownKeys`), so (E) covers every attribute. */
   readonly fullEntities = new Set<string>();
@@ -523,15 +569,24 @@ export class ReadCapture {
     this.points.set(KEY_ALL, { kind: "all" });
   }
 
-  recordRange(predicate: string, range: EncodedRange): void {
+  recordRange(predicate: string, range: EncodedRange, scope?: { filter: string; value: string }): void {
     if (this.#covered(predicate)) return;
-    this.ranges.push({ predicate, ...range });
+    this.ranges.push({ predicate, ...range, ...(scope ? { scope } : {}) });
   }
 
   noteField(id: string, predicate: string, triples: Triple[]): void {
     this.touched.add(id);
     const scope = this.scoped.get(id);
     if (scope && scope.length > 0) {
+      // Every row of one find shares its scope list: record each field once
+      // for it, not once per row.
+      let noted = this.#noted.get(scope);
+      if (!noted) this.#noted.set(scope, (noted = new Set()));
+      if (noted.has(predicate)) {
+        for (const triple of triples) this.#ship(triple);
+        return;
+      }
+      noted.add(predicate);
       for (const equality of scope) {
         this.points.set(keyAVA(equality.predicate, equality.encoded, predicate), {
           kind: "ava",
@@ -546,6 +601,8 @@ export class ReadCapture {
     for (const triple of triples) this.#ship(triple);
   }
 
+  readonly #noted = new WeakMap<object, Set<string>>();
+
   noteEntity(id: string, triples: Triple[]): void {
     this.fullEntities.add(id);
     this.#e(id);
@@ -557,6 +614,16 @@ export class ReadCapture {
 
   noteEquality(predicate: string, encoded: string): void {
     this.#av(predicate, encoded);
+  }
+
+  /**
+   * One condition checked on the rows another one found: `status` on the rows
+   * with `team = team_7`. It wakes on a `status` write to a row that has
+   * `team = team_7`, not on every status write in the store.
+   */
+  noteScoped(filter: string, encoded: string, predicate: string): void {
+    if (this.#covered(predicate)) return;
+    this.points.set(keyAVA(filter, encoded, predicate), { kind: "ava", filter, value: encoded, predicate });
   }
 
   noteAttribute(predicate: string): void {
@@ -872,10 +939,24 @@ export type Selected<E, S> = {
  * A many-relation in `where` is a semi-join. `select` reads only the fields
  * it names, including through refs and many-relations.
  */
+/** A scalar, single-valued field a find can be ordered by. */
+export type OrderKeys<E> = {
+  [K in keyof E]: E[K] extends FieldBuilder<"string" | "number" | "boolean", false, boolean, unknown, unknown> ? K & string : never;
+}[keyof E];
+
+/**
+ * The rows a `where` finds, as a promise you can refine in the same tick:
+ * `.orderBy("updatedAt", "desc").limit(10).select({ title: true })`. Only the
+ * rows that make the cut are loaded and sent.
+ */
+export type Found<E extends EntityDef> = Promise<EntityRow<E>[]> & {
+  select<const S extends SelectSpec<E>>(shape: S): Promise<Selected<E, S>[]>;
+  orderBy(field: OrderKeys<E>, direction?: "asc" | "desc"): Found<E>;
+  limit(count: number): Found<E>;
+};
+
 export type QueryModel<E extends EntityDef> = {
-  where(where: QueryWhere<E>): Promise<EntityRow<E>[]> & {
-    select<const S extends SelectSpec<E>>(shape: S): Promise<Selected<E, S>[]>;
-  };
+  where(where: QueryWhere<E>): Found<E>;
   get(id: Id | Ref): Promise<EntityRow<E> | null> & {
     select<const S extends SelectSpec<E>>(shape: S): Promise<Selected<E, S> | null>;
   };
@@ -950,6 +1031,7 @@ class QueryDb {
     private readonly access: FnAccess,
     private readonly cache?: FindCache,
     private readonly written?: ReadonlyMap<string, ReadonlySet<string>>,
+    private readonly knows?: (key: string) => boolean,
   ) {}
 
   async get<E extends EntityDef>(entity: E, id: Id | Ref): Promise<EntityRow<E> | null> {
@@ -965,8 +1047,9 @@ class QueryDb {
     entity: E,
     where?: Where<E> | Record<string, unknown>,
     fields?: readonly string[],
+    order?: FindOrder,
   ): Promise<EntityRow<E>[]> {
-    return this.#timed(() => this.#find(entity, where, fields));
+    return this.#timed(() => this.#find(entity, where, fields, order));
   }
 
   #timed<T>(body: () => T): T {
@@ -1074,12 +1157,103 @@ class QueryDb {
     entity: E,
     where: Where<E> | Record<string, unknown> | undefined,
     fields?: readonly string[],
+    order?: FindOrder,
   ): EntityRow<E>[] {
-    const selected = this.#selectIds(entity, where, fields);
+    // A `Query.not` beside a key equality is checked before rows load, like a
+    // sort: one batched read of the excluded field, scoped to the equality.
+    // Without a key equality it stays a per-row check after loading.
+    const deferred = order ?? (this.#notFirst(where) ? {} : undefined);
+    const selected = this.#selectIds(entity, where, fields, deferred !== undefined);
+    let { idList, prefetched } = selected;
+    if (deferred && !order && selected.keyEqualities.length === 0) {
+      if (!selected.fromCache) {
+        prefetched = this.#prefetch(entity, idList, selected.wanted);
+        if (prefetched && this.cache) for (const [id, grouped] of prefetched) this.cache.rows.set(id, grouped);
+      }
+    } else if (deferred) {
+      order = deferred;
+      idList = this.#ordered(entity, idList, selected.keyEqualities, selected.negative, order);
+      if (!selected.fromCache) {
+        // Only the rows that made the cut are loaded.
+        prefetched = this.#prefetch(entity, idList, selected.wanted);
+        if (prefetched && this.cache) for (const [id, grouped] of prefetched) this.cache.rows.set(id, grouped);
+      }
+    }
     return this.#filterNot(
-      this.#materialize(entity, selected.idList, selected.equalities, selected.fromCache, selected.prefetched),
+      this.#materialize(entity, idList, selected.keyEqualities, selected.equalities, selected.fromCache, prefetched),
       selected.negative,
     );
+  }
+
+  /** Does this where have a `Query.not`? Whether it can be checked first depends on the key equalities the find records. */
+  #notFirst(where: Record<string, unknown> | undefined): boolean {
+    return Object.values(where ?? {}).some((value) => isNotCmp(value));
+  }
+
+  /**
+   * The ids in `order`, cut to `order.limit`. The sort field and any
+   * `Query.not` field are read in one batch for every candidate, and recorded
+   * scoped to the find's key equalities, so a row moving into or out of the
+   * cut wakes the run. A row without the field sorts last either way.
+   */
+  #ordered<E extends EntityDef>(
+    entity: E,
+    ids: string[],
+    keyEqualities: { predicate: string; encoded: string }[],
+    negative: [string, unknown][],
+    order: FindOrder,
+  ): string[] {
+    const record = (predicate: string) => {
+      if (keyEqualities.length === 0) this.log.noteAttribute(predicate);
+      else for (const equality of keyEqualities) this.log.noteScoped(equality.predicate, equality.encoded, predicate);
+    };
+    const triplesOf = (predicate: string): Triple[] => {
+      record(predicate);
+      const triples = this.base.matchSubjects
+        ? this.base.matchSubjects(ids, predicate)
+        : ids.flatMap((id) => this.base.match([id, predicate, undefined]));
+      this.log.charge(triples.length);
+      return triples;
+    };
+    const read = (predicate: string): Map<string, Value> => {
+      record(predicate);
+      const triples = this.base.matchSubjects
+        ? this.base.matchSubjects(ids, predicate)
+        : ids.flatMap((id) => this.base.match([id, predicate, undefined]));
+      this.log.charge(triples.length);
+      const values = new Map<string, Value>();
+      for (const triple of triples) {
+        if (this.access.allow && !this.access.allow(triple)) continue;
+        values.set(triple[0], triple[2]);
+      }
+      return values;
+    };
+    let kept = ids;
+    for (const [field, excluded] of negative) {
+      // Only the ids to drop are kept, not every row's value.
+      const dropped = new Set<string>();
+      for (const triple of triplesOf(predicateOf(entity, field))) {
+        if (this.access.allow && !this.access.allow(triple)) continue;
+        if (holds(triple[2], excluded)) dropped.add(triple[0]);
+      }
+      if (dropped.size > 0) kept = kept.filter((id) => !dropped.has(id));
+    }
+    if (order.field) {
+      const values = read(predicateOf(entity, order.field));
+      const keys = new Map(kept.map((id) => [id, values.has(id) ? encodeValue(values.get(id)!) : undefined]));
+      const sign = order.direction === "desc" ? -1 : 1;
+      kept = [...kept].sort((a, b) => {
+        const left = keys.get(a);
+        const right = keys.get(b);
+        if (left === undefined || right === undefined) {
+          if (left !== right) return left === undefined ? 1 : -1;
+          return a < b ? -1 : a > b ? 1 : 0;
+        }
+        if (left !== right) return compareEncoded(left, right) * sign;
+        return a < b ? -1 : a > b ? 1 : 0;
+      });
+    }
+    return order.limit === undefined ? kept : kept.slice(0, order.limit);
   }
 
   /**
@@ -1090,12 +1264,18 @@ class QueryDb {
     entity: E,
     where: Where<E> | Record<string, unknown> | undefined,
     fields?: readonly string[],
+    deferLoad = false,
   ): {
     idList: string[];
+    /** Every plain equality: the access shortcut and the cache key read these. */
     equalities: { predicate: string; encoded: string }[];
+    /** The equalities the read set records as their own keys. The rest are scoped by the first. */
+    keyEqualities: { predicate: string; encoded: string }[];
     negative: [string, unknown][];
     fromCache: boolean;
     prefetched?: Map<string, Map<string, Triple[]>>;
+    /** The fields to load for each row, when the find names them. */
+    wanted?: string[];
   } {
     const entries = Object.entries(where ?? {});
     const positive: [string, unknown][] = [];
@@ -1137,16 +1317,59 @@ class QueryDb {
       }
     }
     const cacheKey = `${entityName(entity)}\u0000${canonicalJson(plainWhere(where ?? {}))}`;
-    const reuseAlso = negative.map(([field]) => predicateOf(entity, field));
+    // Every field the where tests decides whether a row is in the list: a
+    // write to any of them (a range or an IN list too, not only an equality)
+    // means the cached list cannot be reused as it is.
+    const reuseAlso = [...negative, ...positive].map(([field]) => predicateOf(entity, field));
     for (const [field, nested] of nests) reuseAlso.push(...refNestPredicates(entity, field, nested));
-    const reused = this.#reuse(cacheKey, equalities, reuseAlso);
-    if (reused) return { idList: reused, equalities, negative, fromCache: true };
+    // With two or more plain equalities, look up the one with the fewest rows
+    // and check the others on those rows. The read set follows the same shape:
+    // the driving equality is a key, the others are scoped to it.
+    const plan = this.#plan(entity, positive);
+    let keyEqualities = plan
+      ? equalities.filter((equality) => equality.predicate === plan.drive.predicate && equality.encoded === plan.drive.encoded)
+      : equalities;
+    // A nested ref beside an equality may be resolved first and the equality
+    // checked on its rows (`#nestFirst`). That choice needs the nest's rows, so
+    // a cached id list cannot tell which keys to record: these finds run fresh.
+    const nestCandidate = !plan && nests.length > 0 && equalities.length > 0;
+    // A where that only tests the row's own fields decides each row alone, so
+    // a write can only move the written rows in or out of the list.
+    const patch =
+      semis.length === 0 && nests.length === 0 ? (id: string) => this.#rowPasses(entity, id, positive, negative) : undefined;
+    const reused = nestCandidate ? undefined : this.#reuse(cacheKey, equalities, reuseAlso, patch);
+    if (reused) {
+      if (plan) {
+        for (const check of plan.checks) this.log.noteScoped(plan.drive.predicate, plan.drive.encoded, check.predicate);
+        for (const [field, bound] of plan.ranges) {
+          this.log.recordRange(predicateOf(entity, field), encodeBound(bound), { filter: plan.drive.predicate, value: plan.drive.encoded });
+        }
+      }
+      return { idList: reused, equalities, keyEqualities, negative, fromCache: true };
+    }
 
     let ids: Set<string> | undefined;
     if (positive.length === 0 && semis.length === 0 && nests.length === 0) {
       ids = this.#scanAll(entity);
     } else {
-      for (const [field, expected] of positive) {
+      let rest = positive;
+      let nestsLeft = nests;
+      if (plan) {
+        ids = this.#equality(plan.drive.predicate, plan.drive.value);
+        for (const check of plan.checks) ids = this.#check(ids, plan.drive, check);
+        for (const [field, bound] of plan.ranges) ids = this.#checkRange(ids, plan.drive, predicateOf(entity, field), bound);
+        rest = positive.filter(([field]) => !plan.fields.has(field));
+      } else if (nestCandidate) {
+        // The nested refs resolve first; equalities they make cheaper are checked on their rows.
+        const first = this.#nestFirst(entity, nests, positive, equalities);
+        ids = first.ids;
+        rest = positive.filter(([field]) => !first.checked.has(field));
+        nestsLeft = [];
+        if (first.scopes.length > 0) {
+          keyEqualities = [...equalities.filter((equality) => !first.checkedPredicates.has(equality.predicate)), ...first.scopes];
+        }
+      }
+      for (const [field, expected] of rest) {
         const matched = this.#constrain(predicateOf(entity, field), expected);
         ids = ids === undefined ? matched : intersect(ids, matched);
       }
@@ -1154,7 +1377,7 @@ class QueryDb {
         const matched = this.#semi(entity, field, nested);
         ids = ids === undefined ? matched : intersect(ids, matched);
       }
-      for (const [field, nested] of nests) {
+      for (const [field, nested] of nestsLeft) {
         const matched = this.#refNest(entity, field, nested);
         ids = ids === undefined ? matched : intersect(ids, matched);
       }
@@ -1163,7 +1386,8 @@ class QueryDb {
     // The fields the where matched on prove each row exists, so they load
     // even when the selection does not name them.
     const wanted = fields ? [...new Set([...fields, ...positive.map(([field]) => field)])] : undefined;
-    const prefetched = this.#prefetch(entity, idList, wanted);
+    // An ordered or limited find loads its rows after the cut, not here.
+    const prefetched = deferLoad ? undefined : this.#prefetch(entity, idList, wanted);
     if (this.cache && equalities.length > 0) {
       this.cache.lists.set(cacheKey, idList);
       if (prefetched) {
@@ -1179,13 +1403,161 @@ class QueryDb {
           }
           for (const [id, list] of byId) {
             let row = this.cache.rows.get(id);
-            if (!row) this.cache.rows.set(id, (row = new Map()));
+            if (!row) {
+              // Only the probed field is known: mark the row partial, so a read
+              // of any other field loads it instead of finding nothing.
+              this.cache.rows.set(id, (row = new Map()));
+              PARTIAL.set(row, new Set());
+            }
             row.set(equality.predicate, list);
+            PARTIAL.get(row)?.add(equality.predicate);
           }
         }
       }
     }
-    return { idList, equalities, negative, fromCache: false, prefetched };
+    return { idList, equalities, keyEqualities, negative, fromCache: false, prefetched, wanted };
+  }
+
+  /**
+   * The order to look up a find's plain equalities: fewest rows first, from
+   * the store's counts. Undefined with fewer than two, or a store that cannot
+   * count (the client's view with pending writes), which keeps one lookup per
+   * equality, intersected. The counts only choose the order, so a stale one
+   * costs speed, never a wrong row.
+   */
+  #plan<E extends EntityDef>(
+    entity: E,
+    positive: [string, unknown][],
+  ): { drive: PlanStep; checks: PlanStep[]; ranges: [string, Bound<unknown>][]; fields: Set<string> } | undefined {
+    const plain = positive.filter(
+      ([, expected]) => !Array.isArray(expected) && !isBound(expected) && expected !== undefined && expected !== null,
+    );
+    // A range beside an equality is checked on the equality's rows.
+    const ranges = positive.filter(([, expected]) => isBound(expected)) as [string, Bound<unknown>][];
+    if (plain.length === 0 || plain.length + ranges.length < 2) return undefined;
+    const steps = plain.map(([field, expected]) => {
+      const predicate = predicateOf(entity, field);
+      return { field, predicate, encoded: encodeValue(expected as Value), value: expected as Value, rows: 0 };
+    });
+    const fields = new Set([...steps.map((step) => step.field), ...ranges.map(([field]) => field)]);
+    if (this.knows) {
+      // The client follows the server's choice, which its covered keys show.
+      const drive = steps.find((step) => this.knows!(keyAV(step.predicate, step.encoded)));
+      if (!drive) return undefined;
+      return { drive, checks: steps.filter((step) => step !== drive), ranges, fields };
+    }
+    if (!this.base.count) return undefined;
+    const cap = this.log.limits.maxReads + 1;
+    for (const step of steps) step.rows = this.base.count(step.predicate, step.encoded, cap);
+    steps.sort((a, b) => a.rows - b.rows);
+    return { drive: steps[0]!, checks: steps.slice(1), ranges, fields };
+  }
+
+  /**
+   * `where({ team: { name: "Web" }, status: "open" })`: resolve the nested
+   * ref first (one team, its 1,000 issues). Then each plain equality is either
+   * checked on those rows, scoped to the team in the read set, when that is
+   * fewer rows than the equality matches, or looked up and intersected as
+   * before. The client follows the choice the server's keys show.
+   */
+  #nestFirst<E extends EntityDef>(
+    entity: E,
+    nests: [string, Record<string, unknown>][],
+    positive: [string, unknown][],
+    equalities: { predicate: string; encoded: string }[],
+  ): { ids: Set<string>; checked: Set<string>; checkedPredicates: Set<string>; scopes: { predicate: string; encoded: string }[] } {
+    let ids: Set<string> | undefined;
+    const scopes: { predicate: string; encoded: string }[] = [];
+    for (const [field, nested] of nests) {
+      const targets: string[] = [];
+      const matched = this.#refNest(entity, field, nested, targets);
+      ids = ids === undefined ? matched : intersect(ids, matched);
+      const predicate = predicateOf(entity, field);
+      for (const id of targets) scopes.push({ predicate, encoded: encodeValue({ _id: id }) });
+    }
+    let found = ids ?? new Set<string>();
+    const checked = new Set<string>();
+    const checkedPredicates = new Set<string>();
+    if (scopes.length === 0) return { ids: found, checked, checkedPredicates, scopes };
+    const cap = this.log.limits.maxReads + 1;
+    for (const [field, expected] of positive) {
+      if (Array.isArray(expected) || isBound(expected) || expected === undefined || expected === null) continue;
+      const predicate = predicateOf(entity, field);
+      const encoded = encodeValue(expected as Value);
+      if (!equalities.some((equality) => equality.predicate === predicate && equality.encoded === encoded)) continue;
+      const scoped = scopes.some((scope) => this.knows?.(keyAVA(scope.predicate, scope.encoded, predicate)));
+      const checkHere = this.knows
+        ? scoped && !this.knows(keyAV(predicate, encoded))
+        : this.base.count !== undefined && found.size <= this.base.count(predicate, encoded, cap);
+      if (!checkHere) continue;
+      for (const scope of scopes) this.log.noteScoped(scope.predicate, scope.encoded, predicate);
+      const list = [...found];
+      const triples =
+        list.length === 0
+          ? []
+          : this.base.matchValueIn
+            ? this.base.matchValueIn(list, predicate, encoded)
+            : list.flatMap((id) => this.base.match([id, predicate, expected as Value]));
+      this.log.charge(triples.length);
+      const next = new Set<string>();
+      const kept: Triple[] = [];
+      for (const triple of triples) {
+        if (this.access.allow && !this.access.allow(triple)) continue;
+        next.add(triple[0]);
+        kept.push(triple);
+        this.log.rememberCandidate(triple);
+      }
+      this.#probed.set(`${predicate}\u0000${encoded}`, kept);
+      found = next;
+      checked.add(field);
+      checkedPredicates.add(predicate);
+    }
+    return { ids: found, checked, checkedPredicates, scopes: checked.size > 0 ? scopes : [] };
+  }
+
+  /** Keep the ids whose field is in the range: one batched read of that field for the ids. */
+  #checkRange(ids: Set<string>, drive: PlanStep, predicate: string, bound: Bound<unknown>): Set<string> {
+    const range = encodeBound(bound);
+    this.log.recordRange(predicate, range, { filter: drive.predicate, value: drive.encoded });
+    const list = [...ids];
+    const triples =
+      list.length === 0
+        ? []
+        : this.base.matchSubjects
+          ? this.base.matchSubjects(list, predicate)
+          : list.flatMap((id) => this.base.match([id, predicate, undefined]));
+    this.log.charge(triples.length);
+    const next = new Set<string>();
+    for (const triple of triples) {
+      if (this.access.allow && !this.access.allow(triple)) continue;
+      if (!encodedInRange(encodeValue(triple[2]), range)) continue;
+      next.add(triple[0]);
+      this.log.rememberCandidate(triple);
+    }
+    return next;
+  }
+
+  /** Keep the ids that also hold `check`: one point lookup per row, batched where the store can. */
+  #check(ids: Set<string>, drive: PlanStep, check: PlanStep): Set<string> {
+    this.log.noteScoped(drive.predicate, drive.encoded, check.predicate);
+    const list = [...ids];
+    const triples =
+      list.length === 0
+        ? []
+        : this.base.matchValueIn
+          ? this.base.matchValueIn(list, check.predicate, check.encoded)
+          : list.flatMap((id) => this.base.match([id, check.predicate, check.value]));
+    this.log.charge(triples.length);
+    const next = new Set<string>();
+    const kept: Triple[] = [];
+    for (const triple of triples) {
+      if (this.access.allow && !this.access.allow(triple)) continue;
+      next.add(triple[0]);
+      kept.push(triple);
+      this.log.rememberCandidate(triple);
+    }
+    this.#probed.set(`${check.predicate}\u0000${check.encoded}`, kept);
+    return next;
   }
 
   /**
@@ -1204,7 +1576,12 @@ class QueryDb {
    * matching the nested where. The target where is an index lookup, then the
    * ref predicate is an index lookup on those ids.
    */
-  #refNest<E extends EntityDef>(entity: E, field: string, nested: Record<string, unknown>): Set<string> {
+  #refNest<E extends EntityDef>(
+    entity: E,
+    field: string,
+    nested: Record<string, unknown>,
+    targets?: string[],
+  ): Set<string> {
     const builder = entity[field];
     if (!(builder instanceof FieldBuilder)) return new Set();
     const target = refTarget(builder);
@@ -1212,13 +1589,14 @@ class QueryDb {
     if (Object.values(nested).some((value) => isNotCmp(value))) {
       const rows = this.#find(target, nested);
       if (rows.length === 0) return new Set();
+      targets?.push(...rows.map((row) => row._id));
       return this.#constrain(
         predicateOf(entity, field),
         rows.map((row) => ({ _id: row._id })),
       );
     }
     const selected = this.#selectIds(target, nested);
-    for (const equality of selected.equalities) this.log.noteEquality(equality.predicate, equality.encoded);
+    for (const equality of selected.keyEqualities) this.log.noteEquality(equality.predicate, equality.encoded);
     if (selected.fromCache) {
       for (const id of selected.idList) {
         const stored = this.cache?.rows.get(id);
@@ -1229,6 +1607,7 @@ class QueryDb {
     }
     this.log.shipCandidates(selected.idList);
     if (selected.idList.length === 0) return new Set();
+    targets?.push(...selected.idList);
     return this.#constrain(
       predicateOf(entity, field),
       selected.idList.map((id) => ({ _id: id })),
@@ -1258,15 +1637,31 @@ class QueryDb {
     cacheKey: string,
     equalities: { predicate: string; encoded: string }[],
     also: string[] = [],
+    patch?: (id: string) => boolean,
   ): string[] | undefined {
     if (!this.cache || !this.written || equalities.length === 0) return undefined;
-    const idList = this.cache.lists.get(cacheKey);
+    let idList = this.cache.lists.get(cacheKey);
     if (!idList) return undefined;
     const filters = new Set([...equalities.map((equality) => equality.predicate), ...also]);
-    for (const predicates of this.written.values()) {
+    const moved: string[] = [];
+    for (const [id, predicates] of this.written) {
       for (const predicate of predicates) {
-        if (filters.has(predicate)) return undefined;
+        if (!filters.has(predicate)) continue;
+        moved.push(id);
+        break;
       }
+    }
+    if (moved.length > 0) {
+      // A tested field changed. Without a per-row test the list is rebuilt;
+      // with one, only the written rows are checked and moved in or out.
+      if (!patch) return undefined;
+      const members = new Set(idList);
+      for (const id of moved) {
+        if (patch(id)) members.add(id);
+        else members.delete(id);
+      }
+      idList = [...members].sort();
+      this.cache.lists.set(cacheKey, idList);
     }
     const inList = new Set(idList);
     for (const id of this.written.keys()) {
@@ -1276,19 +1671,41 @@ class QueryDb {
     return idList;
   }
 
+  /** Does this one row pass the where's own-field conditions? Read from the store, not the cache. */
+  #rowPasses<E extends EntityDef>(entity: E, id: string, positive: [string, unknown][], negative: [string, unknown][]): boolean {
+    const values = (field: string): Value[] => {
+      const triples = this.base.match([id, predicateOf(entity, field), undefined]);
+      this.log.charge(triples.length);
+      return triples.filter((triple) => !this.access.allow || this.access.allow(triple)).map((triple) => triple[2]);
+    };
+    for (const [field, expected] of positive) {
+      const found = values(field);
+      if (isBound(expected)) {
+        const range = encodeBound(expected);
+        if (!found.some((value) => encodedInRange(encodeValue(value), range))) return false;
+      } else if (!found.some((value) => holds(value, expected))) return false;
+    }
+    for (const [field, excluded] of negative) {
+      if (values(field).some((value) => holds(value, excluded))) return false;
+    }
+    return true;
+  }
+
   #materialize<E extends EntityDef>(
     entity: E,
     idList: string[],
+    keyEqualities: { predicate: string; encoded: string }[],
     equalities: { predicate: string; encoded: string }[],
     fromCache: boolean,
     prefetched?: Map<string, Map<string, Triple[]>>,
   ): EntityRow<E>[] {
-    for (const equality of equalities) this.log.noteEquality(equality.predicate, equality.encoded);
+    for (const equality of keyEqualities) this.log.noteEquality(equality.predicate, equality.encoded);
     const rows: EntityRow<E>[] = [];
     const returned: string[] = [];
     const uniform = this.#uniformGrant(entity, equalities, idList);
     if (uniform === false) return [];
-    for (const id of idList) this.log.scoped.set(id, equalities);
+    // A row field read is scoped by the keys: `title` on the rows of team_7.
+    for (const id of idList) this.log.scoped.set(id, keyEqualities);
     for (const id of idList) {
       const grouped = fromCache ? this.cache?.rows.get(id) : prefetched?.get(id);
       // A team-scoped find has one grant answer for every row. Otherwise each
@@ -1421,11 +1838,7 @@ class QueryDb {
   }
 
   #range(predicate: string, bound: Bound<unknown>): Set<string> {
-    const range: EncodedRange = {};
-    if (bound.gt !== undefined) range.gt = encodeValue(bound.gt as Value);
-    if (bound.gte !== undefined) range.gte = encodeValue(bound.gte as Value);
-    if (bound.lt !== undefined) range.lt = encodeValue(bound.lt as Value);
-    if (bound.lte !== undefined) range.lte = encodeValue(bound.lte as Value);
+    const range = encodeBound(bound);
     this.log.recordRange(predicate, range);
     const triples = readRange(this.base, predicate, range);
     this.log.charge(triples.length);
@@ -1455,60 +1868,31 @@ class QueryDb {
     subject: string,
     grouped: Map<string, Triple[]>,
   ): EntityRow<E> {
-    const cache = new Map<string, unknown>();
-    const readField = (field: string): unknown => {
-      const hit = cache.get(field);
-      if (hit !== undefined || cache.has(field)) return hit;
+    // One handler object per row, with its methods on a shared prototype: a
+    // closure per trap per row was most of what a re-run allocated.
+    return new Proxy({ _id: subject }, new RowHandler(this.#rowAccess, entity, subject, grouped)) as unknown as EntityRow<E>;
+  }
+
+  /** What a row handler needs from this run, made once per run. */
+  readonly #rowAccess: RowAccess = {
+    read: (entity, subject, grouped, field) => {
       const builder = entity[field];
       if (!(builder instanceof FieldBuilder)) return undefined;
       const actor = this.access.actor;
-      if (actor && !fieldReadable(this.base, entity, actor, subject, field)) {
-        cache.set(field, undefined);
-        return undefined;
-      }
+      if (actor && !fieldReadable(this.base, entity, actor, subject, field)) return undefined;
       const predicate = predicateOf(entity, field);
       this.#complete(subject, grouped, predicate);
       const triples = grouped.get(predicate) ?? [];
       this.log.noteField(subject, predicate, triples);
-      const value = shapeField(builder, triples);
-      cache.set(field, value);
-      return value;
-    };
-    const log = this.log;
-    const row: Record<string, unknown> = { _id: subject };
-    return new Proxy(row, {
-      get(_target, prop) {
-        if (prop === "_id") return subject;
-        if (typeof prop !== "string") return undefined;
-        return readField(prop);
-      },
-      has(_target, prop) {
-        if (prop === "_id") return true;
-        if (typeof prop !== "string" || !(prop in entity)) return false;
-        readField(prop);
-        return true;
-      },
-      ownKeys: () => {
-        for (const field of fieldNames(entity)) this.#complete(subject, grouped, predicateOf(entity, field));
-        const triples: Triple[] = [];
-        for (const list of grouped.values()) triples.push(...list);
-        log.noteEntity(subject, triples);
-        return ["_id", ...fieldNames(entity)];
-      },
-      getOwnPropertyDescriptor(_target, prop) {
-        if (prop === "_id") {
-          return { configurable: true, enumerable: true, writable: false, value: subject };
-        }
-        if (typeof prop !== "string" || !(prop in entity)) return undefined;
-        return {
-          configurable: true,
-          enumerable: true,
-          writable: true,
-          value: readField(prop),
-        };
-      },
-    }) as EntityRow<E>;
-  }
+      return shapeField(builder, triples);
+    },
+    all: (entity, subject, grouped) => {
+      for (const field of fieldNames(entity)) this.#complete(subject, grouped, predicateOf(entity, field));
+      const triples: Triple[] = [];
+      for (const list of grouped.values()) triples.push(...list);
+      this.log.noteEntity(subject, triples);
+    },
+  };
 }
 
 function shapeField(builder: AnyFieldBuilder, triples: Triple[]): unknown {
@@ -1518,9 +1902,7 @@ function shapeField(builder: AnyFieldBuilder, triples: Triple[]): unknown {
   }
   const values = [...triples]
     .sort((a, b) => {
-      const left = encodeValue(a[2]);
-      const right = encodeValue(b[2]);
-      return left < right ? -1 : left > right ? 1 : 0;
+      return compareEncoded(encodeValue(a[2]), encodeValue(b[2]));
     })
     .map((triple) => cloneOut(triple[2]));
   if (builder.field.multiple) return values;
@@ -1564,16 +1946,35 @@ function queryModel<E extends EntityDef>(db: QueryDb, entity: E, me: Id): QueryM
   return {
     where(where: QueryWhere<E>) {
       const spec = coerceWhere(entity, where as Record<string, unknown>, me);
-      // `.select()` is called in the same tick, before this find runs, so the
-      // find can load just the fields the selection names.
+      // `.select()`, `.orderBy()` and `.limit()` are called in the same tick,
+      // before this find runs, so the find knows which fields to load, in what
+      // order, and how many rows.
       let fields: string[] | undefined;
-      const promise = Promise.resolve().then(() => db.find(entity, spec, fields));
-      return Object.assign(promise, {
+      const order: FindOrder = {};
+      const promise = Promise.resolve().then(() => db.find(entity, spec, fields, order.field || order.limit !== undefined ? order : undefined));
+      // The chain returns itself, so it is declared before it is built.
+      let found: unknown;
+      found = Object.assign(promise, {
         select(shape: Record<string, unknown>) {
           fields = Object.keys(shape).filter((key) => shape[key] !== false && entity[key] instanceof FieldBuilder);
           return promise.then((rows) => Promise.all(rows.map((row) => projectRow(db, entity, row as { _id: string }, shape))));
         },
+        orderBy(field: string, direction: "asc" | "desc" = "asc") {
+          const builder = entity[field];
+          if (!(builder instanceof FieldBuilder) || builder.field.multiple) {
+            throw new FnQueryError("invalid_args", `${entityName(entity)} cannot be ordered by "${field}": order by a single-valued field.`);
+          }
+          order.field = field;
+          order.direction = direction;
+          return found;
+        },
+        limit(count: number) {
+          if (!Number.isInteger(count) || count < 0) throw new FnQueryError("invalid_args", "limit takes a whole number of rows.");
+          order.limit = count;
+          return found;
+        },
       });
+      return found;
     },
     get(id: Id | Ref) {
       const promise = Promise.resolve().then(() => db.get(entity, id));
@@ -1586,7 +1987,7 @@ function queryModel<E extends EntityDef>(db: QueryDb, entity: E, me: Id): QueryM
     follow(row: EntityRow<E> | readonly EntityRow<E>[], field: string) {
       return Promise.resolve(db.follow(entity, row as EntityRow<E>, field as never));
     },
-  } as QueryModel<E>;
+  } as unknown as QueryModel<E>;
 }
 
 function coerceWhere(entity: EntityDef, where: Record<string, unknown>, me: Id): Record<string, unknown> {
@@ -1743,6 +2144,69 @@ function intersect(left: Set<string>, right: Set<string>): Set<string> {
 // `any` so a registry can hold queries whose args differ. The function
 // parameter is checked at each call site, not through the registry.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+function encodeBound(bound: Bound<unknown>): EncodedRange {
+  const range: EncodedRange = {};
+  if (bound.gt !== undefined) range.gt = encodeValue(bound.gt as Value);
+  if (bound.gte !== undefined) range.gte = encodeValue(bound.gte as Value);
+  if (bound.lt !== undefined) range.lt = encodeValue(bound.lt as Value);
+  if (bound.lte !== undefined) range.lte = encodeValue(bound.lte as Value);
+  return range;
+}
+
+/** How a find is ordered and cut, from `.orderBy()` and `.limit()`. */
+type FindOrder = { field?: string; direction?: "asc" | "desc"; limit?: number };
+
+type RowAccess = {
+  read(entity: EntityDef, subject: string, grouped: Map<string, Triple[]>, field: string): unknown;
+  all(entity: EntityDef, subject: string, grouped: Map<string, Triple[]>): void;
+};
+
+/** The traps of a row proxy. Each field is read and recorded once per row. */
+class RowHandler implements ProxyHandler<{ _id: string }> {
+  #values?: Map<string, unknown>;
+  constructor(
+    private readonly access: RowAccess,
+    private readonly entity: EntityDef,
+    private readonly subject: string,
+    private readonly grouped: Map<string, Triple[]>,
+  ) {}
+
+  #read(field: string): unknown {
+    const values = (this.#values ??= new Map());
+    if (values.has(field)) return values.get(field);
+    const value = this.access.read(this.entity, this.subject, this.grouped, field);
+    values.set(field, value);
+    return value;
+  }
+
+  get(_target: { _id: string }, prop: string | symbol): unknown {
+    if (prop === "_id") return this.subject;
+    if (typeof prop !== "string") return undefined;
+    return this.#read(prop);
+  }
+
+  has(_target: { _id: string }, prop: string | symbol): boolean {
+    if (prop === "_id") return true;
+    if (typeof prop !== "string" || !(prop in this.entity)) return false;
+    this.#read(prop);
+    return true;
+  }
+
+  ownKeys(): string[] {
+    this.access.all(this.entity, this.subject, this.grouped);
+    return ["_id", ...fieldNames(this.entity)];
+  }
+
+  getOwnPropertyDescriptor(_target: { _id: string }, prop: string | symbol): PropertyDescriptor | undefined {
+    if (prop === "_id") return { configurable: true, enumerable: true, writable: false, value: this.subject };
+    if (typeof prop !== "string" || !(prop in this.entity)) return undefined;
+    return { configurable: true, enumerable: true, writable: true, value: this.#read(prop) };
+  }
+}
+
+/** One plain equality of a find, with the store's row count for it. */
+type PlanStep = { field: string; predicate: string; encoded: string; value: Value; rows: number };
+
 export type AnyFunctionQuery = FunctionQuery<any, any>;
 
 export type FunctionQueryResult<Q> = Q extends FunctionQuery<any, infer R> ? R : never;
@@ -1997,11 +2461,19 @@ export async function executeFunctionQuery(options: {
    * rest. The server sets it whenever `readsCaller` said the query is safe to share.
    */
   shared?: boolean;
+  /**
+   * The read-set keys the server recorded for this query, on the client. A
+   * find with several equalities then starts from the one the server started
+   * from, so the local run records the same keys and counts as covered. The
+   * client's counts come from a partial cache and could choose differently.
+   * Absent on the server, which chooses from its own counts.
+   */
+  knows?: (key: string) => boolean;
 }): Promise<ExecutedQuery> {
   const limits = resolveFnLimits(options.limits);
   const log = new ReadCapture(options.query.hash, limits, performance.now());
   const access = options.access?.(log) ?? {};
-  const db = new QueryDb(options.store, log, access, options.cache, options.written);
+  const db = new QueryDb(options.store, log, access, options.cache, options.written, options.knows);
   const sets = querySets(db, options.schema, options.actor ?? "");
   let returned: unknown;
   try {

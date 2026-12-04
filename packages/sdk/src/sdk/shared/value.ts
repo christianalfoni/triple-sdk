@@ -111,3 +111,26 @@ export function decodeValue(encoded: string): Value {
 export function tripleKey(triple: Triple): string {
   return `${triple[0]}|${triple[1]}|${encodeValue(triple[2])}`;
 }
+
+/**
+ * Compare two strings in code point order, which is the order SQLite's
+ * default (byte-wise UTF-8) collation uses. JavaScript's `<` compares UTF-16
+ * code units, which disagrees for characters beyond U+FFFF (emoji) against
+ * U+E000–U+FFFF (full-width forms): memory and SQLite would then return
+ * different rows for the same string range or sort. Every comparison of
+ * encoded values goes through this.
+ */
+export function compareEncoded(a: string, b: string): number {
+  if (a === b) return 0;
+  const length = Math.min(a.length, b.length);
+  for (let i = 0; i < length; i++) {
+    const x = a.charCodeAt(i);
+    const y = b.charCodeAt(i);
+    if (x === y) continue;
+    if (x < 0xd800 && y < 0xd800) return x - y;
+    // Surrogates (a code point past U+FFFF) sort after U+E000–U+FFFF.
+    const fix = (c: number) => (c >= 0xe000 ? c - 0x800 : c >= 0xd800 ? c + 0x2000 : c);
+    return fix(x) - fix(y);
+  }
+  return a.length - b.length;
+}

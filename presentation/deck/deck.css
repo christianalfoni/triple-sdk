@@ -283,3 +283,6 @@ x-connector { color: #4A5568; border-width: 3px; }
 
 /* Code shows what you type: no ligatures turning >= into one glyph. */
 .code, .mono, .tbl.mono, .c { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
+
+/* Headers line up with their column. */
+.tbl th { text-align: left; }

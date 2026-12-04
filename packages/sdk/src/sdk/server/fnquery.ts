@@ -49,7 +49,7 @@ import {
   type FindCache,
   recordingReadable,
   writeChanges,
-  type EncodedRange,
+  type RangeKey,
   type ExecutedQuery,
   type FnLimits,
   type AnyFunctionQuery,
@@ -88,8 +88,13 @@ type Exec = {
   resultJson: string;
   triples: Triple[];
   version: number;
-  /** Recent triple sets, oldest first, so a cursor still in the window diffs. */
-  history: { version: number; triples: Triple[] }[];
+  /**
+   * Recent versions, oldest first, each with what changed since the one
+   * before, so a cursor still in the window gets a diff. Changes, not copies:
+   * a full triple set per version lived for 8 writes and was the biggest
+   * source of memory the collector had to promote and then reclaim.
+   */
+  history: { version: number; added: Triple[]; removed: Triple[] }[];
   widened: boolean;
   cache: FindCache;
   actors: Map<Id, number>;
@@ -107,7 +112,7 @@ export class FunctionQueryHost {
   /** One in-flight run per execution. Later watchers attach to it instead of starting another. */
   readonly #starting = new Map<string, Promise<Exec>>();
   readonly #byKey = new Map<string, Set<Exec>>();
-  readonly #ranges = new Map<string, { exec: Exec; range: EncodedRange }[]>();
+  readonly #ranges = new Map<string, { exec: Exec; range: RangeKey }[]>();
   readonly #sends = new Map<Id, Set<Send>>();
   readonly #latest = new Map<string, FnUpdateMessage>();
   #inflight = 0;
@@ -462,7 +467,7 @@ export class FunctionQueryHost {
     exec.version = version;
     exec.snapshot = undefined;
     if (factsChanged) {
-      exec.history.push({ version, triples: out.triples });
+      exec.history.push({ version, added: diff.added, removed: diff.removed });
       if (exec.history.length > FACT_HISTORY) exec.history.shift();
     }
     this.#index(exec);
@@ -523,7 +528,11 @@ export class FunctionQueryHost {
       const ranges = this.#ranges.get(change.attribute);
       if (!ranges) continue;
       for (const entry of ranges) {
-        if (change.values.some((value) => encodedInRange(value, entry.range))) out.add(entry.exec);
+        if (!change.values.some((value) => encodedInRange(value, entry.range))) continue;
+        // A scoped range wakes only on a row that holds its scope equality.
+        const scope = entry.range.scope;
+        if (scope && !pairsOf(change.entity).has(`${scope.filter}\u0000${scope.value}`)) continue;
+        out.add(entry.exec);
       }
     }
     return out;
@@ -659,7 +668,7 @@ export class FunctionQueryHost {
       resultJson: out.resultJson,
       triples: out.triples,
       version: this.server.storage.version,
-      history: [{ version: this.server.storage.version, triples: out.triples }],
+      history: [{ version: this.server.storage.version, added: [], removed: [] }],
       widened: out.read.widened,
       cache,
       actors: new Map([[actor, count]]),
@@ -899,14 +908,14 @@ export class FunctionQueryHost {
       ...(exec.exact ? { exact: [...exec.exact] } : {}),
     };
     if (since === exec.version) return { ...base, reset: false, added: [], removed: [] };
-    const from = since === undefined ? undefined : exec.history.find((snap) => snap.version === since);
-    if (!from) {
+    const from = since === undefined ? -1 : exec.history.findIndex((snap) => snap.version === since);
+    if (from < 0) {
       if (exec.snapshot && exec.snapshot.message.version === exec.version) return exec.snapshot.message;
       const message = { ...base, reset: true as const, triples: exec.triples };
       exec.snapshot = { message, bytes: JSON.stringify(message).length };
       return message;
     }
-    const diff = diffTriples(from.triples, exec.triples);
+    const diff = composeChanges(exec.history.slice(from + 1));
     return { ...base, reset: false, added: diff.added, removed: diff.removed };
   }
 
@@ -950,12 +959,68 @@ function actorFrom(exec: Exec): Id {
 
 const FACT_HISTORY = 8;
 
+const NO_CHANGE = { added: [] as Triple[], removed: [] as Triple[] };
+
+/** The net change across consecutive versions: a triple added then removed is neither. */
+function composeChanges(steps: readonly { added: Triple[]; removed: Triple[] }[]): { added: Triple[]; removed: Triple[] } {
+  const added = new Map<string, Triple>();
+  const removed = new Map<string, Triple>();
+  for (const step of steps) {
+    for (const triple of step.removed) {
+      const key = tripleKey(triple);
+      if (added.has(key)) added.delete(key);
+      else removed.set(key, triple);
+    }
+    for (const triple of step.added) {
+      const key = tripleKey(triple);
+      if (removed.has(key)) removed.delete(key);
+      else added.set(key, triple);
+    }
+  }
+  return { added: [...added.values()], removed: [...removed.values()] };
+}
+
+/**
+ * What a re-run added and removed. Most re-runs ship the same triples in the
+ * same order, so they are compared in place first and nothing is allocated.
+ * Otherwise a re-run reuses the cached rows, so an unchanged triple is usually
+ * the same object on both sides: objects are matched first, and only the few
+ * left over get a string key, to catch a value that is equal but rebuilt.
+ */
 function diffTriples(prev: Triple[], next: Triple[]): { added: Triple[]; removed: Triple[] } {
-  const before = new Map(prev.map((triple) => [tripleKey(triple), triple]));
-  const after = new Map(next.map((triple) => [tripleKey(triple), triple]));
-  const removed: Triple[] = [];
+  if (prev.length === next.length) {
+    let same = true;
+    for (let i = 0; i < prev.length; i++) {
+      if (!sameTriple(prev[i]!, next[i]!)) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return NO_CHANGE;
+  }
+  const before = new Set(prev);
+  const after = new Set(next);
+  const gone = prev.filter((triple) => !after.has(triple));
+  const fresh = next.filter((triple) => !before.has(triple));
+  if (gone.length === 0 && fresh.length === 0) return NO_CHANGE;
+  const removedByKey = new Map(gone.map((triple) => [tripleKey(triple), triple]));
+  // A run's triples are unique by value (they are collected by key), so a
+  // rebuilt object equal to a removed one is the only overlap to cancel.
   const added: Triple[] = [];
-  for (const [key, triple] of before) if (!after.has(key)) removed.push(triple);
-  for (const [key, triple] of after) if (!before.has(key)) added.push(triple);
-  return { added, removed };
+  for (const triple of fresh) {
+    const key = tripleKey(triple);
+    if (removedByKey.has(key)) removedByKey.delete(key);
+    else added.push(triple);
+  }
+  return { added, removed: [...removedByKey.values()] };
+}
+
+function sameTriple(a: Triple, b: Triple): boolean {
+  if (a === b) return true;
+  if (a[0] !== b[0] || a[1] !== b[1]) return false;
+  const x = a[2];
+  const y = b[2];
+  if (x === y) return true;
+  if (typeof x !== "object" || typeof y !== "object" || x === null || y === null) return false;
+  return encodeValue(x) === encodeValue(y);
 }

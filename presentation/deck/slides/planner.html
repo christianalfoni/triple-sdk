@@ -1,0 +1,32 @@
+<section id="planner" data-transition="fade" style="gap:28px">
+<div class="head">
+<p class="eyebrow">Reading · the planner</p>
+<h2>Two conditions behave like a compound index</h2>
+</div>
+<p class="code" style="font-size:24px; padding:20px 32px">db.issues.<span class="fn">where</span>({ team, status: <span class="st">"open"</span> }) <span class="cm">// one watch per team: 100 teams × 1,000 issues, 25% open</span></p>
+<div class="row" style="align-items:stretch">
+<div class="card" style="padding:24px 32px">
+<p class="kicker">BEFORE · EACH CONDITION ALONE</p>
+<ol class="steps" style="font-size:24px; gap:10px">
+<li>Fetch team 7’s 1,000 issues and all 25,000 open ones, then intersect.</li>
+<li>Read set: <span class="c">(team, 7)</span> and <span class="c">(status, open)</span>.</li>
+<li>Close any open issue, on any team: all 100 watches re-run.</li>
+</ol>
+</div>
+<div class="card cool" style="padding:24px 32px">
+<p class="kicker">AFTER · THE RARER ONE DRIVES</p>
+<ol class="steps" style="font-size:24px; gap:10px">
+<li>The store’s counts say team is rarer: fetch its 1,000, check status on those rows.</li>
+<li>Read set: <span class="c">(team, 7)</span>, and status only on team 7’s rows.</li>
+<li>Close an issue on team 3: only team 3’s watch re-runs.</li>
+</ol>
+</div>
+</div>
+<table class="tbl" style="font-size:24px">
+<tr class="hrow"><th style="width:46%">Measured, one machine</th><th style="width:27%">Before</th><th>After</th></tr>
+<tr><td>Re-runs for one status write (in memory)</td><td>100 runs, 779 ms</td><td class="win"><b>1 run, 1.45 ms</b></td></tr>
+<tr><td>One run (SQLite)</td><td>27,250 reads, over the limit</td><td class="win"><b>2,250 reads, 2.6 ms</b></td></tr>
+<tr><td>Top 10 with <span class="c">.orderBy().limit(10)</span> (SQLite)</td><td>3,000 triples sent</td><td class="win"><b>20 triples sent</b></td></tr>
+</table>
+<aside>No CREATE INDEX, and yet a where with two conditions now behaves like a compound index on team and status, in the lookup and in the live re-runs. Before: each condition was looked up on its own and the sets intersected, so finding team 7's 250 open issues touched all 25,000 open ones; and each condition was its own read-set key, so closing any open issue on any team matched every team's watch: 100 re-runs, 779 ms for one write. After: the store keeps a count per attribute and value, the rarer condition, the team, is looked up, and status is checked on those 1,000 rows. The read set follows the same shape: the team is a key, and status is recorded only for rows with that team. A status write on team 3 now wakes only team 3's watch: 1 run, 1.45 ms. The same idea covers a range beside an equality, a Query.not, a nested ref like team name, and the new orderBy and limit, which cut before rows load, so a top 10 sends 20 triples instead of 3,000. The client follows the server's choice, which the server's keys show, so a warm screen still paints locally. Counts only choose the order: a stale count is slower, never wrong. A fuzz of 3,000 random writes found 0 missed updates. Source: docs/performance.md.</aside>
+</section>

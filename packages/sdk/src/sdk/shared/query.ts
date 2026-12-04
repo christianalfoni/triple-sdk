@@ -34,7 +34,7 @@ import {
   type Schema,
 } from "./schema.ts";
 import type { Id, ObjectValue, Pattern, Readable, Ref, Triple, Value } from "./types.ts";
-import { encodeValue, isRef, tripleKey } from "./value.ts";
+import { compareEncoded, encodeValue, isRef, tripleKey } from "./value.ts";
 
 // -----------------------------------------------------------------------------
 // Type-level plumbing (SPEC §6.5)
@@ -865,7 +865,7 @@ function compareOrderValues(a: Value | undefined, b: Value | undefined): number 
   if (ta !== tb) return ta < tb ? -1 : 1;
   if (typeof a === "number" && typeof b === "number") return a - b;
   if (typeof a === "boolean" && typeof b === "boolean") return a === b ? 0 : a ? 1 : -1;
-  if (typeof a === "string" && typeof b === "string") return a < b ? -1 : a > b ? 1 : 0;
+  if (typeof a === "string" && typeof b === "string") return compareEncoded(a, b);
   const ia = (a as Ref)._id;
   const ib = (b as Ref)._id;
   return ia < ib ? -1 : ia > ib ? 1 : 0;
@@ -1539,10 +1539,10 @@ function inRange(
   encoded: string,
   range: { gt?: Value; gte?: Value; lt?: Value; lte?: Value },
 ): boolean {
-  if (range.gt !== undefined && !(encoded > encodeValue(range.gt))) return false;
-  if (range.gte !== undefined && !(encoded >= encodeValue(range.gte))) return false;
-  if (range.lt !== undefined && !(encoded < encodeValue(range.lt))) return false;
-  if (range.lte !== undefined && !(encoded <= encodeValue(range.lte))) return false;
+  if (range.gt !== undefined && !(compareEncoded(encoded, encodeValue(range.gt)) > 0)) return false;
+  if (range.gte !== undefined && !(compareEncoded(encoded, encodeValue(range.gte)) >= 0)) return false;
+  if (range.lt !== undefined && !(compareEncoded(encoded, encodeValue(range.lt)) < 0)) return false;
+  if (range.lte !== undefined && !(compareEncoded(encoded, encodeValue(range.lte)) <= 0)) return false;
   return true;
 }
 
