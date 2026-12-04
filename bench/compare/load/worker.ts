@@ -46,6 +46,17 @@ type Watch = {
   /** Open-issue count at the moment writes start. Each write marks one more issue done. */
   baseline: number;
   matched: number;
+  /**
+   * Called by the system's own update callback, right after the new data is
+   * stored. It records when the change arrived and schedules the check, which
+   * times the change from that moment, not from when a polling timer fired.
+   * The check itself (stringifying a list, scanning it for tokens) runs after
+   * the messages already waiting, so it does not delay them.
+   */
+  notify?: () => void;
+  /** When the latest change arrived, until the check has run. */
+  changedAt?: number;
+  checkQueued?: boolean;
 };
 
 function shapeOf(index: number): Watch["kind"] {
@@ -100,22 +111,25 @@ async function main(): Promise<void> {
     const initial = Number(watch.read());
     watch.baseline = Number.isFinite(initial) ? initial : Number.NaN;
   }
-  const timer = setInterval(() => {
-    for (const watch of watches) {
+  const check = (watch: Watch) => {
+    const at = watch.changedAt ?? performance.now();
+    watch.changedAt = undefined;
+    watch.checkQueued = false;
+    {
       const text = watch.read();
       if (watch.kind === "count") {
         const current = Number(text);
-        if (!Number.isFinite(current) || !Number.isFinite(watch.baseline)) continue;
+        if (!Number.isFinite(current) || !Number.isFinite(watch.baseline)) return;
         const visible = watch.baseline - current;
         while (watch.matched < visible && watch.matched < pending.length) {
           const item = pending[watch.matched]!;
           watch.matched++;
           if (item.at >= warmupMs) {
-            latencies.push(performance.now() - started - item.at);
+            latencies.push(at - started - item.at);
             shapes.count++;
           }
         }
-        continue;
+        return;
       }
       for (const item of pending) {
         if (watch.seen.has(item.token)) continue;
@@ -123,12 +137,26 @@ async function main(): Promise<void> {
         if (!text.includes(item.token)) continue;
         watch.seen.add(item.token);
         if (item.at >= warmupMs) {
-          latencies.push(performance.now() - started - item.at);
+          latencies.push(at - started - item.at);
           shapes[watch.kind]++;
         }
       }
     }
-  }, 10);
+  };
+  for (const watch of watches) {
+    watch.notify = () => {
+      // The latest arrival: a token from a later update is never timed from
+      // an earlier one, so this can only err on the slow side.
+      watch.changedAt = performance.now();
+      if (watch.checkQueued) return;
+      watch.checkQueued = true;
+      setImmediate(() => check(watch));
+    };
+  }
+  // A fallback for an update no callback reported; the callbacks are the measurement.
+  const timer = setInterval(() => {
+    for (const watch of watches) check(watch);
+  }, 100);
   const writeUntil = started + warmupMs + durationMs;
   while (performance.now() < writeUntil) {
     const slot = started + seq * writeEveryMs;
@@ -202,6 +230,8 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
         status: () => `${live.status}${live.error ? ` ${live.error.message}` : ""}`,
         read: () => (ready ? String(live.data ?? "") : ""),
       });
+      const entry = watches[watches.length - 1]!;
+      live.subscribe(() => entry.notify?.());
     } else if (kind === "list") {
       const live = client.watch(claim ? claimList : openList, { team: { _id: `team_${team}` } });
       let ready = false;
@@ -225,6 +255,8 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
           return snap;
         },
       });
+      const entry = watches[watches.length - 1]!;
+      live.subscribe(() => entry.notify?.());
     } else {
       const live = client.watch(claim ? claimDetail : issueDetail, { id: `issue_${team}_0` });
       let ready = false;
@@ -248,6 +280,8 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
           return snap;
         },
       });
+      const entry = watches[watches.length - 1]!;
+      live.subscribe(() => entry.notify?.());
     }
     clients.push(client);
     if (team === writerTeam && index === writerTeam) {
@@ -299,17 +333,21 @@ async function convex(watches: Watch[], closes: (() => void)[]): Promise<void> {
     if (kind === "count") {
       client.onUpdate(anyApi.issues.openCount, { team }, (count: number) => {
         text = String(count);
+        entry.notify?.();
       }, onError);
     } else if (kind === "list") {
       client.onUpdate(anyApi.issues.openList, { team }, (rows: unknown) => {
         text = JSON.stringify(rows);
+        entry.notify?.();
       }, onError);
     } else {
       client.onUpdate(anyApi.issues.detail, { key: `issue_${teamOf(index)}_0`, team }, (row: unknown) => {
         text = JSON.stringify(row);
+        entry.notify?.();
       }, onError);
     }
-    watches.push({ kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => text });
+    const entry: Watch = { kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => text };
+    watches.push(entry);
     clients.push(client);
   }
   write = async (key, token, counterKey, counterStatus) => {
@@ -362,6 +400,7 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
         query,
         (row: unknown) => {
           text = JSON.stringify(row ?? null);
+          entry.notify?.();
         },
         (error: Error) => {
           syncErrors.push(`user_${index} ${error.message}`);
@@ -381,11 +420,13 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
           })
           .join("\n");
         }
+        entry.notify?.();
       }, (error: Error) => {
         syncErrors.push(`user_${index} ${error.message}`);
       });
     }
-    watches.push({ kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => text });
+    const entry: Watch = { kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => text };
+    watches.push(entry);
     clients.push(client);
   }
   const writer = new TriplitClient({

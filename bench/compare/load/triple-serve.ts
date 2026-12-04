@@ -1,5 +1,5 @@
 /**
- * Sustained-load server. SQLite WAL, synchronous=FULL, WebSocket on PORT.
+ * Sustained-load server. SQLite WAL, each commit fsynced before its ack, WebSocket on PORT.
  *   tsx triple-serve.ts
  */
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -83,4 +83,4 @@ if (claim) {
 }
 server.commit(tx);
 await listenTripleSockets(server, port);
-process.stdout.write(`ready ${port} sqlite=${file} synchronous=FULL wal=on maxMs=100 issues=${TEAMS * PER_TEAM}\n`);
+process.stdout.write(`ready ${port} sqlite=${file} wal=on fsync=per-flush maxMs=100 issues=${TEAMS * PER_TEAM}\n`);

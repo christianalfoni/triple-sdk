@@ -107,6 +107,9 @@ type Exec = {
 
 const emptyRegistry: QueryRegistry = { get: () => undefined };
 
+/** The longest stretch, in ms, that query runs hold the event loop before letting I/O and timers in. */
+const SLICE_MS = 8;
+
 export class FunctionQueryHost {
   readonly stats = { runs: 0, matched: 0, delivered: 0, bytes: 0 };
   readonly #limits: FnLimits;
@@ -724,6 +727,70 @@ export class FunctionQueryHost {
     return exec;
   }
 
+  /**
+   * When the current busy stretch began, or undefined once the event loop has
+   * turned over since. A query run never waits on I/O (SQLite here is
+   * synchronous), so runs started together finish as one block of microtasks:
+   * 200 clients connecting made 100 to 200 ms blocks, and every write and
+   * update waited behind them.
+   */
+  #busySince: number | undefined;
+
+  /**
+   * Query runs take turns. With a synchronous store, runs started together
+   * gain nothing from interleaving, and interleaved they all pass the slice
+   * check before any of them has done work. One at a time, each run checks
+   * the budget when it is actually about to start.
+   */
+  #turn: Promise<void> = Promise.resolve();
+
+  /** Settles when the commits now flushing are on disk; no query run starts before. */
+  #barrier: Promise<void> | undefined;
+
+  /**
+   * Hold query runs until `durable` settles. A run started before would read
+   * commits that are not on disk yet, and could send them.
+   */
+  waitFor(durable: Promise<void>): void {
+    const barrier: Promise<void> = durable.then(
+      () => undefined,
+      () => undefined,
+    ).then(() => {
+      if (this.#barrier === barrier) this.#barrier = undefined;
+    });
+    this.#barrier = barrier;
+  }
+
+  async #inTurn<T>(run: () => Promise<T>): Promise<T> {
+    const previous = this.#turn;
+    let release!: () => void;
+    this.#turn = new Promise<void>((resolve) => (release = resolve));
+    await previous;
+    try {
+      while (this.#barrier) await this.#barrier;
+      await this.#slice();
+      return await run();
+    } finally {
+      release();
+    }
+  }
+
+  /** Yield to the event loop once a busy stretch passes the slice budget. */
+  async #slice(): Promise<void> {
+    const now = performance.now();
+    if (this.#busySince === undefined) {
+      this.#busySince = now;
+      setImmediate(() => (this.#busySince = undefined));
+      return;
+    }
+    if (now - this.#busySince < SLICE_MS) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (this.#busySince === undefined) {
+      this.#busySince = performance.now();
+      setImmediate(() => (this.#busySince = undefined));
+    }
+  }
+
   async #execute(
     query: AnyFunctionQuery,
     args: Record<string, unknown>,
@@ -733,19 +800,22 @@ export class FunctionQueryHost {
   ): Promise<ExecutedQuery> {
     let out: ExecutedQuery | undefined;
     for (let attempt = 0; attempt < 8; attempt++) {
-      const version = this.server.storage.version;
-      out = await executeFunctionQuery({
-        query,
-        args,
-        store: this.server.storage,
-        schema: this.server.built,
-        limits: this.#limits,
-        widen: true,
-        access: (log) => this.#access(log, actor, query),
-        actor,
-        cache,
-        written,
-        shared: !query.readsMe,
+      let version = 0;
+      out = await this.#inTurn(() => {
+        version = this.server.storage.version;
+        return executeFunctionQuery({
+          query,
+          args,
+          store: this.server.storage,
+          schema: this.server.built,
+          limits: this.#limits,
+          widen: true,
+          access: (log) => this.#access(log, actor, query),
+          actor,
+          cache,
+          written,
+          shared: !query.readsMe,
+        });
       });
       if (this.server.storage.version === version) return out;
     }

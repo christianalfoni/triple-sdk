@@ -24,7 +24,7 @@ That runs `load/drive.ts`. Convex and Triplit start from `docker-compose.yml` wh
 
 ## Systems
 
-- **triple-sdk**: `load/triple-serve.ts`, SQLite with WAL and `synchronous=FULL`, so every commit waits for an fsync. Run twice: the read rule checks team membership rows (`triple-sdk`), or the team comes from the sign-in (`triple-sdk claim`), as Triplit's rule does.
+- **triple-sdk**: `load/triple-serve.ts`, SQLite with WAL. A write is acked and shown only after its WAL is fsynced; the fsync runs off the main thread. Run twice: the read rule checks team membership rows (`triple-sdk`), or the team comes from the sign-in (`triple-sdk claim`), as Triplit's rule does.
 - **Convex**: the self-hosted image. The functions are `convex/issues.ts`, and each client presents an RS256 JWT.
 - **Triplit**: the server image pinned by digest in `docker-compose.yml`, with `@triplit/client` 1.0.50. The schema and permissions are `load/triplit-schema.ts`, and each client presents a user token.
 

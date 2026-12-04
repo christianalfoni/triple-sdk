@@ -191,12 +191,48 @@ async function testSelectedPrefetch(): Promise<void> {
   check("…and returns every row", Array.isArray((selected as { result?: unknown[] }).result) && (selected as { result: unknown[] }).result.length === 50);
 }
 
+/**
+ * Query runs started together let the event loop in between them. A run never
+ * waits on I/O, so 20 first runs started at once used to finish as one block:
+ * with 200 clients connecting, the server stopped answering for 100 to 200 ms.
+ */
+async function testRunsYield(): Promise<void> {
+  const AppSchema = Schema.configure();
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db, _ctx, args: { team: string }) => db.issues.where({ team: args.team }).select({ title: true }));
+  const server = new TripleServer({
+    app,
+    queries: defineRegistry({ [titles.hash]: titles }),
+    fnLimits: { maxReads: 1_000_000, maxMs: 60_000 },
+  });
+  const seed = server.transaction();
+  for (let team = 0; team < 20; team++) {
+    for (let index = 0; index < 2_000; index++) {
+      const row = seed.edit(Issue, `issue_${team}_${index}`);
+      row.title = `Issue ${index}`;
+      row.team = `team_${team}`;
+    }
+  }
+  server.commit(seed);
+  let finished = 0;
+  const runs = Array.from({ length: 20 }, (_, team) =>
+    server.functions
+      .watch({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: { team: `team_${team}` }, watch: true }, "x")
+      .then(() => finished++),
+  );
+  const atFirstTurn = await new Promise<number>((resolve) => setImmediate(() => resolve(finished)));
+  await Promise.all(runs);
+  check("the event loop gets a turn while 20 runs are pending", atFirstTurn < 20, `${atFirstTurn} of 20 had finished`);
+}
+
 export async function testEfficiency(): Promise<void> {
   console.log("efficiency");
   await testWriteOnlyRoles();
   await testUnusedAuthFields();
   await testWidenedCoverage();
   await testSelectedPrefetch();
+  await testRunsYield();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

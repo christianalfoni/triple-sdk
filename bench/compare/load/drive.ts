@@ -1,5 +1,5 @@
 /**
- * Sustained-load comparison: triple-sdk (SQLite WAL, synchronous=FULL),
+ * Sustained-load comparison: triple-sdk (SQLite WAL, each commit fsynced before its ack),
  * Convex self-hosted, Triplit. Four client processes. Loopback, then a
  * tc-netem proxy. Three runs. No estimated numbers.
  */
@@ -364,7 +364,7 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
     GRANT: grant,
     STALL_LOG: stallLog,
   });
-  const note = "SQLite on disk, journal_mode=WAL, synchronous=FULL. WebSocket. Four client processes. 20 teams × 500 issues. 200 subscribers. 4 writers, one every 500ms, for 12s after 4s warmup.";
+  const note = "SQLite on disk, journal_mode=WAL, each commit's WAL fsynced before it is acked or shown. WebSocket. Four client processes. 20 teams × 500 issues. 200 subscribers. 4 writers, one every 500ms, for 12s after 4s warmup.";
   const system = grant === "claim" ? "triple-sdk claim" : "triple-sdk";
   try {
     await waitReady(server, "ready ", 60_000);
@@ -707,18 +707,18 @@ function markdown(rows: RunRow[]): string {
     "",
     "### Still not the same",
     "",
-    "triple-sdk commits wait for a SQLite WAL flush (`journal_mode=WAL`, `synchronous=FULL`, so every commit fsyncs). Triplit's server SQLite adapter sets `journal_mode=WAL` and `synchronous=NORMAL`: in WAL mode that fsyncs at checkpoint, not on each commit, so a power loss can roll back recent commits. Convex's self-hosted `SqlitePersistence::new` does not set either pragma, so it keeps SQLite's default rollback journal and `synchronous=FULL` (an fsync of the journal on commit). This harness does not change their pragmas. Convex's query concurrency cap is raised from 16 to 2048, and mutations from the image default to 128. Each Convex client presents an RS256 JWT. The queries and the status mutation look up that user in the members table and refuse a team they are not in. Each Triplit client presents a user token whose `sub` is that user. The issues permission rule is an exists-check against members for that `sub` and the issue's team. The seed still uses a service token, which bypasses those rules. triple-sdk's query grant checks team membership the same way. The delayed profile is a proxy: about 15ms ± 5ms on the way out and again on the way back (~30ms extra RTT), not a delay on the server's own NIC. Dataset is 10,000 issues and 200 subscribers. A 100,000-issue herd with thousands of sockets did not fit the runner last time Convex was measured. The faster row is one 8s probe at 50ms between writes (about 80 writes/s), not a measured saturation point. Client processes are four Node workers for every system. triple-sdk CPU is the process.cpuUsage delta over the run, in milliseconds of user plus system time. Container CPU is the peak `docker stats` percentage during the run, and container RSS is the peak of those samples. triple-sdk RSS is the peak of the server's own `process.memoryUsage().rss`, read from its `/stat` endpoint every 500 ms and at the end of the run; it leaves out the OS page cache, which the container figure includes.",
+    "triple-sdk acks and shows a write only after its WAL is fsynced (`journal_mode=WAL`; SQLite runs at `synchronous=NORMAL` and the server fdatasyncs the WAL itself, off the main thread, which is what `synchronous=FULL` does on each commit). Triplit's server SQLite adapter sets `journal_mode=WAL` and `synchronous=NORMAL`: in WAL mode that fsyncs at checkpoint, not on each commit, so a power loss can roll back recent commits. Convex's self-hosted `SqlitePersistence::new` does not set either pragma, so it keeps SQLite's default rollback journal and `synchronous=FULL` (an fsync of the journal on commit). This harness does not change their pragmas. Convex's query concurrency cap is raised from 16 to 2048, and mutations from the image default to 128. Each Convex client presents an RS256 JWT. The queries and the status mutation look up that user in the members table and refuse a team they are not in. Each Triplit client presents a user token whose `sub` is that user. The issues permission rule is an exists-check against members for that `sub` and the issue's team. The seed still uses a service token, which bypasses those rules. triple-sdk's query grant checks team membership the same way. The delayed profile is a proxy: about 15ms ± 5ms on the way out and again on the way back (~30ms extra RTT), not a delay on the server's own NIC. Dataset is 10,000 issues and 200 subscribers. A 100,000-issue herd with thousands of sockets did not fit the runner last time Convex was measured. The faster row is one 8s probe at 50ms between writes (about 80 writes/s), not a measured saturation point. Client processes are four Node workers for every system. triple-sdk CPU is the process.cpuUsage delta over the run, in milliseconds of user plus system time. Container CPU is the peak `docker stats` percentage during the run, and container RSS is the peak of those samples. triple-sdk RSS is the peak of the server's own `process.memoryUsage().rss`, read from its `/stat` endpoint every 500 ms and at the end of the run; it leaves out the OS page cache, which the container figure includes.",
     "",
     "### Write breakdown",
     "",
-    "triple-sdk only, from the server process. `queue` is how long a write sat before its flush. `wal` is the SQLite COMMIT, which is the fsync under synchronous=FULL. `batch` is how many writes shared that flush. `rerun` is one affected query. `send` is the fan-out socket writes.",
+    "triple-sdk only, from the server process. `queue` is how long a write sat before its flush. `wal` is the SQLite COMMIT, on the main thread. `fsync` is the WAL flush that makes it durable, on a libuv thread; acks and updates wait for it. `batch` is how many writes shared that flush. `rerun` is one affected query. `send` is the fan-out socket writes.",
     "",
   );
   for (const row of rows) {
     if (!row.trace) continue;
     const t = row.trace;
     lines.push(
-      `**${row.system} ${row.profile}.** flushes ${t.batchN ?? 0}, batch p50 ${t.batchP50 ?? 0} (max ${t.batchMax ?? 0}), queue p50 ${t.queueP50 ?? 0} ms p99 ${t.queueP99 ?? 0} ms, wal p50 ${t.walP50 ?? 0} ms p99 ${t.walP99 ?? 0} ms, prepare p50 ${t.prepareP50 ?? 0} ms, mutation p50 ${t.mutationP50 ?? 0} ms, grant p50 ${t.grantP50 ?? 0} ms, reruns ${t.rerunN ?? 0} at p50 ${t.rerunP50 ?? 0} ms p99 ${t.rerunP99 ?? 0} ms (${t.rerunNP50 ?? 0} queries per walk), fn encode p50 ${t.fnEncodeP50 ?? 0} ms p99 ${t.fnEncodeP99 ?? 0} ms, delta encode p50 ${t.encodeP50 ?? 0} ms, send p50 ${t.sendP50 ?? 0} ms to ${t.sendNP50 ?? 0} sockets.`,
+      `**${row.system} ${row.profile}.** flushes ${t.batchN ?? 0}, batch p50 ${t.batchP50 ?? 0} (max ${t.batchMax ?? 0}), queue p50 ${t.queueP50 ?? 0} ms p99 ${t.queueP99 ?? 0} ms, wal p50 ${t.walP50 ?? 0} ms p99 ${t.walP99 ?? 0} ms, fsync p50 ${t.fsyncP50 ?? 0} ms p99 ${t.fsyncP99 ?? 0} ms, prepare p50 ${t.prepareP50 ?? 0} ms, mutation p50 ${t.mutationP50 ?? 0} ms, grant p50 ${t.grantP50 ?? 0} ms, reruns ${t.rerunN ?? 0} at p50 ${t.rerunP50 ?? 0} ms p99 ${t.rerunP99 ?? 0} ms (${t.rerunNP50 ?? 0} queries per walk), fn encode p50 ${t.fnEncodeP50 ?? 0} ms p99 ${t.fnEncodeP99 ?? 0} ms, delta encode p50 ${t.encodeP50 ?? 0} ms, send p50 ${t.sendP50 ?? 0} ms to ${t.sendNP50 ?? 0} sockets.`,
       "",
     );
   }
@@ -814,7 +814,7 @@ const docker = await dockerOk();
 if (!docker) {
   rows.push(missed("convex", "loopback", new Error("docker info failed"), "No containers were started."));
   rows.push(missed("triplit", "loopback", new Error("docker info failed"), "No containers were started."));
-  const tripleNote = "SQLite file, WAL, synchronous=FULL (commit waits for the WAL flush). WebSocket. Clients are four Node processes. Function-query maxMs is the library default, 100.";
+  const tripleNote = "SQLite file, WAL, each commit's WAL fsynced before its ack (off the main thread). WebSocket. Clients are four Node processes. Function-query maxMs is the library default, 100.";
   try {
     const measured = await phaseStep("triple-sdk loopback", 6 * 60 * 1000, triple("loopback", "member"));
     rows.push(...measured.map((row) => ({ ...row, note: `${tripleNote} Grant reads team membership.` })));
@@ -829,7 +829,7 @@ if (!docker) {
     rows.push(missed("triple-sdk", "loopback", error, tripleNote));
   }
 } else {
-  const tripleNote = "SQLite file, WAL, synchronous=FULL (commit waits for the WAL flush). WebSocket. Clients are four Node processes. Function-query maxMs is the library default, 100.";
+  const tripleNote = "SQLite file, WAL, each commit's WAL fsynced before its ack (off the main thread). WebSocket. Clients are four Node processes. Function-query maxMs is the library default, 100.";
   try {
     const measured = await phaseStep("triple-sdk loopback", 6 * 60 * 1000, triple("loopback", "member"));
     rows.push(...measured.map((row) => ({ ...row, note: `${tripleNote} Grant reads team membership.` })));

@@ -35,7 +35,15 @@ export interface StorageAdapter {
    * can. Each entry is still its own log version. Null means that delta changed
    * nothing. Absent adapters fall back to `apply` once per delta.
    */
-  applyMany?(items: readonly { delta: Delta; actor: Id }[]): (LogEntry | null)[];
+  applyMany?(items: readonly { delta: Delta; actor: Id }[], options?: { defer?: boolean }): (LogEntry | null)[];
+  /**
+   * Make every commit so far durable. An adapter that has it commits with
+   * `applyMany(items, { defer: true })` without waiting for the disk, and this
+   * waits for it off the main thread. Nothing that depends on those commits
+   * (an ack, an update, a query run) may leave before it resolves. Without
+   * `defer`, a commit is durable when it returns.
+   */
+  sync?(): Promise<void>;
   /**
    * Every entry with `version > since` — the catch-up primitive (SPEC §7.3).
    *
