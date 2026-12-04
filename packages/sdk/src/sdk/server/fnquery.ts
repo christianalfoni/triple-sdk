@@ -37,7 +37,6 @@ import {
   executeFunctionQuery,
   executionKey,
   hashResult,
-  overlapsReadSet,
   parseWireHash,
   keyAV,
   keyAVA,
@@ -310,14 +309,26 @@ export class FunctionQueryHost {
     }
   }
 
-  /** A membership write changes who an actor is. Move their watches onto the new class. */
+  /**
+   * A membership write changes who an actor is. Move their watches onto the new class.
+   * The seed commit is deferred until subscribers have registered grants, so this
+   * runs once against every connected actor. The delta is grouped once; each
+   * actor is then a hash lookup, not another walk of the commit.
+   */
   async #moveClasses(delta: Delta): Promise<void> {
+    const changes = writeChanges(delta);
+    if (changes.length === 0) return;
+    const actors = this.#grantCandidates(changes);
+    for (const actor of this.#grantRanges) {
+      if (actors.has(actor)) continue;
+      const grant = this.#grants.get(actor);
+      if (grant && this.#rangesHit(grant.deps, changes)) actors.add(actor);
+    }
     const moved: { actor: Id; next: { key: string; deps: SealedReadSet } }[] = [];
-    for (const actor of this.#grantCandidates(delta)) {
+    for (const actor of actors) {
       const grant = this.#grants.get(actor);
       if (!grant) continue;
       if (grant.deps.keys.size === 0 && grant.deps.ranges.length === 0) continue;
-      if (!overlapsReadSet(grant.deps, delta)) continue;
       const next = this.#computeGrants(actor);
       if (next.key === grant.key) {
         this.#setGrant(actor, next);
@@ -332,15 +343,25 @@ export class FunctionQueryHost {
     }
   }
 
-  /** Actors whose grant deps share a key with this write. */
-  #grantCandidates(delta: Delta): Set<Id> {
-    const out = new Set<Id>(this.#grantRanges);
+  #rangesHit(read: SealedReadSet, changes: ReturnType<typeof writeChanges>): boolean {
+    for (const change of changes) {
+      for (const range of read.ranges) {
+        if (range.predicate !== change.attribute) continue;
+        if (change.values.some((value) => encodedInRange(value, range))) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Actors whose grant deps share a point key with this write. Ranges are separate. */
+  #grantCandidates(changes: ReturnType<typeof writeChanges>): Set<Id> {
+    const out = new Set<Id>();
     const add = (key: string) => {
       const actors = this.#grantByKey.get(key);
       if (!actors) return;
       for (const actor of actors) out.add(actor);
     };
-    for (const change of writeChanges(delta)) {
+    for (const change of changes) {
       add(KEY_ALL);
       add(keyE(change.entity));
       add(keyEA(change.entity, change.attribute));

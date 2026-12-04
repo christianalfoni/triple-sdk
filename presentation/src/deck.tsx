@@ -679,7 +679,7 @@ function Presence() {
 function Scale(step: number) {
   const events = [
     ["1", "Write, as the herd grows", "One shared execution. Re-runs stay 1. Time until the watch shows the write. The ack returns first."],
-    ["2", "Time until every watch is ready", "This machine. The query runs 20 times, one per team. 10,000 hits the 20,000-read cap."],
+    ["2", "Time until every watch is ready", "This machine. The query runs 20 times, one per team. Ready time grows with the herd."],
     ["3", "A key that was not read", "fn:bench, separate from the herd. A missed key is 0 re-runs. A membership role is 1 re-run."],
   ];
   const write: [string, string, string, number, number][] = [
@@ -689,10 +689,10 @@ function Scale(step: number) {
     ["10,000", "10.27", "56.65", 18, 100],
   ];
   const ready: [string, string, string, number, number][] = [
-    ["100", "164.85", "168.48", 1, 1],
-    ["1,000", "4,272", "4,294", 4, 5],
-    ["5,000", "95,293", "95,395", 100, 100],
-    ["10,000", "—", "—", 0, 0],
+    ["100", "41.05", "46.50", 3, 3],
+    ["1,000", "162.14", "185.50", 12, 13],
+    ["5,000", "701.51", "811.29", 51, 59],
+    ["10,000", "1,191.78", "1,382.03", 86, 100],
   ];
   const rows = step === 1 ? ready : write;
   const tone = step === 1 ? "blue" : "mint";

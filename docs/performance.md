@@ -87,7 +87,7 @@ Joining a stream does not message the other streams. Presence notifies only the 
 | 5,000 | 1,164.59 ms | 1,248.03 ms | 4.20 ms | 6.20 ms | 1 | 23.82 | 458.2 MB | 481.5 MB | 1,250 / 1,250 |
 | 10,000 | 2,120.47 ms | 2,238.77 ms | 10.27 ms | 56.65 ms | 1 | 144.98 | 605.2 MB | 609.0 MB | 2,500 / 2,500 |
 
-Node v22.23.5, on the faster machine that produced the table above. `yjs` is installed for collaborative text and is not on this path. Every subscriber became ready. Every team-0 sample updated. Re-runs stay 1 because the 50 members of the written team share one execution. The table below is a different machine: one GitHub-hosted runner.
+Node v22.23.5. An earlier run of this same herd: every subscriber became ready, and every team-0 sample updated. Re-runs stay 1 because the 50 members of the written team share one execution. The ready times in the section below, measured on this machine after the class check was fixed, follow the same slope and sit a little under these. The GitHub table further down is a different machine: one hosted runner. `yjs` is installed for collaborative text and is not on this path.
 
 ### Painting the first result
 
@@ -102,7 +102,26 @@ Same herd, measured again on this machine (Node v22.23.5), one process per size.
 | 5,000 | 98,976.94 ms | 95,410.86 ms | 98,859.81 ms | 95,292.86 ms | 98,963.78 ms | 95,395.02 ms | 5,020 | 20 | 5,000 | 5,000 |
 | 10,000 | 421,102.21 ms | 410,951.94 ms | 420,903.04 ms | 410,734.42 ms | 421,081.17 ms | 410,930.94 ms | 20 | 20 | 0 | 0 |
 
-At 100, 1,000, and 5,000 every watch confirmed with the right count. The query runs 20 times, once per team. At 5,000 that is about 3.6 seconds less wall than the re-run, out of about 99 seconds. The rest is opening the clients and storing the synced triples. At 1,000 the two walls differ by about 100 ms, inside the run-to-run spread. At 10,000 the server query reads 20,001 triples, past the limit of 20,000, and every watch settles on that error. Confirmed stays 0. The server raises before a result exists, so the execution count stays at the 20 server attempts.
+At 100, 1,000, and 5,000 every watch confirmed with the right count. The query runs 20 times, once per team. Painting removed the per-subscriber re-run (120 executions down to 20 at 100 subscribers) and about 3.6 seconds at 5,000, out of about 99 seconds. The wall above still climbs with the square of the herd. That cost is the next section. At 10,000 in this table the server query read 20,001 triples, past the limit of 20,000, so confirmed stays 0.
+
+### The herd was walking the seed once per subscriber
+
+A CPU profile of 1,000 subscribers (about 4.6 s) put roughly 3 s in `#moveClasses`. The seed commit's follow-up yields once, and by then every subscriber has registered a grant. For each of those actors, `overlapsReadSet` grouped the entire seed delta again. That is one walk of every seeded triple per connected actor. The same profile's client apply path was a few tens of milliseconds.
+
+The membership role did the other half. `team.members.user.auth` answered "is this caller a member?" by reading every member of the team, once per issue. The read set gained one key per teammate (40 keys at 200 subscribers, 80 at 1,000). At 10,000 subscribers each team has 500 members and 25 issues, and 25 × 500 member reads crosses the 20,000 cap. The cap is a real guard. Hitting it here was the check, amplified by a bench that makes every subscriber a member. A 500-person team is a fair herd, so the bench stays. The check now resolves the caller's own team and compares it to the issue's team. A 500-member watch returns the open count, and the covered-key list stays at 31.
+
+After that, a profile of 2,000 subscribers shows `#moveClasses` at about 6 ms and the ready path in client triple apply and subscribe. Covered keys stay 31 at every size. Executions stay 20. The seed, which sits outside the ready clock, was still the large bucket: each `tx.edit` field write scanned every triple already staged in that transaction. At 10,000 subscribers that scan was 17.8 s. Staged adds are now indexed by subject and predicate, and the same seed is 173 ms. That is the harness building one transaction, and it is what any bulk `commit` paid.
+
+Wall below is the subscribe loop plus the wait until every `ready` settles. It does not include seeding. Seed, the loop, and the wait after the loop are split out so the harness is visible. Confirmed is watches at `confirmed` whose value is 25. Before is the paint-only herd above. After is this fix.
+
+| subscribers | wall before | wall after | p50 before | p50 after | p99 before | p99 after | executions | confirmed before | confirmed after | seed | loop | wait |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 171.03 ms | 49.01 ms | 164.85 ms | 41.05 ms | 168.48 ms | 46.50 ms | 20 | 100 | 100 | 7.9 ms | 9.5 ms | 39.5 ms |
+| 1,000 | 4,299.05 ms | 189.75 ms | 4,272.06 ms | 162.14 ms | 4,293.50 ms | 185.50 ms | 20 | 1,000 | 1,000 | 27.6 ms | 52.0 ms | 137.7 ms |
+| 5,000 | 95,410.86 ms | 823.68 ms | 95,292.86 ms | 701.51 ms | 95,395.02 ms | 811.29 ms | 20 | 5,000 | 5,000 | 90.5 ms | 199.9 ms | 623.8 ms |
+| 10,000 | 410,951.94 ms | 1,402.62 ms | 410,734.42 ms | 1,191.78 ms | 410,930.94 ms | 1,382.03 ms | 20 | 0 | 10,000 | 173.3 ms | 347.5 ms | 1,055.1 ms |
+
+From 5,000 to 10,000 the wall goes from 824 ms to 1,403 ms. At 10,000 the subscribe loop is 348 ms of that 1,403 ms, and seeding is 173 ms that the ready clock does not include. The slide uses these p50 and p99 values. They are the same metric as the 2.1 s table above, on this machine, with the per-subscriber walk gone. That earlier table tracks this one within about 1.7× at every size.
 
 ### Same runner, one-write herd
 

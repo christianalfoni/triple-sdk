@@ -158,6 +158,7 @@ async function main(): Promise<void> {
   await testNestedWhere();
   await testCoverage();
   await testFirstPaint();
+  await testLargeMembership();
   await testMutations();
   await testCollab();
   console.log("\nfunction queries: all checks passed");
@@ -1642,6 +1643,79 @@ async function testCoverage(): Promise<void> {
   await testWarm(server);
   await testReconnect(server);
   await testPersistence(server);
+}
+
+async function testLargeMembership(): Promise<void> {
+  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  type TeamFields = {
+    name: FieldBuilder<"string", false, false>;
+    members: ManyBuilder<MemberFields, "team">;
+  };
+  type MemberFields = {
+    team: FieldBuilder<"ref", false, false, TeamFields>;
+    user: FieldBuilder<"ref", false, false, typeof User>;
+  };
+  const Team: TeamFields = auth.from({
+    name: Schema.string(),
+    members: Schema.many((): MemberFields => Member, "team"),
+  });
+  const Member: MemberFields = auth.from({
+    team: Schema.ref((): TeamFields => Team),
+    user: Schema.ref(User),
+  });
+  const Issue = auth.from({
+    title: Schema.string(),
+    status: Schema.string(),
+    team: Schema.ref(Team),
+  })
+    .roles({ member: "team.members.user.auth" })
+    .rules({ read: ["member"], update: ["member"] });
+  const accessApp = auth.define({ user: User, team: Team, member: Member, issue: Issue });
+  const openCount = accessApp.query(async (db, _ctx, args: { team: { _id: string } }) => {
+    const open = await db.issues.where({ team: args.team, status: Query.not("done") });
+    return open.length;
+  });
+  const server = new TripleServer({
+    schema: accessApp.schema,
+    queries: defineRegistry({ [openCount.hash]: openCount }),
+  });
+  const tx = server.transaction();
+  tx.edit(Team, "team_0").name = "Zero";
+  for (let index = 0; index < 25; index++) {
+    const issue = tx.edit(Issue, `issue_${index}`);
+    issue.title = `Issue ${index}`;
+    issue.status = "open";
+    issue.team = { _id: "team_0" };
+  }
+  for (let index = 0; index < 500; index++) {
+    tx.edit(accessApp.$Auth, `$Auth_${index}`).isAdmin = false;
+    tx.edit(User, `user_${index}`).name = `User ${index}`;
+    tx.edit(User, `user_${index}`).auth = { _id: `$Auth_${index}` };
+    const member = tx.edit(Member, `member_${index}`);
+    member.team = { _id: "team_0" };
+    member.user = { _id: `user_${index}` };
+  }
+  tx.edit(accessApp.$Auth, "$Auth_out").isAdmin = false;
+  tx.edit(User, "user_out").name = "Out";
+  tx.edit(User, "user_out").auth = { _id: "$Auth_out" };
+  server.commit(tx);
+  const request = {
+    kind: "fn" as const,
+    schema: accessApp.schema.hash,
+    hash: openCount.hash,
+    args: { team: { _id: "team_0" } },
+    watch: true,
+  };
+  const watched = await server.functions.watch(request, "$Auth_0");
+  check("a 500-member team still returns the open count", watched.result === 25, JSON.stringify(watched.result));
+  check(
+    "the read set stays on the caller, not every teammate",
+    (watched.covered?.length ?? 999) < 80,
+    String(watched.covered?.length),
+  );
+  const outsider = await server.functions.watch(request, "$Auth_out");
+  check("a non-member of the large team sees nothing", outsider.result === 0, JSON.stringify(outsider.result));
 }
 
 async function testFirstPaint(): Promise<void> {

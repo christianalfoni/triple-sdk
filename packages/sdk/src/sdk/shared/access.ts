@@ -214,6 +214,36 @@ function rowOf(store: Readable, entity: EntityDef, subject: Id): { _id: string; 
 }
 
 function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): boolean {
+  const manyAt = path.steps.findIndex((step) => step.kind === "many");
+  // A many-hop is "the caller's team", not "every member of the team". Walking
+  // the members from the row reads one triple per teammate, per row.
+  if (manyAt === -1) return holdsForward(store, path, authId, subject);
+  const anchors = anchorIds(store, path, authId);
+  if (anchors.size === 0) return false;
+  for (const id of forwardToMany(store, path, subject, manyAt)) {
+    if (anchors.has(id)) return true;
+  }
+  return false;
+}
+
+/** Steps before the first many-hop. No many-hop means the subject itself is the anchor. */
+function forwardToMany(store: Readable, path: CompiledPath, subject: Id, manyAt: number): Set<string> {
+  let ids = new Set<string>([subject]);
+  for (let index = 0; index < manyAt; index++) {
+    const step = path.steps[index];
+    if (!step || step.kind !== "ref") return new Set();
+    const next = new Set<string>();
+    for (const id of ids) {
+      const value = refId(point(store, id, step.predicate));
+      if (value) next.add(value);
+    }
+    ids = next;
+    if (ids.size === 0) return ids;
+  }
+  return ids;
+}
+
+function holdsForward(store: Readable, path: CompiledPath, authId: Id, subject: Id): boolean {
   let ids = new Set<string>([subject]);
   for (const step of path.steps) {
     const next = new Set<string>();
