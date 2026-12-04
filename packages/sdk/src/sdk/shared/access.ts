@@ -4,8 +4,10 @@
  * A role is an explicit path that ends on a `$Auth` ref (`"author.auth"`,
  * `"team.members.user.auth"`), compared with `auth._id`, or `"$auth.isAdmin"`
  * when that auth field is boolean. There is no search past the last segment.
- * Callers with the same auth fields and the same resolved many-paths share
- * one execution. A direct path adds the caller id only when the auth booleans
+ * Callers with the same auth fields and the same anchor ids share one
+ * execution. A many-hop resolves backwards from $Auth through the indexes,
+ * so the anchor is the caller's own rows (every team they belong to, at
+ * whatever depth the path names). A direct path adds the caller id only when the auth booleans
  * alone do not grant the read. A `where` on a rule entry is not part of that
  * key: it filters the real row, and it is never tried against a blank one.
  */
@@ -214,6 +216,55 @@ function rowOf(store: Readable, entity: EntityDef, subject: Id): { _id: string; 
 }
 
 function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): boolean {
+  const manyAt = path.steps.findIndex((step) => step.kind === "many");
+  // No many-hop: one forward walk from this row to $Auth. A many-hop is the
+  // caller's own rows, found by walking the path backwards from $Auth through
+  // the indexes. The row holds the role when its walk down to that hop lands
+  // in the set. The set is per caller, so every row of the query reuses it.
+  if (manyAt === -1) return holdsForward(store, path, authId, subject);
+  const anchors = cachedAnchors(store, path, authId);
+  if (anchors.size === 0) return false;
+  for (const id of forwardToMany(store, path, subject, manyAt)) {
+    if (anchors.has(id)) return true;
+  }
+  return false;
+}
+
+const anchorCache = new WeakMap<object, Map<string, Set<string>>>();
+
+function cachedAnchors(store: Readable, path: CompiledPath, authId: Id): Set<string> {
+  let cache = anchorCache.get(store);
+  if (!cache) anchorCache.set(store, (cache = new Map()));
+  const key = `${authId}\u0000${pathKey(path)}`;
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const ids = anchorIds(store, path, authId);
+  cache.set(key, ids);
+  return ids;
+}
+
+function pathKey(path: CompiledPath): string {
+  return `${path.authPredicate}\u0000${path.steps.map((step) => `${step.kind}:${step.predicate}`).join("\u0000")}`;
+}
+
+/** Steps before the first many-hop. No many-hop means the subject itself is the anchor. */
+function forwardToMany(store: Readable, path: CompiledPath, subject: Id, manyAt: number): Set<string> {
+  let ids = new Set<string>([subject]);
+  for (let index = 0; index < manyAt; index++) {
+    const step = path.steps[index];
+    if (!step || step.kind !== "ref") return new Set();
+    const next = new Set<string>();
+    for (const id of ids) {
+      const value = refId(point(store, id, step.predicate));
+      if (value) next.add(value);
+    }
+    ids = next;
+    if (ids.size === 0) return ids;
+  }
+  return ids;
+}
+
+function holdsForward(store: Readable, path: CompiledPath, authId: Id, subject: Id): boolean {
   let ids = new Set<string>([subject]);
   for (const step of path.steps) {
     const next = new Set<string>();
@@ -236,32 +287,39 @@ function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): bo
   return false;
 }
 
-/** The ids just above the many-hop: the teams a caller belongs to, not every row. */
+/**
+ * Walk the path backwards from $Auth to the first many-hop.
+ *
+ * `team.members.user.auth` is: users whose `auth` is the caller, members whose
+ * `user` is one of those, then each member's team. The issue holds the role
+ * when its `team` is in that set. A longer path, or a second many-hop, is the
+ * same walk: a ref is an index lookup of who points here, a many-hop reads the
+ * ref stored on the child. Callers in several teams get every team.
+ */
 function anchorIds(store: Readable, path: CompiledPath, authId: Id, deps?: Set<string>): Set<string> {
   const manyAt = path.steps.findIndex((step) => step.kind === "many");
-  const encoded = encodeValue({ _id: authId });
-  deps?.add(keyAV(path.authPredicate, encoded));
+  if (manyAt === -1) return new Set();
+  deps?.add(keyAV(path.authPredicate, encodeValue({ _id: authId })));
   let ids = new Set<string>();
   for (const [subject] of store.match([undefined, path.authPredicate, { _id: authId }])) ids.add(subject);
-  for (let index = path.steps.length - 1; index > manyAt; index--) {
+  for (let index = path.steps.length - 1; index >= manyAt && ids.size > 0; index--) {
     const step = path.steps[index]!;
     const next = new Set<string>();
-    if (step.kind !== "ref") continue;
-    for (const id of ids) {
-      deps?.add(keyAV(step.predicate, encodeValue({ _id: id })));
-      for (const [parent] of store.match([undefined, step.predicate, { _id: id }])) next.add(parent);
+    if (step.kind === "ref") {
+      for (const id of ids) {
+        deps?.add(keyAV(step.predicate, encodeValue({ _id: id })));
+        for (const [parent] of store.match([undefined, step.predicate, { _id: id }])) next.add(parent);
+      }
+    } else {
+      for (const id of ids) {
+        deps?.add(keyEA(id, step.predicate));
+        const value = refId(point(store, id, step.predicate));
+        if (value) next.add(value);
+      }
     }
     ids = next;
   }
-  const many = path.steps[manyAt];
-  if (!many || many.kind !== "many") return ids;
-  const parents = new Set<string>();
-  for (const id of ids) {
-    deps?.add(keyEA(id, many.predicate));
-    const value = refId(point(store, id, many.predicate));
-    if (value) parents.add(value);
-  }
-  return parents;
+  return ids;
 }
 
 function compileRole(root: EntityDef, path: string): CompiledRole {

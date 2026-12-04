@@ -12,6 +12,7 @@ import {
   canonicalJson,
   executeFunctionQuery,
   overlapsReadSet,
+  readSetFromCovered,
   resolveFnLimits,
   wireHash,
   type ExecutedQuery,
@@ -44,6 +45,8 @@ export type FnLiveHost = {
   /** Nothing synced and nothing pending: a local run cannot be covered. */
   empty(): boolean;
   pendingCount(): number;
+  /** A pending optimistic delta touches this read set. */
+  pendingOverlaps(read: SealedReadSet): boolean;
   connect(): void;
   request(message: FnRequestMessage): Promise<FnResultMessage>;
   unwatch(message: FnUnwatchMessage): Promise<void>;
@@ -228,13 +231,30 @@ export class FunctionLive<Result> {
       this.#takeSync(response);
       this.#serverResult = response.result as Result;
       this.#serverJson = canonicalJson(response.result);
-      await this.#rerun("server");
-      if (this.#closed || this.status === "error") {
-        this.#settle();
-        return;
+      // The triples are stored either way. With nothing pending that touches
+      // this read set, the server result is already the answer: index the
+      // covered keys and paint it. A later update does the same when the cover
+      // is unchanged. An overlapping optimistic write still re-runs locally so
+      // the pending layer stays applied.
+      const read = readSetFromCovered(response.covered, response.widened === true);
+      const affects = response.covered !== undefined
+        ? this.#host.pendingOverlaps(read)
+        : this.#host.pendingCount() > 0;
+      if (response.covered !== undefined && !affects) {
+        this.#read = read;
+        this.#host.reindex(this, read);
+        this.status = "confirmed";
+        this.error = undefined;
+        this.#assign(response.result as Result, false);
+      } else {
+        await this.#rerun("server");
+        if (this.#closed || this.status === "error") {
+          this.#settle();
+          return;
+        }
+        if (this.#host.pendingCount() === 0) this.status = "confirmed";
+        this.error = undefined;
       }
-      if (this.#host.pendingCount() === 0) this.status = "confirmed";
-      this.error = undefined;
     } catch (cause) {
       if (this.#closed) return;
       this.status = cause instanceof SchemaMismatchError ? "outdated" : "error";

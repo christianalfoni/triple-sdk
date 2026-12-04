@@ -348,6 +348,37 @@ export function coveredKeys(read: SealedReadSet): string[] {
   return keys;
 }
 
+/**
+ * Inverse of `coveredKeys`. The first server payload carries these strings and
+ * the result, so the client can index the watch without executing the query.
+ * An empty bound was omitted. Point keys are everything that is not a range.
+ */
+export function readSetFromCovered(covered: readonly string[] | undefined, widened = false): SealedReadSet {
+  const keys = new Set<string>();
+  const ranges: (EncodedRange & { predicate: string })[] = [];
+  for (const key of covered ?? []) {
+    if (key.startsWith("rg\u0000")) {
+      const parts = key.split("\u0000");
+      const predicate = parts[1];
+      if (!predicate) continue;
+      const gt = parts[2] ?? "";
+      const gte = parts[3] ?? "";
+      const lt = parts[4] ?? "";
+      const lte = parts[5] ?? "";
+      ranges.push({
+        predicate,
+        ...(gt ? { gt } : {}),
+        ...(gte ? { gte } : {}),
+        ...(lt ? { lt } : {}),
+        ...(lte ? { lte } : {}),
+      });
+      continue;
+    }
+    keys.add(key);
+  }
+  return { keys, ranges, widened };
+}
+
 /** Does this delta touch any key in the read set? No-op replaces do not. */
 export function overlapsReadSet(
   read: SealedReadSet,

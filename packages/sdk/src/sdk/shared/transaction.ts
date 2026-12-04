@@ -100,6 +100,8 @@ export class Transaction {
   // Maps preserve insertion order, so the resulting delta is deterministic.
   readonly #added = new Map<string, Triple>();
   readonly #removed = new Map<string, Triple>();
+  /** Staged add keys by subject and predicate. A set replaces that field without scanning the whole transaction. */
+  readonly #addedFields = new Map<string, Set<string>>();
   /** What travels: intent, in order (§9.1). The delta above is only the optimistic preview. */
   readonly #operations: Operation[] = [];
 
@@ -189,8 +191,11 @@ export class Transaction {
       const key = tripleKey(triple);
       if (!this.#removed.has(key)) yield [key, triple];
     }
-    for (const [key, triple] of this.#added) {
-      if (triple[0] === subject && triple[1] === predicate) yield [key, triple];
+    const staged = this.#addedFields.get(fieldBucket(subject, predicate));
+    if (!staged) return;
+    for (const key of staged) {
+      const triple = this.#added.get(key);
+      if (triple) yield [key, triple];
     }
   }
 
@@ -200,8 +205,11 @@ export class Transaction {
     value = storedValue(fieldOf(this.schema, predicate), value);
     validateValue(fieldOf(this.schema, predicate), value, predicate);
     this.#operations.push({ op: "set", subject, predicate, value });
-    for (const [key, triple] of this.#added) {
-      if (triple[0] === subject && triple[1] === predicate) this.#added.delete(key);
+    const bucket = fieldBucket(subject, predicate);
+    const staged = this.#addedFields.get(bucket);
+    if (staged) {
+      for (const key of staged) this.#added.delete(key);
+      this.#addedFields.delete(bucket);
     }
     for (const existing of this.reader.match([subject, predicate, undefined])) {
       this.#pushRemove(existing);
@@ -298,7 +306,12 @@ export class Transaction {
   }
 
   #pushAdd(triple: Triple): this {
-    this.#added.set(tripleKey(triple), triple);
+    const key = tripleKey(triple);
+    this.#added.set(key, triple);
+    const bucket = fieldBucket(triple[0], triple[1]);
+    let staged = this.#addedFields.get(bucket);
+    if (!staged) this.#addedFields.set(bucket, (staged = new Set()));
+    staged.add(key);
     return this;
   }
 
@@ -324,6 +337,10 @@ function storedValue(field: { type: string | readonly string[] }, value: Value):
     return { _id: (value as { _id: string })._id };
   }
   return value;
+}
+
+function fieldBucket(subject: Id, predicate: string): string {
+  return `${subject}\u0000${predicate}`;
 }
 
 /** The predicates that can hold refs — the only ones a delete must sweep. */

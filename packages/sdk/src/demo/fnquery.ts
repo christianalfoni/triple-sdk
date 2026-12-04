@@ -15,9 +15,11 @@ import { TripleServer } from "../sdk/server/server.ts";
 import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import {
   FnQueryError,
+  coveredKeys,
   defineRegistry,
   overlapsReadSet,
   Query,
+  readSetFromCovered,
   wireHash,
   type SealedReadSet,
 } from "../sdk/shared/fnquery.ts";
@@ -155,6 +157,9 @@ async function main(): Promise<void> {
   await testRowCondition();
   await testNestedWhere();
   await testCoverage();
+  await testFirstPaint();
+  await testLargeMembership();
+  await testRolePaths();
   await testMutations();
   await testCollab();
   console.log("\nfunction queries: all checks passed");
@@ -1639,6 +1644,508 @@ async function testCoverage(): Promise<void> {
   await testWarm(server);
   await testReconnect(server);
   await testPersistence(server);
+}
+
+async function testLargeMembership(): Promise<void> {
+  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  type TeamFields = {
+    name: FieldBuilder<"string", false, false>;
+    members: ManyBuilder<MemberFields, "team">;
+  };
+  type MemberFields = {
+    team: FieldBuilder<"ref", false, false, TeamFields>;
+    user: FieldBuilder<"ref", false, false, typeof User>;
+  };
+  const Team: TeamFields = auth.from({
+    name: Schema.string(),
+    members: Schema.many((): MemberFields => Member, "team"),
+  });
+  const Member: MemberFields = auth.from({
+    team: Schema.ref((): TeamFields => Team),
+    user: Schema.ref(User),
+  });
+  const Issue = auth.from({
+    title: Schema.string(),
+    status: Schema.string(),
+    team: Schema.ref(Team),
+  })
+    .roles({ member: "team.members.user.auth" })
+    .rules({ read: ["member"], update: ["member"] });
+  const accessApp = auth.define({ user: User, team: Team, member: Member, issue: Issue });
+  const openCount = accessApp.query(async (db, _ctx, args: { team: { _id: string } }) => {
+    const open = await db.issues.where({ team: args.team, status: Query.not("done") });
+    return open.length;
+  });
+  const server = new TripleServer({
+    schema: accessApp.schema,
+    queries: defineRegistry({ [openCount.hash]: openCount }),
+  });
+  const tx = server.transaction();
+  tx.edit(Team, "team_0").name = "Zero";
+  for (let index = 0; index < 25; index++) {
+    const issue = tx.edit(Issue, `issue_${index}`);
+    issue.title = `Issue ${index}`;
+    issue.status = "open";
+    issue.team = { _id: "team_0" };
+  }
+  for (let index = 0; index < 500; index++) {
+    tx.edit(accessApp.$Auth, `$Auth_${index}`).isAdmin = false;
+    tx.edit(User, `user_${index}`).name = `User ${index}`;
+    tx.edit(User, `user_${index}`).auth = { _id: `$Auth_${index}` };
+    const member = tx.edit(Member, `member_${index}`);
+    member.team = { _id: "team_0" };
+    member.user = { _id: `user_${index}` };
+  }
+  tx.edit(accessApp.$Auth, "$Auth_out").isAdmin = false;
+  tx.edit(User, "user_out").name = "Out";
+  tx.edit(User, "user_out").auth = { _id: "$Auth_out" };
+  server.commit(tx);
+  const request = {
+    kind: "fn" as const,
+    schema: accessApp.schema.hash,
+    hash: openCount.hash,
+    args: { team: { _id: "team_0" } },
+    watch: true,
+  };
+  const watched = await server.functions.watch(request, "$Auth_0");
+  check("a 500-member team still returns the open count", watched.result === 25, JSON.stringify(watched.result));
+  check(
+    "the read set stays on the caller, not every teammate",
+    (watched.covered?.length ?? 999) < 80,
+    String(watched.covered?.length),
+  );
+  const outsider = await server.functions.watch(request, "$Auth_out");
+  check("a non-member of the large team sees nothing", outsider.result === 0, JSON.stringify(outsider.result));
+}
+
+async function testRolePaths(): Promise<void> {
+  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  type OrgFields = {
+    name: FieldBuilder<"string", false, false>;
+    teams: ManyBuilder<TeamFields, "org">;
+  };
+  type TeamFields = {
+    name: FieldBuilder<"string", false, false>;
+    org: FieldBuilder<"ref", false, false, OrgFields>;
+    members: ManyBuilder<MemberFields, "team">;
+  };
+  type MemberFields = {
+    team: FieldBuilder<"ref", false, false, TeamFields>;
+    user: FieldBuilder<"ref", false, false, typeof User>;
+  };
+  type ProjectFields = {
+    name: FieldBuilder<"string", false, false>;
+    team: FieldBuilder<"ref", false, false, TeamFields>;
+  };
+  const Org: OrgFields = auth.from({
+    name: Schema.string(),
+    teams: Schema.many((): TeamFields => Team, "org"),
+  });
+  const Team: TeamFields = auth.from({
+    name: Schema.string(),
+    org: Schema.ref((): OrgFields => Org),
+    members: Schema.many((): MemberFields => Member, "team"),
+  });
+  const Member: MemberFields = auth.from({
+    team: Schema.ref((): TeamFields => Team),
+    user: Schema.ref(User),
+  });
+  const Project: ProjectFields = auth.from({
+    name: Schema.string(),
+    team: Schema.ref((): TeamFields => Team),
+  });
+  const Issue = auth.from({
+    title: Schema.string(),
+    status: Schema.string(),
+    team: Schema.ref(Team),
+  })
+    .roles({ member: "team.members.user.auth" })
+    .rules({ read: ["member"] });
+  const Note = auth.from({
+    title: Schema.string(),
+    status: Schema.string(),
+    project: Schema.ref(Project),
+  })
+    .roles({ member: "project.team.members.user.auth" })
+    .rules({ read: ["member"] });
+  const Doc = auth.from({
+    title: Schema.string(),
+    status: Schema.string(),
+    org: Schema.ref(Org),
+  })
+    .roles({ member: "org.teams.members.user.auth" })
+    .rules({ read: ["member"] });
+  const rolesApp = auth.define({
+    user: User,
+    org: Org,
+    team: Team,
+    member: Member,
+    project: Project,
+    issue: Issue,
+    note: Note,
+    doc: Doc,
+  });
+  const issues = rolesApp.query(async (db) => {
+    const rows = await db.issues.where({ status: "open" });
+    return rows.map((row) => row._id).sort();
+  });
+  const notes = rolesApp.query(async (db) => {
+    const rows = await db.notes.where({ status: "open" });
+    return rows.map((row) => row._id).sort();
+  });
+  const docs = rolesApp.query(async (db) => {
+    const rows = await db.docs.where({ status: "open" });
+    return rows.map((row) => row._id).sort();
+  });
+  const server = new TripleServer({
+    schema: rolesApp.schema,
+    queries: defineRegistry({
+      [issues.hash]: issues,
+      [notes.hash]: notes,
+      [docs.hash]: docs,
+    }),
+  });
+  const tx = server.transaction();
+  tx.edit(rolesApp.$Auth, "$Auth_a").isAdmin = false;
+  tx.edit(rolesApp.$Auth, "$Auth_out").isAdmin = false;
+  tx.edit(User, "user_a").name = "Ada";
+  tx.edit(User, "user_a").auth = { _id: "$Auth_a" };
+  tx.edit(User, "user_out").name = "Out";
+  tx.edit(User, "user_out").auth = { _id: "$Auth_out" };
+  for (const index of [0, 1, 2]) {
+    tx.edit(Org, `org_${index}`).name = `Org ${index}`;
+    tx.edit(Team, `team_${index}`).name = `Team ${index}`;
+    tx.edit(Team, `team_${index}`).org = { _id: `org_${index}` };
+    tx.edit(Project, `project_${index}`).name = `Project ${index}`;
+    tx.edit(Project, `project_${index}`).team = { _id: `team_${index}` };
+    const issue = tx.edit(Issue, `issue_${index}`);
+    issue.title = `Issue ${index}`;
+    issue.status = "open";
+    issue.team = { _id: `team_${index}` };
+    const note = tx.edit(Note, `note_${index}`);
+    note.title = `Note ${index}`;
+    note.status = "open";
+    note.project = { _id: `project_${index}` };
+    const doc = tx.edit(Doc, `doc_${index}`);
+    doc.title = `Doc ${index}`;
+    doc.status = "open";
+    doc.org = { _id: `org_${index}` };
+  }
+  tx.edit(Member, "member_a0").team = { _id: "team_0" };
+  tx.edit(Member, "member_a0").user = { _id: "user_a" };
+  tx.edit(Member, "member_a1").team = { _id: "team_1" };
+  tx.edit(Member, "member_a1").user = { _id: "user_a" };
+  server.commit(tx);
+
+  const request = (query: { hash: string }) => ({
+    kind: "fn" as const,
+    schema: rolesApp.schema.hash,
+    hash: query.hash,
+    args: {},
+    watch: true,
+  });
+  const watched = await server.functions.watch(request(issues), "$Auth_a");
+  check(
+    "a caller in two teams sees both teams' issues",
+    JSON.stringify(watched.result) === JSON.stringify(["issue_0", "issue_1"]),
+    JSON.stringify(watched.result),
+  );
+  const notesResult = await server.functions.run(
+    { kind: "fn", schema: rolesApp.schema.hash, hash: notes.hash, args: {} },
+    "$Auth_a",
+  );
+  check(
+    "a deeper path sees both teams' notes",
+    JSON.stringify(notesResult.result) === JSON.stringify(["note_0", "note_1"]),
+    JSON.stringify(notesResult.result),
+  );
+  const docsResult = await server.functions.run(
+    { kind: "fn", schema: rolesApp.schema.hash, hash: docs.hash, args: {} },
+    "$Auth_a",
+  );
+  check(
+    "a second many-hop sees both orgs' docs",
+    JSON.stringify(docsResult.result) === JSON.stringify(["doc_0", "doc_1"]),
+    JSON.stringify(docsResult.result),
+  );
+  const hidden = await server.functions.run(
+    { kind: "fn", schema: rolesApp.schema.hash, hash: issues.hash, args: {} },
+    "$Auth_out",
+  );
+  check("a third team stays hidden", JSON.stringify(hidden.result) === "[]", JSON.stringify(hidden.result));
+
+  const heard: unknown[] = [];
+  server.functions.attach("$Auth_a", (message) => {
+    if (message.result !== undefined) heard.push(message.result);
+  });
+  const drop = server.transaction();
+  drop.delete("member_a1");
+  server.commit(drop);
+  await server.functions.idle();
+  check(
+    "removing a membership drops that team's issues",
+    heard.some((result) => JSON.stringify(result) === JSON.stringify(["issue_0"])),
+    JSON.stringify(heard),
+  );
+  const notesAfter = await server.functions.run(
+    { kind: "fn", schema: rolesApp.schema.hash, hash: notes.hash, args: {} },
+    "$Auth_a",
+  );
+  check(
+    "removing a membership drops the deeper path too",
+    JSON.stringify(notesAfter.result) === JSON.stringify(["note_0"]),
+    JSON.stringify(notesAfter.result),
+  );
+  const docsAfter = await server.functions.run(
+    { kind: "fn", schema: rolesApp.schema.hash, hash: docs.hash, args: {} },
+    "$Auth_a",
+  );
+  check(
+    "removing a membership drops the second many-hop too",
+    JSON.stringify(docsAfter.result) === JSON.stringify(["doc_0"]),
+    JSON.stringify(docsAfter.result),
+  );
+}
+
+async function testFirstPaint(): Promise<void> {
+  const parsed = readSetFromCovered(
+    ["ea\u0000issue_a1\u0000issue/status", "rg\u0000issue/updatedAt\u0000\u000010\u000020\u0000"],
+    true,
+  );
+  check(
+    "a range key is restored as a range",
+    parsed.ranges.length === 1 &&
+      parsed.ranges[0]?.predicate === "issue/updatedAt" &&
+      parsed.ranges[0]?.gte === "10" &&
+      parsed.ranges[0]?.lt === "20" &&
+      parsed.ranges[0]?.gt === undefined &&
+      parsed.ranges[0]?.lte === undefined &&
+      parsed.widened === true,
+  );
+  check(
+    "a point key stays a point",
+    parsed.keys.has("ea\u0000issue_a1\u0000issue/status") && parsed.keys.size === 1,
+  );
+  check(
+    "covered keys round-trip",
+    JSON.stringify(coveredKeys(parsed)) ===
+      JSON.stringify(["ea\u0000issue_a1\u0000issue/status", "rg\u0000issue/updatedAt\u0000\u000010\u000020\u0000"].sort()),
+  );
+
+  let runs = 0;
+  const counted = app.query(async (db, { auth }) => {
+    runs++;
+    const open = await db.issues.where({ owner: auth?._id, status: Query.not("done") });
+    return open.length;
+  });
+  const server = serverFor({
+    registry: defineRegistry({
+      [counted.hash]: counted,
+      [inWindow.hash]: inWindow,
+    }),
+  });
+  seed(server);
+
+  const held = { fn: false, write: false };
+  const fnWaiters: (() => void)[] = [];
+  const writeWaiters: (() => void)[] = [];
+  const client = new TripleClient({
+    schema,
+    actor: "user_a",
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => {
+        if (held.write) await new Promise<void>((resolve) => writeWaiters.push(resolve));
+        return server.transact(message, "user_a");
+      },
+      broadcast: async () => {},
+      fn: async (message) => {
+        if (held.fn) await new Promise<void>((resolve) => fnWaiters.push(resolve));
+        return message.watch
+          ? server.functions.watch(message, "user_a")
+          : server.functions.run(message, "user_a");
+      },
+      fnUnwatch: async (message) => {
+        server.functions.unwatch(message, "user_a");
+      },
+      deltas: () => () => {},
+    },
+  });
+
+  const cold = client.watch(counted);
+  await cold.ready;
+  check(
+    "a cold watch paints the server result",
+    cold.status === "confirmed" && cold.data === 2,
+    `${cold.status} ${String(cold.data)} ${cold.error?.message ?? ""}`,
+  );
+  check("a cold watch does not re-run on the client", runs === 1, String(runs));
+  check(
+    "the server triples are stored",
+    cold.facts.length > 0 && client.snapshot().some((triple) => triple[0] === "issue_a1"),
+    String(cold.facts.length),
+  );
+  check(
+    "the stored cover rebuilds the same keys",
+    JSON.stringify(coveredKeys(readSetFromCovered(cold.syncedKeys))) === JSON.stringify([...cold.syncedKeys].sort()),
+  );
+
+  const beforeSecond = runs;
+  held.fn = true;
+  const second = client.watch(counted);
+  await second.ready;
+  check(
+    "a covered watch still answers locally",
+    second.status === "local" && second.data === 2,
+    `${second.status} ${String(second.data)}`,
+  );
+  check("that local answer is one execution", runs === beforeSecond + 1, String(runs));
+  held.fn = false;
+  for (const release of fnWaiters.splice(0)) release();
+  for (let i = 0; i < 40 && second.status !== "confirmed"; i++) await Promise.resolve();
+  check("the second watch then paints the server result", second.status === "confirmed" && second.data === 2);
+  check("painting the second watch does not re-run", runs === beforeSecond + 1, String(runs));
+
+  held.write = true;
+  const closing = client.transact((tx) => {
+    tx.edit(Issue, "issue_a1").status = "done";
+  });
+  await flush();
+  check("a painted watch applies a later optimistic write", cold.data === 1 && second.data === 1, `${cold.data} ${second.data}`);
+  check("the optimistic result stays local", cold.status === "local" && second.status === "local", `${cold.status} ${second.status}`);
+  for (const release of writeWaiters.splice(0)) release();
+  held.write = false;
+  await closing;
+  await flush();
+  check("the ack keeps the optimistic count", cold.data === 1 && second.data === 1, `${cold.status} ${cold.data} ${second.data}`);
+
+  const titled = new TripleClient({
+    schema,
+    actor: "user_a",
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async (message) => {
+        if (held.write) await new Promise<void>((resolve) => writeWaiters.push(resolve));
+        return { kind: "reject" as const, mutationId: message.mutationId, reason: "no" };
+      },
+      broadcast: async () => {},
+      fn: async (message) => {
+        if (held.fn) await new Promise<void>((resolve) => fnWaiters.push(resolve));
+        return message.watch
+          ? server.functions.watch(message, "user_a")
+          : server.functions.run(message, "user_a");
+      },
+      fnUnwatch: async (message) => {
+        server.functions.unwatch(message, "user_a");
+      },
+      deltas: () => () => {},
+    },
+  });
+  held.fn = true;
+  held.write = true;
+  const beforeTitle = runs;
+  const titleWatch = titled.watch(counted);
+  const titleWrite = titled.transact((tx) => {
+    tx.edit(Issue, "issue_a1").title = "Renamed";
+  });
+  await flush();
+  held.fn = false;
+  for (const release of fnWaiters.splice(0)) release();
+  await titleWatch.ready;
+  check(
+    "a title write does not force the first re-run",
+    titleWatch.status === "confirmed" && titleWatch.data === 1 && runs === beforeTitle,
+    `${titleWatch.status} ${String(titleWatch.data)} runs ${runs} before ${beforeTitle}`,
+  );
+  held.write = false;
+  for (const release of writeWaiters.splice(0)) release();
+  await catches(titleWrite);
+
+  const overlapping = new TripleClient({
+    schema,
+    actor: "user_a",
+    transport: {
+      query: async (message) => server.query(message, "user_a"),
+      transact: async () => new Promise(() => {}),
+      broadcast: async () => {},
+      fn: async (message) => {
+        if (held.fn) await new Promise<void>((resolve) => fnWaiters.push(resolve));
+        return message.watch
+          ? server.functions.watch(message, "user_a")
+          : server.functions.run(message, "user_a");
+      },
+      fnUnwatch: async (message) => {
+        server.functions.unwatch(message, "user_a");
+      },
+      deltas: () => () => {},
+    },
+  });
+  const warmed = overlapping.watch(counted);
+  await warmed.ready;
+  held.fn = true;
+  const during = overlapping.watch(counted);
+  await during.ready;
+  check("the in-flight watch is local", during.status === "local" && during.data === 1, `${during.status} ${during.data}`);
+  const stuck = overlapping.transact((tx) => {
+    tx.edit(Issue, "issue_a3").status = "done";
+  });
+  await flush();
+  check("the optimistic write lands before the server", during.data === 0, String(during.data));
+  const afterOptimistic = runs;
+  held.fn = false;
+  for (const release of fnWaiters.splice(0)) release();
+  for (let i = 0; i < 40 && runs === afterOptimistic; i++) await Promise.resolve();
+  await flush();
+  check(
+    "a pending status write keeps the local re-run",
+    during.status === "local" && during.data === 0 && runs > afterOptimistic,
+    `${during.status} ${String(during.data)} runs ${runs} after ${afterOptimistic}`,
+  );
+  void stuck;
+
+  const ranged = client.watch(inWindow);
+  await ranged.ready;
+  check(
+    "a range watch paints the server rows",
+    ranged.status === "confirmed" && JSON.stringify(ranged.data) === JSON.stringify(["issue_a2", "issue_b1"]),
+    `${ranged.status} ${JSON.stringify(ranged.data)}`,
+  );
+  check(
+    "the range key was restored",
+    (ranged.readSet()?.ranges.length ?? 0) > 0 &&
+      JSON.stringify(coveredKeys(readSetFromCovered(ranged.syncedKeys))) === JSON.stringify([...ranged.syncedKeys].sort()),
+  );
+  held.write = true;
+  const moving = client.transact((tx) => {
+    tx.edit(Issue, "issue_a1").updatedAt = 15;
+  });
+  await flush();
+  check(
+    "a painted range watch sees a local write",
+    ranged.status === "local" && JSON.stringify(ranged.data) === JSON.stringify(["issue_a1", "issue_a2", "issue_b1"]),
+    `${ranged.status} ${JSON.stringify(ranged.data)}`,
+  );
+  held.write = false;
+  for (const release of writeWaiters.splice(0)) release();
+  await moving;
+  await flush();
+  check(
+    "the range ack keeps the new window",
+    JSON.stringify(ranged.data) === JSON.stringify(["issue_a1", "issue_a2", "issue_b1"]),
+    `${ranged.status} ${JSON.stringify(ranged.data)}`,
+  );
+
+  cold.close();
+  second.close();
+  ranged.close();
+  titleWatch.close();
+  warmed.close();
+  during.close();
+  client.disconnect();
+  titled.disconnect();
+  overlapping.disconnect();
 }
 
 async function testGrace(server: TripleServer): Promise<void> {

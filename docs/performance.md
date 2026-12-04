@@ -87,7 +87,58 @@ Joining a stream does not message the other streams. Presence notifies only the 
 | 5,000 | 1,164.59 ms | 1,248.03 ms | 4.20 ms | 6.20 ms | 1 | 23.82 | 458.2 MB | 481.5 MB | 1,250 / 1,250 |
 | 10,000 | 2,120.47 ms | 2,238.77 ms | 10.27 ms | 56.65 ms | 1 | 144.98 | 605.2 MB | 609.0 MB | 2,500 / 2,500 |
 
-Node v22.23.5, on the machine that produced this file. `yjs` is installed for collaborative text and is not on this path. Every subscriber became ready. Every team-0 sample updated. Re-runs stay 1 because the 50 members of the written team share one execution. The table below is a different machine: one GitHub-hosted runner.
+Node v22.23.5. An earlier run of this same herd: every subscriber became ready, and every team-0 sample updated. Re-runs stay 1 because the 50 members of the written team share one execution. The ready times in the section below, measured on this machine after the class check was fixed, follow the same slope and sit a little under these. The GitHub table further down is a different machine: one hosted runner. `yjs` is installed for collaborative text and is not on this path.
+
+### Painting the first result
+
+A watch's first server response is painted onto the client when no pending mutation overlaps that read set. The triples are still stored, so a later local run and an offline open see them. A pending mutation that overlaps the read set still re-runs the query locally, and the optimistic value stays.
+
+Same herd, measured again on this machine (Node v22.23.5), one process per size. Wall is the time from the start of the subscribe loop until every `ready` promise has settled. Executions count entries into the query function, on the server and on the client. Confirmed is watches at `confirmed` whose value is 25. Before, the client re-ran the query on the synced triples. After, it paints the server result.
+
+| subscribers | wall before | wall after | p50 before | p50 after | p99 before | p99 after | executions before | executions after | confirmed before | confirmed after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 186.35 ms | 171.03 ms | 180.53 ms | 164.85 ms | 184.00 ms | 168.48 ms | 120 | 20 | 100 | 100 |
+| 1,000 | 4,195.92 ms | 4,299.05 ms | 4,166.77 ms | 4,272.06 ms | 4,191.34 ms | 4,293.50 ms | 1,020 | 20 | 1,000 | 1,000 |
+| 5,000 | 98,976.94 ms | 95,410.86 ms | 98,859.81 ms | 95,292.86 ms | 98,963.78 ms | 95,395.02 ms | 5,020 | 20 | 5,000 | 5,000 |
+| 10,000 | 421,102.21 ms | 410,951.94 ms | 420,903.04 ms | 410,734.42 ms | 421,081.17 ms | 410,930.94 ms | 20 | 20 | 0 | 0 |
+
+At 100, 1,000, and 5,000 every watch confirmed with the right count. The query runs 20 times, once per team. Painting removed the per-subscriber re-run (120 executions down to 20 at 100 subscribers) and about 3.6 seconds at 5,000, out of about 99 seconds. The wall above still climbs with the square of the herd. That cost is the next section. At 10,000 in this table the server query read 20,001 triples, past the limit of 20,000, so confirmed stays 0.
+
+### The herd was walking the seed once per subscriber
+
+A CPU profile of 1,000 subscribers (about 4.6 s) put roughly 3 s in `#moveClasses`. The seed commit's follow-up yields once, and by then every subscriber has registered a grant. For each of those actors, `overlapsReadSet` grouped the entire seed delta again. That is one walk of every seeded triple per connected actor. The same profile's client apply path was a few tens of milliseconds.
+
+The membership role did the other half. `team.members.user.auth` answered "is this caller a member?" by reading every member of the team, once per issue. The read set gained one key per teammate (40 keys at 200 subscribers, 80 at 1,000). At 10,000 subscribers each team has 500 members and 25 issues, and 25 × 500 member reads crosses the 20,000 cap. The cap is a real guard. Hitting it here was the check, amplified by a bench that makes every subscriber a member. A 500-person team is a fair herd, so the bench stays. The check now walks the path backwards from `$Auth` through the indexes: the users with that auth, the members whose user is one of those, then each member's team. The issue holds the role when its team is in that set. A longer path and a second many-hop are the same walk, and the set is reused for every row of the query. A 500-member watch returns the open count, and the covered-key list stays at 31.
+
+After that, a profile of 2,000 subscribers shows `#moveClasses` at about 6 ms and the ready path in client triple apply and subscribe. Covered keys stay 31 at every size. Executions stay 20. The seed, which sits outside the ready clock, was still the large bucket: each `tx.edit` field write scanned every triple already staged in that transaction. At 10,000 subscribers that scan was 17.8 s. Staged adds are now indexed by subject and predicate, and the same seed is 173 ms. That is the harness building one transaction, and it is what any bulk `commit` paid.
+
+Wall below is the subscribe loop plus the wait until every `ready` settles. It does not include seeding. Seed, the loop, and the wait after the loop are split out so the harness is visible. Confirmed is watches at `confirmed` whose value is 25. Before is the paint-only herd above. After is this fix.
+
+| subscribers | wall before | wall after | p50 before | p50 after | p99 before | p99 after | executions | confirmed before | confirmed after | seed | loop | wait |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 171.03 ms | 49.01 ms | 164.85 ms | 41.05 ms | 168.48 ms | 46.50 ms | 20 | 100 | 100 | 7.9 ms | 9.5 ms | 39.5 ms |
+| 1,000 | 4,299.05 ms | 189.75 ms | 4,272.06 ms | 162.14 ms | 4,293.50 ms | 185.50 ms | 20 | 1,000 | 1,000 | 27.6 ms | 52.0 ms | 137.7 ms |
+| 5,000 | 95,410.86 ms | 823.68 ms | 95,292.86 ms | 701.51 ms | 95,395.02 ms | 811.29 ms | 20 | 5,000 | 5,000 | 90.5 ms | 199.9 ms | 623.8 ms |
+| 10,000 | 410,951.94 ms | 1,402.62 ms | 410,734.42 ms | 1,191.78 ms | 410,930.94 ms | 1,382.03 ms | 20 | 0 | 10,000 | 173.3 ms | 347.5 ms | 1,055.1 ms |
+
+From 5,000 to 10,000 the wall goes from 824 ms to 1,403 ms. At 10,000 the subscribe loop is 348 ms of that 1,403 ms, and seeding is 173 ms that the ready clock does not include. They are the same metric as the 2.1 s table above, on this machine, with the per-subscriber walk gone. That earlier table tracks this one within about 1.7× at every size.
+
+### What the server spends
+
+The number on the slide is server-side. Stubs call `functions.watch` and keep the frame. The clock starts at the first subscribe, after the seed commit has finished its follow-up, and stops when the last frame has been handed back. µs each is that span divided by the subscribers. Median of three runs, one process per size, Node v22.23.5.
+
+| subscribers | server | accept | after the last subscribe | µs each |
+| --- | ---: | ---: | ---: | ---: |
+| 100 | 20.8 ms | 5.5 ms | 15.2 ms | 208 |
+| 1,000 | 36.8 ms | 20.0 ms | 16.8 ms | 36.8 |
+| 5,000 | 87.6 ms | 70.0 ms | 16.6 ms | 17.5 |
+| 10,000 | 144.4 ms | 118.4 ms | 26.0 ms | 14.4 |
+
+Accept is the synchronous part of each subscribe: parse the request, resolve the sharing key, register the grant. After the last subscribe is in, the remaining time is the 20 query executions and handing each stub its frame. That tail stays near 16 ms through 5,000 subscribers and is 26 ms at 10,000. From 5,000 to 10,000 the span grows by 56.8 ms, about 12 µs for each subscriber added. At 100 the average is 208 µs because those 20 queries sit inside a span shared by only 100 callers.
+
+The query runs once per team. At 10,000, all 9,980 followers received their team's frame object. A CPU profile of that run samples about 96 ms inside `watch` (the clean wall above is 144 ms; the rest is garbage collection and delivering the promises). Of the sampled 96 ms, parsing and the sharing key are 71 ms. The reverse membership walk is 21 ms of that, reading each caller's auth row is 7 ms, and indexing the grant is 10 ms. Canonicalizing the args is 8 ms. Joining the in-flight execution is 9 ms. The 20 query bodies are 2 ms. Returning the cached frame is 1 ms.
+
+Two pieces of per-subscriber work were doing the same thing repeatedly. A follower rebuilt the covered-key list and rehashed the result, then threw that away because the snapshot was already current. The reply now returns that snapshot immediately. The args were also canonicalized again inside `#ensure` after `#parse` had just done it. The key is computed once and passed through. `connect()` was arming an outbox-drain timer even when the outbox was empty, one timer per client; an empty outbox no longer arms it. The slide shows this server span.
 
 ### Same runner, one-write herd
 
