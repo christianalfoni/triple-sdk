@@ -790,7 +790,11 @@ export class FunctionQueryHost {
       return;
     }
     if (now - this.#busySince < SLICE_MS) return;
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    // Two hops. A single setImmediate from a run that ended in the poll phase
+    // resumes in the check phase of the same loop turn, before timers and
+    // before the next poll for I/O, so two runs still made one stall. The
+    // second hop lands a full turn later, after both.
+    await new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
     if (this.#busySince === undefined) {
       this.#busySince = performance.now();
       setImmediate(() => (this.#busySince = undefined));
