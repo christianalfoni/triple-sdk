@@ -949,6 +949,27 @@ async function testLocalPlan(): Promise<void> {
   }
 }
 
+/** Memory and SQLite order strings the same way: code point order, SQLite's byte order. */
+async function testStringOrder(): Promise<void> {
+  const { MemoryStorage } = await import("../sdk/shared/storage.ts");
+  const { SqliteStorage } = await import("../sdk/server/sqlite.ts");
+  const { encodeValue, compareEncoded } = await import("../sdk/shared/value.ts");
+  const words = ["a", "z", "Ａ", "😀", "～", "é", "中", "\uFFFF", "🙂b", "b"];
+  const memory = new MemoryStorage();
+  const sqlite = new SqliteStorage(":memory:");
+  const delta = { added: words.map((word, i): Triple => [`row_${i}`, "x/name", word]), removed: [] };
+  memory.apply(delta, "seed");
+  sqlite.apply(delta, "seed");
+  const range = { gte: encodeValue("Ａ"), lt: encodeValue("😀🙂") };
+  const fromMemory = memory.matchRange("x/name", range).map((triple) => String(triple[2])).sort();
+  const fromSqlite = sqlite.matchRange("x/name", range).map((triple) => String(triple[2])).sort();
+  check("a string range returns the same rows in memory and SQLite", JSON.stringify(fromMemory) === JSON.stringify(fromSqlite), `${fromMemory} | ${fromSqlite}`);
+  const ordered = [...words].sort(compareEncoded).join(" ");
+  const bytes = [...words].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).join(" ");
+  check("…because strings compare in code point order, SQLite's byte order", ordered === bytes, `${ordered} | ${bytes}`);
+  sqlite.close();
+}
+
 /** A range beside an equality is checked on the equality's rows and scoped to it in the read set. */
 async function testScopedRange(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
@@ -1510,6 +1531,7 @@ export async function testSecurity(): Promise<void> {
   await testOrderLimit();
   await testLocalPlan();
   await testScopedRange();
+  await testStringOrder();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

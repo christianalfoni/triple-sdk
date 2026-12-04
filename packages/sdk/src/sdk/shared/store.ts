@@ -18,7 +18,7 @@
  */
 
 import type { Delta, Id, Pattern, Readable, Triple, Value } from "./types.ts";
-import { decodeValue, encodeValue, tripleKey } from "./value.ts";
+import { compareEncoded, decodeValue, encodeValue, tripleKey } from "./value.ts";
 
 export class Store {
   /** subject → predicate → set of encoded objects (EAV) */
@@ -175,7 +175,7 @@ export class Store {
       if (cached) return cached;
     }
     const byObject = this.#pos.get(predicate);
-    const values = byObject ? [...byObject.keys()].sort() : [];
+    const values = byObject ? [...byObject.keys()].sort(compareEncoded) : [];
     this.#ordered.set(predicate, values);
     this.#orderDirty.delete(predicate);
     return values;
@@ -325,10 +325,10 @@ function encodedInRange(
   encoded: string,
   range: { gt?: string; gte?: string; lt?: string; lte?: string },
 ): boolean {
-  if (range.gt !== undefined && !(encoded > range.gt)) return false;
-  if (range.gte !== undefined && !(encoded >= range.gte)) return false;
-  if (range.lt !== undefined && !(encoded < range.lt)) return false;
-  if (range.lte !== undefined && !(encoded <= range.lte)) return false;
+  if (range.gt !== undefined && !(compareEncoded(encoded, range.gt) > 0)) return false;
+  if (range.gte !== undefined && !(compareEncoded(encoded, range.gte) >= 0)) return false;
+  if (range.lt !== undefined && !(compareEncoded(encoded, range.lt) < 0)) return false;
+  if (range.lte !== undefined && !(compareEncoded(encoded, range.lte) <= 0)) return false;
   return true;
 }
 
@@ -339,7 +339,8 @@ function lowerBound(values: string[], target: string, inclusive: boolean): numbe
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
     const value = values[mid]!;
-    if (value < target || (value === target && !inclusive)) lo = mid + 1;
+    const order = compareEncoded(value, target);
+    if (order < 0 || (order === 0 && !inclusive)) lo = mid + 1;
     else hi = mid;
   }
   return lo;
@@ -352,7 +353,8 @@ function upperBound(values: string[], target: string, inclusive: boolean): numbe
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
     const value = values[mid]!;
-    if (value < target || (value === target && inclusive)) lo = mid + 1;
+    const order = compareEncoded(value, target);
+    if (order < 0 || (order === 0 && inclusive)) lo = mid + 1;
     else hi = mid;
   }
   return lo;

@@ -48,7 +48,7 @@ import { callerAuth } from "./auth.ts";
 import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
 import type { EntityResult, ValueOfField } from "./query.ts";
 import type { Delta, Id, Pattern, Readable, Ref, Triple, Value } from "./types.ts";
-import { isRef, encodeValue, tripleKey } from "./value.ts";
+import { compareEncoded, isRef, encodeValue, tripleKey } from "./value.ts";
 
 // -----------------------------------------------------------------------------
 // Errors, limits, hashing
@@ -358,10 +358,10 @@ function sameMultiset(left: string[], right: string[]): boolean {
 }
 
 export function encodedInRange(encoded: string, range: EncodedRange): boolean {
-  if (range.gt !== undefined && !(encoded > range.gt)) return false;
-  if (range.gte !== undefined && !(encoded >= range.gte)) return false;
-  if (range.lt !== undefined && !(encoded < range.lt)) return false;
-  if (range.lte !== undefined && !(encoded <= range.lte)) return false;
+  if (range.gt !== undefined && !(compareEncoded(encoded, range.gt) > 0)) return false;
+  if (range.gte !== undefined && !(compareEncoded(encoded, range.gte) >= 0)) return false;
+  if (range.lt !== undefined && !(compareEncoded(encoded, range.lt) < 0)) return false;
+  if (range.lte !== undefined && !(compareEncoded(encoded, range.lte) <= 0)) return false;
   return true;
 }
 
@@ -1126,9 +1126,19 @@ class QueryDb {
     fields?: readonly string[],
     order?: FindOrder,
   ): EntityRow<E>[] {
-    const selected = this.#selectIds(entity, where, fields, order !== undefined);
+    // A `Query.not` beside a key equality is checked before rows load, like a
+    // sort: one batched read of the excluded field, scoped to the equality.
+    // Without a key equality it stays a per-row check after loading.
+    const deferred = order ?? (this.#notFirst(where) ? {} : undefined);
+    const selected = this.#selectIds(entity, where, fields, deferred !== undefined);
     let { idList, prefetched } = selected;
-    if (order) {
+    if (deferred && !order && selected.keyEqualities.length === 0) {
+      if (!selected.fromCache) {
+        prefetched = this.#prefetch(entity, idList, selected.wanted);
+        if (prefetched && this.cache) for (const [id, grouped] of prefetched) this.cache.rows.set(id, grouped);
+      }
+    } else if (deferred) {
+      order = deferred;
       idList = this.#ordered(entity, idList, selected.keyEqualities, selected.negative, order);
       if (!selected.fromCache) {
         // Only the rows that made the cut are loaded.
@@ -1140,6 +1150,11 @@ class QueryDb {
       this.#materialize(entity, idList, selected.keyEqualities, selected.equalities, selected.fromCache, prefetched),
       selected.negative,
     );
+  }
+
+  /** Does this where have a `Query.not`? Whether it can be checked first depends on the key equalities the find records. */
+  #notFirst(where: Record<string, unknown> | undefined): boolean {
+    return Object.values(where ?? {}).some((value) => isNotCmp(value));
   }
 
   /**
@@ -1188,7 +1203,7 @@ class QueryDb {
           if (left !== right) return left === undefined ? 1 : -1;
           return a < b ? -1 : a > b ? 1 : 0;
         }
-        if (left !== right) return left < right ? -sign : sign;
+        if (left !== right) return compareEncoded(left, right) * sign;
         return a < b ? -1 : a > b ? 1 : 0;
       });
     }
@@ -1738,9 +1753,7 @@ function shapeField(builder: AnyFieldBuilder, triples: Triple[]): unknown {
   }
   const values = [...triples]
     .sort((a, b) => {
-      const left = encodeValue(a[2]);
-      const right = encodeValue(b[2]);
-      return left < right ? -1 : left > right ? 1 : 0;
+      return compareEncoded(encodeValue(a[2]), encodeValue(b[2]));
     })
     .map((triple) => cloneOut(triple[2]));
   if (builder.field.multiple) return values;
