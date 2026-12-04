@@ -1,11 +1,12 @@
 /**
  * Roles and rules.
  *
- * A role path is a ref chain that ends at `$Auth`. `"author"` on a comment
- * walks the author to the user, then that user's auth ref, and compares the
- * id with `$auth.id`. `"team.members.user"` does the same through the member
- * rows. `$auth.isAdmin` is the in-memory auth row, not a hop. Callers with the
- * same auth fields and the same resolved many-paths share one execution.
+ * A role is an explicit path that ends on a `$Auth` ref (`"author.auth"`,
+ * `"team.members.user.auth"`), compared with `$auth.id`, or `"$auth.isAdmin"`
+ * when that auth field is boolean. There is no search past the last segment.
+ * Callers with the same auth fields and the same resolved many-paths share
+ * one execution. A direct path adds the caller id only when the auth booleans
+ * alone do not grant the read.
  */
 
 import { callerAuth, type AuthSnap } from "./auth.ts";
@@ -20,7 +21,6 @@ import {
   modelRules,
   predicateOf,
   refTarget,
-  type AnyFieldBuilder,
   type EntityDef,
   type RuleDecision,
   type RuleFn,
@@ -32,9 +32,11 @@ const emptyDeps = (): SealedReadSet => ({ keys: new Set(), ranges: [], widened: 
 
 type Step = { kind: "ref"; predicate: string } | { kind: "many"; predicate: string };
 
-type CompiledPath = { steps: Step[]; authPredicate: string };
+type CompiledPath = { kind: "path"; steps: Step[]; authPredicate: string };
 
-const compiledPaths = new WeakMap<EntityDef, Map<string, CompiledPath>>();
+type CompiledRole = CompiledPath | { kind: "flag"; field: string };
+
+const compiledRoles = new WeakMap<EntityDef, Map<string, CompiledRole>>();
 
 /** Inputs that decide whether two callers see the same rows. */
 export function accessGrants(
@@ -59,7 +61,10 @@ export function accessGrants(
     if (!fn) continue;
     anyRules = true;
     const role: Record<string, boolean> = {};
-    for (const roleName of Object.keys(roles ?? {})) role[roleName] = false;
+    for (const [roleName, path] of Object.entries(roles ?? {})) {
+      const compiled = compileRole(entity, path);
+      role[roleName] = compiled.kind === "flag" ? auth?.[compiled.field] === true : false;
+    }
     let open = false;
     try {
       open = fn({ $auth: auth, role, row: { id: "" } }).read === true;
@@ -68,7 +73,8 @@ export function accessGrants(
     }
     if (!open) universal = false;
     for (const [roleName, path] of Object.entries(roles ?? {})) {
-      const compiled = compilePath(entity, path);
+      const compiled = compileRole(entity, path);
+      if (compiled.kind === "flag") continue;
       if (compiled.steps.some((step) => step.kind === "many")) {
         const ids = [...anchorIds(store, compiled, actor, keys)].sort();
         parts.push(`pick:${name}:${roleName}:${ids.join(",")}`);
@@ -176,7 +182,13 @@ function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id): Rul
   const roles = modelRoles(entity) ?? {};
   const role: Record<string, boolean> = {};
   for (const [name, path] of Object.entries(roles)) {
-    role[name] = auth?.id ? holds(store, compilePath(entity, path), auth.id, subject) : false;
+    const compiled = compileRole(entity, path);
+    role[name] =
+      compiled.kind === "flag"
+        ? auth?.[compiled.field] === true
+        : auth?.id
+          ? holds(store, compiled, auth.id, subject)
+          : false;
   }
   const decision = fn({ $auth: auth, role, row: rowOf(store, entity, subject) }) ?? {};
   if (decisions.size > 4096) decisions.clear();
@@ -248,11 +260,29 @@ function anchorIds(store: Readable, path: CompiledPath, authId: Id, deps?: Set<s
   return parents;
 }
 
-export function compilePath(root: EntityDef, path: string): CompiledPath {
-  let cache = compiledPaths.get(root);
-  if (!cache) compiledPaths.set(root, (cache = new Map()));
+function compileRole(root: EntityDef, path: string): CompiledRole {
+  let cache = compiledRoles.get(root);
+  if (!cache) compiledRoles.set(root, (cache = new Map()));
   const hit = cache.get(path);
   if (hit) return hit;
+  const compiled = path.startsWith("$auth.") ? compileFlag(root, path) : compilePath(root, path);
+  cache.set(path, compiled);
+  return compiled;
+}
+
+function compileFlag(root: EntityDef, path: string): CompiledRole {
+  const field = path.slice("$auth.".length);
+  const auth = entityModels(root)?.["$Auth"];
+  const builder = auth?.[field];
+  const types = builder instanceof FieldBuilder ? typesOf(builder) : [];
+  if (!/^\$auth\.[A-Za-z_][A-Za-z0-9_]*$/.test(path) || types.length !== 1 || types[0] !== "boolean") {
+    throw new Error(`Role "${path}" is not a boolean on $Auth.`);
+  }
+  return { kind: "flag", field };
+}
+
+/** The path is taken literally. The last segment must be a ref to `$Auth`. */
+function compilePath(root: EntityDef, path: string): CompiledPath {
   const parts = path.split(".");
   let cursor: EntityDef = root;
   const steps: Step[] = [];
@@ -272,39 +302,12 @@ export function compilePath(root: EntityDef, path: string): CompiledPath {
     steps.push({ kind: "ref", predicate: predicateOf(cursor, part) });
     cursor = target;
   }
-  const seen = new Set<EntityDef>();
-  while (safeName(cursor) !== "$Auth") {
-    if (seen.has(cursor)) throw new Error(`Role path "${path}" does not reach $Auth.`);
-    seen.add(cursor);
-    const toward = eachRef(cursor).filter(([, builder]) => reachesAuth(refTarget(builder)));
-    if (toward.length !== 1) {
-      throw new Error(
-        `Role path "${path}" ends on ${safeName(cursor)}, which does not have one ref chain to $Auth.`,
-      );
-    }
-    const [name, builder] = toward[0]!;
-    steps.push({ kind: "ref", predicate: predicateOf(cursor, name) });
-    cursor = refTarget(builder)!;
+  if (safeName(cursor) !== "$Auth") {
+    throw new Error(`Role path "${path}" must end on a $Auth ref.`);
   }
   const last = steps.pop();
-  if (!last || last.kind !== "ref") throw new Error(`Role path "${path}" does not end at $Auth.`);
-  const compiled = { steps, authPredicate: last.predicate };
-  cache.set(path, compiled);
-  return compiled;
-}
-
-function reachesAuth(entity: EntityDef | undefined, depth = 6): boolean {
-  if (!entity || depth < 0) return false;
-  if (safeName(entity) === "$Auth") return true;
-  return eachRef(entity).some(([, builder]) => reachesAuth(refTarget(builder), depth - 1));
-}
-
-function eachRef(entity: EntityDef): [string, AnyFieldBuilder][] {
-  const out: [string, AnyFieldBuilder][] = [];
-  for (const [name, builder] of Object.entries(entity)) {
-    if (builder instanceof FieldBuilder && typesOf(builder).includes("ref")) out.push([name, builder]);
-  }
-  return out;
+  if (!last || last.kind !== "ref") throw new Error(`Role path "${path}" must end on a $Auth ref.`);
+  return { kind: "path", steps, authPredicate: last.predicate };
 }
 
 function point(store: Readable, subject: Id, predicate: string): Value | undefined {
@@ -332,7 +335,7 @@ function safeName(entity: EntityDef): string {
 
 export function assertRolePaths(entities: Record<string, EntityDef>): void {
   for (const entity of Object.values(entities)) {
-    for (const path of Object.values(modelRoles(entity) ?? {})) compilePath(entity, path);
+    for (const path of Object.values(modelRoles(entity) ?? {})) compileRole(entity, path);
   }
 }
 

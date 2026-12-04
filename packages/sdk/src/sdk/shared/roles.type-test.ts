@@ -61,13 +61,13 @@ const Issue: IssueFields = schema.from({
   team: Schema.ref((): TeamFields => Team),
   comments: Schema.many((): CommentFields => Comment, "issue"),
 })
-  .roles({ owner: "owner", teammate: "team.members.user" })
-  .rules(({ $auth, role, row }) => ({
-    read: role.owner || (role.teammate && row.status !== "draft") || $auth?.isAdmin === true,
-    update: role.owner || $auth?.isAdmin === true,
+  .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .rules(({ role, row }) => ({
+    read: role.owner || (role.teammate && row.status !== "draft") || role.admin,
+    update: role.owner || role.admin,
     fields: {
-      notes: { read: role.owner || $auth?.isAdmin === true },
-      status: { write: role.owner || role.teammate || $auth?.isAdmin === true },
+      notes: { read: role.owner || role.admin },
+      status: { write: role.owner || role.teammate || role.admin },
     },
   }));
 
@@ -76,8 +76,8 @@ const Comment: CommentFields = schema.from({
   author: Schema.ref(User),
   issue: Schema.ref((): IssueFields => Issue),
 })
-  .roles({ author: "author", reader: "issue.team.members.user" })
-  .rules(({ role }) => ({ read: role.author || role.reader, update: role.author }));
+  .roles({ author: "author.auth", reader: "issue.team.members.user.auth" })
+  .rules({ read: ["author", "reader"], update: ["author"] });
 
 const app = schema.define({ User, Team, Member, Issue, Comment });
 
@@ -140,6 +140,8 @@ export type _anchors = [
   typeof closeIssue,
   typeof addComment,
   typeof replaceMeta,
+  _listedNotes,
+  _listedTitle,
   Selected<IssueFields, { title: true }>,
 ];
 
@@ -150,23 +152,56 @@ type _noSchemaNot = Expect<Equal<"not" extends keyof typeof Schema ? true : fals
 // @ts-expect-error auth fields are primitives
 Schema.withAuth({ owner: Schema.ref(User) });
 
+// @ts-expect-error path must end on $Auth
+schema.from({ owner: Schema.ref(User) }).roles({ owner: "owner" });
+
 // @ts-expect-error bad path segment
-schema.from({ owner: Schema.ref(User) }).roles({ owner: "ownerr" });
+schema.from({ owner: Schema.ref(User) }).roles({ owner: "ownerr.auth" });
+
+// @ts-expect-error unknown auth field
+schema.from({ owner: Schema.ref(User) }).roles({ admin: "$auth.nope" });
+
+const labeled = Schema.withAuth({ isAdmin: Schema.boolean(), label: Schema.string() });
+const LabeledUser = labeled.from({ auth: Schema.ref("$Auth") });
+labeled.from({ owner: Schema.ref(LabeledUser) }).roles({ admin: "$auth.isAdmin" });
+// @ts-expect-error label is not a boolean
+labeled.from({ owner: Schema.ref(LabeledUser) }).roles({ tag: "$auth.label" });
+
+const listed = schema
+  .from({ title: Schema.string(), notes: Schema.string(), owner: Schema.ref(User) })
+  .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
+  .rules({
+    read: ["owner", "admin"],
+    update: ["owner"],
+    fields: { notes: { read: ["owner", "admin"] } },
+  });
+const listedApp = schema.define({ Listed: listed });
+const listedNotes = listedApp.query(async (db) => db.listeds.where({}).select({ notes: true, title: true }));
+type ListedRow = Awaited<ReturnType<typeof listedNotes.fn>> extends (infer R)[] ? R : never;
+type _listedNotes = Expect<Equal<ListedRow["notes"], string | undefined>>;
+type _listedTitle = Expect<Equal<ListedRow["title"], string>>;
 
 schema.from({ title: Schema.string(), owner: Schema.ref(User) })
-  .roles({ owner: "owner" })
+  .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
   .rules(({ role, $auth }) => {
     const _role: boolean = role.owner;
-    const _admin: boolean = $auth?.isAdmin === true;
-    return { read: _role || _admin };
+    const _admin: boolean = role.admin;
+    const _flag: boolean = $auth?.isAdmin === true;
+    return { read: _role || _admin || _flag };
   });
 
 schema.from({ title: Schema.string(), owner: Schema.ref(User) })
-  .roles({ owner: "owner" })
+  .roles({ owner: "owner.auth" })
   .rules(({ role }) =>
     // @ts-expect-error unknown role
     ({ read: role.nope }),
   );
+
+schema
+  .from({ title: Schema.string(), owner: Schema.ref(User) })
+  .roles({ owner: "owner.auth" })
+  // @ts-expect-error unknown role
+  .rules({ read: ["nope"] });
 
 // @ts-expect-error "dne" is not one of draft | open | done
 app.query(async (db) => db.issues.where({ status: Query.not("dne") }));

@@ -216,10 +216,11 @@ export function eachField(entity: EntityDef): [string, AnyFieldBuilder][] {
 export type Entities = Record<string, EntityDef>;
 
 /**
- * Roles and rules live on the model. A role is a ref path that ends at `$Auth`
- * (`"author"` walks Comment → User → `$Auth`). The rule function sees whether
- * that id is the caller's, and the caller's auth row. No `.rules()` means the
- * model is public.
+ * Roles and rules live on the model. A role is either a field path that ends
+ * on a `$Auth` ref (`"author.auth"`) or a boolean on the auth row
+ * (`"$auth.isAdmin"`). `.rules({ read: ["author"] })` allows a verb when any
+ * listed role holds. A function of `$auth`, `role`, and `row` is the fallback.
+ * No `.rules()` means the model is public.
  */
 const ROLES = Symbol("roles");
 const RULES = Symbol("rules");
@@ -255,9 +256,6 @@ export function isNotCmp(value: unknown): value is NotCmp {
   );
 }
 
-type Depth = 0 | 1 | 2 | 3 | 4 | 5;
-type DecDepth = { 0: 0; 1: 0; 2: 1; 3: 2; 4: 3; 5: 4 };
-
 type ModelKey<E> = {
   [K in keyof E]-?: E[K] extends AnyFieldBuilder | AnyMany ? K & string : never;
 }[keyof E];
@@ -270,24 +268,63 @@ type RefKey<E> = {
   [K in keyof E]-?: E[K] extends FieldBuilder<"ref", boolean, boolean, any> ? K & string : never;
 }[keyof E];
 
-/** A role path: field names joined by dots, from this row toward `$Auth`. Checked when the schema is used. */
-export type RolePath<E> = RoleStep<E, 5>;
+type Depth = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+type DecDepth = { 0: 0; 1: 0; 2: 1; 3: 2; 4: 3; 5: 4; 6: 5 };
 
-type RoleStep<E, D extends Depth> = [D] extends [0]
+/**
+ * A role path that ends on a `$Auth` ref. `"author"` is not a member when
+ * `author` points at User; `"author.auth"` is, when `User.auth` is `$Auth`.
+ */
+export type AuthPath<E> = AuthStep<E, 6>;
+
+type AuthStep<E, D extends Depth> = [D] extends [0]
   ? never
   : {
       [K in ModelKey<E>]: E[K] extends FieldBuilder<"ref", boolean, boolean, infer R>
-        ? R extends string
+        ? R extends "$Auth"
           ? K
           : R extends object
-            ? K | `${K}.${RoleStep<R, DecDepth[D]>}`
-            : K
+            ? `${K}.${AuthStep<R, DecDepth[D]>}`
+            : never
         : E[K] extends ManyBuilder<infer R, any>
           ? R extends object
-            ? `${K}.${RoleStep<R, DecDepth[D]>}`
+            ? `${K}.${AuthStep<R, DecDepth[D]>}`
             : never
           : never;
     }[ModelKey<E>];
+
+type BooleanKey<A> = {
+  [K in keyof A]-?: A[K] extends FieldBuilder<"boolean", boolean, boolean, any, any> ? K & string : never;
+}[keyof A];
+
+/** `"$auth.isAdmin"` when `isAdmin` is a boolean on the auth shape. */
+export type AuthFlag<A> = BooleanKey<A> extends infer K ? (K extends string ? `$auth.${K}` : never) : never;
+
+export type RoleValue<E, A> = AuthPath<E> | AuthFlag<A>;
+
+type RoleNames<R> = keyof R & string;
+
+/** The default rule: each verb is the role names that allow it. Any match allows. */
+export type RuleList<R extends Record<string, string>> = {
+  read?: readonly RoleNames<R>[];
+  create?: readonly RoleNames<R>[];
+  update?: readonly RoleNames<R>[];
+  delete?: readonly RoleNames<R>[];
+  fields?: {
+    [field: string]: {
+      read?: readonly RoleNames<R>[];
+      write?: readonly RoleNames<R>[];
+    };
+  };
+};
+
+type ListedReadKeys<Spec> = Spec extends { fields?: infer Fields }
+  ? {
+      [K in keyof Fields]: Fields[K] extends { read: readonly string[] } ? K & string : never;
+    }[keyof Fields]
+  : never;
+
+type ListMarks<Spec> = [ListedReadKeys<Spec>] extends [never] ? {} : FieldReads<ListedReadKeys<Spec> & string>;
 
 type ReadKeys<Fields> = {
   [K in keyof Fields]: Fields[K] extends { read: unknown } ? K : never;
@@ -328,12 +365,16 @@ export type RuleContext<E, R, A> = {
   };
 };
 
+type Ruled<F, R extends Record<string, string>, A> = F & {
+  rules<const D extends RuleDecision>(fn: (ctx: RuleContext<F, R, A>) => D): F & FieldMarks<D>;
+  rules<const Spec extends RuleList<R>>(spec: Spec): F & ListMarks<Spec>;
+};
+
 export type AuthModel<F, A> = F & {
-  roles<const R extends Record<string, RolePath<F>>>(
-    spec: R,
-  ): F & {
-    rules<const D extends RuleDecision>(fn: (ctx: RuleContext<F, R, A>) => D): F & FieldMarks<D>;
-  };
+  roles<const R extends Record<string, RoleValue<F, A>>>(spec: R): Ruled<F, R, A>;
+  rules<const D extends RuleDecision>(
+    fn: (ctx: RuleContext<F, Record<string, never>, A>) => D,
+  ): F & FieldMarks<D>;
 };
 
 export function modelRoles(entity: EntityDef): Readonly<Record<string, string>> | undefined {
@@ -493,6 +534,65 @@ function checkFields(fields: EntityDef): void {
   }
 }
 
+type RuleListInput = {
+  read?: readonly string[];
+  create?: readonly string[];
+  update?: readonly string[];
+  delete?: readonly string[];
+  fields?: Record<string, { read?: readonly string[]; write?: readonly string[] } | undefined>;
+};
+
+/** A field path (`author.auth`) or one boolean on the auth row (`$auth.isAdmin`). */
+function isRoleValue(path: string): boolean {
+  if (path.startsWith("$auth.")) return /^\$auth\.[A-Za-z_][A-Za-z0-9_]*$/.test(path);
+  return /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(path);
+}
+
+function assertRoleNames(list: readonly string[] | undefined, known: Readonly<Record<string, string>>, where: string): void {
+  if (list === undefined) return;
+  if (!Array.isArray(list)) throw new Error(`rules().${where} is a list of role names.`);
+  for (const name of list) {
+    if (typeof name !== "string" || !(name in known)) {
+      throw new Error(`rules().${where} names an unknown role "${String(name)}".`);
+    }
+  }
+}
+
+function assertRuleList(spec: RuleListInput, known: Readonly<Record<string, string>>): void {
+  for (const verb of ["read", "create", "update", "delete"] as const) assertRoleNames(spec[verb], known, verb);
+  for (const [field, bits] of Object.entries(spec.fields ?? {})) {
+    assertRoleNames(bits?.read, known, `fields.${field}.read`);
+    assertRoleNames(bits?.write, known, `fields.${field}.write`);
+  }
+}
+
+/** An omitted verb stays omitted, so `update` still covers create and delete. */
+function compileRuleList(spec: RuleListInput): RuleFn {
+  const anyOf = (names: readonly string[] | undefined, role: Readonly<Record<string, boolean>>) =>
+    names?.some((name) => role[name] === true) ?? false;
+  const fn: RuleFn = ({ role }) => {
+    const decision: RuleDecision = {};
+    if (spec.read) decision.read = anyOf(spec.read, role);
+    if (spec.create) decision.create = anyOf(spec.create, role);
+    if (spec.update) decision.update = anyOf(spec.update, role);
+    if (spec.delete) decision.delete = anyOf(spec.delete, role);
+    if (spec.fields) {
+      const fields: NonNullable<RuleDecision["fields"]> = {};
+      for (const [field, bits] of Object.entries(spec.fields)) {
+        const out: { read?: boolean; write?: boolean } = {};
+        if (bits?.read) out.read = anyOf(bits.read, role);
+        if (bits?.write) out.write = anyOf(bits.write, role);
+        fields[field] = out;
+      }
+      decision.fields = fields;
+    }
+    return decision;
+  };
+  const printed = `rules(${JSON.stringify(spec)})`;
+  Object.defineProperty(fn, "toString", { value: () => printed });
+  return fn;
+}
+
 function assertAuthField(name: string, builder: unknown): void {
   if (!(builder instanceof FieldBuilder)) {
     throw new Error(`Auth field "${name}" is not a field builder.`);
@@ -519,6 +619,7 @@ function resolveNamedRefs(entities: Entities): void {
 }
 
 function schemaRef<E extends EntityDef>(target: E | (() => E)): FieldBuilder<"ref", false, false, E>;
+function schemaRef(name: "$Auth"): FieldBuilder<"ref", false, false, "$Auth">;
 function schemaRef(name: string): FieldBuilder<"ref", false, false, string>;
 function schemaRef(
   target: EntityDef | (() => EntityDef) | string,
@@ -563,19 +664,34 @@ export const Schema = {
 
     const from = <F extends EntityDef>(modelFields: F): AuthModel<F, A> => {
       checkFields(modelFields);
-      const roles = (spec: Record<string, string>) => {
-        for (const [name, path] of Object.entries(spec)) {
-          if (typeof path !== "string" || path.length === 0) {
-            throw new Error(`Role "${name}" needs a path.`);
+      const attachRules = (known: Readonly<Record<string, string>>) => {
+        const rules = (spec: RuleFn | RuleListInput) => {
+          if (typeof spec === "function") {
+            Object.defineProperty(modelFields, RULES, { value: spec, enumerable: false, configurable: true });
+            return modelFields;
           }
-        }
-        Object.defineProperty(modelFields, ROLES, { value: spec, enumerable: false, configurable: true });
-        const rules = (fn: RuleFn) => {
-          if (typeof fn !== "function") throw new Error("rules() takes a function of { $auth, role, row }.");
-          Object.defineProperty(modelFields, RULES, { value: fn, enumerable: false, configurable: true });
+          if (spec === null || typeof spec !== "object" || Array.isArray(spec)) {
+            throw new Error("rules() takes { read: [\"owner\"] } or a function of { $auth, role, row }.");
+          }
+          assertRuleList(spec, known);
+          Object.defineProperty(modelFields, RULES, {
+            value: compileRuleList(spec),
+            enumerable: false,
+            configurable: true,
+          });
           return modelFields;
         };
         Object.defineProperty(modelFields, "rules", { enumerable: false, configurable: true, value: rules });
+      };
+      attachRules({});
+      const roles = (spec: Record<string, string>) => {
+        for (const [name, path] of Object.entries(spec)) {
+          if (typeof path !== "string" || !isRoleValue(path)) {
+            throw new Error(`Role "${name}" needs a path ending on $Auth, or "$auth.<boolean>".`);
+          }
+        }
+        Object.defineProperty(modelFields, ROLES, { value: spec, enumerable: false, configurable: true });
+        attachRules(spec);
         return modelFields;
       };
       Object.defineProperty(modelFields, "roles", { enumerable: false, configurable: true, value: roles });

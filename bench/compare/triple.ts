@@ -37,8 +37,8 @@ const Issue = auth.from({
   status: Schema.string(),
   team: Schema.ref(Team),
 })
-  .roles({ member: "team.members.user" })
-  .rules(({ role }) => ({ read: role.member, update: role.member }));
+  .roles({ member: "team.members.user.auth" })
+  .rules({ read: ["member"], update: ["member"] });
 const app = auth.define({ user: User, team: Team, member: Member, issue: Issue });
 const schema = app.schema;
 

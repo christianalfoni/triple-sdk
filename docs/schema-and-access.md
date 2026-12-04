@@ -31,24 +31,24 @@ const Issue = schema.from({
   owner: Schema.ref(User),
   team: Schema.ref(Team),
 })
-  .roles({ owner: "owner", teammate: "team.members.user" })
-  .rules(({ $auth, role, row }) => ({
-    read: role.owner || (role.teammate && row.status !== "draft") || $auth?.isAdmin === true,
-    update: role.owner || $auth?.isAdmin === true,
+  .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .rules({
+    read: ["owner", "teammate", "admin"],
+    update: ["owner", "admin"],
     fields: {
-      notes: { read: role.owner || $auth?.isAdmin === true },
-      status: { write: role.owner || role.teammate || $auth?.isAdmin === true },
+      notes: { read: ["owner", "admin"] },
+      status: { write: ["owner", "teammate", "admin"] },
     },
-  }));
+  });
 
 const app = schema.define({ User, Issue });
 ```
 
 `Schema.withAuth` takes primitives only: string, number, boolean, `oneOf`. A ref there is a type error and a runtime error. It creates the `$Auth` entity, with an implicit `id`. `$auth` in a query or a rule is that row, or null when the connection has no caller. `$auth.id` is the caller. A User is ordinary app data whose `auth` ref points at `$Auth`.
 
-A role is a path of field names. `"owner"` walks the user, then follows that user's single ref chain to `$Auth`, and compares the id with `$auth.id`. `"team.members.user"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, then the user, then `auth`. A bad segment is a type error. A path that does not reach `$Auth` throws when the server starts.
+A role is a path of field names that ends on a `$Auth` ref, or `"$auth.<field>"` for a boolean on the auth row. `"owner.auth"` walks the user and then `auth`, and holds when that id is `$auth.id`. `"team.members.user.auth"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, then the user, then `auth`. `"$auth.isAdmin"` holds when that boolean is true. A path that stops earlier, such as `"owner"`, is a type error. So is an unknown field or a field that is not boolean. The server throws the same errors when it starts. The path is not extended past its last segment.
 
-The rule function returns the verbs it allows. An omitted verb denies. `update` covers create and delete when those are omitted. A field read bit that is false hides the triple and types the value as `T | undefined`. A field with no read bit stays visible once the row is readable. A field write bit falls back to `update`.
+`.rules({ read: ["owner", "admin"], update: ["owner"] })` allows a verb when any named role holds. An omitted verb denies. `update` covers create and delete when those are omitted. A field read list that does not match hides the triple and types the value as `T | undefined`. A field with no read list stays visible once the row is readable. A field write list falls back to `update` when it is omitted. A function `.rules(({ $auth, role, row }) => ({ read: role.teammate && row.status !== "draft" }))` is the fallback when the decision reads the row.
 
 No `.rules()` means anyone can read and write. That is the right default for a fixture and the wrong default for a user table.
 

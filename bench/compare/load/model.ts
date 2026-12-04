@@ -30,8 +30,8 @@ export const Issue = auth.from({
   status: Schema.string(),
   team: Schema.ref(Team),
 })
-  .roles({ member: "team.members.user" })
-  .rules(({ role }) => ({ read: role.member, update: role.member }));
+  .roles({ member: "team.members.user.auth" })
+  .rules({ read: ["member"], update: ["member"] });
 /** Session claim: `$auth.teamId` is the team. No membership read. */
 export const IssueClaim = auth.from({
   title: Schema.string(),

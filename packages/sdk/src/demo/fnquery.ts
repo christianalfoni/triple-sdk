@@ -675,8 +675,8 @@ async function testAccessClass(): Promise<void> {
     status: Schema.string(),
     team: Schema.ref(ATeam),
   })
-    .roles({ member: "team.members.user" })
-    .rules(({ role }) => ({ read: role.member, update: role.member }));
+    .roles({ member: "team.members.user.auth" })
+    .rules({ read: ["member"], update: ["member"] });
   const accessApp = auth.define({ user: AUser, team: ATeam, member: AMember, issue: AIssue });
   const accessSchema = accessApp.schema;
   const titles = accessApp.query(async (db, _ctx, args: { team: Ref }) => {
@@ -873,15 +873,15 @@ async function testFieldRules(): Promise<void> {
     owner: Schema.ref(Owner),
     team: Schema.ref(Team),
   })
-    .roles({ owner: "owner", teammate: "team.members.user" })
-    .rules(({ $auth, role }) => ({
-      read: role.owner || role.teammate || $auth?.isAdmin === true,
-      update: role.owner || $auth?.isAdmin === true,
+    .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+    .rules({
+      read: ["owner", "teammate", "admin"],
+      update: ["owner", "admin"],
       fields: {
-        notes: { read: role.owner || $auth?.isAdmin === true },
-        status: { write: role.owner || role.teammate || $auth?.isAdmin === true },
+        notes: { read: ["owner", "admin"] },
+        status: { write: ["owner", "teammate", "admin"] },
       },
-    }));
+    });
   const fieldApp = auth.define({ user: Owner, team: Team, member: Mate, issue: Item });
   const fieldSchema = fieldApp.schema;
   const detail = fieldApp.query(async (db, _ctx, args: { id: string }) => {
@@ -990,11 +990,8 @@ async function testAuth(): Promise<void> {
     author: Schema.ref(User),
     meta: Schema.object({ x: Schema.number(), y: Schema.number() }),
   })
-    .roles({ author: "author" })
-    .rules(({ $auth, role }) => ({
-      read: role.author || $auth?.isAdmin === true,
-      update: role.author || $auth?.isAdmin === true,
-    }));
+    .roles({ author: "author.auth", admin: "$auth.isAdmin" })
+    .rules({ read: ["author", "admin"], update: ["author", "admin"] });
   const app = auth.define({ User, Note });
   const titles = app.query(async (db) => {
     const rows = await db.notes.where({});
@@ -1046,7 +1043,7 @@ async function testAuth(): Promise<void> {
   check("an auth field cannot be a ref", refField);
 
   const Orphan = auth.from({ name: Schema.string() });
-  const Bad = auth.from({ owner: Schema.ref(Orphan) }).roles({ member: "owner" });
+  const Bad = auth.from({ owner: Schema.ref(Orphan) }).roles({ member: "owner" } as never);
   const badApp = auth.define({ Orphan, Bad });
   let badPath = false;
   try {
@@ -1054,7 +1051,71 @@ async function testAuth(): Promise<void> {
   } catch {
     badPath = true;
   }
-  check("a role path that does not reach $Auth is rejected", badPath);
+  check("a role path that does not end on $Auth is rejected", badPath);
+
+  const Linked = auth.from({ author: Schema.ref(User) }).roles({ author: "author" } as never);
+  const linkedApp = auth.define({ User, Linked });
+  let stopped = false;
+  try {
+    new TripleServer({ schema: linkedApp.schema });
+  } catch {
+    stopped = true;
+  }
+  check("a path that stops before $Auth is not completed", stopped);
+
+  const Missing = auth.from({ name: Schema.string() }).roles({ admin: "$auth.nope" } as never);
+  const missingApp = auth.define({ Missing });
+  let missingFlag = false;
+  try {
+    new TripleServer({ schema: missingApp.schema });
+  } catch {
+    missingFlag = true;
+  }
+  check("an unknown $auth field is rejected", missingFlag);
+
+  const labeled = Schema.withAuth({ label: Schema.string() });
+  const Tagged = labeled.from({ name: Schema.string() }).roles({ tag: "$auth.label" } as never);
+  const taggedApp = labeled.define({ Tagged });
+  let stringFlag = false;
+  try {
+    new TripleServer({ schema: taggedApp.schema });
+  } catch {
+    stringFlag = true;
+  }
+  check("a non-boolean $auth field is rejected", stringFlag);
+
+  const Draft = auth.from({ status: Schema.string(), author: Schema.ref(User) })
+    .roles({ author: "author.auth" })
+    .rules(({ role, row }) => ({ read: role.author && row.status !== "draft" }));
+  const draftApp = auth.define({ User, Draft });
+  const draftTitles = draftApp.query(async (db) => {
+    const rows = await db.drafts.where({});
+    return rows.map((row) => row.status).sort();
+  });
+  const draftServer = new TripleServer({
+    schema: draftApp.schema,
+    queries: defineRegistry({ [draftTitles.hash]: draftTitles }),
+  });
+  draftServer.auth.upsert("ada", { isAdmin: false });
+  const draftTx = draftServer.transaction();
+  draftTx.edit(User, "User_ada").name = "Ada";
+  draftTx.edit(User, "User_ada").auth = { id: "$Auth_ada" };
+  const hiddenDraft = draftTx.edit(Draft, "Draft_1");
+  hiddenDraft.status = "draft";
+  hiddenDraft.author = { id: "User_ada" };
+  const shown = draftTx.edit(Draft, "Draft_2");
+  shown.status = "open";
+  shown.author = { id: "User_ada" };
+  draftServer.commit(draftTx);
+  const draftView = await draftServer.functions.run(
+    { kind: "fn", schema: draftApp.schema.hash, hash: draftTitles.hash, args: {} },
+    "$Auth_ada",
+  );
+  check(
+    "a function rule can read the row",
+    JSON.stringify(draftView.result) === JSON.stringify(["open"]),
+    JSON.stringify(draftView.result),
+  );
 
   let foreign = false;
   try {
@@ -1100,6 +1161,15 @@ async function testAuth(): Promise<void> {
     heard.some((result) => JSON.stringify(result) === JSON.stringify(["hello"])),
     JSON.stringify(heard),
   );
+  server.functions.unwatch({ kind: "fnUnwatch", schema: app.schema.hash, hash: titles.hash, args: {} }, "$Auth_ada");
+  server.auth.upsert("cy", { isAdmin: true });
+  await server.functions.watch(request, "$Auth_cy");
+  server.functions.resetStats();
+  const shared = server.transaction();
+  shared.edit(Note, "Note_1").text = "shared";
+  server.commit(shared);
+  await server.functions.idle();
+  check("two admins share one re-run", server.functions.stats.runs === 1, String(server.functions.stats.runs));
   heard.length = 0;
   server.auth.upsert("bea", { isAdmin: false });
   await server.functions.idle();

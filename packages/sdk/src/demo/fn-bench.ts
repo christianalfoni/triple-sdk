@@ -220,8 +220,8 @@ const BenchIssue = benchAuth.from({
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
 })
-  .roles({ member: "team.members.user" })
-  .rules(({ role }) => ({ read: role.member, update: role.member }));
+  .roles({ member: "team.members.user.auth" })
+  .rules({ read: ["member"], update: ["member"] });
 const accessApp = benchAuth.define({
   user: BenchUser,
   team: BenchTeam,

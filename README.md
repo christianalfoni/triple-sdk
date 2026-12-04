@@ -16,18 +16,12 @@ const Team = schema.from({
   members: Schema.many(() => Member, "team"), // reverse relation: Member where team = this
   issues: Schema.many(() => Issue, "team"),
 })
-  .roles({ member: "members.user" })
-  .rules(({ $auth, role }) => ({
-    read: role.member || $auth?.isAdmin === true,
-    update: $auth?.isAdmin === true,
-  }));
+  .roles({ member: "members.user.auth", admin: "$auth.isAdmin" })
+  .rules({ read: ["member", "admin"], update: ["admin"] });
 
 const Member = schema.from({ team: Schema.ref(Team), user: Schema.ref(User) })
-  .roles({ self: "user", teammate: "team.members.user" })
-  .rules(({ $auth, role }) => ({
-    read: role.self || role.teammate || $auth?.isAdmin === true,
-    update: $auth?.isAdmin === true,
-  }));
+  .roles({ self: "user.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .rules({ read: ["self", "teammate", "admin"], update: ["admin"] });
 
 const Issue = schema.from({
   title: Schema.string(),
@@ -37,19 +31,19 @@ const Issue = schema.from({
   team: Schema.ref(Team),
   comments: Schema.many(() => Comment, "issue"),
 })
-  .roles({ owner: "owner", teammate: "team.members.user" })
-  .rules(({ $auth, role, row }) => ({
-    read: role.owner || (role.teammate && row.status !== "draft") || $auth?.isAdmin === true,
-    update: role.owner || $auth?.isAdmin === true,
+  .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .rules(({ role, row }) => ({
+    read: role.owner || (role.teammate && row.status !== "draft") || role.admin,
+    update: role.owner || role.admin,
     fields: {
-      notes: { read: role.owner || $auth?.isAdmin === true },
-      status: { write: role.owner || role.teammate || $auth?.isAdmin === true },
+      notes: { read: role.owner || role.admin },
+      status: { write: role.owner || role.teammate || role.admin },
     },
   }));
 
 const Comment = schema.from({ body: Schema.string(), author: Schema.ref(User), issue: Schema.ref(Issue) })
-  .roles({ author: "author", reader: "issue.team.members.user" })
-  .rules(({ role }) => ({ read: role.author || role.reader, update: role.author }));
+  .roles({ author: "author.auth", reader: "issue.team.members.user.auth" })
+  .rules({ read: ["author", "reader"], update: ["author"] });
 
 export const app = schema.define({ User, Team, Member, Issue, Comment });
 export const schema = app.schema;
@@ -93,20 +87,20 @@ client.watch(issueDetail, { id });
 await client.mutate(closeIssue, { id });
 ```
 
-A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each side. TypeScript cannot infer it. That is the same constraint a mutual `Schema.ref` already has, and the compiling version is `packages/sdk/src/sdk/shared/roles.type-test.ts`. `app.query` and `app.mutation` type `db` from the models passed to `Schema.define`. `Query.not` is the only negation, and it belongs in `where`. A rule reads the row in the function. A `oneOf` rejects a literal outside the enum. `Query.from(Todo)` is still the declarative query, a different entry point.
+A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each side. TypeScript cannot infer it. That is the same constraint a mutual `Schema.ref` already has, and the compiling version is `packages/sdk/src/sdk/shared/roles.type-test.ts`. `app.query` and `app.mutation` type `db` from the models passed to `Schema.define`. `Query.not` is the only negation, and it belongs in `where`. A `oneOf` rejects a literal outside the enum. `Query.from(Todo)` is still the declarative query, a different entry point.
 
 | Form | What it allows | Shared execution |
 | --- | --- | --- |
-| `"owner"` | That ref chain ends at the caller's `$Auth` | Keyed by the caller, unless the auth fields alone grant the read |
-| `"team.members.user"` | The path walks to a User, then that User's `auth` | Keyed by the team ids |
-| `$auth.isAdmin` | A field on the auth row, held in memory for the connection | Callers with the same auth fields share one run |
-| `row.status !== "draft"` | The rule function reads the row | Each row is checked |
+| `"owner.auth"` | The path ends on a `$Auth` ref. It holds when that id is `$auth.id` | Keyed by the caller, unless an auth boolean alone grants the read |
+| `"team.members.user.auth"` | The path ends on `$Auth` through the member rows | Keyed by the team ids |
+| `"$auth.isAdmin"` | A boolean on the auth row. It holds when the field is true | Callers with the same auth fields share one run |
+| `row.status !== "draft"` | The function form reads the row | Each row is checked |
 | no `.rules()` | Anyone can read and write | Yes |
-| omitted `update` | The write is denied. `update` covers create and delete when those are omitted | |
+| omitted verb | The verb is denied. `update` covers create and delete when those are omitted | |
 | `fields.notes.read` | Stricter than the row. Absent callers get `string \| undefined`, and the triple is not loaded | |
 | `fields.status.write` | That field's own write bit. A teammate can set status and cannot set title | |
 
-No `.rules()` means the model is public. An omitted verb denies. A delete uses `delete` when the function returns it, and `update` otherwise. A create or update checks each field you set: a field with its own write bit uses that bit, and every other field uses `update`. Clients cannot write `$Auth`. The server writes it from the verified token with `server.auth.upsert(id, fields)`.
+`.rules({ read: ["owner", "admin"] })` allows the verb when any listed role holds. A path that stops before `$Auth`, or a non-boolean `$auth` field, is a type error, and the server throws when it starts. The function form `.rules(({ $auth, role, row }) => ...)` is there when the decision reads the row, as Issue does for drafts. No `.rules()` means the model is public. A delete uses `delete` when the rule returns it, and `update` otherwise. A create or update checks each field you set: a field with its own write bit uses that bit, and every other field uses `update`. Clients cannot write `$Auth`. The server writes it from the verified token with `server.auth.upsert(id, fields)`.
 
 `select` names the fields. `true` is one triple. A nested object follows a ref or a `Schema.many`. Only those fields enter the read set, so a change to a field you did not select does not re-run the query. A field read rule applies inside the select.
 
@@ -118,7 +112,7 @@ Convex is the use case: queries and mutations are functions, the run records wha
 
 Triplit is the approach: a typed schema, relations, and the database doing the work. Triplit's `Select` names attributes and `Include` follows a relationship. Our `select` nests both. `where` and `Schema.many` are index lookups. The same function runs on the client against rows already here, which is the optimistic half Triplit is built around.
 
-What neither gives you is the part in the example above. Convex checks auth in code, once per query, and a query that reads the caller is a run per subscriber. Triplit has collection permissions — a role from the token, and a filter such as `['authorId', '=', '$token.sub']` — and [says attribute-level access control is not supported yet](https://www.triplit.dev/docs/schemas/permissions). Roles here are typed paths on the model (`"team.members.user"`), resolved to `$Auth` and compared with `$auth.id`. `$auth.isAdmin` is a field on that row. Callers with the same auth fields and the same resolved paths share one execution. A field you did not select is not in the read set.
+What neither gives you is the part in the example above. Convex checks auth in code, once per query, and a query that reads the caller is a run per subscriber. Triplit has collection permissions — a role from the token, and a filter such as `['authorId', '=', '$token.sub']` — and [says attribute-level access control is not supported yet](https://www.triplit.dev/docs/schemas/permissions). Roles here are typed paths that end on `$Auth` (`"team.members.user.auth"`), compared with `$auth.id`, or a boolean on that row (`"$auth.isAdmin"`). Callers with the same auth fields and the same resolved paths share one execution. A field you did not select is not in the read set.
 
 ## Benchmark
 

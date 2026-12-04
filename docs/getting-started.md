@@ -22,14 +22,14 @@ const Issue = auth.from({
   owner: Schema.ref(User),
   closedAt: Schema.number().optional(),
 })
-  .roles({ owner: "owner" })
-  .rules(({ role }) => ({ read: role.owner, update: role.owner }));
+  .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
+  .rules({ read: ["owner", "admin"], update: ["owner", "admin"] });
 
 const app = auth.define({ User, Issue });
 export const schema = app.schema;
 ```
 
-`.roles()` names a ref path. `"owner"` walks the user, then that user's `auth` ref, and compares it with `$auth.id`. `.rules()` is a function of `$auth`, `role`, and `row`. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
+`.roles()` names a path that ends on a `$Auth` ref, or a boolean on the auth row. `"owner.auth"` holds when that id is `$auth.id`. `"$auth.isAdmin"` holds when the boolean is true. `.rules({ read: ["owner"] })` allows the verb when any listed role holds. A function of `$auth`, `role`, and `row` is the fallback. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
 
 ## A query
 

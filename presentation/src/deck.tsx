@@ -284,21 +284,22 @@ function SchemaModels() {
 function Roles() {
   return (
     <div className="frame tight">
-      <Head kicker="Roles" title="A role walks refs until it reaches $Auth." />
+      <Head kicker="Roles" title="A role ends on $Auth, or reads a boolean." />
       <Code
         lines={[
           { code: "const schema = Schema.withAuth({ isAdmin: Schema.boolean() })" },
           { code: "const User = schema.from({" },
           { code: "  name: Schema.string()," },
-          { code: "  auth: Schema.ref(\"$Auth\"), // compared with $auth.id" },
+          { code: "  auth: Schema.ref(\"$Auth\"), // the path ends on this ref" },
           { code: "})" },
           { code: "const Issue = schema.from({" },
-          { code: "  owner: Schema.ref(User)," },
+          { code: "  author: Schema.ref(User)," },
           { code: "  team: Schema.ref(Team)," },
           { code: "})" },
           { code: "  .roles({" },
-          { code: "    owner: \"owner\", // User, then User/auth" },
-          { code: "    teammate: \"team.members.user\"," },
+          { code: "    owner: \"author.auth\", // holds when that id is $auth.id" },
+          { code: "    teammate: \"team.members.user.auth\"," },
+          { code: "    admin: \"$auth.isAdmin\", // holds when the boolean is true" },
           { code: "  })" },
         ]}
       />
@@ -309,22 +310,24 @@ function Roles() {
 function Rules() {
   return (
     <div className="frame tight">
-      <Head kicker="Rules" title="A function of $auth, the role, and the row." />
+      <Head kicker="Rules" title="A verb lists the roles that allow it." />
       <Code
         dense
         lines={[
-          { code: ".roles({ owner: \"owner\", teammate: \"team.members.user\" })" },
-          { code: ".rules(({ $auth, role, row }) => ({" },
-          { code: "  // an omitted verb denies. update covers create and delete." },
-          { code: "  read: role.owner || (role.teammate && row.status !== \"draft\") || $auth?.isAdmin," },
-          { code: "  update: role.owner || $auth?.isAdmin," },
+          { code: ".roles({ owner: \"author.auth\", teammate: \"team.members.user.auth\", admin: \"$auth.isAdmin\" })" },
+          { code: ".rules({" },
+          { code: "  // any named role allows. an omitted verb denies." },
+          { code: "  // update covers create and delete." },
+          { code: "  read: [\"owner\", \"teammate\", \"admin\"]," },
+          { code: "  update: [\"owner\", \"admin\"]," },
           { code: "  fields: {" },
           { code: "    // hidden: the triple is not loaded. The type is string | undefined." },
-          { code: "    notes: { read: role.owner || $auth?.isAdmin }," },
+          { code: "    notes: { read: [\"owner\", \"admin\"] }," },
           { code: "    // a teammate may set status. title uses update." },
-          { code: "    status: { write: role.owner || role.teammate || $auth?.isAdmin }," },
+          { code: "    status: { write: [\"owner\", \"teammate\", \"admin\"] }," },
           { code: "  }," },
-          { code: "}))" },
+          { code: "})" },
+          { code: "// ({ $auth, role, row }) => ... is the fallback when the rule reads the row" },
         ]}
       />
     </div>
@@ -440,9 +443,9 @@ function Shared(step: number) {
           lines={[
             { code: "// the execution key", focus: mark(0) },
             { code: "hash + args + role inputs", focus: mark(0) },
-            { code: "// owner: the caller id", focus: mark(0) },
-            { code: "// team.members.user: the sorted team ids", focus: mark(0) },
-            { code: "// $auth.isAdmin: the auth row. Same value, same execution.", focus: mark(0) },
+            { code: "// owner: \"author.auth\" is the caller id", focus: mark(0) },
+            { code: "// teammate: \"team.members.user.auth\" is the sorted team ids", focus: mark(0) },
+            { code: "// admin: \"$auth.isAdmin\". Same value, same execution.", focus: mark(0) },
             { code: "// a function that reads $auth puts the caller in the key", focus: mark(0) },
             { code: "// no .rules() is \"*\"", focus: mark(0) },
             { code: "" },
