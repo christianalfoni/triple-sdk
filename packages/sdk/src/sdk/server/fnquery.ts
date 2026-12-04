@@ -72,7 +72,12 @@ export type FnServer = {
   };
 };
 
-type Send = (message: FnUpdateMessage, encoded?: string) => void;
+/**
+ * Delivers one update to one connection. `whole`, when given, builds the same
+ * update as a whole result; a transport that has to drop earlier updates for
+ * a slow connection sends that instead of a patch whose base was dropped.
+ */
+type Send = (message: FnUpdateMessage, encoded?: string, whole?: () => { message: FnUpdateMessage; encoded: string }) => void;
 
 type Exec = {
   id: string;
@@ -109,6 +114,9 @@ const emptyRegistry: QueryRegistry = { get: () => undefined };
 
 /** The longest stretch, in ms, that query runs hold the event loop before letting I/O and timers in. */
 const SLICE_MS = 8;
+
+/** How many re-runs in a row go ahead of waiting first runs before one first run gets a turn. */
+const UPDATE_STREAK = 8;
 
 export class FunctionQueryHost {
   readonly stats = { runs: 0, matched: 0, delivered: 0, bytes: 0 };
@@ -741,8 +749,27 @@ export class FunctionQueryHost {
    * gain nothing from interleaving, and interleaved they all pass the slice
    * check before any of them has done work. One at a time, each run checks
    * the budget when it is actually about to start.
+   *
+   * Two lanes. A re-run after a write keeps a screen that is already open
+   * current, so it goes ahead of a first run for a new watch: during a burst
+   * of connections, existing screens no longer wait behind every newcomer's
+   * first load. Every UPDATE_STREAK updates in a row let one first run
+   * through, so new watches still get served under a stream of writes.
    */
-  #turn: Promise<void> = Promise.resolve();
+  #lanes: { update: (() => void)[]; first: (() => void)[] } = { update: [], first: [] };
+  #running = false;
+  #streak = 0;
+
+  #next(): void {
+    if (this.#running) return;
+    const lanes = this.#lanes;
+    const takeFirst = lanes.first.length > 0 && (lanes.update.length === 0 || this.#streak >= UPDATE_STREAK);
+    const start = takeFirst ? lanes.first.shift() : lanes.update.shift();
+    if (!start) return;
+    this.#streak = takeFirst ? 0 : this.#streak + 1;
+    this.#running = true;
+    start();
+  }
 
   /** Settles when the commits now flushing are on disk; no query run starts before. */
   #barrier: Promise<void> | undefined;
@@ -761,11 +788,11 @@ export class FunctionQueryHost {
     this.#barrier = barrier;
   }
 
-  async #inTurn<T>(run: () => Promise<T>): Promise<T> {
-    const previous = this.#turn;
-    let release!: () => void;
-    this.#turn = new Promise<void>((resolve) => (release = resolve));
-    await previous;
+  async #inTurn<T>(run: () => Promise<T>, lane: "update" | "first"): Promise<T> {
+    await new Promise<void>((start) => {
+      this.#lanes[lane].push(start);
+      this.#next();
+    });
     try {
       while (this.#barrier) await this.#barrier;
       await this.#slice();
@@ -779,7 +806,8 @@ export class FunctionQueryHost {
         tracePhase("run", performance.now() - began, used ? (used.user + used.system) / 1000 : undefined);
       }
     } finally {
-      release();
+      this.#running = false;
+      this.#next();
     }
   }
 
@@ -813,6 +841,7 @@ export class FunctionQueryHost {
     let out: ExecutedQuery | undefined;
     for (let attempt = 0; attempt < 8; attempt++) {
       let version = 0;
+      // A run with `written` is a re-run after a write, for a watch already open.
       out = await this.#inTurn(() => {
         version = this.server.storage.version;
         return executeFunctionQuery({
@@ -828,7 +857,7 @@ export class FunctionQueryHost {
           written,
           shared: !query.readsMe,
         });
-      });
+      }, written !== undefined ? "update" : "first");
       if (this.server.storage.version === version) return out;
     }
     throw new FnQueryError(
@@ -1003,12 +1032,13 @@ export class FunctionQueryHost {
         const which = whole && !this.#patchable.has(send) ? whole : message;
         const bytes = frame(which);
         this.stats.bytes += bytes.length;
+        const asWhole = whole && which !== whole ? () => ({ message: whole, encoded: frame(whole) }) : undefined;
         if (profiling) {
           const started = performance.now();
-          send(which, bytes);
+          send(which, bytes, asWhole);
           callbackMs += performance.now() - started;
         } else {
-          send(which, bytes);
+          send(which, bytes, asWhole);
         }
         callbacks++;
       }

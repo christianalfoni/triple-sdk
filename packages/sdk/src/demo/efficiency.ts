@@ -226,6 +226,49 @@ async function testRunsYield(): Promise<void> {
   check("the event loop gets a turn while 20 runs are pending", atFirstTurn < 20, `${atFirstTurn} of 20 had finished`);
 }
 
+/**
+ * A re-run for a screen already open goes ahead of first runs for new
+ * watches. During a burst of connections, an existing watch's update used to
+ * wait behind every newcomer's first load.
+ */
+async function testUpdatesFirst(): Promise<void> {
+  const AppSchema = Schema.configure();
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db, _ctx, args: { team: string }) => db.issues.where({ team: args.team }).select({ title: true }));
+  const server = new TripleServer({
+    app,
+    queries: defineRegistry({ [titles.hash]: titles }),
+    fnLimits: { maxReads: 1_000_000, maxMs: 60_000 },
+  });
+  const seed = server.transaction();
+  for (let team = 0; team < 20; team++) {
+    for (let index = 0; index < 2_000; index++) {
+      const row = seed.edit(Issue, `issue_${team}_${index}`);
+      row.title = `Issue ${index}`;
+      row.team = `team_${team}`;
+    }
+  }
+  seed.edit(Issue, "issue_small").title = "Small";
+  seed.edit(Issue, "issue_small").team = "small";
+  server.commit(seed);
+  const request = (team: string) => ({ kind: "fn" as const, schema: app.schema.hash, hash: titles.hash, args: { team }, watch: true });
+  let finished = 0;
+  let finishedAtUpdate = -1;
+  const send = (message: { kind: string }) => {
+    if (message.kind === "fn" && finishedAtUpdate < 0) finishedAtUpdate = finished;
+  };
+  server.subscribe("x", send as never);
+  await server.functions.watch(request("small"), "x", send as never);
+  const heavy = Array.from({ length: 20 }, (_, team) => server.functions.watch(request(`team_${team}`), "y").then(() => finished++));
+  const write = server.transaction();
+  write.edit(Issue, "issue_small").title = "Small, renamed";
+  server.commit(write);
+  await Promise.all(heavy);
+  await server.functions.idle();
+  check("an open watch's update goes ahead of 20 first runs", finishedAtUpdate >= 0 && finishedAtUpdate < 20, `${finishedAtUpdate} of 20 first runs had finished`);
+}
+
 export async function testEfficiency(): Promise<void> {
   console.log("efficiency");
   await testWriteOnlyRoles();
@@ -233,6 +276,7 @@ export async function testEfficiency(): Promise<void> {
   await testWidenedCoverage();
   await testSelectedPrefetch();
   await testRunsYield();
+  await testUpdatesFirst();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

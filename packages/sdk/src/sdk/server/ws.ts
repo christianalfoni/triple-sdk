@@ -18,7 +18,25 @@ import { resetWriteTrace, tracePhase, tracing, writeTraceSummary } from "./write
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-type SocketSend = (message: StreamMessage, encoded?: string) => void;
+type SocketSend = (
+  message: StreamMessage,
+  encoded?: string,
+  whole?: () => { message: StreamMessage; encoded: string },
+) => void;
+
+/**
+ * How far a connection may fall behind. Past `holdBytes` queued, live-query
+ * updates for it are held, and only the newest per query is kept (as a whole
+ * result, so no patch chain breaks); they go out when the socket drains. Past
+ * `closeBytes` the connection is closed: its client reconnects with backoff
+ * and catches up from its cursor, instead of the server buffering for it
+ * without end.
+ */
+export type SocketLimits = { holdBytes: number; closeBytes: number };
+const defaultLimits: SocketLimits = { holdBytes: 256 * 1024, closeBytes: 8 * 1024 * 1024 };
+
+/** Counts of what the limits did, for tests and the bench. */
+export type SocketStats = { held: number; replaced: number; closed: number };
 
 export type TripleSocket = {
   actor: Id;
@@ -71,7 +89,12 @@ export function encodeServerText(text: string): Buffer {
 export function listenTripleSockets(
   server: TripleServer,
   port: number,
-): Promise<{ close: () => Promise<void> }> {
+  options?: { limits?: Partial<SocketLimits> },
+): Promise<{ close: () => Promise<void>; stats: SocketStats }> {
+  const limits: SocketLimits = { ...defaultLimits, ...options?.limits };
+  const stats: SocketStats = { held: 0, replaced: 0, closed: 0 };
+  /** Updates waiting for a slow socket to drain, newest per query. */
+  const backlog = new WeakMap<Duplex, Map<string, { message: StreamMessage; encoded?: string }>>();
   const sockets = new Set<Duplex>();
   let sharedJson: string | undefined;
   let sharedFrame: Buffer | undefined;
@@ -121,7 +144,7 @@ export function listenTripleSockets(
     let unsubscribe: (() => void) | undefined;
     // One send per connection: it is how the server tells this connection's
     // watches from the actor's other connections.
-    const send: SocketSend = (message, encoded) => write(socket, message, encoded);
+    const send: SocketSend = (message, encoded, whole) => write(socket, message, encoded, whole);
     const parser = createParser((text) => {
       void onClient(server, actor, text, send, (stop) => {
         unsubscribe = stop;
@@ -152,7 +175,58 @@ export function listenTripleSockets(
     });
   });
 
-  function write(socket: Duplex, message: StreamMessage, encoded?: string): void {
+  function write(
+    socket: Duplex,
+    message: StreamMessage,
+    encoded?: string,
+    whole?: () => { message: StreamMessage; encoded: string },
+  ): void {
+    if (socket.destroyed) return;
+    if (socket.writableLength > limits.closeBytes) {
+      stats.closed++;
+      socket.destroy();
+      return;
+    }
+    if (message.kind === "fn") {
+      const held = backlog.get(socket);
+      if (held || socket.writableLength > limits.holdBytes) {
+        hold(socket, message, encoded, whole);
+        return;
+      }
+    }
+    put(socket, message, encoded);
+  }
+
+  function hold(
+    socket: Duplex,
+    message: StreamMessage,
+    encoded?: string,
+    whole?: () => { message: StreamMessage; encoded: string },
+  ): void {
+    let held = backlog.get(socket);
+    if (!held) {
+      backlog.set(socket, (held = new Map()));
+      const flush = () => {
+        const waiting = backlog.get(socket);
+        backlog.delete(socket);
+        if (!waiting) return;
+        for (const item of waiting.values()) write(socket, item.message, item.encoded);
+      };
+      // A socket over its buffer has a drain coming; one that is not (it was
+      // already holding) flushes on the next turn.
+      if (socket.writableNeedDrain) socket.once("drain", flush);
+      else setImmediate(flush);
+    }
+    const update = message as { hash: string; argsKey: string };
+    const key = `${update.hash}\u0000${update.argsKey}`;
+    if (held.has(key)) stats.replaced++;
+    else stats.held++;
+    // Held updates may replace each other, so a patch would lose its base:
+    // keep the whole result.
+    held.set(key, whole ? whole() : { message, encoded });
+  }
+
+  function put(socket: Duplex, message: StreamMessage, encoded?: string): void {
     if (encoded) {
       if (sharedJson !== encoded) {
         sharedJson = encoded;
@@ -168,6 +242,7 @@ export function listenTripleSockets(
     http.once("error", reject);
     http.listen(port, "0.0.0.0", () => {
       resolve({
+        stats,
         close: () =>
           new Promise((done) => {
             for (const socket of sockets) socket.destroy();

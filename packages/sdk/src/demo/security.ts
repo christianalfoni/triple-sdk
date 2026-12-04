@@ -1275,6 +1275,112 @@ async function testHalfOpenSocketReleases(): Promise<void> {
   await listener.close();
 }
 
+/** Text frames from a server, after the handshake. Returns the texts and what is left over. */
+function serverFrames(buffer: Buffer): { texts: string[]; rest: Buffer } {
+  const texts: string[] = [];
+  let rest = buffer;
+  for (;;) {
+    if (rest.length < 2) break;
+    let length = rest[1]! & 0x7f;
+    let offset = 2;
+    if (length === 126) {
+      if (rest.length < 4) break;
+      length = rest.readUInt16BE(2);
+      offset = 4;
+    } else if (length === 127) {
+      if (rest.length < 10) break;
+      length = Number(rest.readBigUInt64BE(2));
+      offset = 10;
+    }
+    if (rest.length < offset + length) break;
+    texts.push(rest.subarray(offset, offset + length).toString("utf8"));
+    rest = rest.subarray(offset + length);
+  }
+  return { texts, rest };
+}
+
+/**
+ * A client that stops reading (a frozen tab, a dead network) must not make the
+ * server buffer every update for it. Past the hold mark, live-query updates are
+ * held and replaced by newer ones; when the client reads again it gets the
+ * latest result. Past the close mark, the server closes the connection.
+ */
+async function testSlowConsumer(): Promise<void> {
+  const { listenTripleSockets } = await import("../sdk/server/ws.ts");
+  const { connect } = await import("node:net");
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => row.title));
+  const frame = (text: string) => {
+    const payload = Buffer.from(text);
+    const head = payload.length < 126 ? Buffer.from([0x81, 0x80 | payload.length]) : Buffer.from([0x81, 0x80 | 126, payload.length >> 8, payload.length & 0xff]);
+    return Buffer.concat([head, Buffer.alloc(4), payload]);
+  };
+  const run = async (limits: { holdBytes: number; closeBytes: number }) => {
+    const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+    const seed = server.transaction();
+    for (let i = 0; i < 1500; i++) {
+      seed.edit(Issue, `issue_${i}`).title = `An issue title long enough to weigh something ${i}`;
+      seed.edit(Issue, `issue_${i}`).status = "open";
+    }
+    server.commit(seed);
+    const port = 40_000 + Math.floor(Math.random() * 10_000);
+    const listener = await listenTripleSockets(server, port, { limits });
+    const socket = connect(port, "127.0.0.1");
+    let received: Buffer = Buffer.alloc(0);
+    let handshaken = false;
+    const texts: string[] = [];
+    let closed = false;
+    socket.on("close", () => (closed = true));
+    socket.on("data", (chunk: Buffer) => {
+      received = Buffer.concat([received, chunk]);
+      if (!handshaken) {
+        const end = received.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        received = received.subarray(end + 4);
+        handshaken = true;
+      }
+      const { texts: more, rest } = serverFrames(received);
+      texts.push(...more);
+      received = rest;
+    });
+    await new Promise((done) => socket.once("connect", done));
+    socket.write(`GET /api/ws?actor=user_a HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+    socket.write(frame(JSON.stringify({ op: "subscribe" })));
+    socket.write(frame(JSON.stringify({ op: "fn", id: 1, body: { kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true } })));
+    for (let i = 0; i < 200 && !texts.some((text) => text.includes('"op":"reply"')); i++) await new Promise((done) => setTimeout(done, 10));
+    // Stop reading: the kernel buffers fill, then the server's own buffer.
+    socket.pause();
+    for (let i = 0; i < 80; i++) {
+      const tx = server.transaction();
+      tx.edit(Issue, `issue_${i}`).title = `Renamed ${i}`;
+      server.commit(tx);
+      await server.functions.idle();
+      await new Promise((done) => setTimeout(done, 2));
+    }
+    const final = (await server.functions.run({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {} }, "user_a")).result;
+    socket.resume();
+    const latest = () => {
+      const updates = texts.map((text) => JSON.parse(text) as { kind?: string; result?: unknown }).filter((m) => m.kind === "fn" && m.result !== undefined);
+      return updates[updates.length - 1]?.result;
+    };
+    for (let i = 0; i < 300 && !closed && JSON.stringify(latest()) !== JSON.stringify(final); i++) await new Promise((done) => setTimeout(done, 10));
+    const outcome = { stats: { ...listener.stats }, closed, caughtUp: JSON.stringify(latest()) === JSON.stringify(final) };
+    socket.destroy();
+    await listener.close();
+    return outcome;
+  };
+
+  const held = await run({ holdBytes: 64 * 1024, closeBytes: 512 * 1024 * 1024 });
+  check("a client that stops reading has its updates held", held.stats.held > 0, JSON.stringify(held.stats));
+  check("…newer updates replace held ones instead of queueing", held.stats.replaced > 0, JSON.stringify(held.stats));
+  check("…and when it reads again it gets the latest result", held.caughtUp && !held.closed);
+
+  const cut = await run({ holdBytes: 512 * 1024 * 1024, closeBytes: 256 * 1024 });
+  check("past the close mark the server closes the connection", cut.stats.closed > 0 && cut.closed, JSON.stringify(cut.stats));
+}
+
 /**
  * Over a real WebSocket, a list watch receives row patches, not the whole list,
  * and its result stays equal to an uncached run through edits, inserts and
@@ -1956,6 +2062,7 @@ export async function testSecurity(): Promise<void> {
   await testDeferredFlush();
   await testDisconnectReleases();
   await testHalfOpenSocketReleases();
+  await testSlowConsumer();
   await testResultPatches();
   await testPatchMismatch();
 }
