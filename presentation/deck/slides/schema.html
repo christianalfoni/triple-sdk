@@ -8,7 +8,6 @@
 <div class="col">
 <p class="code" style="line-height:1.3"><span class="kw">const</span> Issue = AppSchema.<span class="fn">from</span>({<br>&#160;&#160;title: Schema.<span class="fn">string</span>(),<br>&#160;&#160;status: Schema.<span class="fn">oneOf</span>(<span class="st">"draft"</span>, <span class="st">"open"</span>, <span class="st">"done"</span>),<br>&#160;&#160;notes: Schema.<span class="fn">string</span>(),<br>&#160;&#160;closedAt: Schema.<span class="fn">number</span>().<span class="fn">optional</span>(),<br>&#160;&#160;owner: Schema.<span class="fn">ref</span>(User),<br>&#160;&#160;team: Schema.<span class="fn">ref</span>(Team),<br>});<br><span class="kw">export const</span> app = AppSchema.<span class="fn">build</span>({<br>&#160;&#160;User, Team, Member, Issue,<br>});</p>
 <div class="card cool" style="padding:24px 32px">
-<p class="cs"><span class="c">Schema.many(() =&gt; Member, "team")</span> means every Member whose <span class="c">team</span> points at this team. Nothing extra is stored: it reads the index the <span class="c">team</span> ref already has. It is what lets a rule say <span class="c">team.members.user.auth</span>.</p>
 </div>
 </div>
 </div>

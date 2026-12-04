@@ -5,7 +5,6 @@
 </div>
 <div class="split">
 <div class="col">
-<p class="lead">A title change on issue_17. 1,000 people connected, 50 of them on team_web.</p>
 <ol class="steps">
 <li>The write touched one row: issue_17.</li>
 <li>Walk that row’s role once: issue_17 → team_web → its 50 members → their auth ids. One walk, not 1,000.</li>
@@ -24,6 +23,5 @@
 <div class="row" style="gap:16px; align-items:center"><div style="width:31px; height:36px; background:#2348B8; border-radius:6px"></div><p class="small"><b>0.78 ms</b></p></div>
 </div>
 </div>
-<p class="small">Same check on every path: queries, mutations, the live stream and its catch-up, collaborative text. One process, one machine: docs/performance.md.</p>
 <aside>The non-intuitive part is that checking every subscriber is cheap. Now walk the example: a title change on issue_17, 1,000 people connected, 50 on team_web. One: the write touched one row. Two: the server walks that row's role once, from issue_17 to team_web to its 50 members to their auth ids; that is the set of people who hold the teammate role, found with one walk instead of one per subscriber. Three: each subscriber gets a signature, a short string of everything that decides what they may see of this change: the auth flags the rules read, then one bit per role, do I hold it on issue_17, before and after the write. Ada and Bea, both on team_web, get the same signature; Cal on another team gets a different one. Finding the bit is a set lookup, is my auth id in the holders set. Four: subscribers with the same signature see the same thing, so the filtered change is built once per signature: 1,000 subscribers produce 2 answers, the 50 members and everyone else. The bars are the progression on the same write and setup: checking each subscriber separately 11.2 ms, resolving the row's role holders once 4.9 ms, one filtered change per signature 0.78 ms. Bar lengths are to scale. One Guard, packages/sdk/src/sdk/server/guard.ts, applies the same rules on every path listed.</aside>
 </section>
