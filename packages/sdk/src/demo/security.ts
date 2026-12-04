@@ -854,6 +854,77 @@ async function testCompareRoles(): Promise<void> {
   check("…and the docs, through the ref", seen.includes(JSON.stringify(["Plan"])), seen.join(" "));
 }
 
+/**
+ * `after`: what must hold on the row as a write leaves it. Ada may move her
+ * issue only to a team she is in, and its status only moves forward.
+ */
+async function testAfterConditions(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
+  type MemberFields = {
+    team: FieldBuilder<"ref", false, false, TeamFields>;
+    user: FieldBuilder<"ref", false, false, typeof User>;
+  };
+  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
+  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.oneOf("open", "done"), owner: Schema.ref(User), team: Schema.ref(Team) })
+    .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
+    .rules({
+      read: ["owner", "teammate"],
+      update: [{ roles: ["owner"], after: { roles: ["teammate"] } }],
+      fields: {
+        status: {
+          write: [
+            { roles: ["owner"], where: { status: "open" }, after: { where: { status: ["open", "done"] } } },
+            { roles: ["owner"], where: { status: "done" }, after: { where: { status: "done" } } },
+          ],
+        },
+      },
+    });
+  const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
+  const move = app.mutation(async (db, _ctx, args: { team: string }) => {
+    await db.issues.update("issue_1", { team: { _id: args.team } });
+  });
+  const setStatus = app.mutation(async (db, _ctx, args: { status: "open" | "done" }) => {
+    await db.issues.update("issue_1", { status: args.status });
+  });
+  const server = new TripleServer({ app, mutations: defineMutations({ [move.hash]: move, [setStatus.hash]: setStatus }) });
+  server.auth.upsert("ada", { isAdmin: false });
+  const seed = server.transaction();
+  seed.edit(User, "user_ada").name = "Ada";
+  seed.edit(User, "user_ada").auth = { _id: "$Auth_ada" };
+  for (const team of ["team_1", "team_2", "team_3"]) seed.edit(Team, team).name = team;
+  for (const team of ["team_1", "team_3"]) {
+    seed.edit(Member, `member_${team}`).team = { _id: team };
+    seed.edit(Member, `member_${team}`).user = { _id: "user_ada" };
+  }
+  const issue = seed.edit(Issue, "issue_1");
+  issue.title = "Fix login";
+  issue.status = "open";
+  issue.owner = { _id: "user_ada" };
+  issue.team = { _id: "team_1" };
+  server.commit(seed);
+  let n = 0;
+  const run = (hash: string, args: Record<string, unknown>) =>
+    server.mutations.run(
+      { kind: "mutate", schema: app.schema.hash, hash, args, seed: { now: ++n, nonce: `0000af${n}` }, mutationId: `a${n}` },
+      "$Auth_ada",
+    );
+  check("after: the owner cannot move her issue to a team she is not in", (await run(move.hash, { team: "team_2" })).kind === "reject");
+  check("…and can move it to one she is in", (await run(move.hash, { team: "team_3" })).kind === "ack");
+  check("after: status open → done is allowed", (await run(setStatus.hash, { status: "done" })).kind === "ack");
+  check("…and done → open is not", (await run(setStatus.hash, { status: "open" })).kind === "reject");
+
+  let refused = "";
+  try {
+    AppSchema.from({ title: Schema.string() }).rules({ read: [{ after: { where: { title: "x" } } }] } as never);
+  } catch (cause) {
+    refused = cause instanceof Error ? cause.message : String(cause);
+  }
+  check("after in a read list is refused where it is written", refused.includes("after"), refused);
+}
+
 export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
@@ -874,6 +945,7 @@ export async function testSecurity(): Promise<void> {
   await testFlagResync();
   await testRawWritesOff();
   await testCompareRoles();
+  await testAfterConditions();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

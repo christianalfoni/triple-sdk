@@ -292,3 +292,12 @@ OrgSchema.from({ orgId: Schema.string() }).roles({ bad: ["$auth.tenant", "=", "o
 OrgSchema.from({ orgId: Schema.string() }).roles({ bad: ["$auth.orgId", "=", "tenantId"] });
 // @ts-expect-error a ref is not a plain field to compare
 OrgSchema.from({ project: Schema.ref(OrgProject) }).roles({ bad: ["$auth.orgId", "=", "project"] });
+
+// `after` belongs to write lists only.
+OrgSchema.from({ orgId: Schema.string(), status: Schema.string() })
+  .roles({ sameOrg: ["$auth.orgId", "=", "orgId"] })
+  .rules({ update: [{ roles: ["sameOrg"], after: { where: { status: ["open", "done"] } } }] });
+OrgSchema.from({ orgId: Schema.string() })
+  .roles({ sameOrg: ["$auth.orgId", "=", "orgId"] })
+  // @ts-expect-error a read has no row "as it lands"
+  .rules({ read: [{ roles: ["sameOrg"], after: { roles: ["sameOrg"] } }] });

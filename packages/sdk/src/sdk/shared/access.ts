@@ -152,7 +152,7 @@ export function rowWriteAllowed(
     return decision ? (decision.delete ?? decision.update ?? false) : true;
   }
   const judge = (store: Readable): boolean => {
-    const decision = decide(store, entity, actor, subject);
+    const decision = decide(store, entity, actor, subject, after);
     if (!decision) return true;
     const fallback = (verb === "create" ? (decision.create ?? decision.update) : decision.update) ?? false;
     for (const field of fields) {
@@ -469,7 +469,11 @@ function authFields(auth: AuthSnap, only?: ReadonlySet<string>): string {
  */
 const decisionCache = new WeakMap<object, { generation: number; decisions: Map<string, RuleDecision> }>();
 
-function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id): RuleDecision | undefined {
+/**
+ * The rules' answer for one caller and one row. `after`, for a write, is the
+ * state the write leaves: a clause's `after` part is judged there.
+ */
+function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id, after?: Readable): RuleDecision | undefined {
   const fn = modelRules(entity);
   if (!fn) return undefined;
   const auth = callerAuth(store, entityModels(entity) ?? {}, actor);
@@ -477,7 +481,7 @@ function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id): Rul
   let cache = decisionCache.get(store);
   if (!cache || cache.generation !== now) decisionCache.set(store, (cache = { generation: now, decisions: new Map() }));
   const decisions = cache.decisions;
-  const key = `${authFields(auth)}\u0000${actor}\u0000${subject}\u0000${entityName(entity)}`;
+  const key = `${authFields(auth)}\u0000${actor}\u0000${subject}\u0000${entityName(entity)}${after ? `\u0000after:${viewId(after)}` : ""}`;
   const hit = decisions.get(key);
   if (hit) return hit;
   // Roles resolve when a rule first asks for one. A read check names the read
@@ -491,9 +495,17 @@ function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id): Rul
     if (compiled.kind === "compare") return compareHolds(store, compiled, auth, subject);
     return auth?._id ? holds(store, compiled, auth._id, subject) : false;
   });
+  const afterRole = after
+    ? lazyRecord(Object.keys(roles), (name) => {
+        const compiled = compileRole(entity, roles[name]!);
+        if (compiled.kind === "flag") return auth?.[compiled.field] === true;
+        if (compiled.kind === "compare") return compareHolds(after, compiled, auth, subject);
+        return auth?._id ? holds(after, compiled, auth._id, subject) : false;
+      })
+    : undefined;
   const list = ruleList(fn);
   const decision = list
-    ? decideList(store, entity, list, role, subject)
+    ? decideList(store, entity, list, role, subject, after && afterRole ? { store: after, role: afterRole } : undefined)
     : fn({ auth, role, row: rowOf(store, entity, subject) }) ?? {};
   if (decisions.size > 50_000) decisions.clear();
   decisions.set(key, decision);
@@ -882,14 +894,17 @@ function grantedByFlags(
 }
 
 /** Any entry allows. A string is that one role. A clause requires every named role, then the where. */
+type AfterState = { store: Readable; role: Readonly<Record<string, boolean>> };
+
 function decideList(
   store: Readable,
   entity: EntityDef,
   list: RuleListInput,
   role: Readonly<Record<string, boolean>>,
   subject: Id,
+  after?: AfterState,
 ): RuleDecision {
-  const allow = (terms: readonly RuleTermInput[]) => terms.some((term) => termAllows(store, entity, subject, term, role));
+  const allow = (terms: readonly RuleTermInput[]) => terms.some((term) => termAllows(store, entity, subject, term, role, after));
   // Each verb is decided when it is read, once: a read check never decides
   // `update`, so it never resolves the roles only `update` names.
   const verbs = (bits: Record<string, readonly RuleTermInput[] | undefined>) =>
@@ -946,12 +961,31 @@ function termAllows(
   subject: Id,
   term: RuleTermInput,
   role: Readonly<Record<string, boolean>>,
+  after?: AfterState,
 ): boolean {
   if (typeof term === "string") return role[term] === true;
-  const names = term.roles;
-  if (names && names.length > 0 && !names.every((name) => role[name] === true)) return false;
-  if (!term.where) return names !== undefined && names.length > 0;
-  return rowWhere(store, entity, subject, term.where);
+  const names = term.roles ?? [];
+  if (!names.every((name) => role[name] === true)) return false;
+  if (term.where && !rowWhere(store, entity, subject, term.where)) return false;
+  if (term.after) {
+    // Judged on the row as the write leaves it. With no such row (a read
+    // check), the clause cannot hold: fail closed.
+    if (!after) return false;
+    const later = term.after.roles ?? [];
+    if (!later.every((name) => after.role[name] === true)) return false;
+    if (term.after.where && !rowWhere(after.store, entity, subject, term.after.where)) return false;
+  }
+  return names.length > 0 || term.where !== undefined || term.after !== undefined;
+}
+
+const viewIds = new WeakMap<object, number>();
+let nextViewId = 1;
+
+/** A stable number for a store view, for cache keys that pair two of them. */
+function viewId(view: object): number {
+  let id = viewIds.get(view);
+  if (id === undefined) viewIds.set(view, (id = nextViewId++));
+  return id;
 }
 
 function rowWhere(store: Readable, entity: EntityDef, subject: Id, where: Readonly<Record<string, unknown>>): boolean {

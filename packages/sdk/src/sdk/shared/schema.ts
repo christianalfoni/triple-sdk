@@ -347,23 +347,34 @@ type RoleNames<R> = keyof R & string;
  * operators as a query, including a nested ref). The list allows when any
  * entry does. `roles` inside one entry is an and: `{ roles: ["owner", "teammate"] }`.
  */
-export type RuleClause<R, E extends EntityDef> = {
+type ClauseBase<R, E extends EntityDef> = {
   readonly roles?: readonly RoleNames<R>[];
   readonly where?: QueryWhere<E>;
 };
 
+/** A read entry: roles and a where on the row. No `after`: a read has no row "as it lands". */
+export type RuleClause<R, E extends EntityDef> = ClauseBase<R, E> & { readonly after?: never };
+
 export type RuleTerm<R, E extends EntityDef> = RoleNames<R> | RuleClause<R, E>;
+
+/**
+ * A write entry. `roles` and `where` are judged on the row before the write
+ * (for a create, the row as it lands); `after` on the row as it lands. Moving
+ * an issue only to a team you are in: `{ roles: ["owner"], after: { roles: ["teammate"] } }`.
+ * A status that only moves forward: `{ where: { status: "open" }, after: { where: { status: ["open", "done"] } } }`.
+ */
+export type WriteTerm<R, E extends EntityDef> = RoleNames<R> | (ClauseBase<R, E> & { readonly after?: ClauseBase<R, E> });
 
 /** Each verb is a list of role names and row clauses. Any entry allows. */
 export type RuleList<R extends Record<string, unknown>, E extends EntityDef> = {
   read?: readonly RuleTerm<R, E>[];
-  create?: readonly RuleTerm<R, E>[];
-  update?: readonly RuleTerm<R, E>[];
+  create?: readonly WriteTerm<R, E>[];
+  update?: readonly WriteTerm<R, E>[];
   delete?: readonly RuleTerm<R, E>[];
   fields?: {
     [field: string]: {
       read?: readonly RuleTerm<R, E>[];
-      write?: readonly RuleTerm<R, E>[];
+      write?: readonly WriteTerm<R, E>[];
     };
   };
 };
@@ -593,9 +604,10 @@ function checkFields(fields: EntityDef): void {
 }
 
 /** A role name, or every named role plus a row `where`. */
-export type RuleTermInput =
-  | string
-  | { readonly roles?: readonly string[]; readonly where?: Readonly<Record<string, unknown>> };
+type ClauseInput = { readonly roles?: readonly string[]; readonly where?: Readonly<Record<string, unknown>> };
+
+/** A role name, or a clause. In a write list a clause may add `after`: what must hold on the row as it lands. */
+export type RuleTermInput = string | (ClauseInput & { readonly after?: ClauseInput });
 
 export type RuleListInput = {
   read?: readonly RuleTermInput[];
@@ -627,24 +639,26 @@ function isRoleValue(spec: unknown): spec is RoleSpec {
 }
 
 function assertRuleList(spec: RuleListInput, known: Readonly<Record<string, unknown>>): void {
-  for (const verb of ["read", "create", "update", "delete"] as const) assertRoleCheck(spec[verb], known, verb);
+  // `after` is a write's own condition: a read has no row "as it lands".
+  for (const verb of ["read", "delete"] as const) assertRoleCheck(spec[verb], known, verb, false);
+  for (const verb of ["create", "update"] as const) assertRoleCheck(spec[verb], known, verb, true);
   for (const [field, bits] of Object.entries(spec.fields ?? {})) {
-    assertRoleCheck(bits?.read, known, `fields.${field}.read`);
-    assertRoleCheck(bits?.write, known, `fields.${field}.write`);
+    assertRoleCheck(bits?.read, known, `fields.${field}.read`, false);
+    assertRoleCheck(bits?.write, known, `fields.${field}.write`, true);
   }
 }
 
-function assertRoleCheck(value: unknown, known: Readonly<Record<string, unknown>>, where: string): void {
+function assertRoleCheck(value: unknown, known: Readonly<Record<string, unknown>>, where: string, after: boolean): void {
   if (value === undefined) return;
   if (!Array.isArray(value)) {
     throw new Error(
       `rules().${where} is a list of role names or { roles: ["teammate"], where: { status: Query.not("draft") } }.`,
     );
   }
-  for (const term of value) assertTerm(term, known, where);
+  for (const term of value) assertTerm(term, known, where, after);
 }
 
-function assertTerm(term: unknown, known: Readonly<Record<string, unknown>>, where: string): void {
+function assertTerm(term: unknown, known: Readonly<Record<string, unknown>>, where: string, after: boolean): void {
   if (typeof term === "string") {
     if (!(term in known)) throw new Error(`rules().${where} names an unknown role "${term}".`);
     return;
@@ -652,12 +666,22 @@ function assertTerm(term: unknown, known: Readonly<Record<string, unknown>>, whe
   if (term === null || typeof term !== "object" || Array.isArray(term)) {
     throw new Error(`rules().${where} takes a role name or { roles, where }.`);
   }
-  const clause = term as { roles?: unknown; where?: unknown };
+  const clause = term as { roles?: unknown; where?: unknown; after?: unknown };
   for (const key of Object.keys(clause)) {
-    if (key !== "roles" && key !== "where") throw new Error(`rules().${where} has an unknown key "${key}".`);
+    if (key === "after" && !after) {
+      throw new Error(`rules().${where} cannot use "after": only create, update and a field's write list judge the row as it lands.`);
+    }
+    if (key !== "roles" && key !== "where" && key !== "after") throw new Error(`rules().${where} has an unknown key "${key}".`);
   }
-  if (clause.roles === undefined && clause.where === undefined) {
-    throw new Error(`rules().${where} needs roles or a where.`);
+  if (clause.roles === undefined && clause.where === undefined && clause.after === undefined) {
+    throw new Error(`rules().${where} needs roles, a where, or after.`);
+  }
+  if (clause.after !== undefined) {
+    const nested = clause.after;
+    if (nested === null || typeof nested !== "object" || Array.isArray(nested) || "after" in nested) {
+      throw new Error(`rules().${where} after is { roles, where }.`);
+    }
+    assertTerm(nested, known, `${where}.after`, false);
   }
   if (clause.roles !== undefined) {
     if (!Array.isArray(clause.roles) || clause.roles.some((name) => typeof name !== "string")) {
