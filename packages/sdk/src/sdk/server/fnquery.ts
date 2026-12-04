@@ -86,7 +86,6 @@ type Exec = {
   result: unknown;
   resultJson: string;
   triples: Triple[];
-  factsKey: string;
   version: number;
   /** Recent triple sets, oldest first, so a cursor still in the window diffs. */
   history: { version: number; triples: Triple[] }[];
@@ -452,13 +451,13 @@ export class FunctionQueryHost {
     if (out.read.exact) exec.exact = out.read.exact;
     else delete exec.exact;
     const resultChanged = out.resultJson !== exec.resultJson;
-    const facts = factKey(out.triples);
-    const factsChanged = facts !== exec.factsKey;
-    const previous = exec.triples;
+    // The exact difference, once: whether the facts changed, and what to send.
+    // A sorted copy of the whole set just to compare it cost a sort per re-run.
+    const diff = diffTriples(exec.triples, out.triples);
+    const factsChanged = diff.added.length > 0 || diff.removed.length > 0;
     exec.result = out.result;
     exec.resultJson = out.resultJson;
     exec.triples = out.triples;
-    exec.factsKey = facts;
     exec.version = version;
     exec.snapshot = undefined;
     if (factsChanged) {
@@ -471,7 +470,6 @@ export class FunctionQueryHost {
       return;
     }
     if (resultChanged) this.stats.delivered++;
-    const diff = diffTriples(previous, out.triples);
     if (profiling) profileAdd("diffHash", performance.now() - diffedAt);
     const message: FnUpdateMessage = {
       kind: "fn",
@@ -659,7 +657,6 @@ export class FunctionQueryHost {
       result: out.result,
       resultJson: out.resultJson,
       triples: out.triples,
-      factsKey: factKey(out.triples),
       version: this.server.storage.version,
       history: [{ version: this.server.storage.version, triples: out.triples }],
       widened: out.read.widened,
@@ -897,10 +894,6 @@ function actorFrom(exec: Exec): Id {
 }
 
 const FACT_HISTORY = 8;
-
-function factKey(triples: Triple[]): string {
-  return triples.map(tripleKey).sort().join("\n");
-}
 
 function diffTriples(prev: Triple[], next: Triple[]): { added: Triple[]; removed: Triple[] } {
   const before = new Map(prev.map((triple) => [tripleKey(triple), triple]));
