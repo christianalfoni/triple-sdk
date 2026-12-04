@@ -176,7 +176,7 @@ function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id): Rul
   const fn = modelRules(entity);
   if (!fn) return undefined;
   const auth = callerAuth(store, entityModels(entity) ?? {}, actor);
-  const version = (store as unknown as { version?: number }).version ?? 0;
+  const version = generation(store);
   let storeId = storeIds.get(store);
   if (!storeId) storeIds.set(store, (storeId = nextStoreId++));
   const key = `${storeId}\u0000${version}\u0000${authFields(auth)}\u0000${actor}\u0000${subject}\u0000${entityName(entity)}`;
@@ -230,16 +230,30 @@ function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): bo
   return false;
 }
 
-const anchorCache = new WeakMap<object, Map<string, Set<string>>>();
+/** Per store: the generation the cached team sets were read at, and the sets. */
+const anchorCache = new WeakMap<object, { generation: number; sets: Map<string, Set<string>> }>();
+
+/**
+ * Which contents a store holds right now. Storage has a log version; an
+ * in-memory `Store` counts its changes. Anything cached over a store keys on
+ * this, so a write — a membership removed, a role field changed — is never
+ * answered from before it. A store with neither is a short-lived view.
+ */
+function generation(store: Readable): number {
+  const known = store as unknown as { version?: number; revision?: number };
+  return known.version ?? known.revision ?? 0;
+}
 
 function cachedAnchors(store: Readable, path: CompiledPath, authId: Id): Set<string> {
+  const now = generation(store);
   let cache = anchorCache.get(store);
-  if (!cache) anchorCache.set(store, (cache = new Map()));
+  // A write moved the store on: every cached set may be wrong, so start over.
+  if (!cache || cache.generation !== now) anchorCache.set(store, (cache = { generation: now, sets: new Map() }));
   const key = `${authId}\u0000${pathKey(path)}`;
-  const hit = cache.get(key);
+  const hit = cache.sets.get(key);
   if (hit) return hit;
   const ids = anchorIds(store, path, authId);
-  cache.set(key, ids);
+  cache.sets.set(key, ids);
   return ids;
 }
 

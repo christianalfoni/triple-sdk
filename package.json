@@ -9,6 +9,7 @@
     "bench": "pnpm --filter triple-sdk bench",
     "hooks": "pnpm --filter triple-sdk hooks",
     "fn": "pnpm --filter triple-sdk fn",
+    "security": "pnpm --filter triple-sdk security",
     "fn:bench": "pnpm --filter triple-sdk fn:bench",
     "bench:compare": "pnpm --filter triple-sdk exec tsx ../../bench/compare/load/drive.ts",
     "dev": "pnpm --filter triple-sdk dev",

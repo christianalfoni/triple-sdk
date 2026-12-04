@@ -38,6 +38,7 @@ import { Issue, User, app, schema } from "./fn/schema.ts";
 import { openForMe } from "./fn/queries.ts";
 import { testMutations } from "./fnmutate.ts";
 import { testCollab } from "./collab.ts";
+import { testSecurity } from "./security.ts";
 
 const openCount = app.query(async (db, { auth }) => {
   const open = await db.issues.where({ owner: auth?._id, status: Query.not("done") });
@@ -162,6 +163,7 @@ async function main(): Promise<void> {
   await testRolePaths();
   await testMutations();
   await testCollab();
+  await testSecurity();
   console.log("\nfunction queries: all checks passed");
 }
 

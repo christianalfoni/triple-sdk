@@ -34,6 +34,15 @@ export class Store {
   readonly #orderDirty = new Set<Id>();
 
   #size = 0;
+  #revision = 0;
+
+  /**
+   * Bumped by every `apply` that changes something. A cache over this store's
+   * contents keys on it, the way a server cache keys on the log version.
+   */
+  get revision(): number {
+    return this.#revision;
+  }
 
   /** How many triples the store holds. */
   get size(): number {
@@ -195,6 +204,7 @@ export class Store {
     for (const triple of delta.added) {
       if (this.#add(triple)) added.push(triple);
     }
+    if (added.length > 0 || removed.length > 0) this.#revision++;
 
     return { added, removed };
   }
