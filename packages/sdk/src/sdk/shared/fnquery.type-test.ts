@@ -38,5 +38,11 @@ export type _anchors = [_title, _note, _owner, _updated, _result, FieldBuilder<"
 // A caller id is a string. The read coerces it to `{ id }` on a ref field.
 app.query(async (db, { $auth }) => db.issues.where({ owner: $auth?.id }));
 
+// A nested object walks the ref and filters the target by its fields.
+app.query(async (db) => db.issues.where({ owner: { name: "Ada" } }));
+
 // @ts-expect-error no such field
 app.query(async (db) => db.issues.where({ missing: true }));
+
+// @ts-expect-error name is not a field of a bare ref value, and User has no "missing"
+app.query(async (db) => db.issues.where({ owner: { missing: true } }));

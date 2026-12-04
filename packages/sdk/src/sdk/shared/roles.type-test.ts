@@ -81,6 +81,11 @@ const Comment: CommentFields = schema.from({
 
 const app = schema.define({ User, Team, Member, Issue, Comment });
 
+const openByAuth = app.query(async (db, { $auth }) =>
+  db.issues.where({ owner: { auth: $auth?.id }, status: Query.not("done") }).select({ title: true, status: true }),
+);
+type _nestedTitle = Expect<Equal<Awaited<ReturnType<typeof openByAuth.fn>>[number]["title"], string>>;
+
 const openForMe = app.query(async (db, { $auth }) => {
   if (!$auth) return [];
   const mine = await db.users.where({ auth: { id: $auth.id } });
@@ -137,6 +142,7 @@ export type _anchors = [
   _comments,
   _noSchemaNot,
   _authAdmin,
+  _nestedTitle,
   typeof closeIssue,
   typeof addComment,
   typeof replaceMeta,
@@ -202,6 +208,15 @@ schema
   .roles({ owner: "owner.auth" })
   // @ts-expect-error unknown role
   .rules({ read: ["nope"] });
+
+app.query(async (db, { $auth }) =>
+  db.issues.where({
+    owner: {
+      // @ts-expect-error $Auth has no name field, and a ref value is { id }
+      auth: { name: $auth?.id },
+    },
+  }),
+);
 
 // @ts-expect-error "dne" is not one of draft | open | done
 app.query(async (db) => db.issues.where({ status: Query.not("dne") }));

@@ -50,10 +50,9 @@ export const schema = app.schema;
 
 export const openForMe = app.query(async (db, { $auth }) => {
   if (!$auth) return [];
-  const mine = await db.users.where({ auth: { id: $auth.id } });
-  const me = mine[0];
-  if (!me) return [];
-  return db.issues.where({ owner: { id: me.id }, status: Query.not("done") }).select({ title: true, status: true });
+  return db.issues
+    .where({ owner: { auth: $auth.id }, status: Query.not("done") })
+    .select({ title: true, status: true });
 });
 
 export const myTeams = app.query(async (db, { $auth }) => {

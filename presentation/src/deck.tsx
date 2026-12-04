@@ -9,6 +9,7 @@ import {
   Monitor,
   RefreshCw,
   Shield,
+  Table,
   Users,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -23,7 +24,7 @@ const slides: Slide[] = [
   { steps: 1, render: Title },
   { steps: 1, render: Problem },
   { steps: 1, render: TriplesVsDocuments },
-  { steps: 6, triples: true, render: Store },
+  { steps: 5, triples: true, render: Store },
   { steps: 1, render: SchemaModels },
   { steps: 1, render: Roles },
   { steps: 1, render: Rules },
@@ -35,7 +36,7 @@ const slides: Slide[] = [
   { steps: 1, render: Collab },
   { steps: 1, render: Presence },
   { steps: 4, render: Offline },
-  { steps: 1, render: Scale },
+  { steps: 3, render: Scale },
   { steps: 1, render: Close },
 ];
 
@@ -128,7 +129,7 @@ function Title() {
       <div className="marks three">
         <Mark icon={Monitor} title="Optimistic" />
         <Mark icon={RefreshCw} title="Realtime" />
-        <Mark icon={Shield} title="Safe" />
+        <Mark icon={Shield} title="Secure" />
       </div>
     </div>
   );
@@ -149,30 +150,53 @@ function Problem() {
 }
 
 function TriplesVsDocuments() {
-  const docs = [
-    '{ "_id": "issue_17", "title": "Fix login", "status": "open", "notes": "Repro on Safari", "owner": "user_3", "team": "team_1" }',
-    '{ "_id": "issue_18", "title": "Slow query", "status": "draft", "notes": "Only on the dashboard", "owner": "user_9", "team": "team_1" }',
-  ];
+  const document = `{
+  "issues": [
+    {
+      "id": "issue_17",
+      "title": "Fix login",
+      "status": "open",
+      "owner": { "id": "user_3", "name": "Ada" }
+    },
+    {
+      "id": "issue_18",
+      "title": "Slow query",
+      "status": "draft",
+      "owner": { "id": "user_9", "name": "Bea" }
+    }
+  ]
+}`;
   const facts: [string, string, string][] = [
     ["issue_17", "title", "Fix login"],
     ["issue_17", "status", "open"],
     ["issue_17", "owner", "user_3"],
+    ["user_3", "name", "Ada"],
     ["issue_18", "title", "Slow query"],
     ["issue_18", "status", "draft"],
     ["issue_18", "owner", "user_9"],
+    ["user_9", "name", "Bea"],
   ];
   return (
     <div className="frame">
-      <Head kicker="What a write contains" title="One document per issue, or one triple per field." />
-      <div className="compare rows-compare">
+      <Head kicker="What a write contains" title="The same issues. A write is the tree, the row, or the field." />
+      <div className="compare three">
         <section>
-          <h3><FileText strokeWidth={1.4} className="rose" /> One document per issue</h3>
-          <div className="doc-rows">
-            {docs.map((json) => (
-              <div className="doc-row" key={json}>
-                <code>{json}</code>
-              </div>
-            ))}
+          <h3><FileText strokeWidth={1.4} className="rose" /> One document</h3>
+          <pre className="doc-block">{document}</pre>
+        </section>
+        <section>
+          <h3><Table strokeWidth={1.4} className="amber" /> One row per table</h3>
+          <div className="mini">
+            <span className="mini-label">issue</span>
+            <div className="mini-head cols4"><span>id</span><span>title</span><span>status</span><span>owner</span></div>
+            <div className="mini-row cols4"><span>issue_17</span><span>Fix login</span><span>open</span><span>user_3</span></div>
+            <div className="mini-row cols4"><span>issue_18</span><span>Slow query</span><span>draft</span><span>user_9</span></div>
+          </div>
+          <div className="mini">
+            <span className="mini-label">user</span>
+            <div className="mini-head cols2"><span>id</span><span>name</span></div>
+            <div className="mini-row cols2"><span>user_3</span><span>Ada</span></div>
+            <div className="mini-row cols2"><span>user_9</span><span>Bea</span></div>
           </div>
         </section>
         <section>
@@ -195,23 +219,16 @@ function TriplesVsDocuments() {
 
 function Store(step: number) {
   const events = [
-    ["1", "The row, before either write", "issue_17 has three triples."],
-    ["2", "A sets status. B sets title.", "Neither write is committed yet."],
-    ["3", "The server commits 41, then 42.", "41 is A’s status. 42 is B’s title."],
-    ["4", "Both commits are in the row.", "42 wrote title, and left status alone."],
-    ["5", "Version 43 writes title again.", "That triple is replaced. Status stays."],
-    ["6", "Why a field is its own triple", "What that keeps us from doing."],
+    ["1", "Select names the fields", "status is loaded. title and notes are not, so a notes write does not wake this query."],
+    ["2", "The subscription is those keys", "It is the keys this run read. A title write is a different triple, so this query does not re-run."],
+    ["3", "where is an index lookup", "(status, \"open\") finds the rows. title and notes are not scanned to find them."],
+    ["4", "Each field is its own commit", "A’s status and B’s title each replace one triple. A later status replaces the earlier status."],
+    ["5", "A new field is a new predicate", "Adding notes adds issue/notes. The triples already stored stay as they are."],
   ];
-  const title = step >= 4 ? "Login times out" : step >= 3 ? "Slow on Safari" : "Fix login";
-  const status = step >= 3 ? "done" : "open";
-  const rows: [string, string, boolean][] = [
-    ["title", title, step === 3 || step === 4],
-    ["status", status, step === 3],
-    ["owner", "user_3", false],
-  ];
+  const mark = (n: number) => (step === n ? true : undefined);
   return (
     <div className="frame tight">
-      <Head kicker="The store" title="One field is one triple. The commit version is the order." />
+      <Head kicker="The store" title="A field is its own triple. The query names which ones." />
       <div className="story">
         <ol className="timeline dense">
           {events.map(([n, label, detail], index) => (
@@ -224,37 +241,29 @@ function Store(step: number) {
             </li>
           ))}
         </ol>
-        {step < 5 ? (
-          <div className="fact-table">
-            <div className="fact-head"><span>entity</span><span>attribute</span><span>value</span></div>
-            {rows.map(([attribute, value, on]) => (
-              <div className={on ? "fact-row on" : "fact-row"} key={attribute}>
-                <span>issue_17</span>
-                <span>{attribute}</span>
-                <span>{value}</span>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div className="avoid">
-            <article>
-              <strong>Subscriptions</strong>
-              <span>We avoid a subscription per row by waking a query only when a write hits a triple key it read. A title write leaves a status query alone.</span>
-            </article>
-            <article>
-              <strong>The rest of the row</strong>
-              <span>We avoid rewriting every field of an issue. A status write replaces that one triple.</span>
-            </article>
-            <article>
-              <strong>Edits of different fields</strong>
-              <span>We avoid rebasing two edits of different fields. Each commit replaces its own triple. The later version of the same field replaces the earlier one.</span>
-            </article>
-            <article>
-              <strong>A new field</strong>
-              <span>We avoid altering the triples table. Adding a field adds a predicate. Existing triples are not rewritten.</span>
-            </article>
-          </div>
-        )}
+        <Code
+          dense
+          lines={[
+            { code: "db.issues.where({ status: \"open\" }).select({", focus: mark(0) },
+            { code: "  status: true, // (issue, status) is in the read set", focus: mark(0) },
+            { code: "  // title and notes are not selected", focus: mark(0) },
+            { code: "})", focus: mark(0) },
+            { code: "" },
+            { code: "// the subscription is the keys this run read", focus: mark(1) },
+            { code: "// (status, \"open\") and (issue_17, status)", focus: mark(1) },
+            { code: "// a title write is not one of those keys", focus: mark(1) },
+            { code: "" },
+            { code: "// where({ status: \"open\" }) is one index lookup", focus: mark(2) },
+            { code: "// on (status, \"open\"). Other fields are not read.", focus: mark(2) },
+            { code: "" },
+            { code: "// A commits status. B commits title.", focus: mark(3) },
+            { code: "// each commit replaces its own triple", focus: mark(3) },
+            { code: "// a later status replaces the earlier status", focus: mark(3) },
+            { code: "" },
+            { code: "// adding notes adds the predicate issue/notes", focus: mark(4) },
+            { code: "// existing triples are not rewritten", focus: mark(4) },
+          ]}
+        />
       </div>
     </div>
   );
@@ -349,7 +358,8 @@ function QuerySelect(step: number) {
           { code: "export const openForMe = app.query(async (db, { $auth }) =>" },
           { code: "  // $auth.id is the caller, from the connection" },
           { code: "  db.issues" },
-          { code: "    .where({ owner: $auth?.id, status: Query.not(\"done\") })" },
+          { code: "    .where({ owner: { auth: $auth?.id }, status: Query.not(\"done\") })" },
+          { code: "    // User/auth is one index lookup, then Issue/owner for each match" },
           { code: "    .select({" },
           { code: "      title: true, // one triple. Unselected fields stay out of the read set." },
           { code: "      status: true," },
@@ -485,15 +495,15 @@ function MutationFn() {
 
 function Seed(step: number) {
   const events = [
-    ["1", "First mutate()", "now 1733250000000, nonce 9f2c41ab."],
-    ["2", "Second mutate()", "A new now, and a new nonce."],
-    ["3", "Third mutate()", "Each call mints its own ids."],
-    ["4", "Where the nonce comes from", "Math.random, once per call. A retry does not mint again."],
+    ["1", "One mutate(), one seed", "now and nonce are minted once. Both creates in addComments share them."],
+    ["2", "The counter is inside that call", "db.id() appends _0, then _1. The next mutate() starts again at _0."],
+    ["3", "A second mutate() is a new seed", "A new now and a new nonce. The counter does not carry over."],
+    ["4", "A retry does not mint", "The same seed returns the first ack. The function does not run, so there is no _2."],
   ];
   const mark = (n: number) => (step === n ? true : undefined);
   return (
     <div className="frame tight">
-      <Head kicker="The seed" title="Each mutate() gets its own now and nonce." />
+      <Head kicker="The seed" title="One mutate() is one seed. The counter is inside it." />
       <div className="story">
         <ol className="timeline">
           {events.map(([n, label, detail], index) => (
@@ -509,24 +519,30 @@ function Seed(step: number) {
         <Code
           dense
           lines={[
-            { code: "// Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, \"0\")", focus: mark(3) },
-            { code: "// Date.now(). Once per client.mutate().", focus: mark(3) },
+            { code: "// once per client.mutate()", focus: mark(0) },
+            { code: "// now: Date.now()", focus: mark(0) },
+            { code: "// nonce: Math.floor(Math.random() * 0xffffffff)", focus: mark(3) },
+            { code: "//   .toString(16).padStart(8, \"0\")", focus: mark(3) },
+            { code: "// db.id() is Name_nonce_counter, starting at 0", focus: mark(1) },
+            { code: "" },
+            { code: "export const addComments = app.mutation(async (db, _ctx, { issue }) => {", focus: mark(0) },
+            { code: "  await db.comments.create({ issue, body: \"First\" }); // _0", focus: mark(1) },
+            { code: "  await db.comments.create({ issue, body: \"Second\" }); // _1", focus: mark(1) },
+            { code: "});", focus: mark(0) },
             { code: "" },
             { code: "await client.mutate(addComments, { issue });", focus: mark(0) },
             { code: "// { now: 1733250000000, nonce: \"9f2c41ab\" }", focus: mark(0) },
-            { code: "// Comment_9f2c41ab_0", focus: mark(0) },
-            { code: "// Comment_9f2c41ab_1", focus: mark(0) },
-            { code: "" },
-            { code: "await client.mutate(addComments, { issue });", focus: mark(1) },
-            { code: "// { now: 1733250001840, nonce: \"04ab19e2\" }", focus: mark(1) },
-            { code: "// Comment_04ab19e2_0", focus: mark(1) },
+            { code: "// Comment_9f2c41ab_0", focus: mark(1) },
+            { code: "// Comment_9f2c41ab_1", focus: mark(1) },
             { code: "" },
             { code: "await client.mutate(addComments, { issue });", focus: mark(2) },
-            { code: "// { now: 1733250003102, nonce: \"c31d0aa7\" }", focus: mark(2) },
-            { code: "// Comment_c31d0aa7_0", focus: mark(2) },
+            { code: "// { now: 1733250001840, nonce: \"04ab19e2\" }", focus: mark(2) },
+            { code: "// Comment_04ab19e2_0", focus: mark(2) },
+            { code: "// Comment_04ab19e2_1", focus: mark(2) },
             { code: "" },
-            { code: "// retry of the same nonce:now returns the first ack", focus: mark(3) },
-            { code: "// the function does not run, so no second row", focus: mark(3) },
+            { code: "// retry of { now: 1733250000000, nonce: \"9f2c41ab\" }", focus: mark(3) },
+            { code: "// returns the first ack. The function does not run.", focus: mark(3) },
+            { code: "// there is no Comment_9f2c41ab_2", focus: mark(3) },
           ]}
         />
       </div>
@@ -578,45 +594,67 @@ function Presence() {
   );
 }
 
-function Scale() {
-  const herd: [string, string, string][] = [
-    ["100", "1", "2.21 ms"],
-    ["1,000", "1", "4.66 ms"],
-    ["5,000", "1", "4.20 ms"],
-    ["10,000", "1", "10.27 ms"],
+function Scale(step: number) {
+  const events = [
+    ["1", "Write, as the herd grows", "One shared execution. Re-runs stay 1. Time until the watch shows the write. The ack returns first."],
+    ["2", "Time until every watch is ready", "p50 and p99 both climb with the herd. In-process: a function call, not a socket."],
+    ["3", "A key that was not read", "fn:bench, separate from the herd. A missed key is 0 re-runs. A membership role is 1 re-run."],
   ];
+  const write: [string, string, string, number, number][] = [
+    ["100", "2.21", "2.73", 4, 5],
+    ["1,000", "4.66", "6.52", 8, 12],
+    ["5,000", "4.20", "6.20", 7, 11],
+    ["10,000", "10.27", "56.65", 18, 100],
+  ];
+  const ready: [string, string, string, number, number][] = [
+    ["100", "58.83", "61.80", 3, 3],
+    ["1,000", "276.16", "292.82", 12, 13],
+    ["5,000", "1,164.59", "1,248.03", 52, 56],
+    ["10,000", "2,120.47", "2,238.77", 95, 100],
+  ];
+  const rows = step === 1 ? ready : write;
+  const tone = step === 1 ? "blue" : "mint";
   return (
     <div className="frame tight">
-      <Head kicker="In-process herd" title="Re-runs stay at one while subscribers grow." />
-      <div className="scale">
-        <div className="num">
-          <div className="num-head"><span>subscribers</span><span>re-runs</span><span>write p50</span></div>
-          {herd.map(([n, runs, ms]) => (
-            <div className="num-row" key={n}>
-              <span>{n}</span>
-              <span>{runs}</span>
-              <span>{ms}</span>
-            </div>
+      <Head kicker="In-process herd" title="The same write, as more people are watching." />
+      <div className="story">
+        <ol className="timeline">
+          {events.map(([n, label, detail], index) => (
+            <li className={index === step ? "on" : ""} key={n}>
+              <i>{n}</i>
+              <div>
+                <strong>{label}</strong>
+                <span>{detail}</span>
+              </div>
+            </li>
           ))}
-        </div>
-        <div className="scale-cards">
-          <article>
-            <strong>Read-set keys</strong>
-            <p>1,000 subscribers. A title write against a status-only read: 0 re-runs, 0.03 ms. A status write: 1 re-run, 0.47 ms.</p>
-          </article>
-          <article>
-            <strong>Role input</strong>
-            <p>1,000 subscribers, 20 teams. Membership: 1 re-run, 2.57 ms. The same rule as a closure: 50 re-runs, 24.15 ms.</p>
-          </article>
-          <article>
-            <strong>Group commit</strong>
-            <p>Membership probe: 201 flushes, batch p50 of 4, max 8. One fsync for the batch.</p>
-          </article>
-          <article>
-            <strong>One log per cell</strong>
-            <p>A Durable Object is one cell. A central server hosts many cells, one writer each.</p>
-          </article>
-        </div>
+        </ol>
+        {step < 2 ? (
+          <div className="bench">
+            <div className="bench-head"><span>subscribers</span><span></span><span>p50 ms</span><span>p99 ms</span></div>
+            {rows.map(([n, p50, p99, w50, w99]) => (
+              <div className="bench-row" key={n}>
+                <span className="bench-name">{n}</span>
+                <span className="track">
+                  <i className={`fillbar p99 ${tone}`} style={{ width: `${w99}%` }} />
+                  <i className={`fillbar ${tone}`} style={{ width: `${w50}%` }} />
+                </span>
+                <span className="bench-num">{p50}</span>
+                <span className="bench-num dim">{p99}</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="num wide">
+            <div className="num-head"><span>what was measured</span><span>re-runs</span><span>ms</span></div>
+            <div className="num-row"><span>status write, 1,000 subscribers</span><span>1</span><span>0.47</span></div>
+            <div className="num-row"><span>title write, 1,000 subscribers</span><span>0</span><span>0.03</span></div>
+            <div className="num-row"><span>status write, 100 subscribers</span><span>1</span><span>0.53</span></div>
+            <div className="num-row"><span>title write, 100 subscribers</span><span>0</span><span>0.05</span></div>
+            <div className="num-row"><span>membership role, 20 teams</span><span>1</span><span>2.57</span></div>
+            <div className="num-row"><span>same rule as a closure</span><span>50</span><span>24.15</span></div>
+          </div>
+        )}
       </div>
     </div>
   );

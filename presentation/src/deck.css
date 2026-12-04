@@ -159,10 +159,17 @@ h3 { font-size: var(--t-h3); line-height: 1.15; letter-spacing: -0.02em; }
   line-height: 1.4;
 }
 
-.title-slide { justify-content: space-between; }
-.title-slide h1 { max-width: 16ch; }
-.title-slide .marks { padding-bottom: 2vh; }
-.title-slide h1 { margin-top: 2vh; }
+.title-slide { position: relative; justify-content: flex-start; }
+.title-slide h1 { max-width: 16ch; margin-top: 2vh; }
+.title-slide .marks {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  margin: 0;
+  padding-bottom: 0;
+}
 
 .lede {
   margin: 1.4rem 0 0;
@@ -338,11 +345,56 @@ h3 { font-size: var(--t-h3); line-height: 1.15; letter-spacing: -0.02em; }
   gap: 5vw;
 }
 
+.compare.three { grid-template-columns: 1fr 1fr 1.05fr; gap: 1.8vw; }
+.compare.three h3 { font-size: 1.2rem; }
+.compare.three .fact-head,
+.compare.three .fact-row {
+  grid-template-columns: 5.4rem 4.6rem 1fr;
+  padding: 0.32rem 0.55rem;
+  font-size: 0.74rem;
+}
+
 .compare section { display: flex; flex-direction: column; gap: 2.4vh; min-width: 0; }
 .rows-compare .facts { margin-top: auto; }
 .compare h3 { display: flex; align-items: center; gap: 0.7rem; }
 .compare h3 svg { width: 1.7rem; height: 1.7rem; color: var(--mint); }
 .compare h3 svg.rose { color: var(--rose); }
+.compare h3 svg.amber { color: var(--amber); }
+
+.doc-block {
+  margin: 0;
+  padding: 0.7rem 0.85rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  font-family: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  font-size: 0.72rem;
+  line-height: 1.42;
+  color: #dfe8dc;
+  white-space: pre;
+  overflow: hidden;
+}
+
+.mini { display: flex; flex-direction: column; gap: 0.28rem; }
+.mini + .mini { margin-top: 1.2vh; }
+.mini-label {
+  color: var(--faint);
+  font-family: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+}
+.mini-head, .mini-row {
+  display: grid;
+  gap: 0.4rem;
+  padding: 0.32rem 0.55rem;
+  border-radius: 8px;
+  font-family: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  font-size: 0.74rem;
+}
+.mini-head { color: var(--faint); letter-spacing: 0.05em; text-transform: uppercase; font-size: 0.68rem; }
+.mini-row { background: var(--panel); border: 1px solid var(--line); color: #dfe8dc; }
+.cols4 { grid-template-columns: 1.15fr 1.2fr 0.8fr 0.9fr; }
+.cols2 { grid-template-columns: 1fr 1fr; }
 
 .stack-label {
   display: block;
@@ -514,6 +566,7 @@ h3 { font-size: var(--t-h3); line-height: 1.15; letter-spacing: -0.02em; }
   padding: 0.75rem 1rem;
   border-radius: 12px;
 }
+.num.wide .num-head, .num.wide .num-row { grid-template-columns: 1.7fr 0.45fr 0.45fr; }
 .num-head { color: var(--faint); letter-spacing: 0.06em; text-transform: uppercase; font-size: 0.78rem; }
 .num-row { background: var(--panel); border: 1px solid var(--line); color: #dfe8dc; }
 .num-row span:nth-child(2) { color: var(--mint); }
@@ -673,8 +726,8 @@ h3 { font-size: var(--t-h3); line-height: 1.15; letter-spacing: -0.02em; }
 
 .bench-head, .bench-row {
   display: grid;
-  grid-template-columns: 11rem 1fr 6.5rem 6.5rem;
-  gap: 1.6rem;
+  grid-template-columns: 7.2rem 1fr 8rem 8rem;
+  gap: 1.2rem;
   align-items: center;
 }
 

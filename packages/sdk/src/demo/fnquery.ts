@@ -152,6 +152,7 @@ async function main(): Promise<void> {
   await testAccessClass();
   await testFieldRules();
   await testAuth();
+  await testNestedWhere();
   await testCoverage();
   await testMutations();
   await testCollab();
@@ -1179,6 +1180,100 @@ async function testAuth(): Promise<void> {
     JSON.stringify(heard),
   );
   server.auth.delete("bea");
+  stop();
+}
+
+async function testNestedWhere(): Promise<void> {
+  const auth = Schema.withAuth({ isAdmin: Schema.boolean() });
+  const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const Issue = auth.from({
+    title: Schema.string(),
+    status: Schema.string(),
+    owner: Schema.ref(User),
+  });
+  const app = auth.define({ User, Issue });
+  const open = app.query(async (db, { $auth }) => {
+    const rows = await db.issues.where({ owner: { auth: $auth?.id }, status: Query.not("done") });
+    return rows.map((row) => row.title).sort();
+  });
+  const byId = app.query(async (db) => {
+    const rows = await db.issues.where({ owner: { id: "User_ada" } });
+    return rows.map((row) => row.title).sort();
+  });
+  const byAuth = app.query(async (db) => {
+    const rows = await db.issues.where({ owner: { auth: { id: "$Auth_ada" } } });
+    return rows.map((row) => row.title).sort();
+  });
+  const server = new TripleServer({
+    schema: app.schema,
+    queries: defineRegistry({ [open.hash]: open, [byId.hash]: byId, [byAuth.hash]: byAuth }),
+  });
+  server.auth.upsert("ada", { isAdmin: false });
+  server.auth.upsert("bea", { isAdmin: false });
+  const tx = server.transaction();
+  tx.edit(User, "User_ada").name = "Ada";
+  tx.edit(User, "User_ada").auth = { id: "$Auth_ada" };
+  const issue = tx.edit(Issue, "Issue_1");
+  issue.title = "Mine";
+  issue.status = "open";
+  issue.owner = { id: "User_ada" };
+  const done = tx.edit(Issue, "Issue_2");
+  done.title = "Closed";
+  done.status = "done";
+  done.owner = { id: "User_ada" };
+  server.commit(tx);
+
+  const request = {
+    kind: "fn" as const,
+    schema: app.schema.hash,
+    hash: open.hash,
+    args: {},
+    watch: true,
+  };
+  const mine = await server.functions.watch(request, "$Auth_ada");
+  check("owner.auth finds the caller's open issues", JSON.stringify(mine.result) === JSON.stringify(["Mine"]), JSON.stringify(mine.result));
+  const shipped = (mine.triples ?? []).map((triple) => triple[1]);
+  check("the nested where ships the auth triple", shipped.some((predicate) => predicate.endsWith("/auth")));
+  check("the nested where ships the owner triple", shipped.some((predicate) => predicate.endsWith("/owner")));
+  const direct = await server.functions.run(
+    { kind: "fn", schema: app.schema.hash, hash: byId.hash, args: {} },
+    "$Auth_ada",
+  );
+  check("owner: { id } is still the ref itself", JSON.stringify(direct.result) === JSON.stringify(["Closed", "Mine"]), JSON.stringify(direct.result));
+  const explicit = await server.functions.run(
+    { kind: "fn", schema: app.schema.hash, hash: byAuth.hash, args: {} },
+    "$Auth_ada",
+  );
+  check(
+    "owner.auth: { id } is the same lookup",
+    JSON.stringify(explicit.result) === JSON.stringify(["Closed", "Mine"]),
+    JSON.stringify(explicit.result),
+  );
+  const other = await server.functions.run(request, "$Auth_bea");
+  check("another auth id matches no owner", JSON.stringify(other.result) === "[]", JSON.stringify(other.result));
+  const nobody = await server.functions.run(request, "$Auth_cy");
+  check("a missing auth row matches nothing", JSON.stringify(nobody.result) === "[]", JSON.stringify(nobody.result));
+
+  server.functions.resetStats();
+  const rename = server.transaction();
+  rename.edit(User, "User_ada").name = "Ada Lovelace";
+  server.commit(rename);
+  await server.functions.idle();
+  check("a name write does not wake owner.auth", server.functions.stats.runs === 0, String(server.functions.stats.runs));
+
+  const heard: unknown[] = [];
+  const stop = server.subscribe("$Auth_ada", (message) => {
+    if (message.kind === "fn" && message.result !== undefined) heard.push(message.result);
+  });
+  const move = server.transaction();
+  move.edit(User, "User_ada").auth = { id: "$Auth_bea" };
+  server.commit(move);
+  await server.functions.idle();
+  check(
+    "an auth change removes the issue",
+    heard.some((result) => JSON.stringify(result) === "[]"),
+    JSON.stringify(heard),
+  );
   stop();
 }
 

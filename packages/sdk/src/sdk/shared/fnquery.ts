@@ -754,15 +754,22 @@ type NotOf<V> = { readonly not: V | readonly V[] };
 
 type ManyOf<B> = B extends ManyBuilder<infer R, any> ? (R extends EntityDef ? R : never) : never;
 
+type RefModel<B> = B extends FieldBuilder<"ref", boolean, boolean, infer R>
+  ? R extends EntityDef
+    ? R
+    : never
+  : never;
+
 type QueryCmp<B> = B extends AnyFieldBuilder
-  ? ValueOfField<B> | readonly ValueOfField<B>[] | Bound<ValueOfField<B>> | NotOf<ValueOfField<B>> | (B extends FieldBuilder<"ref", boolean, boolean, unknown> ? Id : never)
+  ? ValueOfField<B> | readonly ValueOfField<B>[] | Bound<ValueOfField<B>> | NotOf<ValueOfField<B>> | (B extends FieldBuilder<"ref", boolean, boolean, unknown> ? Id : never) | (RefModel<B> extends never ? never : QueryWhere<RefModel<B>>)
   : ManyOf<B> extends never
     ? never
     : QueryWhere<ManyOf<B>>;
 
 /**
- * Equalities, `Query.not`, an indexed range, or a many-relation used as a
- * semi-join (`where({ members: { user: me } })`).
+ * Equalities, `Query.not`, an indexed range, a many-relation used as a
+ * semi-join (`where({ members: { user: me } })`), or a ref followed by a
+ * where on the target (`where({ owner: { auth: $auth.id } })`).
  */
 export type QueryWhere<E extends EntityDef> = {
   [K in keyof E]?: QueryCmp<E[K]>;
@@ -1003,10 +1010,32 @@ class QueryDb {
   }
 
   #find<E extends EntityDef>(entity: E, where: Where<E> | Record<string, unknown> | undefined): EntityRow<E>[] {
+    const selected = this.#selectIds(entity, where);
+    return this.#filterNot(
+      this.#materialize(entity, selected.idList, selected.equalities, selected.fromCache, selected.prefetched),
+      selected.negative,
+    );
+  }
+
+  /**
+   * The ids a where matches, without loading the rows. A nested ref where uses
+   * this so the target contributes its equality keys and not the whole entity.
+   */
+  #selectIds<E extends EntityDef>(
+    entity: E,
+    where: Where<E> | Record<string, unknown> | undefined,
+  ): {
+    idList: string[];
+    equalities: { predicate: string; encoded: string }[];
+    negative: [string, unknown][];
+    fromCache: boolean;
+    prefetched?: Map<string, Map<string, Triple[]>>;
+  } {
     const entries = Object.entries(where ?? {});
     const positive: [string, unknown][] = [];
     const negative: [string, unknown][] = [];
     const semis: [string, Record<string, unknown>][] = [];
+    const nests: [string, Record<string, unknown>][] = [];
     for (const [field, expected] of entries) {
       const builder = entity[field];
       if (!isMany(builder) && !(builder instanceof FieldBuilder)) {
@@ -1019,10 +1048,14 @@ class QueryDb {
         semis.push([field, expected]);
         continue;
       }
+      if (isRefNest(builder, expected)) {
+        nests.push([field, expected]);
+        continue;
+      }
       if (isNotCmp(expected)) negative.push([field, expected.not]);
       else positive.push([field, expected]);
     }
-    if (positive.length === 0 && semis.length === 0) warnFullScan(entity);
+    if (positive.length === 0 && semis.length === 0 && nests.length === 0) warnFullScan(entity);
 
     const equalities: { predicate: string; encoded: string }[] = [];
     for (const [field, expected] of positive) {
@@ -1031,11 +1064,13 @@ class QueryDb {
       }
     }
     const cacheKey = `${entityName(entity)}\u0000${canonicalJson(plainWhere(where ?? {}))}`;
-    const reused = this.#reuse(cacheKey, equalities, negative.map(([field]) => predicateOf(entity, field)));
-    if (reused) return this.#filterNot(this.#materialize(entity, reused, equalities, true), negative);
+    const reuseAlso = negative.map(([field]) => predicateOf(entity, field));
+    for (const [field, nested] of nests) reuseAlso.push(...refNestPredicates(entity, field, nested));
+    const reused = this.#reuse(cacheKey, equalities, reuseAlso);
+    if (reused) return { idList: reused, equalities, negative, fromCache: true };
 
     let ids: Set<string> | undefined;
-    if (positive.length === 0 && semis.length === 0) {
+    if (positive.length === 0 && semis.length === 0 && nests.length === 0) {
       ids = this.#scanAll(entity);
     } else {
       for (const [field, expected] of positive) {
@@ -1044,6 +1079,10 @@ class QueryDb {
       }
       for (const [field, nested] of semis) {
         const matched = this.#semi(entity, field, nested);
+        ids = ids === undefined ? matched : intersect(ids, matched);
+      }
+      for (const [field, nested] of nests) {
+        const matched = this.#refNest(entity, field, nested);
         ids = ids === undefined ? matched : intersect(ids, matched);
       }
     }
@@ -1070,7 +1109,7 @@ class QueryDb {
         }
       }
     }
-    return this.#filterNot(this.#materialize(entity, idList, equalities, false, prefetched), negative);
+    return { idList, equalities, negative, fromCache: false, prefetched };
   }
 
   /**
@@ -1081,6 +1120,42 @@ class QueryDb {
     if (negative.length === 0) return rows;
     return rows.filter((row) =>
       negative.every(([field, excluded]) => !holds((row as Record<string, unknown>)[field] as Value, excluded)),
+    );
+  }
+
+  /**
+   * `where({ owner: { auth: me } })` — ids whose ref points at a target row
+   * matching the nested where. The target where is an index lookup, then the
+   * ref predicate is an index lookup on those ids.
+   */
+  #refNest<E extends EntityDef>(entity: E, field: string, nested: Record<string, unknown>): Set<string> {
+    const builder = entity[field];
+    if (!(builder instanceof FieldBuilder)) return new Set();
+    const target = refTarget(builder);
+    if (!target) return new Set();
+    if (Object.values(nested).some((value) => isNotCmp(value))) {
+      const rows = this.#find(target, nested);
+      if (rows.length === 0) return new Set();
+      return this.#constrain(
+        predicateOf(entity, field),
+        rows.map((row) => ({ id: row.id })),
+      );
+    }
+    const selected = this.#selectIds(target, nested);
+    for (const equality of selected.equalities) this.log.noteEquality(equality.predicate, equality.encoded);
+    if (selected.fromCache) {
+      for (const id of selected.idList) {
+        const stored = this.cache?.rows.get(id);
+        for (const equality of selected.equalities) {
+          for (const triple of stored?.get(equality.predicate) ?? []) this.log.rememberCandidate(triple);
+        }
+      }
+    }
+    this.log.shipCandidates(selected.idList);
+    if (selected.idList.length === 0) return new Set();
+    return this.#constrain(
+      predicateOf(entity, field),
+      selected.idList.map((id) => ({ id })),
     );
   }
 
@@ -1240,6 +1315,7 @@ class QueryDb {
   }
 
   #equality(predicate: string, value: Value): Set<string> {
+    if (value === undefined) return new Set();
     const encoded = encodeValue(value);
     this.log.noteEquality(predicate, encoded);
     const triples = this.base.match([undefined, predicate, value]);
@@ -1415,6 +1491,14 @@ function coerceWhere(entity: EntityDef, where: Record<string, unknown>, me: Id):
       spec[field] = coerceWhere(manyTarget(builder), value, me);
       continue;
     }
+    if (isRefNest(builder, value)) {
+      const target = refTarget(builder as AnyFieldBuilder);
+      if (!target) {
+        throw new FnQueryError("invalid_args", `${entityName(entity)}.${field} is a ref without a target.`);
+      }
+      spec[field] = coerceWhere(target, value, me);
+      continue;
+    }
     spec[field] = coerceCmp(entity, field, value, me);
   }
   return spec;
@@ -1472,6 +1556,35 @@ function coerceCmp(entity: EntityDef, field: string, value: unknown, me: Id): un
     return { id: me };
   }
   return value;
+}
+
+/** A ref filtered by the target's fields. `{ id }` stays a ref equality. */
+function isRefNest(builder: unknown, expected: unknown): expected is Record<string, unknown> {
+  return (
+    builder instanceof FieldBuilder &&
+    builder.field.type === "ref" &&
+    isPlainRecord(expected) &&
+    !isRef(expected as Value)
+  );
+}
+
+/** Predicates a nested ref where reads, so a later write of one of them misses the cache. */
+function refNestPredicates(entity: EntityDef, field: string, nested: Record<string, unknown>): string[] {
+  const out = [predicateOf(entity, field)];
+  const builder = entity[field];
+  if (!(builder instanceof FieldBuilder)) return out;
+  const target = refTarget(builder);
+  if (!target) return out;
+  for (const [key, value] of Object.entries(nested)) {
+    const child = target[key];
+    if (isMany(child) && isPlainRecord(value)) {
+      out.push(predicateOf(manyTarget(child), child.field));
+      continue;
+    }
+    if (isRefNest(child, value)) out.push(...refNestPredicates(target, key, value));
+    else if (child instanceof FieldBuilder) out.push(predicateOf(target, key));
+  }
+  return out;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
