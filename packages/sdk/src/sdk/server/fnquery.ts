@@ -37,7 +37,6 @@ import {
   executeFunctionQuery,
   executionKey,
   hashResult,
-  overlapsReadSet,
   parseWireHash,
   keyAV,
   keyAVA,
@@ -166,16 +165,15 @@ export class FunctionQueryHost {
   }
 
   async run(message: FnRequestMessage, actor: Id): Promise<FnResultMessage> {
-    const { query, args, id } = this.#parse(message, actor);
+    const { query, args, argsKey: key, id } = this.#parse(message, actor);
     const existing = this.#execs.get(id);
     if (existing) return this.#result(existing);
     const out = await this.#execute(query, args, actor);
-    return this.#resultFrom(query.hash, argsKey(args), this.server.storage.version, out);
+    return this.#resultFrom(query.hash, key, this.server.storage.version, out);
   }
 
   async watch(message: FnRequestMessage, actor: Id): Promise<FnResultMessage> {
-    const { query, args, accessKey } = this.#parse(message, actor);
-    const argsKeyValue = argsKey(args);
+    const { query, args, argsKey: argsKeyValue, accessKey } = this.#parse(message, actor);
     let subs = this.#subs.get(actor);
     if (!subs) this.#subs.set(actor, (subs = new Map()));
     const subKey = `${query.hash}\u0000${argsKeyValue}`;
@@ -189,10 +187,17 @@ export class FunctionQueryHost {
       if (sub) sub.count++;
       else subs.set(subKey, { query, args, argsKey: argsKeyValue, count: 1 });
     }
-    const exec = await this.#ensure(query, args, accessKey, actor, resuming ? sub!.count : 1);
-    const reply = this.#syncReply(exec, message.since);
-    const known = reply === exec.snapshot?.message ? exec.snapshot.bytes : undefined;
-    return this.#account(reply, known);
+    const add = resuming ? sub!.count : 1;
+    const id = executionKey(query, argsKeyValue, accessKey, actor);
+    // A settled execution already has its frame. Building the reply here skips
+    // the extra promise `#ensure` would allocate around a value it already has.
+    const settled = this.#execs.get(id);
+    if (settled) {
+      settled.actors.set(actor, (settled.actors.get(actor) ?? 0) + add);
+      return this.#handoff(settled, message.since);
+    }
+    const exec = await this.#ensure(query, args, argsKeyValue, accessKey, actor, add);
+    return this.#handoff(exec, message.since);
   }
 
   unwatch(message: FnUnwatchMessage, actor: Id): void {
@@ -310,14 +315,26 @@ export class FunctionQueryHost {
     }
   }
 
-  /** A membership write changes who an actor is. Move their watches onto the new class. */
+  /**
+   * A membership write changes who an actor is. Move their watches onto the new class.
+   * The seed commit is deferred until subscribers have registered grants, so this
+   * runs once against every connected actor. The delta is grouped once; each
+   * actor is then a hash lookup, not another walk of the commit.
+   */
   async #moveClasses(delta: Delta): Promise<void> {
+    const changes = writeChanges(delta);
+    if (changes.length === 0) return;
+    const actors = this.#grantCandidates(changes);
+    for (const actor of this.#grantRanges) {
+      if (actors.has(actor)) continue;
+      const grant = this.#grants.get(actor);
+      if (grant && this.#rangesHit(grant.deps, changes)) actors.add(actor);
+    }
     const moved: { actor: Id; next: { key: string; deps: SealedReadSet } }[] = [];
-    for (const actor of this.#grantCandidates(delta)) {
+    for (const actor of actors) {
       const grant = this.#grants.get(actor);
       if (!grant) continue;
       if (grant.deps.keys.size === 0 && grant.deps.ranges.length === 0) continue;
-      if (!overlapsReadSet(grant.deps, delta)) continue;
       const next = this.#computeGrants(actor);
       if (next.key === grant.key) {
         this.#setGrant(actor, next);
@@ -332,15 +349,25 @@ export class FunctionQueryHost {
     }
   }
 
-  /** Actors whose grant deps share a key with this write. */
-  #grantCandidates(delta: Delta): Set<Id> {
-    const out = new Set<Id>(this.#grantRanges);
+  #rangesHit(read: SealedReadSet, changes: ReturnType<typeof writeChanges>): boolean {
+    for (const change of changes) {
+      for (const range of read.ranges) {
+        if (range.predicate !== change.attribute) continue;
+        if (change.values.some((value) => encodedInRange(value, range))) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Actors whose grant deps share a point key with this write. Ranges are separate. */
+  #grantCandidates(changes: ReturnType<typeof writeChanges>): Set<Id> {
+    const out = new Set<Id>();
     const add = (key: string) => {
       const actors = this.#grantByKey.get(key);
       if (!actors) return;
       for (const actor of actors) out.add(actor);
     };
-    for (const change of writeChanges(delta)) {
+    for (const change of changes) {
       add(KEY_ALL);
       add(keyE(change.entity));
       add(keyEA(change.entity, change.attribute));
@@ -381,7 +408,7 @@ export class FunctionQueryHost {
       this.#release(actor, sub, from, sub.count);
       const id = `${sub.query.hash}\u0000${sub.argsKey}\u0000${to}`;
       const existed = this.#execs.has(id);
-      const exec = await this.#ensure(sub.query, sub.args, to, actor, sub.count);
+      const exec = await this.#ensure(sub.query, sub.args, sub.argsKey, to, actor, sub.count);
       if (!existed) this.#fresh.add(exec);
       this.#deliver(actor, exec, {
         kind: "fn",
@@ -518,11 +545,12 @@ export class FunctionQueryHost {
   async #ensure(
     query: AnyFunctionQuery,
     args: Record<string, unknown>,
+    argsKeyValue: string,
     accessKey: string,
     actor: Id,
     add: number,
   ): Promise<Exec> {
-    const id = executionKey(query, argsKey(args), accessKey, actor);
+    const id = executionKey(query, argsKeyValue, accessKey, actor);
     const existing = this.#execs.get(id);
     if (existing) {
       existing.actors.set(actor, (existing.actors.get(actor) ?? 0) + add);
@@ -672,8 +700,15 @@ export class FunctionQueryHost {
     this.#checkSchema(message.schema);
     const args = assertJsonArgs(message.args);
     const query = this.#require(message.hash);
+    const key = argsKey(args);
     const accessKey = this.#accessKey(actor);
-    return { query, args, accessKey, id: executionKey(query, argsKey(args), accessKey, actor) };
+    return { query, args, argsKey: key, accessKey, id: executionKey(query, key, accessKey, actor) };
+  }
+
+  #handoff(exec: Exec, since?: number): FnResultMessage {
+    const reply = this.#syncReply(exec, since);
+    const known = reply === exec.snapshot?.message ? exec.snapshot.bytes : undefined;
+    return this.#account(reply, known);
   }
 
   #accessKey(actor: Id): string {
@@ -765,6 +800,12 @@ export class FunctionQueryHost {
   }
 
   #syncReply(exec: Exec, since?: number): FnResultMessage {
+    // Later subscribers of an execution that has not re-run get the frame the
+    // first subscriber already built. Rebuilding the covered-key list here
+    // copied and sorted it once per connection, then threw the copy away.
+    if (since === undefined && exec.snapshot && exec.snapshot.message.version === exec.version) {
+      return exec.snapshot.message;
+    }
     const read = { keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened };
     const covered = coveredKeys(read);
     const base = {
