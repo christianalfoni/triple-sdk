@@ -129,6 +129,11 @@ export function listenTripleSockets(
     });
     if (head.length > 0) parser(head);
     socket.on("data", parser);
+    // A client that goes away closes its side of the TCP connection, and the
+    // socket allows half-open connections, so without this the server kept
+    // the connection, and every query it watched, until its next write to it
+    // failed.
+    socket.on("end", () => socket.destroy());
     socket.on("close", () => {
       sockets.delete(socket);
       unsubscribe?.();

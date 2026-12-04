@@ -170,11 +170,21 @@ export class FunctionQueryHost {
     }
   }
 
+  /**
+   * A connection closed. Its watches are released as if it had unwatched each
+   * one: a client that just goes away (a closed tab, a dropped network) sends
+   * no unwatch, and its executions used to stay cached for good.
+   */
   detach(actor: Id, send: Send): void {
     const sends = this.#sends.get(actor);
-    if (!sends) return;
-    sends.delete(send);
-    if (sends.size === 0) this.#sends.delete(actor);
+    if (sends) {
+      sends.delete(send);
+      if (sends.size === 0) this.#sends.delete(actor);
+    }
+    const watched = this.#watching.get(send);
+    if (!watched) return;
+    this.#watching.delete(send);
+    for (const [subKey, count] of watched) this.#drop(actor, subKey, count);
   }
 
   async run(message: FnRequestMessage, actor: Id): Promise<FnResultMessage> {
@@ -238,7 +248,6 @@ export class FunctionQueryHost {
     const args = assertJsonArgs(message.args);
     const query = this.#registry.get(parsed.ast);
     if (!query) return;
-    const accessKey = this.#grants.get(actor)?.key ?? this.#computeGrants(actor).key;
     const subKey = `${query.hash}\u0000${argsKey(args)}`;
     const watched = via ? this.#watching.get(via) : undefined;
     if (watched?.has(subKey)) {
@@ -246,13 +255,20 @@ export class FunctionQueryHost {
       if (left > 0) watched.set(subKey, left);
       else watched.delete(subKey);
     }
+    this.#drop(actor, subKey, 1);
+  }
+
+  /** Release `count` of an actor's watches of one query, and its execution when none are left. */
+  #drop(actor: Id, subKey: string, count: number): void {
     const subs = this.#subs.get(actor);
     const sub = subs?.get(subKey);
-    if (!sub) return;
-    sub.count--;
-    if (sub.count <= 0) subs!.delete(subKey);
-    this.#release(actor, sub, accessKey, 1);
-    if (subs && subs.size === 0) {
+    if (!subs || !sub) return;
+    const accessKey = this.#grants.get(actor)?.key ?? this.#computeGrants(actor).key;
+    const taken = Math.min(count, sub.count);
+    sub.count -= taken;
+    if (sub.count <= 0) subs.delete(subKey);
+    this.#release(actor, sub, accessKey, taken);
+    if (subs.size === 0) {
       this.#subs.delete(actor);
       this.#dropGrant(actor);
     }

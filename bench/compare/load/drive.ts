@@ -62,6 +62,8 @@ type RunRow = {
   note: string;
   /** Phase timings from the triple-sdk server, when WRITE_TRACE is on. */
   trace?: Record<string, number>;
+  /** The server's longest pauses in this run: garbage collection and event-loop lag, in ms. */
+  pauses?: { gcMax: number; gcP99: number; gcN: number; lagMax: number; lagP99: number };
 };
 
 const FAST = { WRITE_EVERY_MS: "50", DURATION_MS: "8000", WARMUP_MS: "2000", OPEN_LOOP: "1" };
@@ -149,9 +151,10 @@ async function waitReady(child: ChildProcess, needle: string, ms: number): Promi
   throw new Error(`not ready: ${bag.text().slice(-1500)}`);
 }
 
-async function serverStat(): Promise<{ cpuMs: number; rssMb: number; trace?: Record<string, number> }> {
+/** `take` also clears the server's trace, so the next read covers only what follows. */
+async function serverStat(take = false): Promise<{ cpuMs: number; rssMb: number; trace?: Record<string, number> }> {
   try {
-    const response = await fetch("http://127.0.0.1:8788/stat", { signal: AbortSignal.timeout(2_000) });
+    const response = await fetch(`http://127.0.0.1:8788/stat${take ? "?take=1" : ""}`, { signal: AbortSignal.timeout(2_000) });
     const body = (await response.json()) as { cpuMs?: number; rssMb?: number; trace?: Record<string, number> };
     return { cpuMs: body.cpuMs ?? 0, rssMb: body.rssMb ?? 0, trace: body.trace };
   } catch {
@@ -317,7 +320,7 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
     await waitReady(server, "ready ", 60_000);
     const rows: RunRow[] = [];
     for (let run = 1; run <= RUNS; run++) {
-      const before = await serverStat();
+      const before = await serverStat(true);
       const rss: number[] = [];
       // The server reports its own RSS: `server.pid` is the pnpm wrapper that
       // started it, whose memory this used to sample instead.
@@ -332,17 +335,18 @@ async function triple(profile: "loopback" | "netem", grant: "member" | "claim"):
       });
       clearInterval(sampler);
       const after = await serverStat();
-      rows.push(
-        summarize(samples, Math.max(0, after.cpuMs - before.cpuMs), Math.max(...rss, after.rssMb, 0), {
-          system,
-          profile,
-          run,
-          version: process.version,
-          subscribers: SUBSCRIBERS,
-          issues: TEAMS * PER_TEAM,
-          note,
-        }),
-      );
+      const row = summarize(samples, Math.max(0, after.cpuMs - before.cpuMs), Math.max(...rss, after.rssMb, 0), {
+        system,
+        profile,
+        run,
+        version: process.version,
+        subscribers: SUBSCRIBERS,
+        issues: TEAMS * PER_TEAM,
+        note,
+      });
+      const t = after.trace;
+      if (t) row.pauses = { gcMax: t.gcMax ?? 0, gcP99: t.gcP99 ?? 0, gcN: t.gcN ?? 0, lagMax: t.lagMax ?? 0, lagP99: t.lagP99 ?? 0 };
+      rows.push(row);
     }
     if (profile === "loopback") {
       await fetch("http://127.0.0.1:8788/stat?take=1").catch(() => undefined);
@@ -655,6 +659,22 @@ function markdown(rows: RunRow[]): string {
     );
   }
   lines.push(
+    "### Server pauses",
+    "",
+    "triple-sdk only, per run. `gc` is the longest garbage-collection pause. `lag` is the longest time a 10 ms timer fired late, which is how long the event loop was stalled. A stall delays every update and confirmation queued behind it.",
+    "",
+    "| system | profile | run | p99 | confirm p99 | longest gc | gc pauses | longest lag | lag p99 |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+  );
+  for (const row of rows) {
+    if (!row.pauses) continue;
+    const p = row.pauses;
+    lines.push(
+      `| ${row.system} | ${row.profile} | ${row.run} | ${row.p99 ?? ""} ms | ${row.confirmP99 ?? ""} ms | ${round(p.gcMax)} ms | ${p.gcN} | ${round(p.lagMax)} ms | ${round(p.lagP99)} ms |`,
+    );
+  }
+  lines.push(
+    "",
     "### Failures",
     "",
   );

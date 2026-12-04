@@ -1112,6 +1112,98 @@ async function testPerConnectionUpdates(): Promise<void> {
 }
 
 /**
+ * A connection that closes without unwatching releases its watches. Before,
+ * only an unwatch message did, so every closed tab left its executions cached
+ * and re-running on writes for as long as the server lived.
+ */
+async function testDisconnectReleases(): Promise<void> {
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => row.title));
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const write = (id: string) => {
+    const tx = server.transaction();
+    tx.edit(Issue, id).title = id;
+    tx.edit(Issue, id).status = "open";
+    server.commit(tx);
+  };
+  write("issue_1");
+  const sendA = (_message: StreamMessage) => {};
+  const sendB = (_message: StreamMessage) => {};
+  const stopA = server.subscribe("user_a", sendA);
+  const stopB = server.subscribe("user_a", sendB);
+  const request = { kind: "fn" as const, schema: app.schema.hash, hash: titles.hash, args: {}, watch: true };
+  await server.functions.watch(request, "user_a", sendA);
+  await server.functions.watch(request, "user_a", sendB);
+
+  stopA();
+  server.functions.resetStats();
+  write("issue_2");
+  await server.functions.idle();
+  check("one closed tab does not stop the other tab's watch", server.functions.stats.runs > 0, String(server.functions.stats.runs));
+
+  stopB();
+  server.functions.resetStats();
+  write("issue_3");
+  await server.functions.idle();
+  check("with every tab closed, a write re-runs nothing", server.functions.stats.runs === 0, String(server.functions.stats.runs));
+}
+
+/**
+ * A client process that exits closes its side of the TCP connection without a
+ * WebSocket close frame. The server used to keep such a half-open connection,
+ * and every query it watched, until its next write to it failed.
+ */
+async function testHalfOpenSocketReleases(): Promise<void> {
+  const { listenTripleSockets } = await import("../sdk/server/ws.ts");
+  const { connect } = await import("node:net");
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => row.title));
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const write = (id: string) => {
+    const tx = server.transaction();
+    tx.edit(Issue, id).title = id;
+    tx.edit(Issue, id).status = "open";
+    server.commit(tx);
+  };
+  write("issue_1");
+  const port = 40_000 + Math.floor(Math.random() * 10_000);
+  const listener = await listenTripleSockets(server, port);
+  // A client-to-server text frame, masked with a zero key so the payload is unchanged.
+  const frame = (text: string) => {
+    const payload = Buffer.from(text);
+    const head = payload.length < 126 ? Buffer.from([0x81, 0x80 | payload.length]) : Buffer.from([0x81, 0x80 | 126, payload.length >> 8, payload.length & 0xff]);
+    return Buffer.concat([head, Buffer.alloc(4), payload]);
+  };
+  const socket = connect(port, "127.0.0.1");
+  let received = "";
+  socket.on("data", (chunk) => (received += chunk.toString("latin1")));
+  await new Promise((done) => socket.once("connect", done));
+  socket.write(`GET /api/ws?actor=user_a HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+  socket.write(frame(JSON.stringify({ op: "subscribe" })));
+  socket.write(frame(JSON.stringify({ op: "fn", id: 1, body: { kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true } })));
+  for (let i = 0; i < 100 && !received.includes('"op":"reply"'); i++) await new Promise((done) => setTimeout(done, 10));
+  check("a raw socket watches a query", received.includes('"op":"reply"'));
+
+  server.functions.resetStats();
+  write("issue_2");
+  await server.functions.idle();
+  check("…which re-runs on a write while connected", server.functions.stats.runs > 0, String(server.functions.stats.runs));
+
+  socket.end();
+  await new Promise((done) => setTimeout(done, 100));
+  server.functions.resetStats();
+  write("issue_3");
+  await server.functions.idle();
+  check("after the client ends its side of TCP, a write re-runs nothing", server.functions.stats.runs === 0, String(server.functions.stats.runs));
+  socket.destroy();
+  await listener.close();
+}
+
+/**
  * Over a real WebSocket, a list watch receives row patches, not the whole list,
  * and its result stays equal to an uncached run through edits, inserts and
  * removals. A raw in-process subscriber that never asked for patches still
@@ -1789,6 +1881,8 @@ export async function testSecurity(): Promise<void> {
   await testNestFirst();
   await testReuseStaleness();
   await testPerConnectionUpdates();
+  await testDisconnectReleases();
+  await testHalfOpenSocketReleases();
   await testResultPatches();
   await testPatchMismatch();
 }

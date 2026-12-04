@@ -6,6 +6,8 @@ import { mkdirSync } from "node:fs";
 import { TripleServer } from "../../../packages/sdk/src/sdk/server/server.ts";
 import { SqliteStorage } from "../../../packages/sdk/src/sdk/server/sqlite.ts";
 import { listenTripleSockets } from "../../../packages/sdk/src/sdk/server/ws.ts";
+import { tracePhase } from "../../../packages/sdk/src/sdk/server/writetrace.ts";
+import { PerformanceObserver } from "node:perf_hooks";
 import {
   Auth,
   Issue,
@@ -24,6 +26,19 @@ import {
 } from "./model.ts";
 
 process.env.WRITE_TRACE = "1";
+
+// Pauses, so a slow p99 can be told apart: `gc` is each garbage-collection
+// pause, `lag` is how late a 10 ms timer fired (the event loop was busy or
+// stopped for that long). Both reach the driver through /stat.
+new PerformanceObserver((list) => {
+  for (const entry of list.getEntries()) tracePhase("gc", entry.duration);
+}).observe({ entryTypes: ["gc"] });
+let tickAt = performance.now();
+setInterval(() => {
+  const now = performance.now();
+  tracePhase("lag", Math.max(0, now - tickAt - 10));
+  tickAt = now;
+}, 10).unref();
 const port = Number(process.env.PORT ?? 8788);
 const file = process.env.TRIPLE_DB ?? "/tmp/triple-bench.db";
 mkdirSync(file.slice(0, file.lastIndexOf("/")) || ".", { recursive: true });
