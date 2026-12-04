@@ -32,6 +32,8 @@ export type FnSyncPatch = {
   added?: Triple[];
   removed?: Triple[];
   covered?: string[];
+  /** With a widened read set: the keys as read. What the client holds. */
+  exact?: string[];
 };
 
 export type FnLiveHost = {
@@ -318,7 +320,9 @@ export class FunctionLive<Result> {
     this.#host.applySync(this, message);
     this.cursor = message.cursor;
     if (message.covered) {
-      this.syncedKeys = message.covered;
+      // A widened read set wakes on whole attributes, which says nothing about
+      // which rows are here. The exact keys, when sent, are what is held.
+      this.syncedKeys = message.exact ?? message.covered;
       this.#host.noteCovered();
     }
     this.#host.rememberCursor(this.query.hash, argsKey(this.args), message.cursor);

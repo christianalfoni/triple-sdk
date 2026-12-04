@@ -254,7 +254,17 @@ export type SealedReadSet = {
   keys: ReadonlySet<string>;
   ranges: readonly (EncodedRange & { predicate: string })[];
   widened: boolean;
+  /**
+   * When `widened`: the keys as read, before widening, if there are at most
+   * `EXACT_KEYS` of them. The widened keys are for waking the run. These say
+   * which triples the client actually holds, so a later local run can still
+   * count as covered.
+   */
+  exact?: readonly string[];
 };
+
+/** Past this many keys a widened run does not ship its exact keys; the client asks the server. */
+export const EXACT_KEYS = 2_048;
 
 export type WriteChange = {
   entity: string;
@@ -577,11 +587,17 @@ export class ReadCapture {
       }
     }
     this.#compact();
+    const before = this.points.size + this.ranges.length;
+    const exact =
+      widen && before > this.limits.maxKeys && before <= EXACT_KEYS
+        ? coveredKeys({ keys: new Set(this.points.keys()), ranges: this.ranges, widened: false })
+        : undefined;
     if (widen) this.#widen(schema);
     return {
       keys: new Set(this.points.keys()),
       ranges: this.ranges.map((range) => ({ ...range })),
       widened: this.widened,
+      ...(exact && this.widened ? { exact } : {}),
     };
   }
 

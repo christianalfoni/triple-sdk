@@ -111,6 +111,8 @@ export type FnResultMessage = {
   removed?: Triple[];
   /** The read set was widened to attribute keys (§6.11). */
   widened?: boolean;
+  /** With `widened`: the keys as read, which is what the client now holds. */
+  exact?: string[];
 };
 
 /** Stop a watch. The same `{ hash, args }` the client subscribed with. */
@@ -134,6 +136,8 @@ export type FnUpdateMessage = {
   resultHash: string;
   result?: unknown;
   covered?: string[];
+  /** With a widened read set: the keys as read, which is what the client now holds. */
+  exact?: string[];
   reset?: boolean;
   triples?: Triple[];
   added?: Triple[];

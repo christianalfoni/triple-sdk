@@ -81,6 +81,8 @@ type Exec = {
   query: AnyFunctionQuery;
   pointKeys: string[];
   ranges: SealedReadSet["ranges"];
+  /** The run's keys before widening, when it widened and they were few enough to ship. */
+  exact?: readonly string[];
   result: unknown;
   resultJson: string;
   triples: Triple[];
@@ -424,6 +426,7 @@ export class FunctionQueryHost {
         reset: true,
         triples: exec.triples,
         covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
+        ...(exec.exact ? { exact: [...exec.exact] } : {}),
       });
     }
   }
@@ -446,6 +449,8 @@ export class FunctionQueryHost {
     exec.pointKeys = [...out.read.keys];
     exec.ranges = out.read.ranges;
     exec.widened = out.read.widened;
+    if (out.read.exact) exec.exact = out.read.exact;
+    else delete exec.exact;
     const resultChanged = out.resultJson !== exec.resultJson;
     const facts = factKey(out.triples);
     const factsChanged = facts !== exec.factsKey;
@@ -476,6 +481,7 @@ export class FunctionQueryHost {
       cursor: version,
       resultHash: hashResult(out.resultJson),
       covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
+      ...(exec.exact ? { exact: [...exec.exact] } : {}),
       reset: false,
       ...(resultChanged ? { result: out.result } : {}),
       ...(factsChanged ? { added: diff.added, removed: diff.removed } : {}),
@@ -649,6 +655,7 @@ export class FunctionQueryHost {
       query,
       pointKeys: [...out.read.keys],
       ranges: out.read.ranges,
+      ...(out.read.exact ? { exact: out.read.exact } : {}),
       result: out.result,
       resultJson: out.resultJson,
       triples: out.triples,
@@ -837,6 +844,7 @@ export class FunctionQueryHost {
       resultHash: hashResult(exec.resultJson),
       covered,
       ...(exec.widened ? { widened: true } : {}),
+      ...(exec.exact ? { exact: [...exec.exact] } : {}),
     };
     if (since === exec.version) return { ...base, reset: false, added: [], removed: [] };
     const from = since === undefined ? undefined : exec.history.find((snap) => snap.version === since);
@@ -873,6 +881,7 @@ export class FunctionQueryHost {
       reset: true,
       triples: out.triples,
       ...(out.read.widened ? { widened: true } : {}),
+      ...(out.read.exact ? { exact: [...out.read.exact] } : {}),
     };
   }
 }

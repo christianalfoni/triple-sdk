@@ -6,6 +6,7 @@
  */
 
 import { pathToFileURL } from "node:url";
+import { TripleClient, type Transport } from "../sdk/client/index.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { defineRegistry } from "../sdk/shared/fnquery.ts";
 import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
@@ -100,10 +101,70 @@ async function testUnusedAuthFields(): Promise<void> {
   check("an auth field no role reads does not split the run", server.functions.stats.runs === 1, `${server.functions.stats.runs} re-runs for one write`);
 }
 
+/**
+ * A run that read more keys than `maxKeys` is widened on the server: it wakes
+ * on whole attributes. The client still holds exactly what the run read, and
+ * a second watch of it should paint from those rows instead of waiting.
+ */
+async function testWidenedCoverage(): Promise<void> {
+  const AppSchema = Schema.configure();
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  // Twelve point reads: one (issue, title) key each, past maxKeys.
+  const open = app.query(async (db) => {
+    let titled = 0;
+    for (let index = 0; index < 12; index++) {
+      const row = await db.issues.get(`issue_${index}`).select({ title: true });
+      if (row?.title) titled++;
+    }
+    return titled;
+  });
+  const server = new TripleServer({ app, queries: defineRegistry({ [open.hash]: open }), fnLimits: { maxKeys: 4 } });
+  const seed = server.transaction();
+  for (let index = 0; index < 12; index++) {
+    seed.edit(Issue, `issue_${index}`).title = `Issue ${index}`;
+    seed.edit(Issue, `issue_${index}`).status = "open";
+  }
+  server.commit(seed);
+
+  let calls = 0;
+  let release: () => void = () => {};
+  const transport: Transport = {
+    query: async (message) => server.query(message, "x"),
+    transact: async (message) => server.transact(message, "x"),
+    broadcast: async () => {},
+    fn: async (message) => {
+      calls++;
+      // Hold every request after the first, so the second watch shows what it
+      // painted before the server answered.
+      if (calls > 1) await new Promise<void>((resolve) => (release = resolve));
+      return server.functions.watch(message, "x");
+    },
+    fnUnwatch: async (message) => server.functions.unwatch(message, "x"),
+    deltas: () => () => {},
+  };
+  const client = new TripleClient({ app, transport });
+  const probe = await server.functions.run({ kind: "fn", schema: app.schema.hash, hash: open.hash, args: {} }, "x");
+  check("the run widens past maxKeys", (probe as { widened?: boolean }).widened === true);
+  const first = client.watch(open);
+  await first.ready;
+  check("the first watch gets every row", first.data === 12);
+  // Closed, but its rows stay for the grace period. A new watch has only the
+  // covered keys to go on.
+  first.close();
+  const second = client.watch(open);
+  // The server is held, so only a local paint can make this ready.
+  await Promise.race([second.ready, new Promise((resolve) => setTimeout(resolve, 300))]);
+  check("a second watch of a widened run paints from local rows", second.status === "local" && second.data === 12, `${second.status} ${String(second.data)}`);
+  release();
+  client.disconnect();
+}
+
 export async function testEfficiency(): Promise<void> {
   console.log("efficiency");
   await testWriteOnlyRoles();
   await testUnusedAuthFields();
+  await testWidenedCoverage();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
