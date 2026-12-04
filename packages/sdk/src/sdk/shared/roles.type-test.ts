@@ -304,27 +304,29 @@ OrgSchema.from({ orgId: Schema.string() })
   // @ts-expect-error a read has no row "as it lands"
   .rules({ read: [{ roles: ["sameOrg"], after: { roles: ["sameOrg"] } }] });
 
-// A callback: the row's own fields, typed. It is not given the caller.
+// A function where: the row's own fields, typed. It is not given the caller.
 OrgSchema.from({ orgId: Schema.string(), seats: Schema.number(), owner: Schema.ref(User) })
   .roles({ sameOrg: ["$auth.orgId", "=", "orgId"] })
   .rules({
     read: [
-      "sameOrg",
-      (row) => {
-        const seats: number | undefined = row.seats;
-        const owner: string | undefined = row.owner?._id;
-        return seats !== undefined && owner !== undefined;
+      {
+        roles: ["sameOrg"],
+        where: (row) => {
+          const seats: number | undefined = row.seats;
+          const owner: string | undefined = row.owner?._id;
+          return seats !== undefined && owner !== undefined;
+        },
       },
     ],
-    update: [(row, { after }) => (after?.seats ?? 0) >= (row.seats ?? 0)],
+    update: [{ roles: ["sameOrg"], after: { where: (row) => (row.seats ?? 0) >= 0 } }],
   });
 OrgSchema.from({ orgId: Schema.string() }).rules({
   // @ts-expect-error no such field on the row
-  read: [(row) => row.tenant === "x"],
+  read: [{ where: (row) => row.tenant === "x" }],
 });
 OrgSchema.from({ orgId: Schema.string() }).rules({
-  // @ts-expect-error a callback is not given the caller: that is a role
-  read: [(_row, { auth }) => auth?.orgId === "x"],
+  // @ts-expect-error a function is a where, not an entry of its own
+  read: [(row) => row.orgId === "x"],
 });
 
 // Comparison roles take an operator.

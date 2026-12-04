@@ -34,6 +34,7 @@ import {
   type RoleSpec,
   type RuleListInput,
   type RuleTermInput,
+  type RuleWhereFnInput,
 } from "./schema.ts";
 import { withDelta } from "./store.ts";
 import type { Delta, Id, Readable, Triple, Value } from "./types.ts";
@@ -282,7 +283,7 @@ function visibilityPaths(entity: EntityDef): DependencyPath[] {
   const reads = [list?.read, ...Object.values(list?.fields ?? {}).map((bits) => bits?.read)];
   for (const terms of reads) {
     for (const term of terms ?? []) {
-      if (typeof term === "object" && term.where) paths.push(...wherePaths(entity, term.where, []));
+      if (typeof term === "object" && term.where && typeof term.where !== "function") paths.push(...wherePaths(entity, term.where, []));
     }
   }
   dependencyPaths.set(entity, paths);
@@ -417,8 +418,7 @@ export function uniformAccess(
   };
   for (const term of list.read) {
     // A where reads the row, so a clause with one is asked per row.
-    // A callback reads the row too.
-    if (typeof term === "function" || (typeof term === "object" && term.where)) continue;
+    if (typeof term === "object" && term.where) continue;
     const names = typeof term === "string" ? [term] : (term.roles ?? []);
     if (names.length > 0 && names.every(holdsForAll)) return true;
   }
@@ -985,7 +985,7 @@ export function assertRolePaths(entities: Record<string, EntityDef>): void {
 /** A clause grants from auth booleans alone when every role it names is a flag that holds. A where is ignored here. */
 /** The role names a verb list mentions, as plain entries or inside a clause. */
 function rolesNamed(terms: readonly RuleTermInput[]): string[] {
-  return terms.flatMap((term) => (typeof term === "string" ? [term] : typeof term === "function" ? [] : [...(term.roles ?? [])]));
+  return terms.flatMap((term) => (typeof term === "string" ? [term] : [...(term.roles ?? [])]));
 }
 
 function grantedByFlags(
@@ -994,7 +994,6 @@ function grantedByFlags(
 ): boolean {
   if (!terms) return false;
   return terms.some((term) => {
-    if (typeof term === "function") return false;
     const names = typeof term === "string" ? [term] : term.roles;
     if (!names || names.length === 0) return false;
     return names.every((name) => role[name] === true);
@@ -1072,17 +1071,6 @@ function termAllows(
   after?: AfterState,
 ): boolean {
   if (typeof term === "string") return role[term] === true;
-  if (typeof term === "function") {
-    // The row is read through the store, so a query's read set records the
-    // fields the callback looked at. It is not given the caller, so its answer
-    // is the same for everyone. Only `true` allows; a throw denies.
-    try {
-      const context = after ? { after: rowOf(after.store, entity, subject) } : {};
-      return term(rowOf(store, entity, subject), context) === true;
-    } catch {
-      return false;
-    }
-  }
   const names = term.roles ?? [];
   if (!names.every((name) => role[name] === true)) return false;
   if (term.where && !rowWhere(store, entity, subject, term.where)) return false;
@@ -1112,7 +1100,21 @@ export function rowMatches(store: Readable, entity: EntityDef, subject: Id, wher
   return rowWhere(store, entity, subject, where);
 }
 
-function rowWhere(store: Readable, entity: EntityDef, subject: Id, where: Readonly<Record<string, unknown>>): boolean {
+function rowWhere(
+  store: Readable,
+  entity: EntityDef,
+  subject: Id,
+  where: Readonly<Record<string, unknown>> | RuleWhereFnInput,
+): boolean {
+  if (typeof where === "function") {
+    // Given the row this where is judged on, read through the store so a
+    // query's read set records the fields it looked at. A throw does not hold.
+    try {
+      return where(rowOf(store, entity, subject)) === true;
+    } catch {
+      return false;
+    }
+  }
   for (const [field, expected] of Object.entries(where)) {
     if (!fieldHolds(store, entity, subject, field, expected)) return false;
   }
@@ -1203,7 +1205,11 @@ function assertWhereFields(entity: EntityDef, list: RuleListInput): void {
   }
   for (const terms of groups) {
     for (const term of terms ?? []) {
-      if (typeof term === "object" && term.where) assertWhereShape(entity, term.where);
+      if (typeof term === "object") {
+        for (const where of [term.where, term.after?.where]) {
+          if (where && typeof where !== "function") assertWhereShape(entity, where);
+        }
+      }
     }
   }
 }

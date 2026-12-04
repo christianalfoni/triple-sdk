@@ -79,7 +79,7 @@ db.issues.get(id).select({
 
 `true` reads one triple. A nested object follows a ref or a many-relation. The result type is that shape. A field with its own read rule is `T | undefined`. Fields you leave out are not in the read set, so a write to one of them does not re-run the query.
 
-## Callbacks
+## Comparisons and function wheres
 
 Everything that depends on who is asking is a role, because the engine can read a role and tell which callers get the same answer. A comparison role takes an operator, read left to right as the auth value, then the row's:
 
@@ -97,22 +97,24 @@ const Doc = AppSchema.from({ title: Schema.string(), clearance: Schema.number(),
 - A ref compares by id, with `=` or `!=` only. An ordered comparison on a ref is refused when the server starts.
 - The key is the auth field's value: everyone at level 5 shares one run.
 
-A rules list can also hold a callback, for a rule about the row that a `where` cannot say. It is given the row, not the caller, and it allows when it returns `true`:
+A clause's `where` can also be a function of the row, for what the object shape cannot say. Inside a clause everything must hold, so it narrows the roles beside it:
 
 ```ts
-const Note = AppSchema.from({ title: Schema.string(), status: Schema.string() }).rules({
-  read: [(row) => row.status !== "draft"],
-  update: [(_row, { after }) => (after?.title ?? "").trim().length > 0],
-});
+const Doc = AppSchema.from({ title: Schema.string(), clearance: Schema.number(), status: Schema.string() })
+  .roles({ cleared: ["$auth.level", ">=", "clearance"] })
+  .rules({
+    read: [{ roles: ["cleared"], where: (row) => row.status !== "draft" }],
+    update: [{ roles: ["cleared"], after: { roles: ["cleared"], where: (row) => (row.title ?? "").trim() !== "" } }],
+  });
 ```
 
-- `row` is the row's own fields, refs as `{ _id }`. Every field may be `undefined`. Related rows are not loaded.
-- A write list's callback also gets `after`, the row as the write leaves it. A create is judged on the row as it lands.
-- A callback that throws denies.
+- The function gets the row it is judged on: the row before the write for `where`, the row as it lands for `after.where`. Its own fields, refs as `{ _id }`, every field possibly `undefined`. Related rows are not loaded.
+- It is not given the caller. What depends on who is asking is a role.
+- A throw does not hold.
 - The client runs it too, before it shows a write. The server's check is the one that counts.
-- The schema fingerprint includes the callback's source text. A value the callback closes over is not part of it.
-- It is one entry in the list, and any entry allows. It cannot be combined with a role in the same entry, the way a `where` is in `{ roles, where }`.
+- The schema fingerprint includes its source text. A value it closes over is not part of it.
+- A function on its own in a list is refused: it is always a `where`, so it can only narrow a clause, never open one.
 
-Because a callback never sees the caller, everyone gets the same answer, and runs stay shared: in [Performance](performance.md), 1,000 subscribers, a membership role re-ran once and a read callback re-ran once.
+Because the function never sees the caller, everyone gets the same answer, and runs stay shared: in [Performance](performance.md), 1,000 subscribers, a membership role re-ran once and a function `where` re-ran once.
 
 A rule that does depend on the caller in a way only some queries can reach (a direct role like `owner.auth`) makes those queries per caller. Which queries can reach a model is read from the query's source: the `db.<collection>` names it uses, plus every model a ref or relation leads to from those. A query that passes `db` along or indexes it (`db[name]`) counts as reaching everything. If a shared run meets a row of a per-caller model anyway, it fails rather than answer for everyone.

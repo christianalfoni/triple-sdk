@@ -48,7 +48,7 @@ The function number is shared server executions, not client renders. Main's numb
 | membership role `team.members.user.auth` | 1 | 2.57 |
 | closure policy, per caller (since removed) | 50 | 24.15 |
 
-The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. The access class turns those 50 into one execution. The closure could not, because the server will not guess that two functions agree. Closure policies have since been replaced by rule callbacks, which are given the row and not the caller, so they share: `pnpm fn:bench` on this machine in December 2026 gave 1 re-run in 1.28 ms for the role and 1 re-run in 1.30 ms for a read callback.
+The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. The access class turns those 50 into one execution. The closure could not, because the server will not guess that two functions agree. Closure policies have since been replaced by a function `where`, which is given the row and not the caller, so it shares: `pnpm fn:bench` on this machine in December 2026 gave 1 re-run in 1.18 ms for the role and 1 re-run in 1.17 ms for a function `where`.
 
 ## Time to first result
 

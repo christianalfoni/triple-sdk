@@ -357,35 +357,38 @@ type RoleNames<R> = keyof R & string;
 
 /**
  * One entry in a verb list. A role name allows on its own. `{ roles, where }`
- * allows when every named role holds and the row matches `where` (the same
- * operators as a query, including a nested ref). The list allows when any
- * entry does. `roles` inside one entry is an and: `{ roles: ["owner", "teammate"] }`.
+ * allows when every named role holds and the row matches `where`. The list
+ * allows when any entry does; inside one entry everything must hold.
+ *
+ * `where` is the same shape as a query's where (operators, a nested ref), or a
+ * function of the row for what that shape cannot say:
+ * `{ roles: ["cleared"], after: { where: (row) => (row.title ?? "").trim() !== "" } }`.
  */
 type ClauseBase<R, E extends EntityDef> = {
   readonly roles?: readonly RoleNames<R>[];
-  readonly where?: QueryWhere<E>;
+  readonly where?: QueryWhere<E> | RuleWhereFn<E>;
 };
 
 /** A read entry: roles and a where on the row. No `after`: a read has no row "as it lands". */
 export type RuleClause<R, E extends EntityDef> = ClauseBase<R, E> & { readonly after?: never };
 
-/** The row a rule callback is given: its own fields, refs as `{ _id }`. A field the row does not have is undefined. */
+/** The row a function `where` is given: its own fields, refs as `{ _id }`. A field the row does not have is undefined. */
 export type RuleRow<E> = { readonly _id: string } & {
   readonly [K in keyof E as E[K] extends FieldBuilder<FieldType, boolean, boolean, unknown, unknown> ? K : never]?: ValueOfField<E[K]>;
 };
 
 /**
- * A rule about the row that a `where` cannot say:
- * `(row) => row.title.trim().length > 0`. It allows when it returns true. A
- * write list's callback is also given `after`, the row as the write leaves it.
+ * A `where` as a function of the row it is judged on: the row before the
+ * write, or, under `after`, the row as the write leaves it. It holds when it
+ * returns true; a throw does not hold.
  *
  * It is not given the caller. Everything that depends on who is asking is a
  * role, which the engine can read, so it can still tell which callers share
- * an answer. A callback's answer is the same for everyone, and runs stay shared.
+ * an answer; a function's answer is the same for everyone.
  */
-export type RuleCallback<E> = (row: RuleRow<E>, context: { readonly after?: RuleRow<E> }) => boolean;
+export type RuleWhereFn<E> = (row: RuleRow<E>) => boolean;
 
-export type RuleTerm<R, E extends EntityDef> = RoleNames<R> | RuleClause<R, E> | RuleCallback<E>;
+export type RuleTerm<R, E extends EntityDef> = RoleNames<R> | RuleClause<R, E>;
 
 /**
  * A write entry. `roles` and `where` are judged on the row before the write
@@ -393,10 +396,7 @@ export type RuleTerm<R, E extends EntityDef> = RoleNames<R> | RuleClause<R, E> |
  * an issue only to a team you are in: `{ roles: ["owner"], after: { roles: ["teammate"] } }`.
  * A status that only moves forward: `{ where: { status: "open" }, after: { where: { status: ["open", "done"] } } }`.
  */
-export type WriteTerm<R, E extends EntityDef> =
-  | RoleNames<R>
-  | (ClauseBase<R, E> & { readonly after?: ClauseBase<R, E> })
-  | RuleCallback<E>;
+export type WriteTerm<R, E extends EntityDef> = RoleNames<R> | (ClauseBase<R, E> & { readonly after?: ClauseBase<R, E> });
 
 /** Each verb is a list of role names, row clauses and callbacks. Any entry allows. */
 export type RuleList<R extends Record<string, unknown>, E extends EntityDef> = {
@@ -636,17 +636,14 @@ function checkFields(fields: EntityDef): void {
   }
 }
 
-/** A role name, or every named role plus a row `where`. */
-type ClauseInput = { readonly roles?: readonly string[]; readonly where?: Readonly<Record<string, unknown>> };
+/** A function `where` as the engine calls it. */
+export type RuleWhereFnInput = (row: { readonly _id: string; readonly [field: string]: unknown }) => boolean;
 
-/** A rule callback as the engine calls it. */
-export type RuleCallbackInput = (
-  row: { readonly _id: string; readonly [field: string]: unknown },
-  context: { readonly after?: { readonly _id: string; readonly [field: string]: unknown } },
-) => boolean;
+/** A role name, or every named role plus a row `where`, an object or a function. */
+type ClauseInput = { readonly roles?: readonly string[]; readonly where?: Readonly<Record<string, unknown>> | RuleWhereFnInput };
 
-/** A role name, a clause, or a callback. In a write list a clause may add `after`: what must hold on the row as it lands. */
-export type RuleTermInput = string | (ClauseInput & { readonly after?: ClauseInput }) | RuleCallbackInput;
+/** A role name, or a clause. In a write list a clause may add `after`: what must hold on the row as it lands. */
+export type RuleTermInput = string | (ClauseInput & { readonly after?: ClauseInput });
 
 export type RuleListInput = {
   read?: readonly RuleTermInput[];
@@ -698,13 +695,15 @@ function assertRoleCheck(value: unknown, known: Readonly<Record<string, unknown>
 }
 
 function assertTerm(term: unknown, known: Readonly<Record<string, unknown>>, where: string, after: boolean): void {
-  if (typeof term === "function") return;
+  if (typeof term === "function") {
+    throw new Error(`rules().${where} takes a function as a where: { where: (row) => … }, so it combines with the clause's roles.`);
+  }
   if (typeof term === "string") {
     if (!(term in known)) throw new Error(`rules().${where} names an unknown role "${term}".`);
     return;
   }
   if (term === null || typeof term !== "object" || Array.isArray(term)) {
-    throw new Error(`rules().${where} takes a role name, { roles, where }, or (row) => boolean.`);
+    throw new Error(`rules().${where} takes a role name or { roles, where }.`);
   }
   const clause = term as { roles?: unknown; where?: unknown; after?: unknown };
   for (const key of Object.keys(clause)) {
@@ -732,8 +731,8 @@ function assertTerm(term: unknown, known: Readonly<Record<string, unknown>>, whe
       if (!(name in known)) throw new Error(`rules().${where} names an unknown role "${name}".`);
     }
   }
-  if (clause.where !== undefined && !isWhereRecord(clause.where)) {
-    throw new Error(`rules().${where} where is an object, the same shape as a query where.`);
+  if (clause.where !== undefined && typeof clause.where !== "function" && !isWhereRecord(clause.where)) {
+    throw new Error(`rules().${where} where is an object, the same shape as a query where, or (row) => boolean.`);
   }
 }
 

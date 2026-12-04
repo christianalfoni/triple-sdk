@@ -72,7 +72,7 @@ const AppSchema = Schema.configure({ auth: { … }, rawWrites: true }); // allow
 
 ## Authorization
 
-The server checks every write with the rules in "Who may write" above, through the same guard every other path uses. A callback in a write list is called with the row before the write and `after`, the row as it lands. A failure is `MutationRejected` with `code: "access"`, the optimistic delta is removed, and watches re-run on the previous rows.
+The server checks every write with the rules in "Who may write" above, through the same guard every other path uses. A function `where` in a write clause gets the row before the write, and under `after` the row as it lands. A failure is `MutationRejected` with `code: "access"`, the optimistic delta is removed, and watches re-run on the previous rows.
 
 The client runs the same check before it paints. Its cache is partial, so a membership row the client never synced can make an allowed write look denied. A local denial therefore only skips the optimistic paint: the write is still sent, and the server's answer is the one that counts.
 

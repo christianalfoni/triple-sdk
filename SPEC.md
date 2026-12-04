@@ -794,9 +794,9 @@ touch — a false positive, never a missed update.
 hash, the same args, and the same access class. The class is the query
 grant from `.query()`: `where({ field: me })` binds the actor id, a `pick` binds the sorted link
 keys (the teams they belong to). A membership change recomputes the class and
-moves that caller's watches onto it. A rule callback is the escape hatch —
-it can express rules a role cannot, and a read list with one is not shared
-across actors (§10). `.access()` is
+moves that caller's watches onto it. A function `where` in a rule clause is the escape hatch for a row
+condition the object shape cannot say; it is not given the caller, so it
+shares like a role (§10). `.access()` is
 a deprecated alias of `.query()`. The new result is
 sent only when its canonical JSON changed. The facts the function read are
 sent when those changed, so the client can re-run locally.
@@ -1224,22 +1224,23 @@ new TripleServer({ app })
 
 Rules live on the model, next to its fields. A role is data the engine reads:
 a path that ends on `$Auth`, a boolean on the auth row, or a comparison of an
-auth field with a row field. A verb list is role names, `{ roles, where, after }`
-clauses, and callbacks. Any entry allows; an omitted verb denies; no `.rules()`
+auth field with a row field. A verb list is role names and `{ roles, where, after }`
+clauses. Any entry allows; an omitted verb denies; no `.rules()`
 is public. Server and client take the same `app`. The client's checks only
 decide what it paints before the server answers.
 
-A callback, `(row, { after }) => boolean`, is the escape hatch for a rule about
-the row that a `where` cannot say. It sees the row's own fields, and `after` in
-a write list. It is not given the caller: what depends on who is asking is a
-role, so the engine can still tell which callers share an answer, and a
-callback's answer is the same for everyone. A direct role like `owner.auth`
-makes only the queries that can reach its model per caller (§6.11).
+A clause's `where` may be a function of the row, `{ where: (row) => boolean }`,
+for what the object shape cannot say; under `after` it gets the row as it lands.
+A list is any-of and a clause is all-of, so a function only narrows the clause
+it sits in. It is not given the caller: what depends on who is asking is a
+role, so the engine can still tell which callers share an answer. A direct role
+like `owner.auth` makes only the queries that can reach its model per caller (§6.11).
 
 > **History.** Until December 2026 the escape hatch was a separate closure
 > `Policy` (`definePolicy`, `Policy.from`, `Policy.build`, `new TripleServer({ policy })`)
-> that replaced the roles for the whole server. It was removed for the callback
-> above, which keeps every other model on roles. §10.1–10.3 and §10.7 describe
+> that replaced the roles for the whole server. It was removed: what depends
+> on the caller is a role, and a row condition the object shape cannot say is
+> a function `where`. §10.1–10.3 and §10.7 describe
 > that policy and are kept as the record of why it looked the way it did. §10.4–10.6
 > still hold, with the model's rules in place of the policy: writes are judged
 > per subject and verb (create on the row as it lands, update and delete on the

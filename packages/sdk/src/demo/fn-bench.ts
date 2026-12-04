@@ -235,14 +235,14 @@ const teamTitles = accessApp.query(async (db, _ctx, args: { team: Ref }) => {
 const accessRegistry = defineRegistry({ [teamTitles.hash]: teamTitles });
 
 /**
- * The same app, with the issue's read rule as a callback. A callback only
+ * The same app, with the issue's read rule as a function `where`. It only
  * sees the row, so everyone gets the same answer and the run is shared.
  */
 const CallbackIssue = benchAuth.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
-}).rules({ read: [(row) => row.team !== undefined], update: [(row) => row.team !== undefined] });
+}).rules({ read: [{ where: (row) => row.team !== undefined }], update: [{ where: (row) => row.team !== undefined }] });
 const callbackApp = benchAuth.build({ user: BenchUser, team: BenchTeam, member: BenchMember, issue: CallbackIssue });
 const callbackTitles = callbackApp.query(async (db, _ctx, args: { team: Ref }) => {
   const rows = await db.issues.where({ team: args.team });
@@ -325,7 +325,7 @@ async function benchPerActor(subscribers: number): Promise<void> {
     retitle(server, CallbackIssue as unknown as typeof BenchIssue);
     await server.functions.idle();
   }, 10);
-  rows.push({ subscribers, system: "function, read callback", write: "title", reruns, ms: ms.toFixed(2) });
+  rows.push({ subscribers, system: "function, where function", write: "title", reruns, ms: ms.toFixed(2) });
 }
 
 console.log(`\nfunction queries vs main — ${OWNERS} owners × ${PER_OWNER} issues, no policy`);
