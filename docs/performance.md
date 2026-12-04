@@ -223,6 +223,25 @@ On the membership probe the server recorded 201 flushes, batch p50 of 4 (max 8),
 
 Durability: triple-sdk uses SQLite, WAL, and `synchronous=FULL`, so every commit fsyncs. Triplit's server adapter sets WAL and `synchronous=NORMAL`, which fsyncs at checkpoint; a power loss can roll back recent commits. Convex's `SqlitePersistence::new` sets neither pragma, so the connection keeps SQLite's default rollback journal and `synchronous=FULL`, which fsyncs the journal on commit. This harness does not change their pragmas. The query cap was the library default, 100 ms. Convex's query cap was 2048 (image default 16) and its mutation cap was 128. The delayed profile is a proxy, about 15 ms ± 5 ms each way. The CPU instruments still differ, and Triplit's seed still uses a service token.
 
+## Access control on every path, and what it cost (December 2026)
+
+The roles used to be checked only by function queries and mutations. Raw transacts, declarative queries, the delta stream, catch-up and collaborative-text broadcasts went to every connection unfiltered. They are now all filtered by the same rules (`src/demo/security.ts`). The rows below are from this machine, in one process, median of several runs. They are not comparable with the GitHub runner tables above.
+
+| Case | Before | After | Change |
+| --- | ---: | ---: | --- |
+| Title write, 1,000 stream subscribers, membership role | 0.27 ms, sent to all 1,000 | 5.0 ms, sent to the 50 members | Correct now. Per-caller filtering, resolving each changed row's role holders once instead of each caller's teams |
+| Commit of 20,000 triples with one watch | 2,102 ms | 56 ms | Affected runs found in one pass per written entity |
+| Title write, 1,000 subscribers, closure policy per caller | 4.3 ms | 5.4 ms | A reused row is checked again on every re-run, so a row turned into a draft leaves the result |
+| Title write, 1,000 subscribers, access class | 1.3 ms | 1.3–1.5 ms | Within run-to-run noise |
+| Find of 50 rows × 10 fields selecting 1 field | 250 triples read | under 200 | Only the selected and matched fields are prefetched |
+| Re-run holding 4,000 triples | 5.9 ms | 5.9 ms | No time change; each execution no longer keeps a string of all its keys |
+
+Work that is no longer done at all (`src/demo/efficiency.ts`):
+
+- A write that only an `update` rule reads (handing an issue to another owner) re-ran a title list. It does not: a read check resolves only the roles its read lists name.
+- An auth field no role reads (`email`) split two teammates into two executions. The sharing key now holds only the `$auth.<field>` flags roles use.
+- A run widened past `maxKeys` never painted locally again. The server now also sends the keys as read (up to 2,048), and the client records those as what it holds.
+
 ## What this does not show
 
 No network on the in-process tables. No SQLite fsync on the mutation bench (the function bench's server is in-memory). No contended cell. The older `pnpm --filter triple-sdk bench` numbers for the declarative query path and the fan-out of a plain transact are a different harness; don't add them to these tables. The 1,000-subscriber time-to-first-result is the whole herd becoming ready, not one client connecting to a warm server. One client against a warm store is the 0.35–6.98 ms table higher up. The GitHub runner table is a separate measurement. Its in-process rows have no socket. Its WebSocket row and every container do.
