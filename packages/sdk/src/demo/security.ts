@@ -736,6 +736,124 @@ async function testRawWritesOff(): Promise<void> {
   check("the client refuses a raw write before painting it", refused);
 }
 
+/**
+ * Comparison roles: a field of the caller's auth row against a field of the
+ * row. Same org, through a ref, and an email in a list.
+ */
+async function testCompareRoles(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { orgId: Schema.string(), email: Schema.string() } });
+  const Project = AppSchema.from({ name: Schema.string(), orgId: Schema.string() });
+  const Issue = AppSchema.from({ title: Schema.string(), orgId: Schema.string() })
+    .roles({ sameOrg: ["$auth.orgId", "=", "orgId"] })
+    .rules({ read: ["sameOrg"], update: ["sameOrg"] });
+  const Doc = AppSchema.from({ title: Schema.string(), project: Schema.ref(Project) })
+    .roles({ projectOrg: ["$auth.orgId", "=", "project.orgId"] })
+    .rules({ read: ["projectOrg"], update: ["projectOrg"] });
+  const Invite = AppSchema.from({ title: Schema.string(), invited: Schema.string().multiple() })
+    .roles({ invitee: ["$auth.email", "=", "invited"] })
+    .rules({ read: ["invitee"], update: ["invitee"] });
+  const app = AppSchema.build({ project: Project, issue: Issue, doc: Doc, invite: Invite });
+  const issues = app.query(async (db) => (await db.issues.where({ orgId: ["acme", "globex"] }).select({ title: true })).map((row) => row.title).sort());
+  const docs = app.query(async (db) => (await db.docs.where({ title: ["Plan", "Budget"] }).select({ title: true })).map((row) => row.title).sort());
+  const invites = app.query(async (db) => (await db.invites.where({ title: "Launch party" }).select({ title: true })).length);
+  const rename = app.mutation(async (db, _ctx, args: { id: string; title: string }) => {
+    await db.issues.update(args.id, { title: args.title });
+  });
+  const server = new TripleServer({
+    app,
+    queries: defineRegistry({ [issues.hash]: issues, [docs.hash]: docs, [invites.hash]: invites }),
+    mutations: defineMutations({ [rename.hash]: rename }),
+  });
+  server.auth.upsert("ann", { orgId: "acme", email: "ann@acme.test" });
+  server.auth.upsert("amy", { orgId: "acme", email: "amy@acme.test" });
+  server.auth.upsert("gus", { orgId: "globex", email: "gus@globex.test" });
+  const seed = server.transaction();
+  seed.edit(Issue, "issue_a").title = "Acme bug";
+  seed.edit(Issue, "issue_a").orgId = "acme";
+  seed.edit(Issue, "issue_g").title = "Globex bug";
+  seed.edit(Issue, "issue_g").orgId = "globex";
+  seed.edit(Project, "project_a").name = "Acme project";
+  seed.edit(Project, "project_a").orgId = "acme";
+  seed.edit(Doc, "doc_1").title = "Plan";
+  seed.edit(Doc, "doc_1").project = { _id: "project_a" };
+  const invite = seed.edit(Invite, "invite_1");
+  invite.title = "Launch party";
+  invite.invited.push("amy@acme.test");
+  server.commit(seed);
+
+  const watch = (hash: string, actor: string) =>
+    server.functions.watch({ kind: "fn", schema: app.schema.hash, hash, args: {}, watch: true }, actor);
+  check("same org: Ann sees Acme's issue only", JSON.stringify((await watch(issues.hash, "$Auth_ann")).result) === JSON.stringify(["Acme bug"]));
+  check("…and Gus sees Globex's only", JSON.stringify((await watch(issues.hash, "$Auth_gus")).result) === JSON.stringify(["Globex bug"]));
+  check("through a ref: Ann sees the doc of an Acme project", JSON.stringify((await watch(docs.hash, "$Auth_ann")).result) === JSON.stringify(["Plan"]));
+  check("…and Gus does not", JSON.stringify((await watch(docs.hash, "$Auth_gus")).result) === JSON.stringify([]));
+  check("in a list: Amy is invited", (await watch(invites.hash, "$Auth_amy")).result === 1);
+  check("…and Ann is not", (await watch(invites.hash, "$Auth_ann")).result === 0);
+
+  // Sharing: the access class is per app, so a second comparison role on
+  // another model (Invite, on email) would split callers whose emails differ.
+  // On an app whose only comparison is orgId, Ann and Amy share one run.
+  {
+    const OrgSchema = Schema.configure({ auth: { orgId: Schema.string(), email: Schema.string() } });
+    const Ticket = OrgSchema.from({ title: Schema.string(), orgId: Schema.string() })
+      .roles({ sameOrg: ["$auth.orgId", "=", "orgId"] })
+      .rules({ read: ["sameOrg"], update: ["sameOrg"] });
+    const orgApp = OrgSchema.build({ ticket: Ticket });
+    const tickets = orgApp.query(async (db) => (await db.tickets.where({ orgId: "acme" }).select({ title: true })).length);
+    const orgServer = new TripleServer({ app: orgApp, queries: defineRegistry({ [tickets.hash]: tickets }) });
+    orgServer.auth.upsert("ann", { orgId: "acme", email: "ann@acme.test" });
+    orgServer.auth.upsert("amy", { orgId: "acme", email: "amy@acme.test" });
+    const orgSeed = orgServer.transaction();
+    orgSeed.edit(Ticket, "ticket_1").title = "Acme ticket";
+    orgSeed.edit(Ticket, "ticket_1").orgId = "acme";
+    orgServer.commit(orgSeed);
+    for (const actor of ["$Auth_ann", "$Auth_amy"]) {
+      await orgServer.functions.watch({ kind: "fn", schema: orgApp.schema.hash, hash: tickets.hash, args: {}, watch: true }, actor);
+    }
+    orgServer.functions.resetStats();
+    const retitle = orgServer.transaction();
+    retitle.edit(Ticket, "ticket_1").title = "Acme ticket, again";
+    orgServer.commit(retitle);
+    await orgServer.functions.idle();
+    check("callers with the same orgId share one run", orgServer.functions.stats.runs === 1, `${orgServer.functions.stats.runs} re-runs`);
+
+    // The delta stream: one write, an acme and a globex subscriber.
+    orgServer.auth.upsert("gil", { orgId: "globex", email: "gil@globex.test" });
+    const got = new Map<string, Triple[]>([["$Auth_ann", []], ["$Auth_gil", []]]);
+    for (const actor of got.keys()) {
+      orgServer.subscribe(actor, (message: StreamMessage) => {
+        if (message.kind === "delta") got.get(actor)!.push(...message.delta.added);
+      });
+    }
+    const write = orgServer.transaction();
+    write.edit(Ticket, "ticket_1").title = "Acme ticket, third";
+    orgServer.commit(write);
+    await tick();
+    check("the stream sends an acme row to acme", has(got.get("$Auth_ann")!, "ticket/title"));
+    check("…and not to globex", !has(got.get("$Auth_gil")!, "ticket/title"), JSON.stringify(got.get("$Auth_gil")));
+  }
+
+  const run = (actor: string, id: string, n: number) =>
+    server.mutations.run(
+      { kind: "mutate", schema: app.schema.hash, hash: rename.hash, args: { id, title: "renamed" }, seed: { now: n, nonce: `00000c${n}` }, mutationId: `c${n}` },
+      actor,
+    );
+  check("Gus cannot rename Acme's issue", (await run("$Auth_gus", "issue_a", 1)).kind === "reject");
+  check("Ann can", (await run("$Auth_ann", "issue_a", 2)).kind === "ack");
+
+  // Gus moves to Acme: his auth row changes, and so does what he sees.
+  const frames: unknown[] = [];
+  server.functions.attach("$Auth_gus", (message: StreamMessage) => {
+    if (message.kind === "fn") frames.push((message as { result?: unknown }).result);
+  });
+  server.auth.upsert("gus", { orgId: "acme", email: "gus@globex.test" });
+  await server.functions.idle();
+  await tick();
+  const seen = frames.map((frame) => JSON.stringify(frame));
+  check("changing a caller's orgId changes the issues they see", seen.includes(JSON.stringify(["renamed"])), seen.join(" "));
+  check("…and the docs, through the ref", seen.includes(JSON.stringify(["Plan"])), seen.join(" "));
+}
+
 export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
@@ -755,6 +873,7 @@ export async function testSecurity(): Promise<void> {
   await testNestedWhereStream();
   await testFlagResync();
   await testRawWritesOff();
+  await testCompareRoles();
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

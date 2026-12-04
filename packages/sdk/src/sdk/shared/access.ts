@@ -30,6 +30,7 @@ import {
   type EntityDef,
   type RuleDecision,
   type RuleFn,
+  type RoleSpec,
   type RuleListInput,
   type RuleTermInput,
 } from "./schema.ts";
@@ -43,7 +44,13 @@ type Step = { kind: "ref"; predicate: string } | { kind: "many"; predicate: stri
 
 type CompiledPath = { kind: "path"; steps: Step[]; authPredicate: string };
 
-type CompiledRole = CompiledPath | { kind: "flag"; field: string };
+/**
+ * `["$auth.orgId", "=", "project.orgId"]`: the auth field, the hops from the
+ * row to the field compared (`steps`), and that field's predicate (`end`).
+ */
+type CompiledCompare = { kind: "compare"; field: string; steps: Step[]; end: string };
+
+type CompiledRole = CompiledPath | CompiledCompare | { kind: "flag"; field: string };
 
 const compiledRoles = new WeakMap<EntityDef, Map<string, CompiledRole>>();
 
@@ -86,12 +93,14 @@ export function accessGrants(
         const path = roles?.[roleName];
         if (path === undefined) continue;
         const compiled = compileRole(entity, path);
+        // A comparison role reads an auth field, which is in the key already:
+        // callers with the same orgId share. Only a direct path is per caller.
         if (compiled.kind === "path" && !compiled.steps.some((step) => step.kind === "many")) direct = true;
       }
     }
     for (const [roleName, path] of Object.entries(roles ?? {})) {
       const compiled = compileRole(entity, path);
-      if (compiled.kind === "flag") continue;
+      if (compiled.kind !== "path") continue;
       if (compiled.steps.some((step) => step.kind === "many")) {
         const ids = [...anchorIds(store, compiled, actor, keys)].sort();
         parts.push(`pick:${name}:${roleName}:${ids.join(",")}`);
@@ -263,6 +272,7 @@ function visibilityPaths(entity: EntityDef): DependencyPath[] {
   for (const role of Object.values(modelRoles(entity) ?? {})) {
     const compiled = compileRole(entity, role);
     if (compiled.kind === "path") paths.push({ steps: compiled.steps, end: compiled.authPredicate });
+    else if (compiled.kind === "compare") paths.push({ steps: compiled.steps, end: compiled.end });
   }
   const list = ruleList(modelRules(entity)!);
   const reads = [list?.read, ...Object.values(list?.fields ?? {}).map((bits) => bits?.read)];
@@ -384,6 +394,15 @@ export function uniformAccess(
     if (path === undefined) return false;
     const compiled = compileRole(entity, path);
     if (compiled.kind === "flag") return auth?.[compiled.field] === true;
+    if (compiled.kind === "compare") {
+      // `where({ orgId })` under ["$auth.orgId", "=", "orgId"]: every row found
+      // has the caller's orgId, or none does.
+      if (compiled.steps.length > 0) return false;
+      const value = auth?.[compiled.field];
+      if (value === undefined || value === null) return false;
+      const equality = equalities.find((entry) => entry.predicate === compiled.end);
+      return equality !== undefined && equality.encoded === encodeValue(value as Value);
+    }
     if (!auth?._id) return false;
     const manyAt = compiled.steps.findIndex((step) => step.kind === "many");
     const first = compiled.steps[0];
@@ -412,7 +431,10 @@ export function flagFields(entities: Record<string, EntityDef>): ReadonlySet<str
   const fields = new Set<string>();
   for (const entity of Object.values(entities)) {
     for (const path of Object.values(modelRoles(entity) ?? {})) {
-      if (path.startsWith("$auth.")) fields.add(path.slice("$auth.".length));
+      // Flags, and the auth side of a comparison: both are values on the auth
+      // row that decide what a caller may see.
+      const auth = typeof path === "string" ? path : path[0];
+      if (auth.startsWith("$auth.")) fields.add(auth.slice("$auth.".length));
     }
   }
   flagFieldCache.set(entities, fields);
@@ -466,6 +488,7 @@ function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id): Rul
   const role = lazyRecord(Object.keys(roles), (name) => {
     const compiled = compileRole(entity, roles[name]!);
     if (compiled.kind === "flag") return auth?.[compiled.field] === true;
+    if (compiled.kind === "compare") return compareHolds(store, compiled, auth, subject);
     return auth?._id ? holds(store, compiled, auth._id, subject) : false;
   });
   const list = ruleList(fn);
@@ -705,14 +728,68 @@ function anchorIds(store: Readable, path: CompiledPath, authId: Id, deps?: Set<s
   return ids;
 }
 
-function compileRole(root: EntityDef, path: string): CompiledRole {
+function compileRole(root: EntityDef, spec: RoleSpec): CompiledRole {
   let cache = compiledRoles.get(root);
   if (!cache) compiledRoles.set(root, (cache = new Map()));
-  const hit = cache.get(path);
+  const key = typeof spec === "string" ? spec : JSON.stringify(spec);
+  const hit = cache.get(key);
   if (hit) return hit;
-  const compiled = path.startsWith("$auth.") ? compileFlag(root, path) : compilePath(root, path);
-  cache.set(path, compiled);
+  const compiled =
+    typeof spec !== "string"
+      ? compileCompare(root, spec)
+      : spec.startsWith("$auth.")
+        ? compileFlag(root, spec)
+        : compilePath(root, spec);
+  cache.set(key, compiled);
   return compiled;
+}
+
+/** `["$auth.orgId", "=", "project.orgId"]`: a plain auth field, then a path to a plain row field. */
+function compileCompare(root: EntityDef, spec: readonly [string, "=", string]): CompiledCompare {
+  const [left, , right] = spec;
+  const field = left.slice("$auth.".length);
+  const auth = entityModels(root)?.["$Auth"];
+  const builder = auth?.[field];
+  if (!(builder instanceof FieldBuilder) || typesOf(builder).some((type) => type === "ref" || type === "object" || type === "collab")) {
+    throw new Error(`Role ${JSON.stringify(spec)}: "${left}" is not a plain field on $Auth.`);
+  }
+  const parts = right.split(".");
+  let cursor: EntityDef = root;
+  const steps: Step[] = [];
+  for (const part of parts.slice(0, -1)) {
+    const value = cursor[part];
+    const target = value instanceof FieldBuilder && typesOf(value).includes("ref") ? refTarget(value) : undefined;
+    if (!target) throw new Error(`Role ${JSON.stringify(spec)} cannot walk through "${part}" on ${safeName(cursor)}.`);
+    steps.push({ kind: "ref", predicate: predicateOf(cursor, part) });
+    cursor = target;
+  }
+  const last = parts[parts.length - 1]!;
+  const end = cursor[last];
+  if (!(end instanceof FieldBuilder) || typesOf(end).some((type) => type === "ref" || type === "object" || type === "collab")) {
+    throw new Error(`Role ${JSON.stringify(spec)}: "${last}" on ${safeName(cursor)} is not a plain field.`);
+  }
+  return { kind: "compare", field, steps, end: predicateOf(cursor, last) };
+}
+
+/** The caller's auth value equals the row's field, or one item of it when it is a list. */
+function compareHolds(store: Readable, role: CompiledCompare, auth: AuthSnap, subject: Id): boolean {
+  const value = auth?.[role.field];
+  if (value === undefined || value === null) return false;
+  let ids = [subject];
+  for (const step of role.steps) {
+    const next: Id[] = [];
+    for (const id of ids) {
+      const target = refId(point(store, id, step.predicate));
+      if (target) next.push(target);
+    }
+    ids = next;
+  }
+  for (const id of ids) {
+    for (const [, , held] of store.match([id, role.end, undefined])) {
+      if (sameValue(held, value)) return true;
+    }
+  }
+  return false;
 }
 
 function compileFlag(root: EntityDef, path: string): CompiledRole {

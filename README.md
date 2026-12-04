@@ -91,6 +91,7 @@ A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each 
 | `"owner.auth"` | The path ends on a `$Auth` ref. It holds when that id is `auth._id` | Keyed by the caller, unless an auth boolean alone grants the read |
 | `"team.members.user.auth"` | The path ends on `$Auth` through the member rows | Keyed by the team ids |
 | `"$auth.isAdmin"` | A boolean on the auth row. It holds when the field is true | Callers with the same auth fields share one run |
+| `["$auth.orgId", "=", "orgId"]` | An auth field equals a row field, through refs if the path has them. A list field holds when any item equals | Callers with the same `orgId` share one run |
 | `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` | Every named role, and the row matches the where. The same operators as a query, including a nested ref | The key uses the roles. The where filters rows inside that shared run |
 | no `.rules()` | Anyone can read and write | Yes |
 | omitted verb | The verb is denied. `update` covers create and delete when those are omitted | |

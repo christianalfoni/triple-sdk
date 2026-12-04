@@ -298,7 +298,46 @@ type BooleanKey<A> = {
 /** `"$auth.isAdmin"` when `isAdmin` is a boolean on the auth shape. */
 export type AuthFlag<A> = BooleanKey<A> extends infer K ? (K extends string ? `$auth.${K}` : never) : never;
 
-export type RoleValue<E, A> = AuthPath<E> | AuthFlag<A>;
+type ScalarKey<E> = {
+  [K in keyof E]-?: E[K] extends FieldBuilder<"string" | "number" | "boolean", boolean, boolean, any, any>
+    ? K & string
+    : never;
+}[keyof E];
+
+/**
+ * A path to a plain field (string, number, boolean) on the row or on a row it
+ * refs: `"orgId"`, `"project.orgId"`. A list field counts; it compares by item.
+ */
+export type FieldPath<E> = FieldStep<E, 6>;
+
+type FieldStep<E, D extends Depth> = [D] extends [0]
+  ? never
+  :
+      | ScalarKey<E>
+      | {
+          [K in RefKey<E>]: E[K] extends FieldBuilder<"ref", boolean, boolean, infer R>
+            ? R extends object
+              ? `${K}.${FieldStep<R, DecDepth[D]>}`
+              : never
+            : never;
+        }[RefKey<E>];
+
+type AuthKey<A> = {
+  [K in keyof A]-?: A[K] extends FieldBuilder<"string" | "number" | "boolean", boolean, boolean, any, any> ? K & string : never;
+}[keyof A];
+
+/**
+ * A role that holds when a field of the caller's auth row equals a field of
+ * the row: `["$auth.orgId", "=", "orgId"]`, or through a ref,
+ * `["$auth.orgId", "=", "project.orgId"]`. A list field on the row holds when
+ * any item equals: `["$auth.email", "=", "invited"]`.
+ */
+export type AuthCompare<E, A> = readonly [`$auth.${AuthKey<A>}`, "=", FieldPath<E>];
+
+export type RoleValue<E, A> = AuthPath<E> | AuthFlag<A> | AuthCompare<E, A>;
+
+/** What `.roles()` takes at runtime: a path string, or a comparison. */
+export type RoleSpec = string | readonly [string, "=", string];
 
 type RoleNames<R> = keyof R & string;
 
@@ -316,7 +355,7 @@ export type RuleClause<R, E extends EntityDef> = {
 export type RuleTerm<R, E extends EntityDef> = RoleNames<R> | RuleClause<R, E>;
 
 /** Each verb is a list of role names and row clauses. Any entry allows. */
-export type RuleList<R extends Record<string, string>, E extends EntityDef> = {
+export type RuleList<R extends Record<string, unknown>, E extends EntityDef> = {
   read?: readonly RuleTerm<R, E>[];
   create?: readonly RuleTerm<R, E>[];
   update?: readonly RuleTerm<R, E>[];
@@ -358,7 +397,7 @@ type AuthFieldsOf<A> = {
   readonly [K in keyof A]: OptionalField<A[K]> extends true ? ValueOfField<A[K]> | undefined : ValueOfField<A[K]>;
 };
 
-type Ruled<F extends EntityDef, R extends Record<string, string>> = F & {
+type Ruled<F extends EntityDef, R extends Record<string, unknown>> = F & {
   rules<const Spec extends RuleList<R, F>>(spec: Spec): F & ListMarks<Spec>;
 };
 
@@ -367,8 +406,8 @@ export type AuthModel<F extends EntityDef, A> = F & {
   rules<const Spec extends RuleList<Record<string, never>, F>>(spec: Spec): F & ListMarks<Spec>;
 };
 
-export function modelRoles(entity: EntityDef): Readonly<Record<string, string>> | undefined {
-  return (entity as { [ROLES]?: Readonly<Record<string, string>> })[ROLES];
+export function modelRoles(entity: EntityDef): Readonly<Record<string, RoleSpec>> | undefined {
+  return (entity as { [ROLES]?: Readonly<Record<string, RoleSpec>> })[ROLES];
 }
 
 export function modelRules(entity: EntityDef): RuleFn | undefined {
@@ -571,13 +610,23 @@ export function ruleList(fn: RuleFn): RuleListInput | undefined {
   return (fn as { list?: RuleListInput }).list;
 }
 
-/** A field path (`author.auth`) or one boolean on the auth row (`auth.isAdmin`). */
-function isRoleValue(path: string): boolean {
-  if (path.startsWith("$auth.")) return /^\$auth\.[A-Za-z_][A-Za-z0-9_]*$/.test(path);
-  return /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(path);
+const FIELD_PATH = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+const AUTH_FIELD = /^\$auth\.[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * A field path (`author.auth`), one boolean on the auth row (`$auth.isAdmin`),
+ * or a comparison of an auth field with a row field (`["$auth.orgId", "=", "orgId"]`).
+ */
+function isRoleValue(spec: unknown): spec is RoleSpec {
+  if (Array.isArray(spec)) {
+    return spec.length === 3 && typeof spec[0] === "string" && AUTH_FIELD.test(spec[0]) && spec[1] === "=" && typeof spec[2] === "string" && FIELD_PATH.test(spec[2]);
+  }
+  if (typeof spec !== "string") return false;
+  if (spec.startsWith("$auth.")) return AUTH_FIELD.test(spec);
+  return FIELD_PATH.test(spec);
 }
 
-function assertRuleList(spec: RuleListInput, known: Readonly<Record<string, string>>): void {
+function assertRuleList(spec: RuleListInput, known: Readonly<Record<string, unknown>>): void {
   for (const verb of ["read", "create", "update", "delete"] as const) assertRoleCheck(spec[verb], known, verb);
   for (const [field, bits] of Object.entries(spec.fields ?? {})) {
     assertRoleCheck(bits?.read, known, `fields.${field}.read`);
@@ -585,7 +634,7 @@ function assertRuleList(spec: RuleListInput, known: Readonly<Record<string, stri
   }
 }
 
-function assertRoleCheck(value: unknown, known: Readonly<Record<string, string>>, where: string): void {
+function assertRoleCheck(value: unknown, known: Readonly<Record<string, unknown>>, where: string): void {
   if (value === undefined) return;
   if (!Array.isArray(value)) {
     throw new Error(
@@ -595,7 +644,7 @@ function assertRoleCheck(value: unknown, known: Readonly<Record<string, string>>
   for (const term of value) assertTerm(term, known, where);
 }
 
-function assertTerm(term: unknown, known: Readonly<Record<string, string>>, where: string): void {
+function assertTerm(term: unknown, known: Readonly<Record<string, unknown>>, where: string): void {
   if (typeof term === "string") {
     if (!(term in known)) throw new Error(`rules().${where} names an unknown role "${term}".`);
     return;
@@ -707,7 +756,7 @@ function configureSchema(auth: AuthShape | undefined, rawWrites: boolean) {
 
   const from = (modelFields: EntityDef) => {
     checkFields(modelFields);
-    const attachRules = (known: Readonly<Record<string, string>>) => {
+    const attachRules = (known: Readonly<Record<string, unknown>>) => {
       const rules = (spec: RuleListInput) => {
         if (typeof spec === "function" || spec === null || typeof spec !== "object" || Array.isArray(spec)) {
           throw new Error(
@@ -725,10 +774,12 @@ function configureSchema(auth: AuthShape | undefined, rawWrites: boolean) {
       Object.defineProperty(modelFields, "rules", { enumerable: false, configurable: true, value: rules });
     };
     attachRules({});
-    const roles = (spec: Record<string, string>) => {
+    const roles = (spec: Record<string, RoleSpec>) => {
       for (const [name, path] of Object.entries(spec)) {
-        if (typeof path !== "string" || !isRoleValue(path)) {
-          throw new Error(`Role "${name}" needs a path ending on $Auth, or "$auth.<boolean>".`);
+        if (!isRoleValue(path)) {
+          throw new Error(
+            `Role "${name}" needs a path ending on $Auth, "$auth.<boolean>", or ["$auth.<field>", "=", "<field path>"].`,
+          );
         }
       }
       Object.defineProperty(modelFields, ROLES, { value: spec, enumerable: false, configurable: true });

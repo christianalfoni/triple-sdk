@@ -275,3 +275,20 @@ server.auth.upsert("ada", {});
 
 // A model derived from one configured schema is not accepted by another's build at runtime;
 // the type does not see the factory, so this is checked by `fnquery.ts`, not here.
+
+// Comparison roles: an auth field against a row field, typed on both sides.
+const OrgSchema = Schema.configure({ auth: { orgId: Schema.string(), email: Schema.string() } });
+const OrgProject = OrgSchema.from({ orgId: Schema.string(), owner: Schema.ref(User) });
+OrgSchema.from({ title: Schema.string(), orgId: Schema.string(), invited: Schema.string().multiple(), project: Schema.ref(OrgProject) })
+  .roles({
+    sameOrg: ["$auth.orgId", "=", "orgId"],
+    projectOrg: ["$auth.orgId", "=", "project.orgId"],
+    invitee: ["$auth.email", "=", "invited"],
+  })
+  .rules({ read: ["sameOrg", "projectOrg", "invitee"] });
+// @ts-expect-error no such field on the auth row
+OrgSchema.from({ orgId: Schema.string() }).roles({ bad: ["$auth.tenant", "=", "orgId"] });
+// @ts-expect-error no such field on the row
+OrgSchema.from({ orgId: Schema.string() }).roles({ bad: ["$auth.orgId", "=", "tenantId"] });
+// @ts-expect-error a ref is not a plain field to compare
+OrgSchema.from({ project: Schema.ref(OrgProject) }).roles({ bad: ["$auth.orgId", "=", "project"] });
