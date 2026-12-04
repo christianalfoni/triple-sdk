@@ -268,6 +268,12 @@ async function testStream(): Promise<void> {
   check("a stranger's catch-up backlog has no issue triples", !backlog.some((t) => t[0] === "issue_1"), JSON.stringify(backlog));
   check("…and no one else's auth row", !backlog.some((t) => t[0].startsWith("$Auth_") && t[0] !== "$Auth_cy"));
 
+  for (const title of ["Warm one", "Warm two"]) {
+    const warm = server.transaction();
+    warm.edit(app.schema.entities.issue!, "issue_1").title = title;
+    server.commit(warm);
+    await tick();
+  }
   const leave = server.transaction();
   leave.delete("member_bea");
   server.commit(leave);
@@ -280,6 +286,14 @@ async function testStream(): Promise<void> {
   check("leaving the team pushes the issue out of the teammate's stream", received.get("$Auth_bea")!.some(
     (delta) => delta.removed.some((triple) => triple[0] === "issue_1"),
   ));
+  // The server keeps each row's role holders between writes until one moves a
+  // role path. Bea's leaving did; the next title change must not reach her.
+  received.set("$Auth_bea", []);
+  const later = server.transaction();
+  later.edit(app.schema.entities.issue!, "issue_1").title = "After Bea left";
+  server.commit(later);
+  await tick();
+  check("a write after leaving does not reach the former teammate", !has(all("$Auth_bea"), "issue/title"), JSON.stringify(all("$Auth_bea")));
 }
 
 /** A write is judged on the row before it and after it; a create has its own rule. */

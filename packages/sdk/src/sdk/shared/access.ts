@@ -554,7 +554,7 @@ const holderCache = new WeakMap<object, Map<string, Set<string>>>();
  * path forward to `$Auth`, instead of walking every caller's memberships
  * backwards. Same answers; use a fresh view per batch of checks.
  */
-export function holdersView(store: Readable): Readable {
+export function holdersView(store: Readable, keep?: number): Readable {
   const view: Readable & { version?: number } = {
     match: (pattern) => store.match(pattern),
     ...(store.matchSubjects ? { matchSubjects: (ids: string[], predicate: string) => store.matchSubjects!(ids, predicate) } : {}),
@@ -562,8 +562,18 @@ export function holdersView(store: Readable): Readable {
   Object.defineProperty(view, "version", { get: () => generation(store) });
   holderStores.add(view);
   shareAuthMemory(view, store);
+  // `keep` names the state of every role path: while it is the same number,
+  // holder sets found on this store before are still right, and are reused.
+  if (keep !== undefined) {
+    let kept = keptHolders.get(store);
+    if (!kept || kept.keep !== keep) keptHolders.set(store, (kept = { keep, sets: new Map() }));
+    holderCache.set(view, kept.sets);
+  }
   return view;
 }
+
+/** Holder sets that outlive one fan-out, per store, until a write moves a role path. */
+const keptHolders = new WeakMap<object, { keep: number; sets: Map<string, Set<string>> }>();
 
 /**
  * What decides a caller's view of these rows, as a string: their role flags,
@@ -578,14 +588,27 @@ export function accessSignature(
   subjects: readonly Id[],
   stores: readonly Readable[],
 ): string {
-  const parts: string[] = [];
-  const auth = callerAuth(stores[0]!, entities, actor);
-  parts.push(authFields(auth, flagFields(entities)));
-  const authId = auth?._id;
+  return signatureFor(entities, subjects, stores)(actor);
+}
+
+/**
+ * `accessSignature` for one fan-out: the rows' holder sets are found once,
+ * here, so each subscriber's signature is its flags plus a few set lookups.
+ * Asking the holder cache per subscriber, per row, per state cost more than
+ * the walks themselves.
+ */
+export function signatureFor(
+  entities: Record<string, EntityDef>,
+  subjects: readonly Id[],
+  stores: readonly Readable[],
+): (actor: Id) => string {
+  const flags = flagFields(entities);
+  const authRows: Id[] = [];
+  const holderSets: Set<string>[] = [];
   for (const subject of subjects) {
     const name = subjectEntityName(subject);
     if (name === "$Auth") {
-      parts.push(subject === authId ? "1" : "0");
+      authRows.push(subject);
       continue;
     }
     const entity = entities[name];
@@ -593,11 +616,60 @@ export function accessSignature(
     for (const role of Object.values(modelRoles(entity) ?? {})) {
       const compiled = compileRole(entity, role);
       if (compiled.kind !== "path") continue;
-      for (const store of stores) parts.push(authId && cachedHolders(store, compiled, subject).has(authId) ? "1" : "0");
+      for (const store of stores) holderSets.push(cachedHolders(store, compiled, subject));
     }
   }
-  return parts.join("");
+  return (actor) => {
+    const auth = callerAuth(stores[0]!, entities, actor);
+    const authId = auth?._id;
+    let bits = "";
+    for (const subject of authRows) bits += subject === authId ? "1" : "0";
+    for (const holders of holderSets) bits += authId !== undefined && holders.has(authId) ? "1" : "0";
+    return `${flagText(auth, flags)}\u0000${bits}`;
+  };
 }
+
+const flagTexts = new WeakMap<object, string>();
+
+/** The role-relevant auth fields as text, kept with the auth row (rows are frozen and replaced, never edited). */
+function flagText(auth: AuthSnap, flags: ReadonlySet<string>): string {
+  if (!auth) return "auth:none";
+  const known = flagTexts.get(auth);
+  if (known !== undefined) return known;
+  const text = authFields(auth, flags);
+  flagTexts.set(auth, text);
+  return text;
+}
+
+/**
+ * Let `view` answer role holders from `from`'s cache: for a write that touches
+ * nothing on any role path, the rows' holders after it are the holders before
+ * it, so the walk is not done twice.
+ */
+export function shareHolders(view: Readable, from: Readable): void {
+  let cache = holderCache.get(from);
+  if (!cache) holderCache.set(from, (cache = new Map()));
+  holderCache.set(view, cache);
+}
+
+/** Every predicate a role path of these models walks or ends on. A write to none of them moves no role holder. */
+export function rolePathPredicates(entities: Record<string, EntityDef>): ReadonlySet<string> {
+  const cached = rolePredicateCache.get(entities);
+  if (cached) return cached;
+  const out = new Set<string>();
+  for (const entity of Object.values(entities)) {
+    for (const role of Object.values(modelRoles(entity) ?? {})) {
+      const compiled = compileRole(entity, role);
+      if (compiled.kind === "flag") continue;
+      for (const step of compiled.steps) out.add(step.predicate);
+      out.add(compiled.kind === "path" ? compiled.authPredicate : compiled.end);
+    }
+  }
+  rolePredicateCache.set(entities, out);
+  return out;
+}
+
+const rolePredicateCache = new WeakMap<object, ReadonlySet<string>>();
 
 /** Every auth id the path reaches from this row. */
 function cachedHolders(store: Readable, path: CompiledPath, subject: Id): Set<string> {

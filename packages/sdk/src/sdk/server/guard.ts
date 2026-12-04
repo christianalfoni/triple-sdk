@@ -12,10 +12,12 @@
 
 import {
   accessAllows,
-  accessSignature,
+  signatureFor,
   checkRoleWrite,
   holdersView,
   roleReadFilter,
+  rolePathPredicates,
+  shareHolders,
   visibilityRoots,
 } from "../shared/access.ts";
 import { modelRules, subjectEntityName, type BuiltSchema } from "../shared/schema.ts";
@@ -40,10 +42,16 @@ export type Guard = {
    * after, and a signature such that callers with the same one see the same
    * triples of these rows. The server filters once per signature.
    */
+  /**
+   * Optional. Told of every delta the store applied, right after it applied
+   * it: a guard that keeps answers across writes forgets the ones it moved.
+   */
+  applied?(delta: Delta): void;
   fanOut?(
     pre: Readable,
     post: Readable,
     subjects: readonly Id[],
+    delta: Delta,
   ): {
     before: (actor: Id) => (triple: Triple) => boolean;
     after: (actor: Id) => (triple: Triple) => boolean;
@@ -88,8 +96,16 @@ export function policyGuard(policy: Policy): Guard {
 export function rolesGuard(built: BuiltSchema): Guard | undefined {
   const entities = built.entities;
   if (!Object.values(entities).some((entity) => modelRules(entity))) return undefined;
+  // How many applied writes have touched a role path. Holder sets found on the
+  // server's storage are kept while it stays the same: a title or status
+  // write does not move who holds a row's roles, a membership write does.
+  let rolePaths = 0;
   return {
     kind: "roles",
+    applied(delta) {
+      const onPaths = rolePathPredicates(entities);
+      if ([...delta.added, ...delta.removed].some((triple) => onPaths.has(triple[1]))) rolePaths++;
+    },
     // One factory serves every subscriber of a fan-out: the holders view finds
     // each changed row's role holders once instead of once per caller.
     filterFactory(store) {
@@ -103,13 +119,19 @@ export function rolesGuard(built: BuiltSchema): Guard | undefined {
     },
     checkWrite: (store, actor, delta, deleted) => checkRoleWrite(store, entities, actor, delta, deleted),
     affected: (delta, pre, post) => visibilityRoots(entities, delta, pre, post),
-    fanOut(pre, post, subjects) {
-      const before = holdersView(pre);
+    fanOut(pre, post, subjects, delta) {
+      // `pre` is the server's storage as committed: its holder sets keep
+      // until an applied write touches a role path.
+      const before = holdersView(pre, rolePaths);
       const after = holdersView(post);
+      // A title or status write moves no role holder: the rows' holders after
+      // it are the ones before it, so the after state reuses those walks.
+      const onPaths = rolePathPredicates(entities);
+      if (![...delta.added, ...delta.removed].some((triple) => onPaths.has(triple[1]))) shareHolders(after, before);
       return {
         before: (actor) => roleReadFilter(before, entities, actor),
         after: (actor) => roleReadFilter(after, entities, actor),
-        signature: (actor) => accessSignature(entities, actor, subjects, [before, after]),
+        signature: signatureFor(entities, subjects, [before, after]),
       };
     },
   };

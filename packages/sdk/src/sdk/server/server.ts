@@ -403,7 +403,9 @@ export class TripleServer<A extends AnyApp = AnyApp> {
   }
 
   #applyNow(delta: Delta, actor: Id): LogEntry | null {
-    return this.storage.apply(delta, actor);
+    const entry = this.storage.apply(delta, actor);
+    if (entry) this.#guard?.applied?.(entry.delta);
+    return entry;
   }
 
   #flushGroup(): void {
@@ -420,6 +422,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
       applied = this.storage.applyMany
         ? this.storage.applyMany(batch.map((item) => ({ delta: item.delta, actor: item.actor })))
         : batch.map((item) => this.storage.apply(item.delta, item.actor));
+      for (const entry of applied) if (entry) this.#guard?.applied?.(entry.delta);
     } catch (cause) {
       const reason = cause instanceof Error ? cause.message : String(cause);
       for (const item of batch) {
@@ -821,7 +824,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     // Every row this write's subscribers might see change: its own, and the
     // ones whose visibility it moved.
     const touched = [...new Set([...delta.added, ...delta.removed].map((triple) => triple[0]).concat([...affected]))];
-    const fan = guard.fanOut?.(this.storage, post, touched);
+    const fan = guard.fanOut?.(this.storage, post, touched, delta);
     // Shared across every actor: filter factories (one fields cache per state)…
     const preFilterFor = fan?.before ?? guard.filterFactory(this.storage);
     const postFilterFor = fan?.after ?? guard.filterFactory(post);
@@ -921,6 +924,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     const entry = this.storage.apply(delta, actor);
     if (profiling) profileAdd("storageApply", performance.now() - appliedAt);
     if (entry) {
+      this.#guard?.applied?.(entry.delta);
       this.#compactIfDue(entry.version);
       const kickedAt = profiling ? performance.now() : 0;
       this.functions.afterWrite(entry.delta, entry.version);
