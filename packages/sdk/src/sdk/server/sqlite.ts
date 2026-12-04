@@ -39,7 +39,9 @@ export class SqliteStorage implements StorageAdapter {
         PRIMARY KEY (subject, predicate, object)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS idx_po ON triples (predicate, object);
-      CREATE INDEX IF NOT EXISTS idx_o  ON triples (object);
+      -- An index on the value alone served no read: every lookup names a
+      -- predicate. It cost a third of the file and slowed every insert.
+      DROP INDEX IF EXISTS idx_o;
       CREATE TABLE IF NOT EXISTS log (
         version INTEGER PRIMARY KEY, actor TEXT NOT NULL,
         at INTEGER NOT NULL, delta TEXT NOT NULL
@@ -73,6 +75,14 @@ export class SqliteStorage implements StorageAdapter {
       // CROSS JOIN pins the join order (SQLite's documented lever): the id list
       // DRIVES with PK seeks; letting the planner flip it means probing an
       // unindexed ephemeral table once per row of the predicate. That hangs.
+      countPo: this.#db.prepare(
+        "SELECT COUNT(*) AS n FROM (SELECT 1 FROM triples WHERE predicate = ? AND object = ? LIMIT ?)",
+      ),
+      valueIn: this.#db.prepare(
+        `SELECT t.subject, t.predicate, t.object FROM json_each(?) AS j
+         CROSS JOIN triples AS t
+         WHERE t.subject = j.value AND t.predicate = ? AND t.object = ?`,
+      ),
       subjectsIn: this.#db.prepare(
         `SELECT t.subject, t.predicate, t.object FROM json_each(?) AS j
          CROSS JOIN triples AS t
@@ -252,6 +262,18 @@ export class SqliteStorage implements StorageAdapter {
   }
 
   #rangeStatements = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
+
+  /** Capped: counting a 60,000-row value costs more than the choice it informs. */
+  count(predicate: Id, encoded: string, cap: number): number {
+    return (this.#stmt.countPo!.get(predicate, encoded, cap) as { n: number }).n;
+  }
+
+  matchValueIn(subjects: Id[], predicate: Id, encoded: string): Triple[] {
+    const rows = this.#stmt.valueIn!.all(JSON.stringify(subjects), predicate, encoded) as {
+      subject: string; predicate: string; object: string;
+    }[];
+    return rows.map((r) => [r.subject, r.predicate, decodeValue(r.object)]);
+  }
 
   matchSubjects(subjects: Id[], predicate: Id): Triple[] {
     const rows = this.#stmt.subjectsIn!.all(JSON.stringify(subjects), predicate) as {

@@ -559,6 +559,16 @@ export class ReadCapture {
     this.#av(predicate, encoded);
   }
 
+  /**
+   * One condition checked on the rows another one found: `status` on the rows
+   * with `team = team_7`. It wakes on a `status` write to a row that has
+   * `team = team_7`, not on every status write in the store.
+   */
+  noteScoped(filter: string, encoded: string, predicate: string): void {
+    if (this.#covered(predicate)) return;
+    this.points.set(keyAVA(filter, encoded, predicate), { kind: "ava", filter, value: encoded, predicate });
+  }
+
   noteAttribute(predicate: string): void {
     this.#ma(predicate);
   }
@@ -1077,7 +1087,7 @@ class QueryDb {
   ): EntityRow<E>[] {
     const selected = this.#selectIds(entity, where, fields);
     return this.#filterNot(
-      this.#materialize(entity, selected.idList, selected.equalities, selected.fromCache, selected.prefetched),
+      this.#materialize(entity, selected.idList, selected.keyEqualities, selected.equalities, selected.fromCache, selected.prefetched),
       selected.negative,
     );
   }
@@ -1092,7 +1102,10 @@ class QueryDb {
     fields?: readonly string[],
   ): {
     idList: string[];
+    /** Every plain equality: the access shortcut and the cache key read these. */
     equalities: { predicate: string; encoded: string }[];
+    /** The equalities the read set records as their own keys. The rest are scoped by the first. */
+    keyEqualities: { predicate: string; encoded: string }[];
     negative: [string, unknown][];
     fromCache: boolean;
     prefetched?: Map<string, Map<string, Triple[]>>;
@@ -1139,14 +1152,30 @@ class QueryDb {
     const cacheKey = `${entityName(entity)}\u0000${canonicalJson(plainWhere(where ?? {}))}`;
     const reuseAlso = negative.map(([field]) => predicateOf(entity, field));
     for (const [field, nested] of nests) reuseAlso.push(...refNestPredicates(entity, field, nested));
+    // With two or more plain equalities, look up the one with the fewest rows
+    // and check the others on those rows. The read set follows the same shape:
+    // the driving equality is a key, the others are scoped to it.
+    const plan = this.#plan(entity, positive);
+    const keyEqualities = plan
+      ? equalities.filter((equality) => equality.predicate === plan.drive.predicate && equality.encoded === plan.drive.encoded)
+      : equalities;
     const reused = this.#reuse(cacheKey, equalities, reuseAlso);
-    if (reused) return { idList: reused, equalities, negative, fromCache: true };
+    if (reused) {
+      if (plan) for (const check of plan.checks) this.log.noteScoped(plan.drive.predicate, plan.drive.encoded, check.predicate);
+      return { idList: reused, equalities, keyEqualities, negative, fromCache: true };
+    }
 
     let ids: Set<string> | undefined;
     if (positive.length === 0 && semis.length === 0 && nests.length === 0) {
       ids = this.#scanAll(entity);
     } else {
-      for (const [field, expected] of positive) {
+      let rest = positive;
+      if (plan) {
+        ids = this.#equality(plan.drive.predicate, plan.drive.value);
+        for (const check of plan.checks) ids = this.#check(ids, plan.drive, check);
+        rest = positive.filter(([field]) => !plan.fields.has(field));
+      }
+      for (const [field, expected] of rest) {
         const matched = this.#constrain(predicateOf(entity, field), expected);
         ids = ids === undefined ? matched : intersect(ids, matched);
       }
@@ -1185,7 +1214,57 @@ class QueryDb {
         }
       }
     }
-    return { idList, equalities, negative, fromCache: false, prefetched };
+    return { idList, equalities, keyEqualities, negative, fromCache: false, prefetched };
+  }
+
+  /**
+   * The order to look up a find's plain equalities: fewest rows first, from
+   * the store's counts. Undefined with fewer than two, or a store that cannot
+   * count (the client's view with pending writes), which keeps one lookup per
+   * equality, intersected. The counts only choose the order, so a stale one
+   * costs speed, never a wrong row.
+   */
+  #plan<E extends EntityDef>(
+    entity: E,
+    positive: [string, unknown][],
+  ): { drive: PlanStep; checks: PlanStep[]; fields: Set<string> } | undefined {
+    if (!this.base.count) return undefined;
+    const plain = positive.filter(
+      ([, expected]) => !Array.isArray(expected) && !isBound(expected) && expected !== undefined && expected !== null,
+    );
+    if (plain.length < 2) return undefined;
+    const cap = this.log.limits.maxReads + 1;
+    const steps = plain
+      .map(([field, expected]) => {
+        const predicate = predicateOf(entity, field);
+        const encoded = encodeValue(expected as Value);
+        return { field, predicate, encoded, value: expected as Value, rows: this.base.count!(predicate, encoded, cap) };
+      })
+      .sort((a, b) => a.rows - b.rows);
+    return { drive: steps[0]!, checks: steps.slice(1), fields: new Set(steps.map((step) => step.field)) };
+  }
+
+  /** Keep the ids that also hold `check`: one point lookup per row, batched where the store can. */
+  #check(ids: Set<string>, drive: PlanStep, check: PlanStep): Set<string> {
+    this.log.noteScoped(drive.predicate, drive.encoded, check.predicate);
+    const list = [...ids];
+    const triples =
+      list.length === 0
+        ? []
+        : this.base.matchValueIn
+          ? this.base.matchValueIn(list, check.predicate, check.encoded)
+          : list.flatMap((id) => this.base.match([id, check.predicate, check.value]));
+    this.log.charge(triples.length);
+    const next = new Set<string>();
+    const kept: Triple[] = [];
+    for (const triple of triples) {
+      if (this.access.allow && !this.access.allow(triple)) continue;
+      next.add(triple[0]);
+      kept.push(triple);
+      this.log.rememberCandidate(triple);
+    }
+    this.#probed.set(`${check.predicate}\u0000${check.encoded}`, kept);
+    return next;
   }
 
   /**
@@ -1218,7 +1297,7 @@ class QueryDb {
       );
     }
     const selected = this.#selectIds(target, nested);
-    for (const equality of selected.equalities) this.log.noteEquality(equality.predicate, equality.encoded);
+    for (const equality of selected.keyEqualities) this.log.noteEquality(equality.predicate, equality.encoded);
     if (selected.fromCache) {
       for (const id of selected.idList) {
         const stored = this.cache?.rows.get(id);
@@ -1279,16 +1358,18 @@ class QueryDb {
   #materialize<E extends EntityDef>(
     entity: E,
     idList: string[],
+    keyEqualities: { predicate: string; encoded: string }[],
     equalities: { predicate: string; encoded: string }[],
     fromCache: boolean,
     prefetched?: Map<string, Map<string, Triple[]>>,
   ): EntityRow<E>[] {
-    for (const equality of equalities) this.log.noteEquality(equality.predicate, equality.encoded);
+    for (const equality of keyEqualities) this.log.noteEquality(equality.predicate, equality.encoded);
     const rows: EntityRow<E>[] = [];
     const returned: string[] = [];
     const uniform = this.#uniformGrant(entity, equalities, idList);
     if (uniform === false) return [];
-    for (const id of idList) this.log.scoped.set(id, equalities);
+    // A row field read is scoped by the keys: `title` on the rows of team_7.
+    for (const id of idList) this.log.scoped.set(id, keyEqualities);
     for (const id of idList) {
       const grouped = fromCache ? this.cache?.rows.get(id) : prefetched?.get(id);
       // A team-scoped find has one grant answer for every row. Otherwise each
@@ -1743,6 +1824,9 @@ function intersect(left: Set<string>, right: Set<string>): Set<string> {
 // `any` so a registry can hold queries whose args differ. The function
 // parameter is checked at each call site, not through the registry.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+/** One plain equality of a find, with the store's row count for it. */
+type PlanStep = { field: string; predicate: string; encoded: string; value: Value; rows: number };
+
 export type AnyFunctionQuery = FunctionQuery<any, any>;
 
 export type FunctionQueryResult<Q> = Q extends FunctionQuery<any, infer R> ? R : never;

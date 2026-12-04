@@ -81,6 +81,10 @@ export class MemoryStorage implements StorageAdapter {
     return this.store.matchRange(predicate, range);
   }
 
+  count(predicate: Id, encoded: string): number {
+    return this.store.count(predicate, encoded);
+  }
+
   matchSubjects(subjects: Id[], predicate: Id): Triple[] {
     const out: Triple[] = [];
     for (const subject of subjects) {

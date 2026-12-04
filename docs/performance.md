@@ -223,6 +223,20 @@ On the membership probe the server recorded 158 flushes, batch p50 of 5 (max 9),
 
 Durability: triple-sdk uses SQLite, WAL, and `synchronous=FULL`, so every commit fsyncs. Triplit's server adapter sets WAL and `synchronous=NORMAL`, which fsyncs at checkpoint; a power loss can roll back recent commits. Convex's `SqlitePersistence::new` sets neither pragma, so the connection keeps SQLite's default rollback journal and `synchronous=FULL`, which fsyncs the journal on commit. This harness does not change their pragmas. The query cap was the library default, 100 ms. Convex's query cap was 2048 (image default 16) and its mutation cap was 128. The delayed profile is a proxy, about 15 ms ± 5 ms each way. The CPU instruments still differ, and Triplit's seed still uses a service token.
 
+## Two equalities in one find (December 2026)
+
+`db.issues.where({ team, status: "open" })`, one watch per team, one machine. A write is a status or title change on one of team 7's open issues.
+
+| | Before | After |
+| --- | --- | --- |
+| 20 teams × 500, re-runs per status write | 20 (73.44 ms) | 1 (2.14 ms) |
+| 20 teams × 500, re-runs per title write | 20 (28.47 ms) | 1 (1.41 ms) |
+| 100 teams × 1,000, re-runs per status write | 100 (779.44 ms) | 1 (1.45 ms) |
+| 100 teams × 1,000, re-runs per title write | 100 (104.56 ms) | 1 (0.76 ms) |
+| 100 teams × 1,000, one run, SQLite | 27,250 reads, `read_limit` at default limits | 2,250 reads, 2.58 ms |
+
+Before, each equality was its own read-set key, so `(issue/status, "open")` matched an open-issue write on any team, and the find fetched both id sets (1,000 for the team, 25,000 open) to intersect them. Now the equality with fewer rows drives, the others are checked on its rows and scoped to it in the read set. A fuzz test of 3,000 random writes against 9 executions found 0 writes that changed a result without waking its run. SQLite also no longer keeps an index on the value alone (`idx_o`): no read used it, and dropping it made a 500,000-triple file 70.3 → 46.7 MB and its bulk insert 2,885 → 1,730 ms.
+
 ## Access control on every path, and what it cost (December 2026)
 
 The roles used to be checked only by function queries and mutations. Raw transacts, declarative queries, the delta stream, catch-up and collaborative-text broadcasts went to every connection unfiltered. They are now all filtered by the same rules (`src/demo/security.ts`). The rows below are from this machine, in one process, median of several runs. They are not comparable with the GitHub runner tables above.

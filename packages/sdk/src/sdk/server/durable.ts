@@ -31,7 +31,7 @@ export class DurableStorage implements StorageAdapter {
         PRIMARY KEY (subject, predicate, object)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS idx_po ON triples (predicate, object);
-      CREATE INDEX IF NOT EXISTS idx_o  ON triples (object);
+      DROP INDEX IF EXISTS idx_o;
       CREATE TABLE IF NOT EXISTS log (
         version INTEGER PRIMARY KEY, actor TEXT NOT NULL,
         at INTEGER NOT NULL, delta TEXT NOT NULL

@@ -47,7 +47,7 @@ Replacing a triple with the same value is not a write. The lookup is skipped.
 
 Past `maxKeys` (default 256) the noisiest attribute's fine keys collapse to one `(Model, A)` key. That wakes on writes the function did not actually touch. It does not miss an update. A function that only read `status` still does not wake on `title` after widening, because `title` was never a key.
 
-This is finer than Convex's document read sets, and coarser than a compound index. Two `find` constraints are two keys, so a write to either wakes the run. The comparison is in [comparison.md](comparison.md).
+This is finer than Convex's document read sets. Two plain equalities in one `find` behave like a compound index. `where({ team, status: "open" })` looks up whichever has fewer rows (`team`, from the store's counts) and checks `status` on those rows. The read set follows the same shape: `(issue/team, team_7)` is a key, and `status` is scoped to it, so a status write on another team's issue does not wake team 7's run. The counts only choose the order. A stale count costs speed, never a wrong row. The client's view, which includes pending writes, has no counts and looks up each equality, then intersects. The comparison is in [comparison.md](comparison.md).
 
 ## What is synced
 

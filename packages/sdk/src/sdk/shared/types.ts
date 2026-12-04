@@ -74,6 +74,18 @@ export interface Readable {
    */
   matchSubjects?(subjects: Id[], predicate: Id): Triple[];
   /**
+   * How many triples have this predicate and encoded value, counting at most
+   * `cap`. A query uses it only to choose which condition to look up first, so
+   * an approximate answer never changes a result. Absent: no reordering.
+   */
+  count?(predicate: Id, encoded: string, cap: number): number;
+  /**
+   * Batch form of `match([subject, predicate, value])` for many subjects: the
+   * triples among these subjects that hold exactly this encoded value.
+   * Callers fall back to one `match` per subject when absent.
+   */
+  matchValueIn?(subjects: Id[], predicate: Id, encoded: string): Triple[];
+  /**
    * §6.6 fast path: among these subjects, the `take` best-ranked triples of this
    * predicate — the encoded object's lexicographic order IS value order, so a SQL
    * adapter answers with `ORDER BY object LIMIT ?` and never materializes the rest.

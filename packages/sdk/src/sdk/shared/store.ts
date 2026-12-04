@@ -59,6 +59,11 @@ export class Store {
    * The eight cases below are the entire reason the indexes exist. Read them as a
    * table: which index can answer this shape of question without scanning?
    */
+  /** How many subjects hold this encoded value for this predicate: the AVE set's size. */
+  count(predicate: Id, encoded: string): number {
+    return this.#pos.get(predicate)?.get(encoded)?.size ?? 0;
+  }
+
   match([s, p, o]: Pattern): Triple[] {
     const results: Triple[] = [];
 
