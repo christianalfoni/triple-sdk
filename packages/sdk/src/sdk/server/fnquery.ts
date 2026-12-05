@@ -146,7 +146,7 @@ export class FunctionQueryHost {
    * questions a run asked → its answers → the run. A watcher answers each set
    * of questions and joins the run whose answers are theirs.
    */
-  readonly #groups = new Map<string, Map<string, { facts: CallerFact[]; runs: Map<string, Exec> }>>();
+  readonly #groups = new Map<string, RunGroup>();
   /** First runs in flight, per query and args. A watcher waits for them before starting its own. */
   readonly #starting = new Map<string, Set<Promise<Exec>>>();
   #nextExec = 1;
@@ -611,22 +611,52 @@ export class FunctionQueryHost {
    */
   #answers(facts: readonly CallerFact[], actor: Id): string {
     if (facts.length === 0) return "";
-    const capture = new ReadCapture("answers", this.#limits, performance.now());
-    const view = recordingReadable(this.server.storage, capture);
-    const answers = facts.map((fact) => fact.ask(view, actor)).join("\u0001");
-    const keys = capture.seal(this.server.built, false).keys;
-    if (keys.size > 0) {
-      let deps = this.#answerDeps.get(actor);
-      if (!deps) this.#answerDeps.set(actor, (deps = new Set()));
-      for (const key of keys) {
-        if (deps.has(key)) continue;
-        deps.add(key);
-        let actors = this.#depActors.get(key);
-        if (!actors) this.#depActors.set(key, (actors = new Set()));
-        actors.add(actor);
-      }
-    }
+    const asker = this.#asker(actor);
+    const answers = asker.answers(facts);
+    asker.done();
     return answers;
+  }
+
+  /**
+   * Ask one caller several sets of questions: each question once, through
+   * one recording view (so a membership walk is done once, not per team), and
+   * what it read remembered at the end.
+   */
+  #asker(actor: Id): { answers(facts: readonly CallerFact[]): string; done(): void } {
+    let view: Readable | undefined;
+    let capture: ReadCapture | undefined;
+    const memo = new Map<string, string>();
+    return {
+      answers: (facts) => {
+        if (facts.length === 0) return "";
+        if (!view) {
+          capture = new ReadCapture("answers", this.#limits, performance.now());
+          view = recordingReadable(this.server.storage, capture);
+        }
+        let out = "";
+        for (let index = 0; index < facts.length; index++) {
+          const fact = facts[index]!;
+          let answer = memo.get(fact.key);
+          if (answer === undefined) memo.set(fact.key, (answer = fact.ask(view, actor)));
+          out += index === 0 ? answer : `\u0001${answer}`;
+        }
+        return out;
+      },
+      done: () => {
+        if (!capture) return;
+        const keys = capture.seal(this.server.built, false).keys;
+        if (keys.size === 0) return;
+        let deps = this.#answerDeps.get(actor);
+        if (!deps) this.#answerDeps.set(actor, (deps = new Set()));
+        for (const key of keys) {
+          if (deps.has(key)) continue;
+          deps.add(key);
+          let actors = this.#depActors.get(key);
+          if (!actors) this.#depActors.set(key, (actors = new Set()));
+          actors.add(actor);
+        }
+      },
+    };
   }
 
   #forgetAnswers(actor: Id): void {
@@ -929,25 +959,46 @@ export class FunctionQueryHost {
     }
   }
 
-  /** The live run whose answers are this caller's, for this query and args. */
+  /**
+   * The live run whose answers are this caller's, for this query and args. A
+   * run that asked "who I am" is filed by whose it is: one lookup, where
+   * answering every such run's questions was quadratic in the number of users.
+   */
   #find(query: AnyFunctionQuery, argsKeyValue: string, actor: Id): Exec | undefined {
-    const shapes = this.#groups.get(groupKey(query.hash, argsKeyValue));
-    if (!shapes) return undefined;
-    for (const shape of shapes.values()) {
-      const exec = shape.runs.get(this.#answers(shape.facts, actor));
-      if (exec) return exec;
+    const group = this.#groups.get(groupKey(query.hash, argsKeyValue));
+    if (!group) return undefined;
+    const asker = this.#asker(actor);
+    try {
+      const own = group.mine.get(actor);
+      if (own && asker.answers(own.facts) === own.answers) return own;
+      for (const shape of group.shapes.values()) {
+        const exec = shape.runs.get(asker.answers(shape.facts));
+        if (exec) return exec;
+      }
+      return undefined;
+    } finally {
+      asker.done();
     }
-    return undefined;
   }
 
   #file(exec: Exec): void {
-    const group = groupKey(exec.hash, exec.argsKey);
-    let shapes = this.#groups.get(group);
-    if (!shapes) this.#groups.set(group, (shapes = new Map()));
-    let shape = shapes.get(exec.shape);
-    if (!shape) shapes.set(exec.shape, (shape = { facts: exec.facts, runs: new Map() }));
-    // A twin with the same answers keeps the place: newcomers join it, and
-    // this run serves the callers it has.
+    const key = groupKey(exec.hash, exec.argsKey);
+    let group = this.#groups.get(key);
+    if (!group) this.#groups.set(key, (group = { shapes: new Map(), mine: new Map() }));
+    const me = whose(exec);
+    if (me !== undefined) {
+      // A twin with the same answers keeps the place: newcomers join it, and
+      // this run serves the callers it has.
+      if (group.mine.has(me)) {
+        exec.filed = false;
+        return;
+      }
+      group.mine.set(me, exec);
+      exec.filed = true;
+      return;
+    }
+    let shape = group.shapes.get(exec.shape);
+    if (!shape) group.shapes.set(exec.shape, (shape = { facts: exec.facts, runs: new Map() }));
     if (shape.runs.has(exec.answers)) {
       exec.filed = false;
       return;
@@ -959,13 +1010,19 @@ export class FunctionQueryHost {
   #unfile(exec: Exec): void {
     if (!exec.filed) return;
     exec.filed = false;
-    const group = groupKey(exec.hash, exec.argsKey);
-    const shapes = this.#groups.get(group);
-    const shape = shapes?.get(exec.shape);
-    if (!shapes || !shape || shape.runs.get(exec.answers) !== exec) return;
-    shape.runs.delete(exec.answers);
-    if (shape.runs.size === 0) shapes.delete(exec.shape);
-    if (shapes.size === 0) this.#groups.delete(group);
+    const key = groupKey(exec.hash, exec.argsKey);
+    const group = this.#groups.get(key);
+    if (!group) return;
+    const me = whose(exec);
+    if (me !== undefined) {
+      if (group.mine.get(me) === exec) group.mine.delete(me);
+    } else {
+      const shape = group.shapes.get(exec.shape);
+      if (!shape || shape.runs.get(exec.answers) !== exec) return;
+      shape.runs.delete(exec.answers);
+      if (shape.runs.size === 0) group.shapes.delete(exec.shape);
+    }
+    if (group.shapes.size === 0 && group.mine.size === 0) this.#groups.delete(key);
   }
 
   /**
@@ -1016,7 +1073,9 @@ export class FunctionQueryHost {
     const shape = shapeOf(asked);
     const answers = answersOf(asked);
     // Another first run, finished meanwhile, asked the same and got the same.
-    const twin = this.#groups.get(groupKey(query.hash, argsKeyValue))?.get(shape)?.runs.get(answers);
+    const group = this.#groups.get(groupKey(query.hash, argsKeyValue));
+    const me = asked.find((fact) => fact.key === "me")?.answer;
+    const twin = me !== undefined ? group?.mine.get(me) : group?.shapes.get(shape)?.runs.get(answers);
     if (twin) {
       twin.actors.set(actor, (twin.actors.get(actor) ?? 0) + add);
       this.#answers(asked, actor);
@@ -1397,6 +1456,19 @@ export class FunctionQueryHost {
       ...(out.read.exact ? { exact: [...out.read.exact] } : {}),
     };
   }
+}
+
+/** Live runs of one query with one args. */
+type RunGroup = {
+  /** By the questions asked, then the answers. */
+  shapes: Map<string, { facts: CallerFact[]; runs: Map<string, Exec> }>;
+  /** Runs that asked "who I am", by whose they are. */
+  mine: Map<Id, Exec>;
+};
+
+/** Whose a run is, when it asked "who I am". */
+function whose(exec: Exec): Id | undefined {
+  return exec.facts.find((fact) => fact.key === "me")?.answer;
 }
 
 /** What a run's execution returned, and what it asked about its caller. */

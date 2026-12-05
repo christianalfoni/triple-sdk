@@ -104,7 +104,9 @@ function noteAnchor(facts: CallerFacts, path: CompiledPath, label: string, ancho
     key,
     question: `${label}: ${anchor} is mine`,
     answer: yesNo(held),
-    ask: (store, actor) => yesNo(actor !== "" && anchorIds(store, path, actor).has(anchor)),
+    // Through the cache of the asking view: one walk of the caller's
+    // memberships for every team asked about in one round.
+    ask: (store, actor) => yesNo(actor !== "" && cachedAnchors(store, path, actor).has(anchor)),
   });
 }
 
