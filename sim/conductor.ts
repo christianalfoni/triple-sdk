@@ -127,7 +127,7 @@ function finish(problem?: string): void {
   const lines: string[] = [];
   const verdicts: { check: string; value: string; limit: string; pass: boolean }[] = [];
   const merge = (pick: (report: GenReport) => Series) => gens.flatMap(pick);
-  const shapes = ["list", "count", "mine", "detail", "urgent"];
+  const shapes = ["board", "count", "mine", "detail", "urgent"];
 
   lines.push(`# Simulation report`, "");
   lines.push(`${new Date().toISOString()} · ${CLIENTS} clients in ${GENS} generators · ${TEAMS} teams · ${ISSUES} issues · ${TIMELINE.end} s`, "");
@@ -141,7 +141,7 @@ function finish(problem?: string): void {
   verdicts.push({ check: "clients show the server's answer (final check)", value: `${checkMismatches} of ${compared}`, limit: "0", pass: checkMismatches === 0 && compared > 0 && gens.length === GENS });
   const longestStall = Math.max(0, ...(server?.stalls.map((stall) => stall.ms) ?? []), ...(server?.seconds.map((second) => second.lagMax) ?? []));
   verdicts.push({ check: "longest server stall", value: ms(longestStall), limit: `< ${LIMITS.stallMs} ms`, pass: server !== undefined && longestStall < LIMITS.stallMs });
-  const listP99 = percentile(merge((report) => report.visible.list ?? []).map(([, value]) => value), 99);
+  const listP99 = percentile(merge((report) => report.visible.board ?? []).map(([, value]) => value), 99);
   verdicts.push({ check: "write-to-visible p99, team board", value: ms(listP99), limit: `< ${LIMITS.listP99Ms} ms`, pass: listP99 < LIMITS.listP99Ms });
   const storm = Math.max(...gens.map((report) => (report.storm.recoveryMs < 0 ? Infinity : report.storm.recoveryMs)));
   verdicts.push({ check: "every watch confirmed after the storm", value: Number.isFinite(storm) ? ms(storm) : "not recovered", limit: `< ${LIMITS.stormMs} ms`, pass: storm < LIMITS.stormMs });
@@ -168,7 +168,7 @@ function finish(problem?: string): void {
 
   // By phase.
   lines.push("## By phase", "", "| phase | seconds | board p99 | server lag max | commits/s | re-runs/s | watches per run |", "| --- | --- | ---: | ---: | ---: | ---: | ---: |");
-  const list = merge((report) => report.visible.list ?? []);
+  const list = merge((report) => report.visible.board ?? []);
   for (const [name, from, to] of PHASES) {
     const inPhase = list.filter(([t]) => t >= from && t < to).map(([, value]) => value);
     const secs = server?.seconds.filter((second) => second.t >= from && second.t < to) ?? [];

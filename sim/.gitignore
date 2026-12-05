@@ -1,1 +1,3 @@
 results/
+dist/
+app/registry.ts

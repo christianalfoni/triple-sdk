@@ -9,28 +9,20 @@ process.env.WRITE_TRACE = "1";
 
 import { mkdirSync, rmSync } from "node:fs";
 import { PerformanceObserver, monitorEventLoopDelay } from "node:perf_hooks";
-import { TripleServer } from "../packages/sdk/src/sdk/server/server.ts";
 import { SqliteStorage } from "../packages/sdk/src/sdk/server/sqlite.ts";
 import { listenTripleSockets } from "../packages/sdk/src/sdk/server/ws.ts";
 import { onLongBlock, tracePhase } from "../packages/sdk/src/sdk/server/writetrace.ts";
-import { defineMutations } from "../packages/sdk/src/sdk/shared/fnmutate.ts";
-import { defineRegistry } from "../packages/sdk/src/sdk/shared/fnquery.ts";
+import { createAppServer } from "./app/server.ts";
+import { Issue, Member, Team, User, app } from "./app/schema.ts";
 import {
   CLIENTS,
   ISSUES,
-  Issue,
-  Member,
   TEAMS,
   TIMELINE,
-  Team,
-  User,
   WORDS,
-  app,
   issueId,
   memberId,
   membershipsOf,
-  mutations,
-  queries,
   rng,
   teamId,
   teamMembers,
@@ -88,12 +80,8 @@ setInterval(() => {
 mkdirSync(DB.slice(0, DB.lastIndexOf("/")) || ".", { recursive: true });
 for (const suffix of ["", "-wal", "-shm"]) rmSync(`${DB}${suffix}`, { force: true });
 const storage = new SqliteStorage(DB);
-const server = new TripleServer({
-  app,
-  storage,
-  queries: defineRegistry(Object.fromEntries(Object.values(queries).map((query) => [query.hash, query])) as never),
-  mutations: defineMutations(Object.fromEntries(Object.values(mutations).map((mutation) => [mutation.hash, mutation])) as never),
-});
+// The app's server as deployed: the schema and the generated registry.
+const server = createAppServer(storage);
 
 // ---- seed ---------------------------------------------------------------------------------
 

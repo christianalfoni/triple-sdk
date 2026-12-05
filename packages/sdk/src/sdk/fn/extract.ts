@@ -221,20 +221,23 @@ function main(): void {
   }
   const outFile = path.resolve(outPath);
   const fnFile = fileURLToPath(new URL("../shared/fnquery.ts", import.meta.url));
-  const entries: { name: string; hash: string; from: string }[] = [];
+  const entries: { name: string; hash: string; from: string; kind: "query" | "mutation" }[] = [];
   for (const input of inputs) {
     const file = path.resolve(input);
     const transformed = transformQueryModule(readFileSync(file, "utf8"), file);
     const from = relativeImport(outFile, file);
     for (const entry of transformed.entries) {
-      entries.push({ name: entry.name, hash: entry.hash, from });
+      // The kind decides which registry it lands in: without it, every
+      // mutation was registered as a query and could not be called.
+      entries.push({ name: entry.name, hash: entry.hash, from, kind: entry.kind });
     }
   }
   writeFileSync(
     outFile,
     renderRegistry({ entries, fnImport: relativeImport(outFile, fnFile) }),
   );
-  console.log(`wrote ${entries.length} ${entries.length === 1 ? "query" : "queries"} to ${outFile}`);
+  const mutations = entries.filter((entry) => entry.kind === "mutation").length;
+  console.log(`wrote ${entries.length - mutations} queries and ${mutations} mutations to ${outFile}`);
 }
 
 const invoked = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;

@@ -1,12 +1,8 @@
 /**
- * The simulated product: an issue tracker for many teams. Shared by the
- * server and the load generators, so both register and call the same
- * functions under the same hashes.
+ * The workload: how many people, teams and issues, the timeline, and the
+ * deterministic seed every process derives memberships from. The product
+ * itself (schema, queries, client, server) is in app/.
  */
-
-import "../packages/sdk/src/sdk/shared/fnquery.ts";
-import { Schema, type FieldBuilder, type ManyBuilder } from "../packages/sdk/src/sdk/shared/schema.ts";
-import type { Ref } from "../packages/sdk/src/sdk/shared/types.ts";
 
 // ---- size and timeline, overridable from the environment --------------------
 
@@ -40,88 +36,6 @@ export const TIMELINE = {
 
 /** The team hammered during the hot phase: the biggest. */
 export const HOT_TEAM = 0;
-
-// ---- schema ---------------------------------------------------------------------
-
-const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-
-export const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
-
-type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-type MemberFields = {
-  team: FieldBuilder<"ref", false, false, TeamFields>;
-  user: FieldBuilder<"ref", false, false, typeof User>;
-};
-export const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
-export const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
-
-export const Issue = AppSchema.from({
-  title: Schema.string(),
-  status: Schema.oneOf("open", "blocked", "done"),
-  priority: Schema.number(),
-  notes: Schema.string().optional(),
-  owner: Schema.ref(User),
-  team: Schema.ref(Team),
-})
-  .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
-  .rules({
-    read: ["owner", "teammate"],
-    update: ["owner", "teammate"],
-    fields: { notes: { read: ["owner"] } },
-  });
-
-export const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
-
-// ---- queries --------------------------------------------------------------------
-
-/** A team's open issues: the board. Shared by the team. */
-export const teamIssues = app.query(async (db, _ctx, { team }: { team: Ref<typeof Team> }) =>
-  db.issues.where({ team, status: "open" }).select({ title: true, priority: true, owner: { name: true } }),
-);
-
-/** How many open issues a team has: the badge. */
-export const teamCount = app.query(async (db, _ctx, { team }: { team: Ref<typeof Team> }) =>
-  (await db.issues.where({ team, status: "open" })).length,
-);
-
-/** The caller's own issues, with their notes: one per person. */
-export const myIssues = app.query(async (db, { auth }) =>
-  db.issues.where({ owner: { auth } }).select({ title: true, status: true, notes: true }),
-);
-
-/** One issue, with notes when it is yours. */
-export const issueDetail = app.query(async (db, _ctx, { id }: { id: string }) => {
-  const issue = await db.issues.get(id);
-  return issue ? { title: issue.title, status: issue.status, priority: issue.priority, notes: issue.notes ?? null } : null;
-});
-
-/** Urgent open issues across every team the caller may see: rows outside their teams ask about ownership. */
-export const urgent = app.query(async (db) =>
-  db.issues.where({ priority: 4, status: "open" }).select({ title: true, team: { name: true } }),
-);
-
-// ---- mutations ------------------------------------------------------------------
-
-export const renameIssue = app.mutation(async (db, _ctx, { id, title }: { id: string; title: string }) => {
-  await db.issues.update(id, { title });
-});
-
-export const setStatus = app.mutation(async (db, _ctx, { id, status }: { id: string; status: "open" | "blocked" | "done" }) => {
-  await db.issues.update(id, { status });
-});
-
-export const reassign = app.mutation(async (db, _ctx, { id, owner }: { id: string; owner: Ref<typeof User> }) => {
-  await db.issues.update(id, { owner });
-});
-
-export const createIssue = app.mutation(
-  async (db, _ctx, { team, owner, title, priority }: { team: Ref<typeof Team>; owner: Ref<typeof User>; title: string; priority: number }) => {
-    await db.issues.create({ title, status: "open", priority, team, owner });
-  },
-);
-
-export const queries = { teamIssues, teamCount, myIssues, issueDetail, urgent };
-export const mutations = { renameIssue, setStatus, reassign, createIssue };
 
 // ---- seed: deterministic, so every process knows who is on which team ------------
 
