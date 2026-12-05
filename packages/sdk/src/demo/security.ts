@@ -13,7 +13,6 @@ import { CallerFacts, accessAllows, rowWriteAllowed } from "../sdk/shared/access
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { FunctionQuery, Query as Fn, defineRegistry, executeFunctionQuery, readsCaller } from "../sdk/shared/fnquery.ts";
 import { SchemaMismatchError, type StreamMessage } from "../sdk/shared/protocol.ts";
-import { Query, toPayload } from "../sdk/shared/query.ts";
 import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
 import { withDelta } from "../sdk/shared/store.ts";
 import type { Delta, Id, Ref, Triple } from "../sdk/shared/types.ts";
@@ -158,7 +157,13 @@ function issueApp() {
   const teamIssues = app.query(async (db, _ctx, args: { team: string }) =>
     db.issues.where({ team: { _id: args.team } }).select({ title: true, status: true }),
   );
-  const server = new TripleServer({ app, mutations, queries: defineRegistry({ [teamIssues.hash]: teamIssues }) });
+  // Every issue the caller may read, with the owner-only `notes`.
+  const allIssues = app.query(async (db) => db.issues.where({ status: ["draft", "open", "done"] }).select({ title: true, notes: true }));
+  const server = new TripleServer({
+    app,
+    mutations,
+    queries: defineRegistry({ [teamIssues.hash]: teamIssues, [allIssues.hash]: allIssues }),
+  });
 
   const seed = server.transaction();
   for (const [name, admin] of [["ada", false], ["bea", false], ["cy", false], ["root", true]] as const) {
@@ -184,11 +189,23 @@ function issueApp() {
       { kind: "mutate", schema: app.schema.hash, hash, args, seed: { now: n, nonce: `0000000${n}` }, mutationId: `m${n}` },
       actor,
     );
-  return { app, server, Issue, User, Member, takeOver, setStatus, file, teamIssues, mutate };
+  return { app, server, Issue, User, Member, takeOver, setStatus, file, teamIssues, allIssues, mutate };
 }
 
 const has = (triples: readonly Triple[], predicate: string) => triples.some((triple) => triple[1] === predicate);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+/**
+ * Open `actor`'s stream and collect every result a query-function update
+ * carries to it. Updates arrive only when that caller's answer changed.
+ */
+function updatesFor(server: { subscribe: TripleServer["subscribe"] }, actor: string): unknown[] {
+  const seen: unknown[] = [];
+  server.subscribe(actor, (message: StreamMessage) => {
+    if (message.kind === "fn" && message.result !== undefined) seen.push(message.result);
+  });
+  return seen;
+}
 
 /** A raw transact — set/add/remove operations, no registered mutation — meets the same rules. */
 async function testRawTransact(): Promise<void> {
@@ -209,38 +226,38 @@ async function testRawTransact(): Promise<void> {
   check("the owner can retitle it", set("title", "Fix login timeout", "$Auth_ada", "r4").kind === "ack");
 }
 
-/** A declarative `Query.from` reads through the same read rules, field rules included. */
-async function testDeclarativeQuery(): Promise<void> {
-  const { app, server, Issue } = issueApp();
-  const payload = toPayload(Query.from(Issue).select({ title: true, notes: true }));
-  const read = (actor: string) => server.query({ kind: "query", schema: app.schema.hash, payload }, actor).triples;
-  const stranger = read("$Auth_cy");
-  check("a stranger's declarative query returns no issue", !has(stranger, "issue/title"), JSON.stringify(stranger));
-  const teammate = read("$Auth_bea");
-  check("a teammate gets the title", has(teammate, "issue/title"));
-  check("…and not the owner-only notes", !has(teammate, "issue/notes"));
-  check("the owner gets the notes", has(read("$Auth_ada"), "issue/notes"));
+type IssueRow = { _id: string; title: string; notes?: string };
+
+/** A query function reads through the read rules, field rules included. */
+async function testQueryReadRules(): Promise<void> {
+  const { app, server, allIssues } = issueApp();
+  const read = async (actor: string) =>
+    (await server.functions.run({ kind: "fn", schema: app.schema.hash, hash: allIssues.hash, args: {} }, actor)).result as IssueRow[];
+  const stranger = await read("$Auth_cy");
+  check("a stranger's query returns no issue", stranger.length === 0, JSON.stringify(stranger));
+  const teammate = await read("$Auth_bea");
+  check("a teammate gets the title", teammate[0]?.title === "Fix login");
+  check("…and not the owner-only notes", teammate[0]?.notes === undefined, JSON.stringify(teammate));
+  check("the owner gets the notes", (await read("$Auth_ada"))[0]?.notes === "the token expires early");
 }
 
-/** The raw delta stream and the catch-up backlog are filtered per subscriber. */
-async function testStream(): Promise<void> {
-  const { app, server } = issueApp();
-  const received = new Map<string, Delta[]>();
-  const listen = (actor: string, since?: number) => {
-    received.set(actor, []);
-    server.subscribe(
-      actor,
-      (message: StreamMessage) => {
-        if (message.kind === "delta") received.get(actor)!.push(message.delta);
-      },
-      since,
-    );
+/**
+ * A watched query function's updates follow the read rules per caller: a
+ * stranger hears nothing, a teammate hears the title and not the notes, and a
+ * caller who leaves the team loses the row and hears no later write to it.
+ */
+async function testLiveReadRules(): Promise<void> {
+  const { app, server, allIssues } = issueApp();
+  const heard = new Map<string, unknown[]>();
+  for (const actor of ["$Auth_cy", "$Auth_bea", "$Auth_ada", "$Auth_root"]) {
+    heard.set(actor, updatesFor(server, actor));
+    await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: allIssues.hash, args: {}, watch: true }, actor);
+  }
+  const latest = (actor: string) => (heard.get(actor)!.at(-1) ?? []) as IssueRow[];
+  const settle = async () => {
+    await server.functions.idle();
+    await tick();
   };
-  const all = (actor: string) => received.get(actor)!.flatMap((delta) => [...delta.added, ...delta.removed]);
-  listen("$Auth_cy");
-  listen("$Auth_bea");
-  listen("$Auth_ada");
-  listen("$Auth_root");
   const edit = server.transact(
     {
       kind: "transact",
@@ -254,46 +271,32 @@ async function testStream(): Promise<void> {
     "$Auth_ada",
   );
   check("the owner's edit commits", edit.kind === "ack");
-  await tick();
-  check("a stranger's stream carries none of it", all("$Auth_cy").length === 0, JSON.stringify(all("$Auth_cy")));
-  check("a teammate's stream carries the title", has(all("$Auth_bea"), "issue/title"));
-  check("…and not the notes", !has(all("$Auth_bea"), "issue/notes"));
-  check("in the same fan-out, the owner's stream carries the notes", has(all("$Auth_ada"), "issue/notes"));
-  check("…and so does an admin's, by flag", has(all("$Auth_root"), "issue/notes"));
-
-  listen("$Auth_cy", 0);
-  await tick();
-  // User, Team and Member have no rules, so they are public; the issue is not.
-  const backlog = all("$Auth_cy");
-  check("a stranger's catch-up backlog has no issue triples", !backlog.some((t) => t[0] === "issue_1"), JSON.stringify(backlog));
-  check("…and no one else's auth row", !backlog.some((t) => t[0].startsWith("$Auth_") && t[0] !== "$Auth_cy"));
+  await settle();
+  check("a stranger hears none of it", heard.get("$Auth_cy")!.length === 0, JSON.stringify(heard.get("$Auth_cy")));
+  check("a teammate hears the title", latest("$Auth_bea")[0]?.title === "Fix login timeout");
+  check("…and not the notes", latest("$Auth_bea")[0]?.notes === undefined, JSON.stringify(latest("$Auth_bea")));
+  check("on the same write, the owner hears the notes", latest("$Auth_ada")[0]?.notes === "rotate the key");
+  check("…and so does an admin, by flag", latest("$Auth_root")[0]?.notes === "rotate the key");
 
   for (const title of ["Warm one", "Warm two"]) {
     const warm = server.transaction();
     warm.edit(app.schema.entities.issue!, "issue_1").title = title;
     server.commit(warm);
-    await tick();
+    await settle();
   }
   const leave = server.transaction();
   leave.delete("member_bea");
   server.commit(leave);
-  const removal = server.transact(
-    { kind: "transact", schema: app.schema.hash, mutationId: "s2", operations: [{ op: "delete", subject: "member_bea" }] },
-    "$Auth_root",
-  );
-  await tick();
-  void removal;
-  check("leaving the team pushes the issue out of the teammate's stream", received.get("$Auth_bea")!.some(
-    (delta) => delta.removed.some((triple) => triple[0] === "issue_1"),
-  ));
-  // The server keeps each row's role holders between writes until one moves a
-  // role path. Bea's leaving did; the next title change must not reach her.
-  received.set("$Auth_bea", []);
+  await settle();
+  check("leaving the team takes the issue out of the teammate's result", latest("$Auth_bea").length === 0, JSON.stringify(latest("$Auth_bea")));
+  // Role holders found before Bea left must not answer for writes after it.
+  heard.get("$Auth_bea")!.length = 0;
   const later = server.transaction();
   later.edit(app.schema.entities.issue!, "issue_1").title = "After Bea left";
   server.commit(later);
-  await tick();
-  check("a write after leaving does not reach the former teammate", !has(all("$Auth_bea"), "issue/title"), JSON.stringify(all("$Auth_bea")));
+  await settle();
+  check("a write after leaving does not reach the former teammate", heard.get("$Auth_bea")!.length === 0, JSON.stringify(heard.get("$Auth_bea")));
+  check("…while the owner hears it", latest("$Auth_ada")[0]?.title === "After Bea left");
 }
 
 /** A write is judged on the row before it and after it; a create has its own rule. */
@@ -570,11 +573,10 @@ async function testCachedRows(): Promise<void> {
 async function testPartialCacheWrite(): Promise<void> {
   const { app, server, setStatus } = issueApp();
   const transport: Transport = {
-    query: async (message) => server.query(message, "$Auth_bea"),
     transact: async (message) => server.transact(message, "$Auth_bea"),
     broadcast: async () => {},
     mutate: async (message) => server.mutations.run(message, "$Auth_bea"),
-    deltas: () => () => {},
+    stream: () => () => {},
   };
   const client = new TripleClient({ app, transport, auth: "$Auth_bea" });
   await client.ready;
@@ -611,7 +613,6 @@ async function testCarriedOutbox(): Promise<void> {
   seed.edit(Note, "note_1").text = "before";
   server.commit(seed);
   const transport: Transport = {
-    query: async (message) => server.query(message, "$Auth_a"),
     transact: async (message) => server.transact(message, "$Auth_a"),
     broadcast: async () => {},
     // Like the HTTP transport: a schema mismatch is a 409, thrown.
@@ -620,7 +621,7 @@ async function testCarriedOutbox(): Promise<void> {
       if (result.kind === "reject" && result.code === "schema_mismatch") throw new SchemaMismatchError();
       return result;
     },
-    deltas: () => () => {},
+    stream: () => () => {},
   };
   const saved = {
     schema: "00000000",
@@ -651,7 +652,7 @@ async function testCarriedOutbox(): Promise<void> {
 
 /**
  * A rule's where can follow a ref: Bea reads issues whose owner is named
- * "Ada". Renaming the owner changes which issues she may see, so her stream
+ * "Ada". Renaming the owner changes which issues she may see, so her watch
  * must lose them, though no issue triple changed.
  */
 async function testNestedWhereStream(): Promise<void> {
@@ -660,44 +661,51 @@ async function testNestedWhereStream(): Promise<void> {
   const Issue = AppSchema.from({ title: Schema.string(), owner: Schema.ref(User) })
     .rules({ read: [{ where: { owner: { name: "Ada" } } }], update: [{ where: { owner: { name: "Ada" } } }] });
   const app = AppSchema.build({ user: User, issue: Issue });
-  const server = new TripleServer({ app });
+  const titles = app.query(async (db) => (await db.issues.where({ title: ["Fix login"] }).select({ title: true })).map((row) => row.title));
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
   const seed = server.transaction();
   seed.edit(app.$Auth, "$Auth_bea").isAdmin = false;
   seed.edit(User, "user_ada").name = "Ada";
   seed.edit(Issue, "issue_1").title = "Fix login";
   seed.edit(Issue, "issue_1").owner = { _id: "user_ada" };
   server.commit(seed);
-  const removed: Triple[] = [];
-  server.subscribe("$Auth_bea", (message: StreamMessage) => {
-    if (message.kind === "delta") removed.push(...message.delta.removed);
-  });
+  const heard = updatesFor(server, "$Auth_bea");
+  const first = await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true }, "$Auth_bea");
+  check("Bea sees Ada's issue", JSON.stringify(first.result) === JSON.stringify(["Fix login"]), JSON.stringify(first.result));
   const rename = server.transaction();
   rename.edit(User, "user_ada").name = "Ada Lovelace";
   server.commit(rename);
+  await server.functions.idle();
   await tick();
-  check("renaming the owner a rule's where follows pushes the issue out", removed.some((triple) => triple[0] === "issue_1"), JSON.stringify(removed));
+  check("renaming the owner a rule's where follows takes the issue out", JSON.stringify(heard.at(-1)) === JSON.stringify([]), JSON.stringify(heard));
 }
 
 /**
- * Bea is made an admin: every admin-only row is now hers to see. Her stream
- * is told to rebuild from state rather than sent a diff of the whole app.
+ * Bea is made an admin: every admin-only row is now hers to see. Her watch
+ * moves to the admins' answer; Cy's, whose flag did not change, does not.
  */
-async function testFlagResync(): Promise<void> {
+async function testFlagChange(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const Doc = AppSchema.from({ title: Schema.string() }).roles({ admin: "$auth.isAdmin" }).rules({ read: ["admin"], update: ["admin"] });
   const app = AppSchema.build({ doc: Doc });
-  const server = new TripleServer({ app });
+  const titles = app.query(async (db) => (await db.docs.where({ title: "Board minutes" }).select({ title: true })).map((row) => row.title));
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
   server.auth.upsert("bea", { isAdmin: false });
+  server.auth.upsert("cy", { isAdmin: false });
   const seed = server.transaction();
   seed.edit(Doc, "doc_1").title = "Board minutes";
   server.commit(seed);
-  const kinds: string[] = [];
-  server.subscribe("$Auth_bea", (message: StreamMessage) => kinds.push(message.kind));
-  server.subscribe("$Auth_cy", (message: StreamMessage) => kinds.push(`cy:${message.kind}`));
+  const bea = updatesFor(server, "$Auth_bea");
+  const cy = updatesFor(server, "$Auth_cy");
+  for (const actor of ["$Auth_bea", "$Auth_cy"]) {
+    const first = await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true }, actor);
+    check(`${actor} starts with no admin doc`, JSON.stringify(first.result) === JSON.stringify([]), JSON.stringify(first.result));
+  }
   server.auth.upsert("bea", { isAdmin: true });
+  await server.functions.idle();
   await tick();
-  check("a caller whose flag changed is told to resync", kinds.includes("resync"), kinds.join(","));
-  check("…and nobody else is", !kinds.includes("cy:resync"), kinds.join(","));
+  check("a caller whose flag changed sees the admin-only row", JSON.stringify(bea.at(-1)) === JSON.stringify(["Board minutes"]), JSON.stringify(bea));
+  check("…and nobody else does", cy.length === 0, JSON.stringify(cy));
 }
 
 /**
@@ -819,7 +827,11 @@ async function testCompareRoles(): Promise<void> {
       .rules({ read: ["sameOrg"], update: ["sameOrg"] });
     const orgApp = OrgSchema.build({ ticket: Ticket });
     const tickets = orgApp.query(async (db) => (await db.tickets.where({ orgId: "acme" }).select({ title: true })).length);
-    const orgServer = new TripleServer({ app: orgApp, queries: defineRegistry({ [tickets.hash]: tickets }) });
+    const ticketTitles = orgApp.query(async (db) => (await db.tickets.where({ orgId: ["acme", "globex"] }).select({ title: true })).map((row) => row.title));
+    const orgServer = new TripleServer({
+      app: orgApp,
+      queries: defineRegistry({ [tickets.hash]: tickets, [ticketTitles.hash]: ticketTitles }),
+    });
     orgServer.auth.upsert("ann", { orgId: "acme", email: "ann@acme.test" });
     orgServer.auth.upsert("amy", { orgId: "acme", email: "amy@acme.test" });
     const orgSeed = orgServer.transaction();
@@ -836,20 +848,20 @@ async function testCompareRoles(): Promise<void> {
     await orgServer.functions.idle();
     check("callers with the same orgId share one run", orgServer.functions.stats.runs === 1, `${orgServer.functions.stats.runs} re-runs`);
 
-    // The delta stream: one write, an acme and a globex subscriber.
+    // Live updates: one write, an acme and a globex watcher.
     orgServer.auth.upsert("gil", { orgId: "globex", email: "gil@globex.test" });
-    const got = new Map<string, Triple[]>([["$Auth_ann", []], ["$Auth_gil", []]]);
-    for (const actor of got.keys()) {
-      orgServer.subscribe(actor, (message: StreamMessage) => {
-        if (message.kind === "delta") got.get(actor)!.push(...message.delta.added);
-      });
+    const got = new Map<string, unknown[]>();
+    for (const actor of ["$Auth_ann", "$Auth_gil"]) {
+      got.set(actor, updatesFor(orgServer, actor));
+      await orgServer.functions.watch({ kind: "fn", schema: orgApp.schema.hash, hash: ticketTitles.hash, args: {}, watch: true }, actor);
     }
     const write = orgServer.transaction();
     write.edit(Ticket, "ticket_1").title = "Acme ticket, third";
     orgServer.commit(write);
+    await orgServer.functions.idle();
     await tick();
-    check("the stream sends an acme row to acme", has(got.get("$Auth_ann")!, "ticket/title"));
-    check("…and not to globex", !has(got.get("$Auth_gil")!, "ticket/title"), JSON.stringify(got.get("$Auth_gil")));
+    check("an acme row's update reaches acme", JSON.stringify(got.get("$Auth_ann")!.at(-1)) === JSON.stringify(["Acme ticket, third"]), JSON.stringify(got.get("$Auth_ann")));
+    check("…and not globex", got.get("$Auth_gil")!.length === 0, JSON.stringify(got.get("$Auth_gil")));
   }
 
   const run = (actor: string, id: string, n: number) =>
@@ -932,7 +944,6 @@ async function testLocalPlan(): Promise<void> {
       auth: "user_a",
       fnGraceMs: 40,
       transport: {
-        query: async (message) => server.query(message, "user_a"),
         transact: async (message) => server.transact(message, "user_a"),
         broadcast: async () => {},
         fn: async (message) => {
@@ -940,7 +951,7 @@ async function testLocalPlan(): Promise<void> {
           return message.watch ? server.functions.watch(message, "user_a") : server.functions.run(message, "user_a");
         },
         fnUnwatch: async (message) => server.functions.unwatch(message, "user_a"),
-        deltas: () => () => {},
+        stream: () => () => {},
       },
     });
     const first = client.watch(openWeb);
@@ -1016,7 +1027,6 @@ async function testNestFirst(): Promise<void> {
     auth: "user_a",
     fnGraceMs: 40,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),
       broadcast: async () => {},
       fn: async (message) => {
@@ -1024,7 +1034,7 @@ async function testNestFirst(): Promise<void> {
         return message.watch ? server.functions.watch(message, "user_a") : server.functions.run(message, "user_a");
       },
       fnUnwatch: async (message) => server.functions.unwatch(message, "user_a"),
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   const restore = server.transaction();
@@ -1815,7 +1825,6 @@ async function testPatchMismatch(): Promise<void> {
   const client = new TripleClient({
     app,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),
       broadcast: async () => {},
       fn: async (message) => {
@@ -1823,7 +1832,7 @@ async function testPatchMismatch(): Promise<void> {
         return message.watch ? server.functions.watch(message, "user_a") : server.functions.run(message, "user_a");
       },
       fnUnwatch: async (message) => server.functions.unwatch(message, "user_a"),
-      deltas: (_since, onMessage) => {
+      stream: (onMessage) => {
         push = onMessage;
         return () => {};
       },
@@ -2103,19 +2112,21 @@ async function testRuleCallbacks(): Promise<void> {
   await server.functions.idle();
   check("callers with the same level share one run: two runs for three callers", server.functions.stats.runs === 2, `${server.functions.stats.runs} re-runs`);
 
-  // The stream: a write to the secret doc reaches level 5, not level 1.
-  const got = new Map<string, Triple[]>([["$Auth_low", []], ["$Auth_high", []]]);
-  for (const actor of got.keys()) {
-    server.subscribe(actor, (message: StreamMessage) => {
-      if (message.kind === "delta") got.get(actor)!.push(...message.delta.added);
-    });
-  }
+  // Live updates: a write to the secret doc reaches level 5, not level 1.
+  const got = new Map<string, unknown[]>([
+    ["$Auth_low", updatesFor(server, "$Auth_low")],
+    ["$Auth_high", updatesFor(server, "$Auth_high")],
+  ]);
+  // Opening the stream hands over the retitle's update, held until now.
+  await tick();
+  for (const list of got.values()) list.length = 0;
   const secret = server.transaction();
   secret.edit(Doc, "doc_secret").title = "Secret, revised";
   server.commit(secret);
+  await server.functions.idle();
   await tick();
-  check("the stream sends the secret doc to level 5", has(got.get("$Auth_high")!, "doc/title"));
-  check("…and not to level 1", !has(got.get("$Auth_low")!, "doc/title"), JSON.stringify(got.get("$Auth_low")));
+  check("the secret doc's update reaches level 5", JSON.stringify(got.get("$Auth_high")!.at(-1)) === JSON.stringify(["Public, again", "Secret, revised"]), JSON.stringify(got.get("$Auth_high")));
+  check("…and not level 1", got.get("$Auth_low")!.length === 0, JSON.stringify(got.get("$Auth_low")));
 
   const run = (actor: string, args: { id: string; title: string }, n: number) =>
     server.mutations.run(
@@ -2388,8 +2399,8 @@ export async function testSecurity(): Promise<void> {
   console.log("security");
   await testRemovedTeammate();
   await testRawTransact();
-  await testDeclarativeQuery();
-  await testStream();
+  await testQueryReadRules();
+  await testLiveReadRules();
   await testWriteStates();
   await testAckFields();
   await testSharedRuns();
@@ -2401,7 +2412,7 @@ export async function testSecurity(): Promise<void> {
   await testPartialCacheWrite();
   await testCarriedOutbox();
   await testNestedWhereStream();
-  await testFlagResync();
+  await testFlagChange();
   await testRawWritesOff();
   await testCompareRoles();
   await testAfterConditions();

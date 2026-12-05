@@ -147,11 +147,8 @@ export class FunctionLive<Result> {
     await this.#load();
   }
 
-  onLocal(delta: { added: Triple[]; removed: Triple[] }, remote = false): void {
+  onLocal(delta: { added: Triple[]; removed: Triple[] }): void {
     if (this.#closed || !this.#read) return;
-    // A remote commit is followed by the function result. Re-running here walks
-    // the whole read set on the subscriber's event loop, ahead of that result.
-    if (remote) return;
     if (
       !overlapsReadSet(this.#read, delta, (entity, predicate) =>
         this.#host.view().match([entity, predicate, undefined]).map((triple) => encodeValue(triple[2])),
@@ -164,7 +161,9 @@ export class FunctionLive<Result> {
 
   onServer(message: FnUpdateMessage): void {
     if (this.#closed) return;
-    if (message.hash !== this.query.hash || message.argsKey !== this.#argsKey) return;
+    // Before the first reply the server's key for these args is not known
+    // yet; an update can arrive first, and is this watch's all the same.
+    if (message.hash !== this.query.hash || message.argsKey !== (this.#argsKey ?? argsKey(this.args))) return;
     if (this.cursor !== undefined && message.cursor < this.cursor) return;
     if (message.patch && message.result === undefined) {
       // The rows that changed, against the last server result. Applied and
@@ -266,6 +265,13 @@ export class FunctionLive<Result> {
       }
       this.#registered = true;
       this.#argsKey = response.argsKey;
+      // An update newer than this reply arrived while it was in flight: the
+      // server re-ran between answering and the reply being handled here.
+      // Applying the reply would put the older result back, for good.
+      if (this.cursor !== undefined && response.cursor < this.cursor) {
+        this.#settle();
+        return;
+      }
       this.#takeSync(response);
       this.#serverResult = response.result as Result;
       this.#serverJson = canonicalJson(response.result);

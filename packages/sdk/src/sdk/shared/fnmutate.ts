@@ -15,7 +15,7 @@ import { checkRoleWrite, rowMatches } from "./access.ts";
 import { callerAuth, isAuthPredicate, isAuthSubject } from "./auth.ts";
 import { collabPlainText } from "./collab.ts";
 import { hashText, type QueryCtx, type QueryWhere } from "./fnquery.ts";
-import type { ValueOfField } from "./query.ts";
+import type { ValueOfField } from "./result.ts";
 import type { MutateMessage } from "./protocol.ts";
 import {
   collectionName,

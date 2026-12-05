@@ -4,7 +4,7 @@
  * `idFromName(workspaceId)` replaces createCellHost — routing, placement,
  * elasticity and the single-writer invariant are the PLATFORM's job now. The
  * object builds the same TripleServer as the node demo, over the DurableStorage
- * adapter; the fetch binding serves the same four routes; the demo seed runs on
+ * adapter; the fetch binding serves the same routes; the demo seed runs on
  * first touch of a fresh workspace. Everything above §5 is byte-identical.
  */
 
@@ -14,6 +14,7 @@ import { DurableStorage } from "../sdk/server/durable.ts";
 import { createFetchHandler } from "../sdk/server/fetch.ts";
 import { app, DEMO_AUTH } from "../demo/shared/schema.ts";
 import { seed } from "../demo/server/seed.ts";
+import { queryRegistry } from "../demo/server/queries.registry.ts";
 
 type Env = { CELL: DurableObjectNamespace };
 
@@ -27,6 +28,7 @@ export class WorkspaceCell {
   constructor(state: DurableObjectState) {
     const server = new TripleServer({
       app,
+      queries: queryRegistry,
       storage: new DurableStorage(state.storage),
       retainLog: 10_000,
     });

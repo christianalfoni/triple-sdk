@@ -2,22 +2,21 @@
 // whole backend of a workspace — the cells host routes /w/<ws>/api/* to many of
 // these per process. SQLite lands store+log in ONE transaction (the invariant
 // everything rides on: state and history can never disagree), persists the epoch
-// with the data, and survives restarts — reconnecting clients replay the log.
-// Measured: writes 0.13ms, windowed queries 1.4ms, ~5k writes/sec fanning out
-// live to 500 subscribers, all with the rules on.
+// with the data, and survives restarts.
 import { createServer } from "node:http";
 import { SqliteStorage, TripleServer } from "../../sdk/server/index.ts";
 import { createHttpHandler } from "../../sdk/server/http.ts";
 import { DEMO_AUTH, app } from "../shared/schema.ts";
+import { queryRegistry } from "./queries.registry.ts";
 import { seed } from "./seed.ts";
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT ?? 3000);
 
 // RDF_DB=path/to.db makes the demo durable: data, log, and epoch survive restarts,
-// and reconnecting clients replay the log instead of resyncing. Default: in-memory.
+// and reconnecting clients resume their watches from their cursors. Default: in-memory.
 const storage = process.env.RDF_DB ? new SqliteStorage(process.env.RDF_DB) : undefined;
 
-const triples = new TripleServer({ app, ...(storage ? { storage } : {}) });
+const triples = new TripleServer({ app, queries: queryRegistry, ...(storage ? { storage } : {}) });
 if (triples.storage.version === 0) seed(triples);
 
 // The demo signs everyone in as Christian's auth row; production verifies a token here.

@@ -130,7 +130,6 @@ async function testWidenedCoverage(): Promise<void> {
   let calls = 0;
   let release: () => void = () => {};
   const transport: Transport = {
-    query: async (message) => server.query(message, "x"),
     transact: async (message) => server.transact(message, "x"),
     broadcast: async () => {},
     fn: async (message) => {
@@ -141,7 +140,7 @@ async function testWidenedCoverage(): Promise<void> {
       return server.functions.watch(message, "x");
     },
     fnUnwatch: async (message) => server.functions.unwatch(message, "x"),
-    deltas: () => () => {},
+    stream: () => () => {},
   };
   const client = new TripleClient({ app, transport });
   const probe = await server.functions.run({ kind: "fn", schema: app.schema.hash, hash: open.hash, args: {} }, "x");

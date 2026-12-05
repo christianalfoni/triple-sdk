@@ -55,7 +55,6 @@ function seed(server: TripleServer): void {
 
 function clientFor(server: TripleServer, actor: string): TripleClient {
   const transport: Transport = {
-    query: async (message) => server.query(message, actor),
     transact: async (message) => server.transact(message, actor),
     broadcast: async () => {},
     fn: async (message) =>
@@ -66,10 +65,7 @@ function clientFor(server: TripleServer, actor: string): TripleClient {
     mutate: async (message) => server.mutations.run(message, actor),
     collab: async (message) => server.collab(message, actor),
     presence: async (message) => ({ peers: server.presence(actor, message) }),
-    deltas: (getSince, onMessage) => {
-      const since = getSince();
-      return server.subscribe(actor, onMessage, since > 0 ? since : undefined);
-    },
+    stream: (onMessage) => server.subscribe(actor, onMessage),
   };
   const client = new TripleClient({ app, transport });
   client.connect();
@@ -149,7 +145,6 @@ export async function testCollab(): Promise<void> {
   const waiting = new TripleClient({
     app,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),
       broadcast: async () => {},
       fn: async (message) =>
@@ -159,7 +154,7 @@ export async function testCollab(): Promise<void> {
         await held;
         return server.mutations.run(message, "user_a");
       },
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   const pending = waiting.mutate(bump, { id: { _id: "doc_1" } });

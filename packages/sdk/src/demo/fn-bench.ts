@@ -1,17 +1,15 @@
 /**
- * Function queries vs main's live queries.
+ * Query functions under load.
  *
  *   pnpm --filter triple-sdk fn:bench
  *
  * 20 owners, 25 issues each. Subscribers are spread evenly, each watching one
- * owner's open issues. No policy, so main pushes every write to every
- * subscriber and each client re-runs; function queries share one execution per
- * (hash, args) and a title write does not wake a function that only read status.
+ * owner's open issues. No policy. A function shares one execution per
+ * (hash, args), and a title write does not wake a function that only read status.
  */
 
-import { TripleClient, takeLiveReruns, type Transport } from "../sdk/client/index.ts";
+import { TripleClient, type Transport } from "../sdk/client/index.ts";
 import { TripleServer } from "../sdk/server/server.ts";
-import { Query as Rows } from "../sdk/shared/query.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { Query, defineRegistry } from "../sdk/shared/fnquery.ts";
 import type { FnResultMessage } from "../sdk/shared/protocol.ts";
@@ -66,70 +64,6 @@ type Row = {
 };
 
 const rows: Row[] = [];
-
-function mainTransport(server: TripleServer, actor: string): Transport {
-  return {
-    query: async (message) => server.query(message, actor),
-    transact: async (message) => server.transact(message, actor),
-    broadcast: async () => {},
-    deltas: (getSince, onMessage) => {
-      const since = getSince();
-      return server.subscribe(actor, onMessage, since > 0 ? since : undefined);
-    },
-  };
-}
-
-async function benchMain(subscribers: number): Promise<void> {
-  const server = new TripleServer({ app });
-  seed(server);
-  const clients: TripleClient[] = [];
-  const ready: Promise<void>[] = [];
-  for (let index = 0; index < subscribers; index++) {
-    const owner = `user_${index % OWNERS}`;
-    const client = new TripleClient({ app, transport: mainTransport(server, `sub_${index}`) });
-    client.connect();
-    const live = client.watch(
-      Rows.from(Issue).where("owner", { _id: owner }).select({ title: true, status: true }),
-    );
-    clients.push(client);
-    ready.push(live.ready);
-  }
-  await Promise.all(ready);
-  takeLiveReruns();
-
-  setStatus(server, "done");
-  const statusReruns = takeLiveReruns();
-  setStatus(server, "open");
-  takeLiveReruns();
-
-  let open = true;
-  const statusMs = await timed(() => {
-    open = !open;
-    setStatus(server, open ? "open" : "done");
-  }, 40);
-  takeLiveReruns();
-
-  let titleTick = 0;
-  const titleMs = await timed(() => setTitle(server, `renamed ${titleTick++}`), 10);
-  const titleReruns = Math.round(takeLiveReruns() / 10);
-
-  rows.push({
-    subscribers,
-    system: "main",
-    write: "status",
-    reruns: statusReruns,
-    ms: statusMs.toFixed(2),
-  });
-  rows.push({
-    subscribers,
-    system: "main",
-    write: "title",
-    reruns: titleReruns,
-    ms: titleMs.toFixed(2),
-  });
-
-  for (const client of clients) client.disconnect();
-}
 
 async function benchFn(subscribers: number): Promise<void> {
   const server = new TripleServer({ app, queries: registry });
@@ -328,9 +262,8 @@ async function benchPerActor(subscribers: number): Promise<void> {
   rows.push({ subscribers, system: "function, where function", write: "title", reruns, ms: ms.toFixed(2) });
 }
 
-console.log(`\nfunction queries vs main — ${OWNERS} owners × ${PER_OWNER} issues, no policy`);
+console.log(`\nquery functions — ${OWNERS} owners × ${PER_OWNER} issues, no policy`);
 for (const subscribers of SUBSCRIBERS) {
-  await benchMain(subscribers);
   await benchFn(subscribers);
 }
 console.log(`\nteam membership — ${OWNERS} teams, subscribers spread one team each`);
@@ -345,12 +278,8 @@ for (const row of rows) {
     `| ${row.subscribers} | ${row.system} | ${row.write} | ${row.reruns} | ${row.ms || "—"} |`,
   );
 }
-console.log(
-  "\nRe-runs: main counts client rematerialize(); function counts shared server executions.",
-);
-console.log(
-  "A title write re-runs every main query that selects title. The function only read status, so it does not.",
-);
+console.log("\nRe-runs count shared server executions.");
+console.log("The open-count function only read status, so a title write does not re-run it.");
 
 await benchCoverage();
 
@@ -360,7 +289,6 @@ async function benchCoverage(): Promise<void> {
   const owner = { owner: { _id: "user_0" } };
   let wireBytes = 0;
   const transportFor = (actor: string): Transport => ({
-    query: async (message) => server.query(message, actor),
     transact: async (message) => server.transact(message, actor),
     broadcast: async () => {},
     fn: async (message) => {
@@ -373,7 +301,7 @@ async function benchCoverage(): Promise<void> {
     fnUnwatch: async (message) => {
       server.functions.unwatch(message, actor);
     },
-    deltas: () => () => {},
+    stream: () => () => {},
   });
 
   server.functions.resetStats();
@@ -474,7 +402,6 @@ async function benchMutations(): Promise<void> {
   const client = new TripleClient({
     app,
     transport: {
-      query: async (message) => server.query(message, "user_0"),
       transact: async (message) => server.transact(message, "user_0"),
       broadcast: async () => {},
       fn: async (message) =>
@@ -488,7 +415,7 @@ async function benchMutations(): Promise<void> {
         await held;
         return server.mutations.run(message, "user_0");
       },
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   const live = client.watch(openCount, { owner: { _id: "user_0" } });

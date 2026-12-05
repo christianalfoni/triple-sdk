@@ -2,10 +2,11 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { HttpTransport, TripleClient, indexedDbPersistence } from "../../sdk/client/index.ts";
 import { createHooks } from "../../sdk/client/react.ts";
-import { Query, type ResultOf } from "../../sdk/shared/query.ts";
+import type { FunctionQueryResult } from "../../sdk/shared/fnquery.ts";
 import { isRef } from "../../sdk/shared/value.ts";
 import type { Triple } from "../../sdk/shared/types.ts";
-import { DEMO_TEAM, DEMO_USER, app, Todo } from "../shared/schema.ts";
+import { DEMO_AUTH, DEMO_TEAM, DEMO_USER, app, Todo } from "../shared/schema.ts";
+import { myTodos, teamTodos } from "../shared/queries.ts";
 
 // The client holds two layers, never merged: CONFIRMED (only what the server
 // said) + PENDING (optimistic previews). Reads see both; an ack or reject just
@@ -16,36 +17,26 @@ const client = new TripleClient({
   app,
   transport: new HttpTransport("/api"),
   persistence: indexedDbPersistence({ name: "rdf-demo" }),
+  // The demo server signs everyone in as Christian. Local runs read `auth` through this.
+  auth: DEMO_AUTH,
 });
 
-client.connect(); // SSE push + reconnect + epoch/schema handshakes, one stream
+client.connect(); // one stream: query-function updates + reconnect + epoch/schema handshakes
 
-// ONE binding, next to the client: queries stay the chaining API; `useQuery`
-// owns consumption — watch on mount, re-render on change, close on unmount
-// (which also lets the cache evict what nothing watches, §7.6).
+// ONE binding, next to the client: `useQuery` owns consumption — watch on
+// mount, re-render on change, close on unmount (which also releases what the
+// watch held from the cache).
 const { useQuery, useTransaction, usePresence } = createHooks(client);
 
 // -----------------------------------------------------------------------------
-// Queries — built once at module level; identity is the payload, so building
-// them inline inside components works identically.
+// Queries — query functions in ../shared/queries.ts. The QUERY is the unit of
+// everything: what syncs, what you read, what notifies. The server runs each
+// one by hash, reading through the rules; the client re-runs it locally when
+// a write it made touches what the function read, and the server sends an
+// update when anyone else's does.
 // -----------------------------------------------------------------------------
 
-// The QUERY is the unit of everything — what syncs, what you read, what notifies.
-// `orderBy().limit()` would make this a live WINDOW: the server ships only the
-// window (0.6–1.4ms even over a 600k-triple store) and the window refills itself
-// when rows fall out. Results are typed from the entity; a delta re-runs only the
-// queries whose predicates it touches (0.01ms per re-run, stable row identity —
-// unchanged rows keep === across runs, so a keyed UI re-renders one row).
-const myTodos = Query.from(Todo)
-  .where("owner", { _id: DEMO_USER })
-  .orderBy("text")
-  .select({ text: true, completed: true, tags: true, owner: { name: true } });
-
-const teamTodos = Query.from(Todo)
-  .where("team", { _id: DEMO_TEAM })
-  .select({ text: true, completed: true, owner: { name: true } });
-
-type MyTodo = ResultOf<typeof myTodos>;
+type MyTodo = NonNullable<FunctionQueryResult<typeof myTodos>>[number];
 
 // -----------------------------------------------------------------------------
 // Mutations — DRAFTS inside transact (§9): property writes record INTENT
@@ -61,6 +52,7 @@ type MyTodo = ResultOf<typeof myTodos>;
 
 function MyTodos() {
   const todos = useQuery(myTodos);
+  const rows = todos.data ?? [];
   const [toggleTodo] = useTransaction((tx, todo: MyTodo) => {
     tx.edit(Todo, todo._id).completed = !todo.completed;
   });
@@ -68,7 +60,7 @@ function MyTodos() {
   const [addTag] = useTransaction((tx, todo: MyTodo, tag: string) => {
     tx.edit(Todo, todo._id).tags.push(tag);
   });
-  const name = todos.data[0]?.owner.name;
+  const name = rows[0]?.owner?.name;
   return (
     <>
       <header>
@@ -77,9 +69,7 @@ function MyTodos() {
       </header>
       <NewTodoForm />
       <ul>
-        {todos.data.map((todo) => (
-          // Stable row identity (§11.4): an unchanged row keeps === across
-          // re-runs, so React's reconciliation skips it by key.
+        {rows.map((todo) => (
           <li key={todo._id} className={todo.completed ? "done" : undefined}>
             <input
               type="checkbox"
@@ -128,15 +118,15 @@ function NewTodoForm() {
 }
 
 function TeamTodos() {
-  const todos = useQuery(teamTodos);
+  const todos = useQuery(teamTodos, { team: DEMO_TEAM });
   return (
     <>
       <h1 className="section">Team Platform</h1>
       <ul>
-        {todos.data.map((todo) => (
+        {(todos.data ?? []).map((todo) => (
           <li key={todo._id} className={todo.completed ? "done" : undefined}>
             <span className="text">{todo.text}</span>
-            <span className="owner">{todo.owner.name}</span>
+            <span className="owner">{todo.owner?.name}</span>
           </li>
         ))}
       </ul>
@@ -146,20 +136,20 @@ function TeamTodos() {
 
 /**
  * The inspector is deliberately META: it renders the raw cache. It re-renders
- * whenever the queries above do (they watch every demo predicate) and when
- * presence changes — reading client.size/version inline at render time.
+ * whenever the queries above do and when presence changes — reading
+ * client.size inline at render time.
  */
 function StoreInspector() {
   const online = usePresence();
-  const mine = useQuery(myTodos); // shares the SAME live watch as <MyTodos/>
-  useQuery(teamTodos);
+  const mine = useQuery(myTodos);
+  useQuery(teamTodos, { team: DEMO_TEAM });
   const triples = client
     .snapshot()
     .sort((a: Triple, b: Triple) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
   const stats =
     mine.status === "outdated"
       ? "schema changed — refresh the page"
-      : `${client.size} triples · v${client.version} · ${online.length} online` +
+      : `${client.size} triples · ${online.length} online` +
         (client.outboxCount > 0 ? ` · ${client.outboxCount} queued` : "");
   return (
     <>
@@ -168,8 +158,8 @@ function StoreInspector() {
         <span className="stats">{stats}</span>
       </header>
       <p className="hint">
-        Every row is one triple, and only the triples your queries may see arrive
-        here — Ada's private todo never does.
+        Every row is one triple, and only the triples your query functions read
+        arrive here — Ada's private todo never does.
       </p>
       <table>
         <thead>

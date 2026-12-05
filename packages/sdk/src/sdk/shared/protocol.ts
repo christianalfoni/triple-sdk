@@ -2,7 +2,6 @@
  * SPEC §7.1 — Wire protocol.
  */
 
-import type { QueryPayload } from "./query.ts";
 import type { Delta, Id, Triple, Value } from "./types.ts";
 
 /**
@@ -29,14 +28,6 @@ export type Operation =
  * Note what is NOT here: who is writing. Identity comes from the authenticated
  * connection, never from the message body — see SPEC §7.4.
  */
-/** Ask for everything needed to answer this query. */
-export type QueryMessage = {
-  kind: "query";
-  /** The client's schema generation (§7.3). Mismatch → the request is refused. */
-  schema: string;
-  payload: QueryPayload;
-};
-
 export type TransactMessage = {
   kind: "transact";
   /** The client's schema generation (§7.3). Mismatch → the request is refused. */
@@ -60,19 +51,6 @@ export type MutateMessage = {
 };
 
 // --- Server -> Client --------------------------------------------------------
-
-/**
- * The triples needed to answer a query locally (SPEC §7.5).
- *
- * Not the materialized result: the client applies these to its own store and then
- * runs the same executor, which is why a local write can update the result without
- * another round trip.
- */
-export type QueryResultMessage = {
-  kind: "queryResult";
-  version: number;
-  triples: Triple[];
-};
 
 /**
  * §6.11 — run or watch a registered function. The body is a hash, never code.
@@ -181,30 +159,13 @@ export type RejectMessage = {
 };
 
 /**
- * One committed change, pushed to a subscriber (SPEC §7.7). Filtered per subscriber:
- * added triples against the post-state, removed against the pre-state — you are told
- * about removals of what you COULD see, additions of what you CAN see.
- *
- * `version` is the dedupe cursor: a client skips any delta at or below its own.
- *
- * A commit you may see NOTHING of still arrives — as an empty delta carrying
- * only its version, so every subscriber walks the same log positions and
- * "behind" stays one number for everyone. That envelope names no `auth`:
- * who wrote something you cannot see is not yours to know either.
- */
-export type DeltaMessage = {
-  kind: "delta";
-  version: number;
-  /** Who wrote it. Absent when nothing in `delta` was visible to you. */
-  auth?: Id;
-  delta: Delta;
-};
-
-/**
  * First message on every stream (SPEC §7.3). `epoch` identifies the server's
  * history+policy generation: a client that reconnects and sees a different epoch
  * cannot trust its cache — the store may have been reseeded or the policy
  * redeployed — so it drops everything and re-runs its queries.
+ *
+ * The stream carries no row changes. A client sees other people's writes
+ * through the query functions it watches: their updates ride this stream.
  */
 export type HelloMessage = {
   kind: "hello";
@@ -217,16 +178,7 @@ export type HelloMessage = {
 };
 
 /**
- * "Your cursor predates what the log retains — I cannot replay your gap"
- * (SPEC §7.3). Same epoch, same history, but the middle is compacted away, so the
- * client must fall back to state: drop the cache and re-run its queries.
- */
-export type ResyncMessage = {
-  kind: "resync";
-};
-
-/**
- * SPEC §13 — the ephemeral lane. Rides the same stream as deltas but is NEVER
+ * SPEC §13 — the ephemeral lane. Rides the stream with the other pushes but is NEVER
  * logged and NEVER versioned: cursors, drags-in-progress, typing previews. Lossy
  * by design — a client that missed one loses nothing durable, and the next commit
  * (or the next broadcast) supersedes it.
@@ -313,28 +265,11 @@ export type RoomStreamMessage = {
 
 export type StreamMessage =
   | HelloMessage
-  | DeltaMessage
-  | ResyncMessage
-  | RepairMessage
   | EphemeralMessage
   | PresenceMessage
   | FnUpdateMessage
   | CollabStreamMessage
   | RoomStreamMessage;
-
-/**
- * §10.6 — visibility repair on CATCH-UP. Backlog replay cannot reconstruct
- * pre-states, so a reconnecting client that missed a same-epoch policy change
- * gets this after its backlog: `evict` names subjects now INVISIBLE to it (ids
- * only — never the values, which it may no longer read); `refresh` carries the
- * current readable triples of affected subjects still (or newly) visible.
- * Idempotent: applying it twice changes nothing.
- */
-export type RepairMessage = {
-  kind: "repair";
-  evict: Id[];
-  refresh: Delta;
-};
 
 /** Thrown/returned when the caller's schema generation is not accepted (§7.3). */
 export class SchemaMismatchError extends Error {

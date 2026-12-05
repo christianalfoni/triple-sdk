@@ -102,8 +102,6 @@ await client.mutate(closeIssue, { issueId });
 
 `open` stays open for the life of the app, so the triples are local before a screen asks. `live.status` is `local`, `confirmed`, `provisional`, `loading`, `error`, or `outdated`. See [Local-first and offline](local-first.md).
 
-`client.watch` and `client.run` still accept a declarative `Query.from(...)`. Function queries sit next to that, they do not remove it.
-
 ## Vite
 
 ```ts

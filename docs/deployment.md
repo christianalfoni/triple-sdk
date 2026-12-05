@@ -4,16 +4,17 @@ One workspace is one cell. The cell is a `TripleServer` plus the storage adapter
 
 ## Node
 
-`createHttpHandler` speaks four JSON posts and one Server-Sent Events stream.
+`createHttpHandler` speaks JSON posts and one Server-Sent Events stream.
 
 ```
-POST /api/query
 POST /api/fn            watch or run a query
 POST /api/fn/unwatch
 POST /api/mutate
 POST /api/transact      a draft, when the write is not a function
+POST /api/collab        one collaborative-text update
+POST /api/presence      room presence, not logged
 POST /api/broadcast     ephemeral, not logged
-GET  /api/subscribe     SSE: hello, then deltas and function updates
+GET  /api/subscribe     SSE: hello, then function updates, collab, rooms, broadcasts
 ```
 
 `SqliteStorage` is the durable adapter. `MemoryStorage` is the one tests use. Both implement the same reads, including the sorted attribute range the function queries need.
@@ -34,8 +35,8 @@ Authentication. `resolveAuth` reads the cookie, the bearer token, or the mTLS pe
 
 The registry. The build emits it. The server is constructed with it. A client bundle that was not produced by that build gets `unknown_query`, `unknown_mutation`, or `schema_mismatch`.
 
-Retention. `retainLog` caps the log. A client whose cursor fell off the floor gets a `resync` and rebuilds from queries. Function-query cursors are separate: eight snapshots per execution, then a reset of that execution's triples.
+Retention. `retainLog` caps the log the store keeps beside the triples. Clients never read it. Function-query cursors are separate: eight snapshots per execution, then a reset of that execution's triples.
 
 ## What this is not
 
-There is no hosted control plane in this repository. There is no multi-writer cluster, no CRDT merge, and no global secondary index across cells. A query runs inside the cell that holds the workspace. Fan-out is the subscribers of that cell.
+There is no hosted control plane in this repository. There is no multi-writer cluster, no CRDT merge, and no global secondary index across cells. A query runs inside the cell that holds the workspace. Its updates go to the subscribers of that cell.

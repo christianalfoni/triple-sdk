@@ -1,28 +1,18 @@
 /**
  * The client half of the SDK.
  *
- * The query is the unit of everything (SPEC §7.5): it decides what syncs, what you can
- * read, and what you get notified about. There is no "fetch the whole store", and no
- * client-wide change callback — both were ways of pretending the client holds
- * everything, which it does not.
+ * The query function is the unit of everything (SPEC §6.11): it decides what
+ * syncs, what you can read, and what you get notified about. There is no
+ * "fetch the whole store", and no client-wide change callback — both were
+ * ways of pretending the client holds everything, which it does not.
  *
- *   const todos = client.watch(myTodos)      // syncs, then stays live
- *   todos.subscribe((rows) => render(rows))
- *   todos.data                                // synchronous, [] until loaded
- *   todos.status                              // "loading" | "ready" | "error"
+ *   const todos = client.watch(myTodos, { team })  // runs, then stays live
+ *   todos.subscribe((result) => render(result))
+ *   todos.data                                     // undefined until the first run
+ *   todos.status                                   // "loading" | "local" | "confirmed" | ...
  *   todos.close()
  */
 
-import {
-  collectPayloadTriples,
-  queryPredicates,
-  resultKey,
-  runQuery,
-  toPayload,
-  type EntityResult,
-  type QueryBuilder,
-  type ValueOfField,
-} from "../shared/query.ts";
 import {
   MutationRejected,
   executeMutation,
@@ -59,7 +49,7 @@ import { Store, withDelta } from "../shared/store.ts";
 import { encodeValue, tripleKey } from "../shared/value.ts";
 import { Transaction } from "../shared/transaction.ts";
 import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
-import type { DeltaMessage, StreamMessage } from "../shared/protocol.ts";
+import type { StreamMessage } from "../shared/protocol.ts";
 import {
   indexedDbPersistence,
   memoryPersistence,
@@ -72,14 +62,6 @@ import { reconnectDelay, SchemaMismatchError, type Transport } from "./transport
 import { applyCollabUpdateTo, collabPlainText, localCollabEdit } from "../shared/collab.ts";
 import { FunctionLive, type FnLiveHost, type FnSyncPatch } from "./fnlive.ts";
 import { profileAdd, profileOn } from "../shared/profile.ts";
-
-/** Live-query re-executions since the last read. The benchmark uses this. */
-let liveReruns = 0;
-export function takeLiveReruns(): number {
-  const count = liveReruns;
-  liveReruns = 0;
-  return count;
-}
 
 export { indexedDbPersistence, memoryPersistence, type ClientPersistence, type PersistedSnapshot, type PersistenceBatch };
 
@@ -111,8 +93,8 @@ export class TripleClient {
   /**
    * SPEC §8.1 — two layers, never merged.
    *
-   * `#confirmed` holds only what the server has said: query results, acks, pushed
-   * deltas. `#pending` holds local mutations not yet answered, in order. Reads see
+   * `#confirmed` holds only what the server has said: the triples query
+   * functions read, and acks. `#pending` holds local mutations not yet answered, in order. Reads see
    * `confirmed + pending` layered on the fly, so dropping a pending delta — ack or
    * reject alike — is a clean discard, never an unwind.
    *
@@ -123,7 +105,6 @@ export class TripleClient {
   #pending: { mutationId: string; delta: Delta }[] = [];
 
   #transport: Transport;
-  #version = 0;
   #mutationCounter = 0;
   #disconnect?: () => void;
   #epoch?: number;
@@ -156,7 +137,6 @@ export class TripleClient {
   #undelivered: { mutationId: string; reason: string }[] = [];
   #coalesced = new Map<string, { payload: unknown; about?: Id }>();
   #flushTimer?: ReturnType<typeof setTimeout>;
-  #live = new Set<AnyLiveQuery>();
   #fnLives = new Set<FunctionLive<any>>();
   #fnGraceMs: number;
   #actor?: Id;
@@ -273,8 +253,8 @@ export class TripleClient {
         for (const triple of kept) this.#migrated.set(tripleKey(triple), triple);
         this.#unconfirmed = true;
       }
-      // Rewrite storage to just the kept triples. Version, epoch, cursors,
-      // and covered keys stay empty so every watch asks the server with no since.
+      // Rewrite storage to just the kept triples. Epoch, cursors, and
+      // covered keys stay empty so every watch asks the server with no since.
       this.#replaceTriples = true;
       this.#outboxDirty = true;
       this.#cursorsDirty = true;
@@ -283,7 +263,6 @@ export class TripleClient {
       return;
     }
     this.#confirmed.apply({ added: saved.triples, removed: [] });
-    this.#version = saved.version;
     this.#epoch = saved.epoch;
     for (const [key, cursor] of saved.cursors) this.#cursors.set(key, cursor);
     for (const key of saved.covered) this.#covered.add(key);
@@ -363,7 +342,6 @@ export class TripleClient {
         schema: this.#schemaHash,
         ...(this.#actor !== undefined ? { auth: this.#actor } : {}),
         ...(this.#epoch !== undefined ? { epoch: this.#epoch } : {}),
-        version: this.#version,
       },
       putTriples,
       deleteTripleKeys,
@@ -429,14 +407,9 @@ export class TripleClient {
     return this.#outbox.length;
   }
 
-  /** The last server version this client has seen. The sync cursor (SPEC §3.2). */
-  get version(): number {
-    return this.#version;
-  }
-
   /**
    * True once the server is known to run a different schema generation (§7.3).
-   * From then on EVERY read and write throws, watched queries flip to "outdated",
+   * From then on EVERY read and write throws, watches flip to "outdated",
    * and the stream is closed — the only way forward is a refresh, so the app is
    * frozen loudly instead of showing quietly-wrong emptiness.
    */
@@ -448,7 +421,6 @@ export class TripleClient {
     if (this.#outdated) return;
     this.#outdated = true;
     this.disconnect();
-    for (const live of this.#live) live.markOutdated();
     for (const live of this.#fnLives) live.markOutdated();
   }
 
@@ -505,11 +477,9 @@ export class TripleClient {
   // ---------------------------------------------------------------------------
 
   /**
-   * Open the delta stream. From here on, every committed change this actor may see
-   * arrives as a push and re-runs the affected live queries — no refresh.
-   *
-   * The client's own writes echo back too; the version cursor makes that a no-op
-   * (`#applyRemote` skips anything at or below the version the ack already applied).
+   * Open the stream. From here on, a watched query function whose answer
+   * changes on the server arrives as an update — no refresh. Collaborative
+   * text, presence rooms and ephemeral broadcasts ride the same stream.
    */
   connect(): void {
     if (!this.#booted) {
@@ -517,12 +487,11 @@ export class TripleClient {
       return;
     }
     if (this.#disconnect) return;
-    // Set before deltas() so a hello that arrives inside the handshake cannot
+    // Set before stream() so a hello that arrives inside the handshake cannot
     // re-enter connect. The real disconnect replaces this placeholder.
     this.#disconnect = () => {};
     this.#setSync("connecting");
-    const stop = this.#transport.deltas(
-      () => this.#version,
+    const stop = this.#transport.stream(
       (message) => this.#onStream(message),
       (status) => this.#setSync(status),
     );
@@ -633,12 +602,6 @@ export class TripleClient {
   }
 
   #onStream(message: StreamMessage): void {
-    if (message.kind === "resync") {
-      // §7.3 — same history, but our cursor predates the retained log. The gap is
-      // unreplayable, so fall back to state: exactly the epoch move.
-      this.#resync();
-      return;
-    }
     if (message.kind === "ephemeral") {
       for (const listener of this.#ephemeralListeners) listener(message.auth, message.payload);
       return;
@@ -650,17 +613,6 @@ export class TripleClient {
       else if (message.left)
         this.online = this.online.filter((id) => id !== message.left);
       for (const listener of this.#presenceListeners) listener(this.online);
-      return;
-    }
-    if (message.kind === "repair") {
-      // §10.6 — catch-up visibility repair: drop every cached triple of the
-      // evicted subjects (we may no longer see them; the backlog could not say
-      // so), absorb the refreshed current state, and re-run what watched them.
-      const removed = message.evict.flatMap((subject) =>
-        this.#confirmed.match([subject, undefined, undefined]),
-      );
-      const effective = this.#applyConfirmed({ added: message.refresh.added, removed });
-      this.#notify(effective);
       return;
     }
     if (message.kind === "fn") {
@@ -692,7 +644,7 @@ export class TripleClient {
       if (this.#epoch !== undefined && this.#epoch !== message.epoch) {
         this.#epoch = message.epoch;
         this.#metaDirty = true;
-        this.#resync();
+        this.#dropCache();
       } else {
         if (this.#epoch !== message.epoch) {
           this.#epoch = message.epoch;
@@ -710,12 +662,11 @@ export class TripleClient {
         }
       }
       this.#seenHello = true;
-      return;
     }
-    this.#applyRemote(message);
   }
 
-  #resync(): void {
+  /** Forget every cached triple and cursor, and re-run every watch from the server. */
+  #dropCache(): void {
     for (const slot of this.#factRefs.values()) {
       if (slot.timer) clearTimeout(slot.timer);
     }
@@ -724,7 +675,6 @@ export class TripleClient {
     this.#graceKeys.clear();
     this.#cursors.clear();
     this.#confirmed = new Store();
-    this.#version = 0;
     this.#migrated.clear();
     this.#unconfirmed = false;
     this.#tripleDiff.clear();
@@ -737,25 +687,8 @@ export class TripleClient {
       live.syncedKeys = [];
       live.cursor = undefined;
     }
-    for (const live of this.#live) void live.refresh();
     for (const live of this.#fnLives) void live.refresh();
     this.#persist();
-  }
-
-  /** SPEC §8.2 — a remote delta lands in confirmed; pending stays as-is. */
-  #applyRemote(message: DeltaMessage): void {
-    if (message.version <= this.#version) return;
-    const profiling = profileOn();
-    const appliedAt = profiling ? performance.now() : 0;
-    const effective = this.#applyConfirmed(message.delta);
-    if (profiling) profileAdd("clientApply", performance.now() - appliedAt);
-    if (this.#version !== message.version) {
-      this.#version = message.version;
-      this.#metaDirty = true;
-    }
-    const notifiedAt = profiling ? performance.now() : 0;
-    this.#notify(effective, true);
-    if (profiling) profileAdd("clientNotify", performance.now() - notifiedAt);
   }
 
   // ---------------------------------------------------------------------------
@@ -763,142 +696,34 @@ export class TripleClient {
   // ---------------------------------------------------------------------------
 
   /**
-   * Start watching a query: fetch what it needs, then keep its results current as
-   * local writes land. Returns immediately with `status: "loading"`.
+   * Start watching a query function: run it, then keep its result current as
+   * local writes land and the server sends updates. Returns immediately with
+   * `status: "loading"`.
    *
-   * A function query (§6.11) takes its arguments, never the caller:
-   * `client.watch(openForMe)`. The caller is the connection.
+   * It takes its arguments, never the caller: `client.watch(openForMe)`. The
+   * caller is the connection.
    */
-  watch<E extends EntityDef, Sel, K extends (keyof E & string) | undefined>(
-    query: QueryBuilder<E, Sel, K>,
-  ): LiveQuery<E, Sel, K>;
   watch<Args extends object, Result>(
     query: FunctionQuery<Args, Result>,
     ...rest: Record<string, never> extends Args ? [args?: Args] : [args: Args]
   ): FunctionLive<Result>;
-  watch(
-    query: QueryBuilder<EntityDef, unknown, undefined> | FunctionQuery<object, unknown>,
-    args?: object,
-  ): LiveQuery<EntityDef, unknown, undefined> | FunctionLive<unknown> {
+  watch(query: FunctionQuery<object, unknown>, args?: object): FunctionLive<unknown> {
     this.#assertCurrent();
-    if (isFunctionQuery(query)) {
-      const live = new FunctionLive(this.#fnHost(), query, args ?? {});
-      this.#fnLives.add(live as FunctionLive<any>);
-      return live;
-    }
-    const live = new LiveQuery(this, query);
-    this.#live.add(live as AnyLiveQuery);
+    if (!isFunctionQuery(query)) throw new Error("watch() takes a query function: app.query(async (db, ctx, args) => ...).");
+    const live = new FunctionLive(this.#fnHost(), query, args ?? {});
+    this.#fnLives.add(live as FunctionLive<any>);
     return live;
   }
 
-  /** Called by LiveQuery.close(). */
-  release(live: AnyLiveQuery): void {
-    this.#live.delete(live);
-    this.#evict();
-  }
-
-  /**
-   * §7.6 — the cache holds exactly what the remaining live queries need. On every
-   * close, re-collect each survivor's triples against the local view (the same
-   * collector the server runs, §6) and drop the rest — closing the one unbounded
-   * growth on the client. Pushes for closed queries regrow it only until the
-   * next close; `evict()` is public for a manual sweep.
-   */
-  evict(): void {
-    this.#evict();
-  }
-
-  #evict(): void {
-    const view = this.#view();
-    const needed = new Set<string>();
-    for (const live of this.#live) {
-      for (const triple of collectPayloadTriples(view, toPayload(live.query))) {
-        needed.add(tripleKey(triple));
-      }
-    }
-    for (const key of this.#factRefs.keys()) needed.add(key);
-    const removed = this.#confirmed
-      .snapshot()
-      .filter((triple) => !needed.has(tripleKey(triple)));
-    if (removed.length === 0) return;
-    this.#applyConfirmed({ added: [], removed });
-    this.#persist();
-  }
-
-  /**
-   * Called by LiveQuery to fetch and cache its triples.
-   *
-   * SPEC §7.3 — how a snapshot relates to further deltas. Every state answer is
-   * STAMPED with the version it was computed at, and the rule is:
-   *
-   *   - A snapshot may only be applied if its version is AT OR BEYOND the cursor.
-   *     The stream and the request travel on different channels, so a pushed delta
-   *     can overtake an in-flight response — applying the older snapshot would
-   *     resurrect triples the delta already replaced. Stale → ask again; versions
-   *     only grow, so this converges.
-   *   - The CURSOR IS STREAM-OWNED once the cache holds anything. A mid-session
-   *     load never advances it: jumping the cursor over undelivered stream entries
-   *     would version-skip their removals, and an additive snapshot apply cannot
-   *     express "this triple is gone". Only an empty cache (fresh client, or just
-   *     after resync) takes the snapshot's version as its starting cursor.
-   */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  async load(query: QueryBuilder<any, any, any>): Promise<void> {
-    this.#assertCurrent();
-    const payload = toPayload(query);
-
-    for (let attempt = 0; ; attempt++) {
-      let response;
-      try {
-        response = await this.#transport.query({
-          kind: "query",
-          schema: this.#schemaHash,
-          payload,
-        });
-      } catch (cause) {
-        if (cause instanceof SchemaMismatchError) this.#outdate();
-        throw cause;
-      }
-
-      if (response.version >= this.#version) {
-        this.#applyConfirmed({ added: response.triples, removed: [] });
-        if (this.#version === 0 && response.version !== 0) {
-          this.#version = response.version;
-          this.#metaDirty = true;
-        }
-        this.#notify({ added: response.triples, removed: [] });
-        return;
-      }
-
-      if (attempt >= 4) {
-        throw new Error(
-          "Could not obtain a snapshot at or beyond the stream position.",
-        );
-      }
-    }
-  }
-
-  /**
-   * Re-run a declarative query against the local cache, or ask the server to run
-   * a function query once (§6.11): `await client.run(openForMe)`.
-   */
-  run<E extends EntityDef, Sel>(
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    query: QueryBuilder<E, Sel, any>,
-  ): EntityResult<E, Sel>[];
+  /** Ask the server to run a query function once (§6.11): `await client.run(openForMe)`. */
   run<Args extends object, Result>(
     query: FunctionQuery<Args, Result>,
     ...rest: Record<string, never> extends Args ? [args?: Args] : [args: Args]
   ): Promise<Result>;
-  run(
-    query: QueryBuilder<EntityDef, unknown, undefined> | FunctionQuery<object, unknown>,
-    args?: object,
-  ): EntityResult<EntityDef, unknown>[] | Promise<unknown> {
+  run(query: FunctionQuery<object, unknown>, args?: object): Promise<unknown> {
     this.#assertCurrent();
-    if (isFunctionQuery(query)) {
-      return this.#runFunction(query, args ?? {});
-    }
-    return runQuery(this.#view(), this.schema, query);
+    if (!isFunctionQuery(query)) throw new Error("run() takes a query function: app.query(async (db, ctx, args) => ...).");
+    return this.#runFunction(query, args ?? {});
   }
 
   async #runFunction(query: FunctionQuery<object, unknown>, args: object): Promise<unknown> {
@@ -1071,7 +896,6 @@ export class TripleClient {
       this.#holdFacts(diff.hold);
       live.facts = diff.next;
     }
-    if (this.#version === 0) this.#version = patch.cursor;
     this.#persist();
   }
 
@@ -1212,9 +1036,7 @@ export class TripleClient {
 
     // The server's delta, not ours: §9.1 may have derived removes we could not
     // see, and §10.6 may have appended visibility diffs our write caused — so
-    // notify for ITS predicates too, not only the pending delta's. The cursor is
-    // NOT advanced here (§7.3): our own echo arrives on the stream in order, and
-    // jumping past writes we have not yet received would skip their removals.
+    // notify for ITS predicates too, not only the pending delta's.
     this.#applyConfirmed(response.delta);
     this.#notify(response.delta);
     this.#drop(mutationId);
@@ -1428,12 +1250,6 @@ export class TripleClient {
     this.#notify(dropped!.delta);
   }
 
-  /**
-   * SPEC §6.4 — route a delta to the live queries it can possibly affect.
-   *
-   * A query is affected only if the delta touches one of its predicates, so an
-   * unrelated write costs one set lookup per live query rather than a re-run.
-   */
   /** Keys for "this attribute, on rows that match an equality". */
   #avaKeys(entity: string, attribute: string, delta: Delta): string[] {
     const keys: string[] = [];
@@ -1453,17 +1269,13 @@ export class TripleClient {
     return keys;
   }
 
-  #notify(delta: Delta, remote = false): void {
+  /**
+   * SPEC §6.4 — route a delta to the watches it can possibly affect: the ones
+   * whose read set holds one of its keys. An unrelated write costs a few map
+   * lookups, not a re-run.
+   */
+  #notify(delta: Delta): void {
     this.#persist();
-    const touched = new Set(
-      [...delta.added, ...delta.removed].map((triple) => triple[1]),
-    );
-    for (const live of this.#live) {
-      if (live.affectedBy(touched)) live.rematerialize();
-    }
-    // A remote commit is followed by the function result. `onLocal` ignores
-    // that delta, so matching every function live here is wasted work.
-    if (remote) return;
     const hit = new Set<FunctionLive<any>>();
     const profiling = profileOn();
     for (const change of writeChanges(delta)) {
@@ -1486,169 +1298,7 @@ export class TripleClient {
       const read = live.readSet();
       if (read && overlapsReadSet(read, delta)) hit.add(live);
     }
-    for (const live of hit) live.onLocal(delta, remote);
-  }
-}
-
-export type QueryStatus = "loading" | "ready" | "error" | "outdated";
-
-/**
- * One watched query. Owns its own results, status and subscribers (SPEC §7.5).
- *
- * Subscribing per query rather than per client is what makes §6.4 possible: the
- * client knows which predicates each query touches, so a delta wakes only the queries
- * that could have changed.
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type AnyLiveQuery = LiveQuery<any, any, any>;
-
-export class LiveQuery<
-  E extends EntityDef,
-  Sel,
-  K extends (keyof E & string) | undefined = undefined,
-> {
-  #client: TripleClient;
-  /** The built query — read by the client's eviction sweep (§7.6). */
-  readonly query: QueryBuilder<E, Sel, K>;
-  #predicates: Set<string>;
-  #listeners = new Set<(rows: EntityResult<E, Sel>[]) => void>();
-  /** Per-row fingerprints from the last run, for identity reuse (§11.4). */
-  #rows = new Map<string, { fingerprint: string; row: EntityResult<E, Sel> }>();
-  #sequence = "";
-  /** §6.6 — the last server fetch filled the window, so more rows may exist. */
-  #windowFull = false;
-  #refilling = false;
-
-  status: QueryStatus = "loading";
-  error?: Error;
-  /** Resolves when the first load settles. `await live.ready` before reading `data`. */
-  readonly ready: Promise<void>;
-  /** Current results. Synchronous, and empty until the first load completes. */
-  data: EntityResult<E, Sel>[] = [];
-
-  /**
-   * §6.6 — the keyset cursor for the NEXT page: the last row's (order value, id),
-   * ready for `.after(live.cursor)`. Undefined while the page is empty, and only
-   * on ordered queries — no order, no "after".
-   */
-  get cursor():
-    | (K extends keyof E & string
-        ? { value: ValueOfField<E[K]> | null; id: Id }
-        : never)
-    | undefined {
-    const order = this.query.window.order;
-    const last = this.data[this.data.length - 1];
-    if (order === undefined || last === undefined) return undefined;
-    const value = (last as Record<string, unknown>)[resultKey(order.predicate)];
-    return { value: value ?? null, id: last._id } as this["cursor"];
-  }
-
-  constructor(client: TripleClient, query: QueryBuilder<E, Sel, K>) {
-    this.#client = client;
-    this.query = query;
-    this.#predicates = queryPredicates(toPayload(query));
-    // Local-first: whatever the cache holds renders NOW — a hydrated client shows
-    // data before (or without) the network. The refresh runs behind it.
-    this.rematerialize(true);
-    this.ready = this.refresh();
-  }
-
-  /** §7.3 — the schema generation changed; only a refresh can help. */
-  markOutdated(): void {
-    this.status = "outdated";
-    this.#emit();
-  }
-
-  /** Re-fetch from the server. Called once on creation, and on epoch resync. */
-  async refresh(): Promise<void> {
-    if (this.status === "outdated") return;
-    try {
-      await this.#client.load(this.query);
-      this.status = "ready";
-      this.error = undefined;
-      // load() notifies every affected query, including this one, but a query whose
-      // result did not change would not have fired — so make sure we settle.
-      this.rematerialize(true);
-    } catch (cause) {
-      this.status = cause instanceof SchemaMismatchError ? "outdated" : "error";
-      this.error = cause instanceof Error ? cause : new Error(String(cause));
-      this.#emit();
-    }
-  }
-
-  /** Does this delta's predicate set overlap ours? (SPEC §6.4) */
-  affectedBy(predicates: ReadonlySet<string>): boolean {
-    for (const predicate of this.#predicates) {
-      if (predicates.has(predicate)) return true;
-    }
-    return false;
-  }
-
-  /**
-   * Re-run against the local cache and notify if the result actually changed.
-   *
-   * Rows keep their OBJECT IDENTITY across runs when their content is unchanged
-   * (§11.4): a UI keyed by row can `===`-skip untouched rows, so one todo's edit
-   * re-renders one todo. Change detection is per-row fingerprints plus the row
-   * sequence; real incremental maintenance is still deferred (SPEC §11.1).
-   */
-  rematerialize(force = false): void {
-    liveReruns++;
-    const fresh = this.#client.run(this.query);
-    const rows = new Map<string, { fingerprint: string; row: EntityResult<E, Sel> }>();
-    const sequence: string[] = [];
-    const next: EntityResult<E, Sel>[] = [];
-
-    for (const row of fresh) {
-      const fingerprint = JSON.stringify(row);
-      const previous = this.#rows.get(row._id);
-      const kept = previous && previous.fingerprint === fingerprint ? previous.row : row;
-      rows.set(row._id, { fingerprint, row: kept });
-      sequence.push(row._id + "\u0000" + fingerprint);
-      next.push(kept);
-    }
-
-    const signature = sequence.join("\n");
-    const changed = signature !== this.#sequence;
-    this.#rows = rows;
-    this.#sequence = signature;
-
-    // §6.6 — a live WINDOW refills itself: when rows fall out (a delete, an edit
-    // that re-sorts them away) the local cache cannot know what comes next, so if
-    // the server's last answer filled the window, ask again.
-    const limit = this.query.window.limit;
-    if (force) this.#windowFull = limit !== undefined && next.length >= limit;
-    else if (
-      limit !== undefined &&
-      next.length < limit &&
-      this.#windowFull &&
-      this.status === "ready" &&
-      !this.#refilling
-    ) {
-      this.#refilling = true;
-      void this.refresh().finally(() => (this.#refilling = false));
-    }
-
-    if (!force && !changed) return;
-    this.data = next;
-    this.#emit();
-  }
-
-  /** Called on every change, and once as soon as the first load lands. */
-  subscribe(listener: (rows: EntityResult<E, Sel>[]) => void): () => void {
-    this.#listeners.add(listener);
-    if (this.status === "ready") listener(this.data);
-    return () => this.#listeners.delete(listener);
-  }
-
-  /** Stop watching. The client may then evict triples nothing else needs. */
-  close(): void {
-    this.#listeners.clear();
-    this.#client.release(this as AnyLiveQuery);
-  }
-
-  #emit(): void {
-    for (const listener of this.#listeners) listener(this.data);
+    for (const live of hit) live.onLocal(delta);
   }
 }
 

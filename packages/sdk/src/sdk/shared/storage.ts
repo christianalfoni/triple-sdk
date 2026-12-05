@@ -45,19 +45,20 @@ export interface StorageAdapter {
    */
   sync?(): Promise<void>;
   /**
-   * Every entry with `version > since` — the catch-up primitive (SPEC §7.3).
+   * Every entry with `version > since`: the history the store is a fold of
+   * (SPEC §7.3).
    *
    * Returns NULL when `since` predates what the log still retains: how much
-   * history to keep is the implementation's choice, and a cursor from before the
-   * retention floor cannot be honestly extended. The caller must fall back to
-   * state — drop the cache and re-query the store.
+   * history to keep is the implementation's choice, and a range from before the
+   * retention floor cannot be honestly answered. The caller must fall back to
+   * state — read the store.
    */
   entriesSince(since: number): LogEntry[] | null;
   snapshot(): { version: number; triples: Triple[] };
   /**
    * §7.3 — forget log entries at or below `upTo`. The store IS the snapshot, so
-   * nothing is lost but replayability: a cursor from below the new floor gets
-   * NULL from `entriesSince` and resyncs from state. Optional — an adapter that
+   * nothing is lost but history: a version below the new floor gets NULL from
+   * `entriesSince`. Optional — an adapter that
    * never compacts just retains everything.
    */
   compact?(upTo: number): void;
@@ -171,8 +172,8 @@ export class MemoryStorage implements StorageAdapter {
 
   /**
    * Drop every entry at or below `upTo`. The state those entries folded into lives
-   * on in the store — compaction says "below here, the fold IS the record". Cursors
-   * from before the floor get NULL from entriesSince and must resync from state.
+   * on in the store — compaction says "below here, the fold IS the record". A
+   * version from before the floor gets NULL from entriesSince.
    */
   compact(upTo: number): void {
     const floor = Math.min(upTo, this.version);

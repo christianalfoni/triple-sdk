@@ -7,7 +7,6 @@
     "typecheck:bench": "pnpm --filter triple-sdk exec tsc -p ../../bench/compare/tsconfig.json",
     "smoke": "pnpm --filter triple-sdk smoke",
     "invariant": "pnpm --filter triple-sdk invariant",
-    "bench": "pnpm --filter triple-sdk bench",
     "hooks": "pnpm --filter triple-sdk hooks",
     "fn": "pnpm --filter triple-sdk fn",
     "security": "pnpm --filter triple-sdk security",

@@ -1,11 +1,11 @@
 /**
- * SPEC §7 — the fetch-native transport binding: the same four routes http.ts
+ * SPEC §7 — the fetch-native transport binding: the same routes http.ts
  * serves with node:http, spoken in Request/Response — which is what a
  * Cloudflare Worker (or any WinterCG runtime) hands us. `TripleServer` stays
  * transport-agnostic; this file, like http.ts, only translates.
  *
- * The delta stream stays SSE (a streamed Response): it keeps the CLIENT
- * identical across node and workers — HttpTransport already speaks it.
+ * The stream stays SSE (a streamed Response): it keeps the CLIENT identical
+ * across node and workers — HttpTransport already speaks it.
  */
 
 import type { TripleServer } from "./server.ts";
@@ -16,7 +16,6 @@ import type {
   FnRequestMessage,
   FnUnwatchMessage,
   MutateMessage,
-  QueryMessage,
   RoomMessage,
   TransactMessage,
 } from "../shared/protocol.ts";
@@ -56,9 +55,6 @@ export function createFetchHandler(server: TripleServer, resolveAuth: ResolveFet
       if (request.method === "POST" && route === "/mutate") {
         return json(200, await server.mutations.run((await request.json()) as MutateMessage, actor));
       }
-      if (request.method === "POST" && route === "/query") {
-        return json(200, server.query((await request.json()) as QueryMessage, actor));
-      }
       if (request.method === "POST" && route === "/transact") {
         return json(200, server.transact((await request.json()) as TransactMessage, actor));
       }
@@ -70,7 +66,7 @@ export function createFetchHandler(server: TripleServer, resolveAuth: ResolveFet
         return json(200, { ok: true });
       }
       if (request.method === "GET" && route === "/subscribe") {
-        return subscribe(server, actor, url);
+        return subscribe(server, actor);
       }
     } catch (cause) {
       if (cause instanceof SchemaMismatchError) {
@@ -86,9 +82,7 @@ export function createFetchHandler(server: TripleServer, resolveAuth: ResolveFet
 }
 
 /** SSE over a streamed Response. The DO stays pinned while the stream is open. */
-function subscribe(server: TripleServer, actor: Id, url: URL): Response {
-  const sinceParam = url.searchParams.get("since");
-  const since = sinceParam === null ? undefined : Number(sinceParam);
+function subscribe(server: TripleServer, actor: Id): Response {
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | undefined;
   let ping: ReturnType<typeof setInterval> | undefined;
@@ -103,7 +97,7 @@ function subscribe(server: TripleServer, actor: Id, url: URL): Response {
           clearInterval(ping);
         }
       };
-      unsubscribe = server.subscribe(actor, send, since);
+      unsubscribe = server.subscribe(actor, send);
       ping = setInterval(() => {
         try {
           controller.enqueue(encoder.encode(": ping\n\n"));

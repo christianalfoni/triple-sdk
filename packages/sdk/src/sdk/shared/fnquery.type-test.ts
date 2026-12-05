@@ -2,7 +2,7 @@
  * Type-level tests for SPEC §6.11 — `npm run typecheck` IS the assertion.
  */
 
-import { Query, type EntityRow, type FunctionQueryResult } from "./fnquery.ts";
+import { Query, type EntityRow, type FunctionQueryResult, type Selected } from "./fnquery.ts";
 import { Schema, type FieldBuilder } from "./schema.ts";
 import type { Ref } from "./types.ts";
 
@@ -36,6 +36,13 @@ type _updated = Expect<Equal<Row["updatedAt"], number>>;
 type _result = Expect<Equal<FunctionQueryResult<typeof openForMe>, { title: string }[]>>;
 
 export type _anchors = [_title, _note, _owner, _updated, _result, FieldBuilder<"string", false, false>];
+
+// `select` types a multiple field as an array and an optional one as `| undefined`.
+const Labelled = AppSchema.from({ labels: Schema.string().multiple(), note: Schema.string().optional() });
+type Picked = Selected<typeof Labelled, { labels: true; note: true }>;
+type _labels = Expect<Equal<Picked["labels"], string[]>>;
+type _pickedNote = Expect<Equal<Picked["note"], string | undefined>>;
+export type _selectAnchors = [_labels, _pickedNote];
 
 // A caller id is a string. The read coerces it to `{ id }` on a ref field.
 app.query(async (db, { auth }) => db.issues.where({ owner: auth?._id }));
