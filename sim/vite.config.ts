@@ -18,7 +18,8 @@ export default {
     outDir: resolve(here, "dist"),
     emptyOutDir: true,
     target: "node22",
-    minify: true,
+    // SIM_MINIFY=0 keeps names readable in a CPU profile.
+    minify: process.env.SIM_MINIFY !== "0",
     rollupOptions: { output: { entryFileNames: "client.mjs" } },
   },
   ssr: { noExternal: true, target: "node" },

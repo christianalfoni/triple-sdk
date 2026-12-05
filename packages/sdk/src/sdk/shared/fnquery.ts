@@ -1150,7 +1150,23 @@ class QueryDb {
     return this.#proxy(entity, subject, grouped);
   }
 
+  /**
+   * Rows loaded in this run, by id. A run reads one version of the store (the
+   * host runs it again if a write lands meanwhile), so a row read twice is
+   * the same row: a board of 1,300 issues read each one's owner, the same few
+   * hundred people, one SQLite read per issue.
+   */
+  readonly #loaded = new Map<string, Map<string, Triple[]>>();
+
   #load(subject: string): Map<string, Triple[]> {
+    const known = this.#loaded.get(subject);
+    if (known) return known;
+    const grouped = this.#loadFresh(subject);
+    this.#loaded.set(subject, grouped);
+    return grouped;
+  }
+
+  #loadFresh(subject: string): Map<string, Triple[]> {
     const triples = this.base.match([subject, undefined, undefined]);
     this.log.charge(triples.length);
     const grouped = new Map<string, Triple[]>();

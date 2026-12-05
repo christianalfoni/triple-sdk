@@ -5,6 +5,8 @@ x-sim: &sim
   build:
     context: ..
     dockerfile: sim/Dockerfile
+    args:
+      SIM_MINIFY: ${SIM_MINIFY:-1}
   image: triple-sim:local
   environment: &env
     CONDUCTOR: http://conductor:9000
@@ -43,6 +45,11 @@ services:
   gen:
     <<: *sim
     command: ["node", "--import", "tsx", "sim/gen.ts"]
+    environment:
+      <<: *env
+      NODE_OPTIONS: ${SIM_GEN_NODE_OPTIONS:-}
+    volumes:
+      - ./results:/results
     deploy:
       replicas: ${SIM_GENS:-4}
     depends_on: [server, conductor]

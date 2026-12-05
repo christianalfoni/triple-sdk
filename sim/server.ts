@@ -218,11 +218,13 @@ const audit = { checked: 0, skipped: 0, mismatches: [] as Awaited<ReturnType<typ
 void (async () => {
   await sleepUntil(at(TIMELINE.rampEnd));
   while (Date.now() < at(TIMELINE.check)) {
-    const report = await server.functions.audit(6);
+    // The audit recomputes runs from scratch on the server it is measuring:
+    // kept to a few a second so it does not become the load.
+    const report = await server.functions.audit(1);
     audit.checked += report.checked;
     audit.skipped += report.skipped;
     for (const mismatch of report.mismatches) if (audit.mismatches.length < 25) audit.mismatches.push(mismatch);
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await new Promise((resolve) => setTimeout(resolve, 1000 / Number(process.env.SIM_AUDITS_PER_S ?? 2)));
   }
 })();
 

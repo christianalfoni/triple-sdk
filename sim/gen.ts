@@ -16,6 +16,9 @@ import { getJson, postJson, waitUntil } from "./net.ts";
 // The production bundle, not the source: queries go out under the hashes the build stamped.
 const { startClient } = (await import(new URL("./dist/client.mjs", import.meta.url).href)) as { startClient: typeof StartClient };
 
+// Exit cleanly when the run is stopped, so a CPU profile (--cpu-prof) is written.
+process.on("SIGTERM", () => process.exit(0));
+
 const CONDUCTOR = process.env.CONDUCTOR ?? "http://conductor:9000";
 const SERVER = process.env.SIM_SERVER ?? "ws://server:8080/api/ws";
 const POWER_SHARE = Number(process.env.SIM_POWER_SHARE ?? 0.1);

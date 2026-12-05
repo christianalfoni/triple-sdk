@@ -10,7 +10,8 @@ RUN printf '{"type":"module","private":true}\n' > package.json \
 COPY packages/sdk/src /app/packages/sdk/src
 COPY packages/sdk/tsconfig.json /app/packages/sdk/tsconfig.json
 COPY sim /app/sim
-RUN TSX="node --import tsx" VITE="npx vite" sh sim/build.sh
+ARG SIM_MINIFY=1
+RUN SIM_MINIFY=$SIM_MINIFY TSX="node --import tsx" VITE="npx vite" sh sim/build.sh
 
 # One runtime image for the server, the load generators and the conductor.
 # Dependencies at the root: the SDK's sources resolve them by walking up, and

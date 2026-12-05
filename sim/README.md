@@ -9,9 +9,25 @@ every client ends up showing what the server says.
 pnpm sim                      # from the repo root; the report lands in sim/results/report.md
 SIM_CLIENTS=500 pnpm sim      # smaller
 SIM_SERVER_NODE_OPTIONS="--cpu-prof --cpu-prof-dir=/results" pnpm sim   # with a server CPU profile
+SIM_MINIFY=0 SIM_GEN_NODE_OPTIONS="--cpu-prof --cpu-prof-dir=/results" pnpm sim   # generator profiles, readable names
 ```
 
 Exits 0 when every check passes.
+
+## The app, built like production
+
+`sim/app` is the product as an app developer would write it: `schema.ts`,
+`queries.ts` (query functions and mutations), `client.ts` (the views and
+actions of a screen, without a DOM) and `server.ts` (the deployed server).
+`sim/build.sh` is the production build: `fn:extract` generates the server's
+registry (`app/registry.ts`) from `queries.ts`, and Vite with the
+`functionQueries()` plugin builds the client bundle (`dist/client.mjs`) with
+every query stamped by the same hash. The Docker image runs that build; the
+load generators start many instances of the bundle. Locally:
+`TSX="npx tsx" VITE="npx vite" sh sim/build.sh` from `packages/sdk`.
+
+`node --import tsx sim/runs.ts` (after a build) times one run of each query
+on the simulator's data, for quick work on query cost.
 
 ## What runs
 
