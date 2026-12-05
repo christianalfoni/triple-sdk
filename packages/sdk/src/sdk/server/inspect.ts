@@ -46,6 +46,13 @@ export type InspectEvent =
       from: string;
       to: string;
     }
+  | {
+      /** A run failed after a write (time or read budget, or the query threw); it keeps its last result and is retried. */
+      type: "fail";
+      execution: string;
+      hash: string;
+      message: string;
+    }
   | { type: "connect" | "disconnect"; connection: ConnectionId; actor: Id }
   | { type: "watch" | "unwatch"; connection: ConnectionId; actor: Id; hash: string; argsKey: string };
 

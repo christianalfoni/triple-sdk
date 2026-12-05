@@ -137,7 +137,7 @@ const SLICE_MS = 8;
 const UPDATE_STREAK = 8;
 
 export class FunctionQueryHost {
-  readonly stats = { runs: 0, matched: 0, delivered: 0, bytes: 0 };
+  readonly stats = { runs: 0, matched: 0, delivered: 0, bytes: 0, failed: 0 };
   readonly #limits: FnLimits;
   readonly #registry: QueryRegistry;
   readonly #execs = new Map<string, Exec>();
@@ -178,6 +178,7 @@ export class FunctionQueryHost {
     this.stats.matched = 0;
     this.stats.delivered = 0;
     this.stats.bytes = 0;
+    this.stats.failed = 0;
   }
 
   /** Resolves when every re-run scheduled by the writes so far has finished. */
@@ -294,7 +295,14 @@ export class FunctionQueryHost {
       }
       const version = this.server.storage.version;
       const answers = this.#answers(exec.facts, actor);
-      const out = await this.#execute(exec.query, exec.args, actor);
+      let out: RunOutcome;
+      try {
+        out = await this.#execute(exec.query, exec.args, actor);
+      } catch {
+        // Over its budget, most likely under load: nothing to compare.
+        report.skipped++;
+        continue;
+      }
       if (this.#inflight > 0 || this.server.storage.version !== version || this.#execs.get(exec.id) !== exec) {
         report.skipped++;
         continue;
@@ -472,7 +480,11 @@ export class FunctionQueryHost {
 
   afterWrite(delta: Delta, version: number): void {
     this.#inflight++;
-    void this.#afterWrite(delta, version).finally(() => {
+    void this.#afterWrite(delta, version)
+      // Each run's failure is handled where it happens. Anything else must
+      // not end the server: an unhandled rejection stops a Node process.
+      .catch((error: unknown) => this.#failed(undefined, error))
+      .finally(() => {
       this.#inflight--;
       if (this.#inflight === 0) {
         const resolve = this.#idleResolve;
@@ -510,7 +522,11 @@ export class FunctionQueryHost {
     this.server.flushPending?.();
     for (const exec of execs) {
       const started = performance.now();
-      await this.#rerun(exec, version, delta);
+      try {
+        await this.#rerun(exec, version, delta);
+      } catch (error) {
+        this.#failed(exec, error);
+      }
       tracePhase("rerun", performance.now() - started);
     }
   }
@@ -552,17 +568,21 @@ export class FunctionQueryHost {
         if (!exec || this.#execs.get(exec.id) !== exec) continue;
         if (this.#answers(exec.facts, actor) === exec.answers) continue;
         const match = this.#find(sub.query, sub.argsKey, actor);
-        if (exec.actors.size === 1 && (!match || match === exec)) {
-          // Their run alone, and nobody else's answers are theirs now: run it
-          // again as it stands, and send a patch.
-          // The write's own pass must not run it a second time. Its cache
-          // holds rows it could not see, never re-read since: start empty.
-          exec.cache = { lists: new Map(), rows: new Map() };
-          await this.#rerun(exec, version, delta);
-          this.#fresh.add(exec);
-          continue;
+        try {
+          if (exec.actors.size === 1 && (!match || match === exec)) {
+            // Their run alone, and nobody else's answers are theirs now: run it
+            // again as it stands, and send a patch.
+            // The write's own pass must not run it a second time. Its cache
+            // holds rows it could not see, never re-read since: start empty.
+            exec.cache = { lists: new Map(), rows: new Map() };
+            await this.#rerun(exec, version, delta);
+            this.#fresh.add(exec);
+            continue;
+          }
+          await this.#move(actor, sub, exec, version, true);
+        } catch (error) {
+          this.#failed(exec, error);
         }
-        await this.#move(actor, sub, exec, version, true);
       }
     }
   }
@@ -630,7 +650,16 @@ export class FunctionQueryHost {
     const count = from.actors.get(actor) ?? sub.count;
     this.#releaseFrom(from, actor, count);
     const existed = this.#find(sub.query, sub.argsKey, actor) !== undefined;
-    const to = await this.#ensure(sub.query, sub.args, sub.argsKey, actor, count);
+    let to: Exec;
+    try {
+      to = await this.#ensure(sub.query, sub.args, sub.argsKey, actor, count);
+    } catch (error) {
+      // Their new run failed. Not back on the old one: their answers no
+      // longer match it, and it may hold rows they may not see now. Try again.
+      sub.exec = undefined;
+      this.#replace(actor, sub, version);
+      throw error;
+    }
     if (fresh && !existed) this.#fresh.add(to);
     sub.exec = to;
     this.inspect?.({ type: "move", version, hash: from.hash, actor, from: from.id, to: to.id });
@@ -744,12 +773,81 @@ export class FunctionQueryHost {
     for (const { actor, count } of movers) {
       const sub = this.#subs.get(actor)?.get(`${from.query.hash}\u0000${from.argsKey}`);
       if (!sub) continue;
-      const to = await this.#ensure(from.query, from.args, from.argsKey, actor, count);
-      sub.exec = to;
-      this.inspect?.({ type: "move", version, hash: from.hash, actor, from: from.id, to: to.id });
-      this.#deliver(actor, to, resetMessage(to));
+      try {
+        const to = await this.#ensure(from.query, from.args, from.argsKey, actor, count);
+        sub.exec = to;
+        this.inspect?.({ type: "move", version, hash: from.hash, actor, from: from.id, to: to.id });
+        this.#deliver(actor, to, resetMessage(to));
+      } catch (error) {
+        sub.exec = undefined;
+        this.#replace(actor, sub, version);
+        this.#failed(undefined, error);
+      }
     }
   }
+
+  /** Put a caller whose move failed on a run again, after a pause, a few times. */
+  #replace(actor: Id, sub: Sub, version: number, attempt = 1): void {
+    if (attempt > 3) return;
+    this.hold();
+    const timer = setTimeout(() => {
+      this.unhold();
+      if (this.#subs.get(actor)?.get(`${sub.query.hash}\u0000${sub.argsKey}`) !== sub || sub.exec) return;
+      this.#ensure(sub.query, sub.args, sub.argsKey, actor, sub.count).then(
+        (to) => {
+          sub.exec = to;
+          this.inspect?.({ type: "move", version, hash: to.hash, actor, from: "", to: to.id });
+          this.#deliver(actor, to, resetMessage(to));
+        },
+        (error: unknown) => {
+          this.#failed(undefined, error);
+          this.#replace(actor, sub, version, attempt + 1);
+        },
+      );
+    }, 250 * 2 ** (attempt - 1));
+    void timer;
+  }
+
+  /**
+   * A run failed after a write: over its time or read budget, or the query
+   * threw. Its callers keep its last result; it is tried again from scratch
+   * after a pause, a few times, since a time budget is mostly missed under
+   * load. Counted in `stats.failed`.
+   */
+  #failed(exec: Exec | undefined, error: unknown): void {
+    this.stats.failed++;
+    const message = error instanceof Error ? error.message : String(error);
+    this.inspect?.({ type: "fail", execution: exec?.id ?? "", hash: exec?.hash ?? "", message });
+    if (!exec || this.#execs.get(exec.id) !== exec) return;
+    const attempt = (this.#retries.get(exec) ?? 0) + 1;
+    if (attempt > 3) {
+      this.#retries.delete(exec);
+      return;
+    }
+    this.#retries.set(exec, attempt);
+    this.hold();
+    const timer = setTimeout(() => {
+      this.unhold();
+      if (this.#execs.get(exec.id) !== exec) return;
+      exec.cache = { lists: new Map(), rows: new Map() };
+      this.#inflight++;
+      void this.#rerun(exec, this.server.storage.version, { added: [], removed: [] })
+        .then(() => this.#retries.delete(exec))
+        .catch((again: unknown) => this.#failed(exec, again))
+        .finally(() => {
+          this.#inflight--;
+          if (this.#inflight === 0) {
+            const resolve = this.#idleResolve;
+            this.#idleResolve = undefined;
+            resolve?.();
+          }
+        });
+    }, 250 * 2 ** (attempt - 1));
+    // Not unref'd: `idle()` waits for it, and it is bounded (three tries).
+    void timer;
+  }
+
+  readonly #retries = new WeakMap<Exec, number>();
 
   #affected(delta: Delta): Set<Exec> {
     const out = new Set<Exec>();

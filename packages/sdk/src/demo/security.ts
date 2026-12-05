@@ -1354,6 +1354,51 @@ async function testSharingDecidedByRun(): Promise<void> {
 }
 
 /**
+ * A re-run that fails after a write (over its time budget, or the query
+ * throws) must not take the server down. The re-runs after a write were
+ * started without a handler, so the first one that threw ended the process.
+ * Now the run keeps its last result, is retried, and the next write updates
+ * it as usual.
+ */
+async function testFailedRerunKeepsServing(): Promise<void> {
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => {
+    const rows = await db.issues.where({ title: Fn.not("") });
+    if (rows.some((row) => row.title === "boom")) throw new Error("boom");
+    return rows.map((row) => row.title).sort();
+  });
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const seed = server.transaction();
+  seed.edit(Issue, "issue_1").title = "A";
+  server.commit(seed);
+  let last: unknown;
+  const send = (message: StreamMessage) => {
+    if (message.kind === "fn" && (message as { result?: unknown }).result !== undefined) last = (message as { result?: unknown }).result;
+  };
+  server.subscribe("user_a", send);
+  await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true }, "user_a", send);
+  const crashed: unknown[] = [];
+  const onUnhandled = (reason: unknown) => crashed.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  const boom = server.transaction();
+  boom.edit(Issue, "issue_1").title = "boom";
+  server.commit(boom);
+  await server.functions.idle();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  check("a re-run that throws does not end the server", crashed.length === 0, String(crashed[0]));
+  check("…it is counted as failed", server.functions.stats.failed >= 1, String(server.functions.stats.failed));
+  const fine = server.transaction();
+  fine.edit(Issue, "issue_1").title = "B";
+  server.commit(fine);
+  await server.functions.idle();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  check("…and the next write updates the watch", JSON.stringify(last) === JSON.stringify(["B"]), JSON.stringify(last));
+  process.off("unhandledRejection", onUnhandled);
+}
+
+/**
  * The schema hash must not depend on what compiled the SDK. A rule is hashed
  * as text; one hashed by its own source read differently under tsx (spaces
  * stripped) and Vite (spaces kept), so a tsx server froze every browser
@@ -2374,6 +2419,7 @@ export async function testSecurity(): Promise<void> {
   await testPerConnectionUpdates();
   await testDeferredFlush();
   await testSharingDecidedByRun();
+  await testFailedRerunKeepsServing();
   await testSchemaHashIgnoresCompiler();
   await testInspect();
   await testDisconnectReleases();

@@ -253,10 +253,16 @@ export class WebSocketTransport implements Transport {
   }
 
   async fnUnwatch(message: FnUnwatchMessage): Promise<void> {
-    // Offline, the server released every watch when the socket closed.
+    // Offline, the server released every watch when the socket closed. So
+    // does a socket that fails: there is nothing to unwatch on, and no reason
+    // to fail the caller.
     if (this.#stopped) return;
-    const socket = await this.#open();
-    socket.send(JSON.stringify({ op: "unwatch", body: message }));
+    try {
+      const socket = await this.#open();
+      socket.send(JSON.stringify({ op: "unwatch", body: message }));
+    } catch {
+      // Released with the connection.
+    }
   }
 
   mutate(message: MutateMessage): Promise<AckMessage | RejectMessage> {
@@ -410,6 +416,9 @@ export class WebSocketTransport implements Transport {
         if (opened && current) this.#reconnect();
       });
     });
+    // Whoever asked handles a failure; this keeps one nobody waits on from
+    // becoming an unhandled rejection, which ends a Node process.
+    opening.catch(() => {});
     this.#opening = opening;
     return opening;
   }
