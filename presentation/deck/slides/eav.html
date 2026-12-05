@@ -1,0 +1,32 @@
+<section id="eav">
+<h2>EAV: everything about one entity</h2>
+<div class="cols" style="grid-template-columns: auto 1fr; gap: 64px;">
+<table class="table mono tight">
+<thead><tr><th>entity</th><th>attribute</th><th>value</th></tr></thead>
+<tbody>
+<tr data-on="1"><td class="e-col">issue_17</td><td>issue/createdAt</td><td class="v-col">1796374800000</td></tr>
+<tr data-on="1"><td class="e-col">issue_17</td><td>issue/labels</td><td class="v-col">"auth"</td></tr>
+<tr data-on="1"><td class="e-col">issue_17</td><td>issue/labels</td><td class="v-col">"bug"</td></tr>
+<tr data-on="1"><td class="e-col">issue_17</td><td>issue/owner</td><td class="v-col">{ _id: "user_ada" }</td></tr>
+<tr data-on="1"><td class="e-col">issue_17</td><td>issue/status</td><td class="v-col">"open"</td></tr>
+<tr data-on="1"><td class="e-col">issue_17</td><td>issue/team</td><td class="v-col">{ _id: "team_web" }</td></tr>
+<tr data-on="1"><td class="e-col">issue_17</td><td>issue/title</td><td class="v-col">"Fix login"</td></tr>
+<tr data-on="2"><td class="e-col">member_bea</td><td>member/team</td><td class="v-col">{ _id: "team_web" }</td></tr>
+<tr data-on=""><td class="e-col">member_bea</td><td>member/user</td><td class="v-col">{ _id: "user_bea" }</td></tr>
+</tbody>
+</table>
+<div class="swap" style="align-self: center;">
+<div class="si vstack" data-on="1"><div class="lookup"><span class="ix">EAV</span>issue_17 · *</div><div class="say">the whole row</div></div>
+<div class="si vstack" data-on="2"><div class="lookup"><span class="ix">EAV</span>member_bea · member/team</div><div class="say">→ <span class="m">team_web</span></div></div>
+</div>
+</div>
+<aside>
+The same triples, kept sorted by entity, then attribute, then value. That ordering is the EAV index. In the code it is a nested map, entity → attribute → set of values (shared/store.ts calls it SPO). On the server it is a SQLite index on the same columns.
+
+[click 1] Ask for "issue_17, any attribute". Because the table is sorted by entity first, every triple of issue_17 sits together: one range, one scan. That is how a row is loaded: one EAV scan gives you every field of the entity.
+
+[click 2] Ask for one entity and one attribute: member_bea's team. A longer prefix, a smaller range: exactly one triple, the ref to team_web. This lookup comes back when we talk about roles: it is one hop of "is Bea on this issue's team?".
+
+Notice what we did not do: we did not declare an index for issues or one for members. This one sorted order serves every model, because every model is the same three columns.
+</aside>
+</section>

@@ -1,0 +1,37 @@
+<section id="wake">
+<h2>A write wakes only the runs that read it</h2>
+<div class="cols" style="grid-template-columns: 640px 1fr; gap: 56px; align-items: start;">
+<div class="panel" style="gap: 24px;">
+<div class="ph">Ada's read set</div>
+<div class="lookup" style="font-size: 30px;" data-on="3">issue/team = team_web</div>
+<div class="lookup" style="font-size: 30px;" data-on="1">issue/team = team_web · title</div>
+<div class="lookup" style="font-size: 30px;" data-on="">issue/team = team_web · status</div>
+</div>
+<table class="table mono" style="font-size: 28px;">
+<thead><tr><th>write</th><th>run</th></tr></thead>
+<tbody>
+<tr data-from="1" data-on="1"><td>issue_17 · title → "Fix login flow"</td><td><span class="chip amber">re-run</span></td></tr>
+<tr data-from="2" data-on="2"><td>issue_17 · labels + "urgent"</td><td><span class="chip">skip</span></td></tr>
+<tr data-from="3" data-on="3"><td>issue_19 · team = team_web</td><td><span class="chip amber">re-run</span></td></tr>
+<tr data-from="4" data-on="4"><td>issue_40 · status → "done"</td><td><span class="chip">skip</span></td></tr>
+</tbody>
+</table>
+</div>
+<aside>
+On the left, the three keys Ada's run recorded. On the right, writes arrive one at a time. A write is a set of triples added and removed, so for each one the server asks: does any changed triple fall inside one of these prefixes? That is a hash lookup per key shape, not a scan of subscribers.
+
+[click 1] Ada renames issue_17 to "Fix login flow" (she is the owner; Bea could not). The changed triple is issue_17, issue/title. issue_17 has team_web, so it is inside "title of the rows where team = team_web". The run is affected: re-run.
+
+[click 2] Someone adds the label "urgent" to issue_17. Same row, but the attribute is labels, and Ada's function never read labels. No key matches. Nothing re-runs, nothing is sent. Field-level precision comes for free, because a field is an attribute and an attribute is part of every key.
+
+[click 3] A new issue, issue_19, is created in team_web. Its triple issue/team = team_web lands inside the first key, the equality scan. Re-run, and the list grows. This is why the key names the prefix and not the rows it found.
+
+[click 4] On Cal's team, issue_40 is closed: a status write. Ada's run did read status, but only scoped to rows with team = team_web. issue_40's team is team_ios, so the scoped key does not match. Skip.
+
+The measurement behind this, from docs/performance.md (in-process, single machine, order of magnitude): 1,000 subscribers to a function that only read status; a title write: 0 re-runs, 0.03 ms. And for two equalities in one where, team and status, scoping the second key to the first took a status write on a 20-team dataset from 20 re-runs to 1.
+
+One more rule: writing the value that is already stored is not a write at all. The lookup does not even run.
+
+And the client keeps the same index over its own local watches, so an optimistic write on the device also re-runs only the local watches whose keys it touches.
+</aside>
+</section>

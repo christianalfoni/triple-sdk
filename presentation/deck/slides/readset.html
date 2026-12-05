@@ -1,0 +1,38 @@
+<section id="readset">
+<h2>A run records what it read</h2>
+<div class="cols" style="grid-template-columns: 660px 1fr; gap: 56px;">
+<div class="code big-code">
+<span class="ln">db.issues</span>
+<span class="ln" data-on="1">  .where({ team: args.team })</span>
+<span class="ln">  .select({</span>
+<span class="ln" data-on="2">    title: <span class="k">true</span>,</span>
+<span class="ln" data-on="3">    status: <span class="k">true</span>,</span>
+<span class="ln">  })</span>
+</div>
+<div class="panel" style="gap: 26px;">
+<div class="ph">Read set</div>
+<div class="lookup" style="font-size: 30px;" data-from="1" data-on="1"><span class="ix ave">AVE</span>issue/team = team_web <span class="chip blue" style="font-size: 26px;">issue_17, issue_18</span></div>
+<div class="lookup" data-from="2" data-on="2" style="padding-left: 104px; font-size: 30px;">issue/team = team_web · title</div>
+<div class="lookup" data-from="3" data-on="3" style="padding-left: 104px; font-size: 30px;">issue/team = team_web · status</div>
+</div>
+</div>
+<aside>
+This is the central idea. While the function runs, db is not a plain database handle: it records every index prefix the function touches. That list is the run's read set.
+
+Ada's watch, teamIssues with team = team_web.
+
+[click 1] where({ team }) is the AVE lookup issue/team = team_web. It finds issue_17 and issue_18. The run records the prefix it scanned: "issue/team = team_web". Note what that key means: not "these two rows" but "the set of issues whose team is team_web". A new issue created in team_web lands inside that prefix.
+
+[click 2] The function reads title on those rows. The run records "title, of the rows where issue/team = team_web". One key for the whole find, not one per row, so a 500-row list is still a handful of keys.
+
+[click 3] Same for status.
+
+That's it. The result goes back, two rows with a title and a status. The read set stays with the run. What it did not read is just as important: labels, owner, createdAt. The select did not name them, so they are not fetched and not in the read set.
+
+The full set of key shapes, from packages/sdk/src/sdk/shared/fnquery.ts: an entity (a whole row enumerated); an entity and attribute (one field of one row); an attribute and value (an equality scan); an attribute of the rows matching an equality (what we have here); a range on one attribute; and the whole attribute, used when a read set grows past 256 keys and is widened. Widening can wake a run that did not need it; it can never miss one that did.
+
+Why this only works because of triples: every read is a prefix of EAV or AVE, so every read has a precise, small name. In a row store, "what did this query read?" is a hard question. Here it is the list of prefixes the function asked for.
+
+Next slide: what that buys us when somebody writes.
+</aside>
+</section>

@@ -1,0 +1,29 @@
+<section id="noindex">
+<h2>Every read is a prefix of one of the two</h2>
+<table class="table" style="font-size: 38px;">
+<thead><tr><th>the app asks</th><th>index</th><th>prefix</th></tr></thead>
+<tbody>
+<tr><td class="mono" style="font-size: 34px;">db.issues.get(id)</td><td><span class="ix">EAV</span></td><td class="mono" style="font-size: 34px;">issue_17</td></tr>
+<tr><td class="mono" style="font-size: 34px;">where({ team })</td><td><span class="ix ave">AVE</span></td><td class="mono" style="font-size: 34px;">issue/team = team_web</td></tr>
+<tr><td class="mono" style="font-size: 34px;">team.members</td><td><span class="ix ave">AVE</span></td><td class="mono" style="font-size: 34px;">member/team = team_web</td></tr>
+<tr><td class="mono" style="font-size: 34px;">where({ createdAt: { gte } })</td><td><span class="ix ave">AVE</span></td><td class="mono" style="font-size: 34px;">issue/createdAt ≥ t</td></tr>
+</tbody>
+</table>
+<div class="say">No index declarations. Any model, any query.</div>
+<aside>
+This is the first "why it is general".
+
+Every kind of read the query API has turns into a prefix of one of the two sorted orders:
+- A point get by id is an EAV prefix: the entity.
+- An equality in a where is an AVE prefix: attribute and value.
+- Following a reverse relation, team.members, is also an AVE prefix: member/team = this team.
+- A range, createdAt greater than or equal to t, is a range inside the AVE keys of one attribute.
+- Following a ref forward is an EAV lookup of the ref's id.
+
+In a table database you add an index per query shape you care about, per table. Here, because every model is the same three columns, the two indexes already cover every model and every query shape the API can express. Adding a model or a new query never needs a migration to add an index.
+
+Being honest about the limit (docs/performance.md): a where with two equalities picks the one with fewer rows, using the store's counts, and checks the other on those rows. Two common values with no rare side, like status = open and priority = p0 across every team, still has to read a lot. The docs say only a maintained composite index would help that, at a cost on every write.
+
+And there is a second reason these prefixes matter, which is the heart of the talk: a prefix is not just how we read, it is also a precise name for what we read. Keep that in mind for queries.
+</aside>
+</section>

@@ -2,7 +2,27 @@
  "v": 5,
  "title": "Triple SDK",
  "order": [
-  "title"
+  "cover",
+  "goal",
+  "cast",
+  "triple",
+  "row",
+  "eav",
+  "ave",
+  "noindex",
+  "schema",
+  "roles",
+  "rules",
+  "query",
+  "readset",
+  "wake",
+  "mutation",
+  "optimistic",
+  "shared",
+  "fanout",
+  "cache",
+  "numbers",
+  "why"
  ],
  "faces": {
   "space-grotesk": {

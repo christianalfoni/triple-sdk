@@ -1,0 +1,34 @@
+<section id="mutation">
+<h2>A mutation is a function too</h2>
+<div class="code" style="font-size: 25px;">
+<span class="ln"><span class="k">export const</span> addIssue = app.mutation(</span>
+<span class="ln">  <span class="k">async</span> (db, _ctx, args: { title: string; team: Ref&lt;<span class="k">typeof</span> Team&gt;; owner: Ref&lt;<span class="k">typeof</span> User&gt; }) =&gt; {</span>
+<span class="ln">    <span class="k">const</span> issue = <span class="k">await</span> db.issues.create({</span>
+<span class="ln">      title: args.title,</span>
+<span class="ln">      status: <span class="s">"open"</span>,</span>
+<span class="ln">      owner: args.owner,</span>
+<span class="ln">      team: args.team,</span>
+<span class="ln">      createdAt: db.now(),</span>
+<span class="ln">    });</span>
+<span class="ln">    <span class="k">return</span> issue._id;</span>
+<span class="ln">  },</span>
+<span class="ln">);</span>
+<span class="ln"> </span>
+<span class="ln"><span class="k">await</span> client.mutate(addIssue, { title: <span class="s">"Ship it"</span>, team, owner: ada });</span>
+</div>
+<aside>
+Writes are functions as well, registered and hashed like queries. This one creates an issue.
+
+db here is the mutation's db: the same model names as a query (db.issues), plus create, update and remove, plus two helpers:
+- db.issues.create mints the new row's id. It does not ask the server for one.
+- db.now() gives the time for this run.
+
+The app calls client.mutate(addIssue, args). The same function then runs twice: first on the device, for the optimistic paint, and then on the server, inside one transaction, which is the run that is stored.
+
+For that to work, both runs must agree on the things a function would normally make up: the new id, and the time. That is the seed. The next slide follows one call through.
+
+Access applies here too: create falls back to the update rule, which is owner, and a create is judged on the row as it lands. So Ada can create an issue with herself as owner; she cannot create one owned by Bea.
+
+A mutation is a transaction: mutations run one at a time per workspace, so a check like "at most five open issues each" inside the function holds. One workspace is one writer, a SQLite file or one Cloudflare Durable Object.
+</aside>
+</section>

@@ -1,0 +1,39 @@
+<section id="roles">
+<h2>A role is a path to the signed-in user</h2>
+<div class="code big-code">
+<span class="ln"><span class="k">const</span> Issue = AppSchema.from({ … })</span>
+<span class="ln">  .roles({ owner: <span class="s">"owner.auth"</span>, teammate: <span class="s">"<span data-on="4 5">team</span>.<span data-on="3 5">members</span>.<span data-on="2 5">user</span>.<span data-on="1 5">auth</span>"</span> })</span>
+</div>
+<table class="table mono" style="font-size: 30px;">
+<thead><tr><th>index</th><th>lookup</th><th>finds</th></tr></thead>
+<tbody>
+<tr data-from="1" data-on="1"><td><span class="ix ave">AVE</span></td><td>user/auth = $Auth_bea</td><td class="e-col">user_bea</td></tr>
+<tr data-from="2" data-on="2"><td><span class="ix ave">AVE</span></td><td>member/user = user_bea</td><td class="e-col">member_bea</td></tr>
+<tr data-from="3" data-on="3"><td><span class="ix">EAV</span></td><td>member_bea · member/team</td><td class="e-col">team_web</td></tr>
+<tr data-from="4" data-on="4"><td><span class="ix">EAV</span></td><td>issue_17 · issue/team</td><td class="e-col">team_web <span class="chip ok">Bea is a teammate</span></td></tr>
+<tr data-from="5" data-on="5"><td></td><td>the same walk for Cal</td><td class="e-col">team_ios <span class="chip no">Cal is not</span></td></tr>
+</tbody>
+</table>
+<aside>
+Access is declared on the model, as roles. A role is a path of field names that ends on the signed-in user's auth row.
+
+"owner.auth": follow the issue's owner ref to a user, then that user's auth ref. The role holds when that is the caller.
+"team.members.user.auth": follow the issue's team, then the team's members (the reverse relation), then each member's user, then that user's auth. The role holds when the caller is at the end of any of those paths.
+
+How is that checked? Not by loading the team and scanning it. The engine walks the path backwards, starting from the caller, and every hop is one of our two index lookups. Here is Bea, asking about issue_17.
+
+[click 1] Start from what the connection knows: Bea's auth id, $Auth_bea. AVE lookup: which user row has auth = $Auth_bea? user_bea. That is the last segment of the path, auth.
+
+[click 2] Next segment back, user. AVE lookup: which member rows have user = user_bea? member_bea. If Bea were on three teams, this would find three member rows.
+
+[click 3] Next, members. That is the reverse relation, so going backwards we read the ref stored on the member row. EAV lookup: member_bea's team: team_web. That set, {team_web}, is Bea's teams for this role. It is computed once per caller and reused for every row of the query.
+
+[click 4] Now the row itself, forwards: issue_17's team, one EAV lookup: team_web. It is in Bea's set, so Bea holds the teammate role on issue_17.
+
+[click 5] Cal, the same walk: $Auth_cal to user_cal to member_cal to team_ios. issue_17's team is team_web, not in his set. Cal does not hold the role.
+
+Why paths, and not an arbitrary function like "(user, row) => ..."? Two reasons, both coming up. First, a path is just index lookups, so it is cheap and the engine knows exactly which triples a role depends on. Second, the engine can compare two callers: Ada's walk also ends at {team_web}, so Ada and Bea get the same answer for every team_web row. That is what lets them share one query run, later in the talk.
+
+The backwards walk is anchorIds in packages/sdk/src/sdk/shared/access.ts. A path that does not end on $Auth is a type error, and the server refuses it when it starts.
+</aside>
+</section>

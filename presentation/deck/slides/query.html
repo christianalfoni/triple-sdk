@@ -1,0 +1,33 @@
+<section id="query">
+<h2>A query is a function</h2>
+<div class="code">
+<span class="ln"><span class="k">export const</span> teamIssues = app.query(<span class="k">async</span> (db, _ctx, args: { team: Ref&lt;<span class="k">typeof</span> Team&gt; }) =&gt;</span>
+<span class="ln">  db.issues.where({ team: args.team }).select({ title: <span class="k">true</span>, status: <span class="k">true</span> }),</span>
+<span class="ln">);</span>
+</div>
+<div class="flow">
+<div class="panel"><div class="ph">Ada's device</div><div class="pm">runs teamIssues</div></div>
+<div class="to">→</div>
+<div class="wire"><span class="k">hash</span>: <span class="s">"7c2e91…"</span>
+<span class="k">args</span>: { team: { _id: <span class="s">"team_web"</span> } }</div>
+<div class="to">→</div>
+<div class="panel"><div class="ph">Server</div><div class="pm">runs teamIssues</div></div>
+</div>
+<aside>
+A query is a plain async function. No query language, no resolvers. db.issues.where is the AVE lookup we saw; select names the fields we want.
+
+This one returns every issue of a team, with its title and status. Ada watches it with { team: team_web }: client.watch(teamIssues, { team }).
+
+Where does it run? Both places, the same code.
+- On Ada's device, against the triples her device already holds. That is what lets a screen paint before the network answers.
+- On the server, where it is the authority, against the full database, filtered by the rules for the caller.
+
+What goes over the wire is not the source. At build time a Vite plugin hashes each function from its syntax tree (comments and whitespace ignored) and the server registers the same functions under those hashes. The client sends the hash and the arguments. The server runs only functions it registered; an unknown hash is an error. (The hash on the slide is illustrative.)
+
+Two details on the signature:
+- The second parameter is the context; it holds auth, the signed-in caller. This query names it _ctx and never uses it. That matters: a function that may read auth is run separately per caller. One that does not can be shared between callers. More on that in the sync section.
+- The return value has to be JSON.
+
+Next: what happens inside one run. This is the key idea of the talk.
+</aside>
+</section>

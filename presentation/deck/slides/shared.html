@@ -1,0 +1,29 @@
+<section id="shared">
+<h2>Same answer, one run</h2>
+<div class="say">one run per <span class="m a">hash</span> + <span class="m a">args</span> + <span class="m a">access class</span></div>
+<table class="table" style="font-size: 32px;">
+<thead><tr><th></th><th>args</th><th>access class</th><th>run</th></tr></thead>
+<tbody>
+<tr data-from="1" data-on="1"><td class="name">Ada</td><td class="mono">team_web</td><td class="mono">teams: team_web</td><td><span class="chip amber">A · new run</span></td></tr>
+<tr data-from="2" data-on="2"><td class="name">Bea</td><td class="mono">team_web</td><td class="mono">teams: team_web</td><td><span class="chip amber">A · joins</span></td></tr>
+<tr data-from="3" data-on="3"><td class="name">Cal</td><td class="mono">team_ios</td><td class="mono">teams: team_ios</td><td><span class="chip amber">B · new run</span></td></tr>
+</tbody>
+</table>
+<aside>
+Now the sync side, on the server. Ada, Bea and Cal all open the team screen, which watches teamIssues.
+
+The server does not run a query per connection. It runs one execution per key, and the key is three things: the function's hash, the arguments, and the caller's access class. The access class is what the roles resolve to for that caller: for a membership role like teammate, it is the set of teams the backwards walk found; it also includes the auth fields roles use, like isAdmin, which is false for all three here.
+
+[click 1] Ada watches teamIssues for team_web. Her walk, $Auth_ada to user_ada to member_ada, ends at {team_web}. No execution has that key yet, so the server runs the function: execution A.
+
+[click 2] Bea watches the same function with the same arguments. Her walk also ends at {team_web}. Same key, so she joins execution A: no new run, and she is handed A's cached result. Nobody else is notified that she joined.
+
+[click 3] Cal watches teamIssues for his own team, team_ios. Different arguments, different class: execution B.
+
+Why this is safe: two callers with the same class get the same answer from the rules for every row, because the rules only look at roles, and the roles only depend on the class. That is the payoff of declaring roles as paths: the engine can prove two callers equivalent by comparing their walks. An arbitrary function "(user, row) => boolean" could not be compared, so it would need one run per caller.
+
+What does not share: a function that may read auth from its context is keyed by the caller as well (teamIssues names it _ctx and never uses it, so it shares). A direct role like owner.auth in a read list makes queries that can reach that model per caller.
+
+The measurement (docs/performance.md, in-process, order of magnitude): 1,000 subscribers across 20 teams, a title write on one team. Membership role: 1 re-run, 2.57 ms. The same rule written as an older per-caller closure: 50 re-runs, one per member of that team, 24.15 ms.
+</aside>
+</section>

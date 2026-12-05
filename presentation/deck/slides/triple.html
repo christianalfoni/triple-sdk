@@ -1,0 +1,20 @@
+<section id="triple">
+<h2>The atom</h2>
+<div class="vstack" style="gap: 20px;">
+<div class="triple-label" style="gap: 0; padding-left: 66px;"><span style="width: 478px;">entity</span><span style="width: 593px;">attribute</span><span>value</span></div>
+<div class="triple"><span class="p">[</span><span class="e">"issue_17"</span><span class="p">,</span><span class="at">"issue/title"</span><span class="p">,</span><span class="v">"Fix login"</span><span class="p">]</span></div>
+</div>
+<aside>
+This is the only thing the database stores. One fact: entity issue_17, attribute issue/title, value "Fix login".
+
+In the code it is literally a three-element array (packages/sdk/src/sdk/shared/types.ts):
+  type Triple = [subject: Id, predicate: Id, object: Value];
+The code calls the positions subject, predicate, object. In this talk I say entity, attribute, value, because that is what the index names, EAV and AVE, use.
+
+The attribute is namespaced by the model: "issue/title" is the field title on the model registered as issue. The namespace comes from the key you give the model when you build the schema; we see that on the schema slide.
+
+A value is a string, number or boolean, a reference to another entity, or a small object value that is replaced whole.
+
+There are no tables and no columns. A row is all the triples that share an entity id. Next slide: watch a row turn into triples.
+</aside>
+</section>

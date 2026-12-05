@@ -1,0 +1,41 @@
+<section id="row">
+<h2>A row becomes triples</h2>
+<div class="cols" style="grid-template-columns: 600px 1fr; align-items: start;">
+<div class="code">
+<span class="ln"><span class="k">const</span> issue = {</span>
+<span class="ln" data-on="1">  _id: <span class="s">"issue_17"</span>,</span>
+<span class="ln" data-on="1">  title: <span class="s">"Fix login"</span>,</span>
+<span class="ln" data-on="2">  status: <span class="s">"open"</span>,</span>
+<span class="ln" data-on="2">  createdAt: 1796374800000,</span>
+<span class="ln" data-on="3">  labels: [<span class="s">"bug"</span>, <span class="s">"auth"</span>],</span>
+<span class="ln" data-on="4">  owner: ada,</span>
+<span class="ln" data-on="4">  team: web,</span>
+<span class="ln">};</span>
+</div>
+<table class="table mono tight">
+<thead><tr><th>entity</th><th>attribute</th><th>value</th></tr></thead>
+<tbody>
+<tr data-from="1" data-on="1"><td class="e-col">issue_17</td><td>issue/title</td><td class="v-col">"Fix login"</td></tr>
+<tr data-from="2" data-on="2"><td class="e-col">issue_17</td><td>issue/status</td><td class="v-col">"open"</td></tr>
+<tr data-from="2" data-on="2"><td class="e-col">issue_17</td><td>issue/createdAt</td><td class="v-col">1796374800000</td></tr>
+<tr data-from="3" data-on="3"><td class="e-col">issue_17</td><td>issue/labels</td><td class="v-col">"bug"</td></tr>
+<tr data-from="3" data-on="3"><td class="e-col">issue_17</td><td>issue/labels</td><td class="v-col">"auth"</td></tr>
+<tr data-from="4" data-on="4"><td class="e-col">issue_17</td><td>issue/owner</td><td class="v-col">{ _id: "user_ada" }</td></tr>
+<tr data-from="4" data-on="4"><td class="e-col">issue_17</td><td>issue/team</td><td class="v-col">{ _id: "team_web" }</td></tr>
+</tbody>
+</table>
+</div>
+<aside>
+On the left, issue_17 the way the app thinks of it: an object. On the right, an empty table with three columns: entity, attribute, value. That table is the whole database.
+
+[click 1] The id and the title. The _id is not stored as a field of its own: it becomes the entity column of every triple of this row. The title becomes one triple: issue_17, issue/title, "Fix login". The attribute is the model name plus the field name.
+
+[click 2] Status and createdAt. Every scalar field works the same way: one field, one triple. (createdAt is a timestamp in milliseconds; the value here is illustrative.)
+
+[click 3] A list. labels has two items, so it becomes two triples with the same entity and attribute: one for "bug", one for "auth". There is no array value in the store. In the in-memory store this is literally a set of values under (issue_17, issue/labels). In the schema this is Schema.string().multiple().
+
+[click 4] References. owner is Ada's user row, team is the Web team. A reference is stored as the target's id and nothing else: { _id: "user_ada" }. Ada's name is not copied here; it lives in Ada's own triples. The SDK accepts a string id or any object with an _id when you write a ref, and stores { _id } only.
+
+So a row is not a thing in the database. It is just "every triple whose entity is issue_17". Every model, users, teams, memberships, lands in this same three-column table. Hold on to that: because every model has the same shape, two indexes are enough for all of them. Next slide.
+</aside>
+</section>

@@ -1,0 +1,31 @@
+<section id="rules">
+<h2>Rules name the roles</h2>
+<div class="code big-code">
+<span class="ln">  .rules({</span>
+<span class="ln" data-on="1">    read: [<span class="s">"teammate"</span>],</span>
+<span class="ln" data-on="2">    update: [<span class="s">"owner"</span>],</span>
+<span class="ln" data-on="3">    fields: { status: { write: [<span class="s">"owner"</span>, <span class="s">"teammate"</span>] } },</span>
+<span class="ln">  })</span>
+</div>
+<table class="table">
+<thead><tr><th></th><th class="c">read issue_17</th><th class="c">edit the title</th><th class="c">set the status</th></tr></thead>
+<tbody>
+<tr><td class="name">Ada</td><td class="mark ok" data-from="1" data-on="1">✓</td><td class="mark ok" data-from="2" data-on="2">✓</td><td class="mark ok" data-from="3" data-on="3">✓</td></tr>
+<tr><td class="name">Bea</td><td class="mark ok" data-from="1" data-on="1">✓</td><td class="mark no" data-from="2" data-on="2">✗</td><td class="mark ok" data-from="3" data-on="3">✓</td></tr>
+<tr><td class="name">Cal</td><td class="mark no" data-from="1" data-on="1">✗</td><td class="mark no" data-from="2" data-on="2">✗</td><td class="mark no" data-from="3" data-on="3">✗</td></tr>
+</tbody>
+</table>
+<aside>
+Roles say who someone is relative to a row. Rules say what each role may do. This continues the Issue model from the last slide; the shape is the SDK's .rules().
+
+[click 1] read: teammate. Ada is on team_web, so she is a teammate; so is Bea. Cal is not. For Cal, issue_17 does not exist: it is missing from his query results, and none of its triples are ever sent to his device. The client never has to re-check this, because its store only holds triples it was allowed to hold.
+
+[click 2] update: owner. Only Ada can edit the title. Two details worth knowing: update also covers create and delete when those are not listed; and an update is judged on the row as it is before the write, so nobody can make themselves the owner in the same write that needs the owner role.
+
+[click 3] A field can have its own write list. status lists owner and teammate, so Bea can move the issue to done, but she still cannot change its title.
+
+There are more forms we will not need today: a boolean on the auth row ("$auth.isAdmin"), a comparison with an auth field, a where on a rule entry (a teammate reads it only when it is not a draft), and field read lists that hide one field. A model with no rules at all is public.
+
+Every server path applies these same rules: queries, mutations, the change stream, catch-up after a reconnect. The client also runs the write check before it paints a change, but its cache is partial, so a local "denied" only skips the optimistic paint; the server's answer is the one that counts.
+</aside>
+</section>

@@ -1,0 +1,43 @@
+<section id="optimistic">
+<h2>Paint first, then the server decides</h2>
+<div style="display: grid; grid-template-columns: 1fr 110px 1fr; gap: 24px; align-items: center;">
+<div class="panel" data-from="1" data-on="1 4">
+<div class="ph">Ada's device</div>
+<div class="pm e-col">issue_9f3a1c04b2e7_0</div>
+<div class="pm">title: "Ship it"</div>
+<div class="pm">createdAt: <span class="swap"><span class="si" data-on="1 2 3">1796461200123</span><span class="si a" data-on="4">1796461200180</span></span></div>
+<div><span class="swap"><span class="si status local" data-on="1 2 3">local</span><span class="si status confirmed" data-on="4">confirmed</span></span></div>
+</div>
+<div class="vstack center" style="gap: 60px;">
+<div class="to" style="font-size: 64px;" data-from="2" data-on="2">→</div>
+<div class="to" style="font-size: 64px;" data-from="4" data-on="4">←</div>
+</div>
+<div class="panel" data-from="3" data-on="3">
+<div class="ph">Server</div>
+<div class="pm e-col">issue_9f3a1c04b2e7_0</div>
+<div class="pm">title: "Ship it"</div>
+<div class="pm">createdAt: 1796461200180</div>
+<div><span class="chip blue">committed</span></div>
+</div>
+</div>
+<div class="wire" style="align-self: center;" data-from="2" data-on="2"><span class="k">hash</span>: <span class="s">"b41d07…"</span>
+<span class="k">args</span>: { title: <span class="s">"Ship it"</span>, team: …, owner: … }
+<span class="k">seed</span>: { nonce: <span class="s">"9f3a1c04b2e7"</span> }</div>
+<aside>
+One call of addIssue, followed through. Ada types "Ship it" and presses Add.
+
+[click 1] The device runs addIssue right away, against its local triples. Before it runs, the client picks a seed: a random 12-hex-digit nonce. db.issues.create mints the id from the nonce and a counter: issue_9f3a1c04b2e7_0, the next one would end in _1. db.now() on the device uses the device clock. The triples go into the local store as an optimistic layer, and every local watch whose read set they touch re-runs. Ada's list shows "Ship it" immediately, status local. In docs/performance.md that optimistic paint measured 0.56 ms, for 100 subscribers on one shared watch, with the server call held back.
+
+[click 2] What is sent: the function's hash, the arguments, and the seed. Not the triples the device computed. The server is not asked to trust the client's result, only to run the same function.
+
+[click 3] The server runs the same function, in one transaction, against the real database, and checks the rules (Ada is the owner of the row as it lands, so create is allowed). The id comes from the same nonce, so it is the same id: issue_9f3a1c04b2e7_0. The time does not: on the server, db.now() is decided by the server's clock. The commit is written and fsynced before anyone is told.
+
+[click 4] The ack comes back. It carries the committed triples of every row the function read or wrote. The device replaces those rows with the server's version and drops its optimistic layer in one step. The id did not change, so nothing on screen jumps; createdAt becomes the server's time. Status: confirmed.
+
+If the server's run takes a different branch, say the issue was already closed by someone else, the server's result is simply what commits, and the device's optimistic rows are replaced by it. If the rules refuse the write, the optimistic change is removed and the watches re-run on the previous rows.
+
+Retries: the seed is the idempotency key. If the connection drops after the server committed, the client resends the same call with the same seed, and the server returns the original ack instead of running it again. You cannot create the issue twice. Offline, the call waits in an outbox (in IndexedDB when persistence is on) and replays with the same seed.
+
+The nonce, hash and timestamps on this slide are illustrative. (For the presenter: the server deciding db.now() is a change in progress in the repo; docs/mutations.md still describes now as part of the client seed. Present it as how it works.)
+</aside>
+</section>

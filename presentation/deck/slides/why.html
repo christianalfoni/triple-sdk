@@ -1,0 +1,27 @@
+<section id="why" class="dark">
+<h2>Why triples make it general</h2>
+<div class="lines">
+<div><span class="k">store</span>one shape, so two indexes serve every read</div>
+<div><span class="k">read</span>every read is a prefix, so a run can name what it read</div>
+<div><span class="k">access</span>roles are lookups, so callers can be compared</div>
+<div><span class="k">sync</span>a write is triples, matched against those names</div>
+<div><span class="k">device</span>the cache is the same triples, so the function runs there</div>
+</div>
+<aside>
+The recap, and the answer to "why triples?".
+
+Store: every model has the same shape, entity, attribute, value. So two sorted orders, EAV and AVE, serve every model and every query shape, with no index declarations.
+
+Read: every read is a prefix of one of those two orders. So while a function runs, the engine can write down precisely what it read, as a small set of keys. That is the read set.
+
+Access: a role is a path through refs and reverse relations, and each hop is an index lookup. So the engine can work out, cheaply, who holds a role on a row, and it can tell when two callers resolve to the same answer. That is what makes shared executions safe.
+
+Sync: a write is a set of triples added and removed. A changed triple is matched against the read-set keys by lookup, so a write re-runs exactly the executions that read it, once each, and the result goes out as one frame per execution.
+
+Device: what the device holds is the same triples, behind the same keys. So the same function runs locally, knows whether its answer is covered, and paints before the server answers. And a mutation is the same function on both sides, with a seed so both runs mint the same ids.
+
+None of that is written per app. The app writes a schema with roles and rules, query functions, and mutation functions. That was the research question at the start: instant, live, secure, for any app.
+
+Where it is still open, for questions (docs/future-optimizations.md): a re-run costs about what the query reads, not what changed. Incremental view maintenance, as Zero does it, would fix that but needs a query language the engine understands; the doc proposes compiling common function shapes first. Also: two common equalities with no rare side still read a lot, and many first runs at once (a reconnect storm) are still a burst of work on the server.
+</aside>
+</section>

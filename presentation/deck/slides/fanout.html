@@ -1,0 +1,49 @@
+<section id="fanout">
+<h2>A write travels</h2>
+<div class="cols three" style="align-items: stretch;">
+<div class="panel" data-on="1">
+<div class="ph">Commit</div>
+<div class="pm e-col">issue_9f3a…_0</div>
+<div class="pm">+ team: team_web</div>
+<div class="pm">+ title: "Ship it"</div>
+<div class="pm">+ status: "open"</div>
+</div>
+<div class="vstack">
+<div class="panel" data-on="2 3">
+<div class="ph">Run A</div>
+<div class="pm">team_web · Ada, Bea</div>
+<div class="pm a" data-from="3">re-run → 3 rows</div>
+</div>
+<div class="panel" data-on="">
+<div class="ph">Run B</div>
+<div class="pm">team_ios · Cal</div>
+</div>
+</div>
+<div class="vstack">
+<div class="panel" data-on="4"><div class="hstack"><div class="ph">Ada</div><span class="chip amber" data-from="4">+ Ship it</span></div></div>
+<div class="panel" data-on="4"><div class="hstack"><div class="ph">Bea</div><span class="chip amber" data-from="4">+ Ship it</span></div></div>
+<div class="panel" data-on=""><div class="hstack"><div class="ph">Cal</div></div></div>
+</div>
+</div>
+<div class="wire" style="align-self: center;" data-from="4" data-on="4"><span class="k">patch</span>: insert { title: <span class="s">"Ship it"</span>, status: <span class="s">"open"</span> }
+<span class="k">added</span>: the new issue's team, title and status triples</div>
+<aside>
+Ada's addIssue from two slides ago, now from the server's side: how does it reach the other screens?
+
+[click 1] The commit. The server's run produced a delta: triples added for the new issue, issue_9f3a…_0: its team, title, status (and its owner and createdAt, not shown). This is fsynced to the log first. Nothing is sent before that.
+
+[click 2] Matching. The server looks the changed triples up in its index of read-set keys. issue/team = team_web is a key of run A, from the read set slide. Run B's keys are about team_ios; nothing matches. The server never loops over connections to ask "do you care?"; it looks up the keys, and the keys point to executions.
+
+[click 3] Run A re-runs, once, for both Ada and Bea. The result now has three rows. Run B does not run at all.
+
+[click 4] Delivery. Run A's new result is compared with the old one. It changed, so the server builds one update and sends that same encoded frame to every subscriber of A: Ada and Bea. Cal gets nothing.
+
+The frame has two parts:
+- The result change. For a list, only the rows that changed, as a patch: insert this row at this position, checked against a hash of the result. A one-title change in a 500-row list used to be a 20 KB frame; now it is one row. (If a patch would not be much smaller than the whole result, the whole result is sent.)
+- The triples. The device's store gets the triples behind the change, added and removed, filtered to what that caller may read. That is what keeps the device's cache able to answer the next local run.
+
+Ada already painted this row optimistically; for her the update confirms what she sees. Bea sees it appear.
+
+Numbers from the sustained-load benchmark in README.md (GitHub runner, 200 subscribers, a write every 500 ms, median of three runs): another screen showed a write after 26.41 ms typical, 44.17 ms for the slowest 1%. Same harness: Convex 142.19 ms, Triplit 93.48 ms.
+</aside>
+</section>

@@ -94,7 +94,7 @@ section.lit [data-on]:not(.on) { opacity: 0.3; }
 .table { border-collapse: separate; border-spacing: 0; font-size: 30px; }
 .table th {
   font-family: var(--mono);
-  font-size: 20px;
+  font-size: 24px;
   font-weight: 500;
   letter-spacing: 0.1em;
   text-transform: uppercase;
@@ -113,3 +113,209 @@ section.lit [data-on]:not(.on) { opacity: 0.3; }
 .progress span { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--rule); transition: background var(--ease), border-color var(--ease); }
 .progress span.done { background: var(--amber); border-color: var(--amber); }
 .dark .progress span { border-color: #3A4357; }
+
+/* ===================================================================== */
+/* Components for this deck                                              */
+/* ===================================================================== */
+
+/* Monospace text, with no ligatures: => stays two characters. */
+.mono { font-family: var(--mono); }
+.code, .mono, .wire, .lookup, .chip, .triple, .triple-label, .pm, .ix, .status, .table.mono {
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+}
+/* Separate borders, so a row that is not shown yet hides its rule too
+   (the runner collapses table borders by default). */
+.table { border-collapse: separate !important; }
+
+/* Rows of data that dim stay readable: the room still reads them. */
+section.lit tr[data-on]:not(.on) { opacity: 0.45; }
+/* A hidden element stays hidden while the slide is lit. */
+section.lit [data-from]:not(.shown),
+section.lit tr[data-from]:not(.shown) { opacity: 0; }
+
+/* Code made of .ln lines: whitespace between the lines in the HTML is ignored,
+   whitespace inside a line is kept. */
+.code:has(.ln) { white-space: normal; }
+.code .ln { white-space: pre; min-height: 1.55em; }
+.code.big-code { font-size: 32px; }
+
+/* A swap: several values in one place, the one whose step it is shows.
+   Each value is <span class="si" data-on="…">; .si never dims the slide. */
+.swap { display: inline-grid; }
+.swap > .si { grid-area: 1 / 1; }
+section .swap > .si:not(.on) { opacity: 0; }
+
+/* Layout */
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 72px; align-items: center; }
+.cols.lr { grid-template-columns: 1.15fr 1fr; }
+.cols.rl { grid-template-columns: 1fr 1.25fr; }
+.cols.three { grid-template-columns: 1fr 1fr 1fr; gap: 48px; align-items: start; }
+.vstack { display: flex; flex-direction: column; gap: 28px; }
+.hstack { display: flex; gap: 28px; align-items: center; }
+.center { align-items: center; text-align: center; }
+
+/* Big statement slides */
+.statement { font-family: var(--display); font-size: 96px; font-weight: 600; line-height: 1.05; letter-spacing: -0.03em; }
+.statement .a { color: var(--amber); }
+.dark .statement .a { color: var(--amber); }
+.say { font-family: var(--display); font-size: 52px; font-weight: 500; line-height: 1.2; letter-spacing: -0.01em; }
+.say .m { font-family: var(--mono); font-size: 0.85em; }
+.muted { color: var(--muted); }
+.dark .muted { color: #9AA3B5; }
+.a { color: var(--amber-ink); }
+
+/* The triple, big */
+.triple { font-family: var(--mono); font-size: 64px; font-weight: 600; letter-spacing: -0.01em; display: flex; gap: 28px; align-items: baseline; }
+.triple .p { color: var(--muted); font-weight: 400; }
+.triple .e { color: var(--blue); }
+.triple .at { color: var(--ink); }
+.triple .v { color: #A0441C; }
+.dark .triple .at { color: #EEF1F6; }
+.dark .triple .e { color: #8FB0FF; }
+.dark .triple .v { color: var(--amber); }
+.triple-label { font-family: var(--mono); font-size: 32px; display: flex; gap: 28px; color: var(--muted); }
+
+/* Panels */
+.panel {
+  background: var(--panel);
+  border: 2px solid var(--rule);
+  border-radius: 20px;
+  padding: 28px 34px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.panel.on { border-color: var(--amber); box-shadow: 0 0 0 4px var(--amber-soft); }
+.panel .ph { font-family: var(--display); font-size: 40px; font-weight: 600; line-height: 1.1; }
+.panel .pm { font-family: var(--mono); font-size: 30px; line-height: 1.4; }
+.dark .panel { background: var(--night-2); border-color: #2C3446; }
+
+/* Chips: a value, an id, a key */
+.chip {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 30px;
+  line-height: 1.3;
+  padding: 6px 18px;
+  border-radius: 12px;
+  background: var(--panel-2);
+  color: var(--ink);
+  white-space: nowrap;
+}
+.chip.blue { background: var(--blue-soft); color: #1C3A94; }
+.chip.amber { background: var(--amber-soft); color: var(--amber-ink); }
+.chip.ok { background: #DDEFE4; color: var(--ok); }
+.chip.no { background: #F6DDD8; color: var(--no); }
+.chip.on { background: var(--amber-soft); color: var(--amber-ink); box-shadow: inset 0 0 0 3px var(--amber); }
+
+/* An index lookup: which index, and the prefix it asks for */
+.lookup { display: flex; align-items: center; gap: 22px; font-family: var(--mono); font-size: 34px; line-height: 1.3; }
+.ix {
+  font-family: var(--mono);
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  padding: 6px 14px;
+  border-radius: 10px;
+  background: var(--ink);
+  color: var(--paper);
+}
+.ix.ave { background: var(--blue); }
+.arrow { font-family: var(--text); color: var(--muted); font-size: 40px; }
+
+/* Tables */
+.table.tight td { padding: 10px 22px; }
+.table.wide { width: 100%; }
+.table td.ok { color: var(--ok); font-weight: 600; }
+.table td.no { color: var(--no); font-weight: 600; }
+.table .dimtxt { color: var(--muted); }
+.table td.mark { font-family: var(--display); font-size: 44px; text-align: center; padding-top: 6px; padding-bottom: 6px; }
+.table th.c, .table td.c { text-align: center; }
+.table .name { font-family: var(--display); font-size: 38px; font-weight: 600; }
+.e-col { color: var(--blue); }
+.v-col { color: #A0441C; }
+
+/* People and teams in the running example */
+.team {
+  background: var(--panel);
+  border: 2px solid var(--rule);
+  border-radius: 24px;
+  padding: 32px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 26px;
+}
+.team .tn { font-family: var(--mono); font-size: 32px; color: var(--muted); }
+.people { display: flex; gap: 24px; }
+.person {
+  font-family: var(--display);
+  font-size: 48px;
+  font-weight: 600;
+  padding: 14px 30px;
+  border-radius: 18px;
+  background: var(--blue-soft);
+  color: #1C3A94;
+}
+.issue-card {
+  background: var(--amber-soft);
+  border-radius: 18px;
+  padding: 22px 30px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.issue-card .id { font-family: var(--mono); font-size: 28px; color: var(--amber-ink); }
+.issue-card .t { font-family: var(--display); font-size: 48px; font-weight: 600; }
+.issue-card .o { font-size: 30px; color: var(--muted); }
+
+/* A flow of boxes left to right */
+.flow { display: flex; align-items: center; gap: 24px; }
+.flow > .panel { flex: 1; }
+.flow .to { font-size: 56px; color: var(--muted); font-family: var(--text); }
+.to.on { color: var(--amber); }
+
+/* Shown only while its step is on, and takes no space otherwise. */
+.only:not(.on) { display: none; }
+
+/* A wire message */
+.wire { font-family: var(--mono); font-size: 28px; line-height: 1.5; padding: 18px 26px; border-radius: 16px; background: var(--night); color: #EEF1F6; white-space: pre; }
+.wire .k { color: #8FB0FF; }
+.wire .s { color: var(--amber); }
+
+/* Status of a watch on the device */
+.status { font-family: var(--mono); font-size: 30px; font-weight: 600; padding: 6px 16px; border-radius: 10px; }
+.status.provisional { background: var(--amber-soft); color: var(--amber-ink); }
+.status.local { background: #DDEFE4; color: var(--ok); }
+.status.confirmed { background: var(--blue-soft); color: #1C3A94; }
+
+/* A phone-ish screen */
+.screen {
+  background: var(--panel);
+  border: 2px solid var(--rule);
+  border-radius: 28px;
+  padding: 30px 34px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-height: 420px;
+}
+.screen .sh { display: flex; justify-content: space-between; align-items: center; font-family: var(--display); font-size: 40px; font-weight: 600; }
+.screen .row { font-size: 34px; padding: 12px 18px; border-radius: 12px; background: var(--paper); display: flex; justify-content: space-between; }
+.screen .skel { height: 58px; border-radius: 12px; background: var(--panel-2); }
+
+/* Big numbers */
+.nums { display: grid; grid-template-columns: repeat(3, 1fr); gap: 56px; align-items: start; }
+.num { display: flex; flex-direction: column; gap: 18px; }
+.num .n { font-family: var(--display); font-size: 120px; font-weight: 600; line-height: 1; letter-spacing: -0.03em; color: var(--blue); }
+.num .l { font-size: 34px; line-height: 1.3; }
+.dark .num .n { color: var(--amber); }
+
+/* A list of large lines, one idea each */
+.lines { display: flex; flex-direction: column; gap: 30px; }
+.lines > div { font-family: var(--display); font-size: 46px; font-weight: 500; line-height: 1.15; display: flex; gap: 28px; align-items: baseline; }
+.lines .k { font-family: var(--mono); font-size: 34px; color: var(--amber-ink); min-width: 210px; }
+.dark .lines .k { color: var(--amber); }
+
+/* A word inside a code line that lights on its step */
+.code .ln span.on { background: var(--amber-soft); box-shadow: 0 0 0 3px var(--amber); border-radius: 4px; }

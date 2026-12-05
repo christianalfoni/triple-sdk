@@ -1,0 +1,28 @@
+<section id="cast">
+<h2>One example, all the way through</h2>
+<div class="cols" style="align-items: start;">
+<div class="team">
+<div class="tn">team_web</div>
+<div class="people"><div class="person">Ada</div><div class="person">Bea</div></div>
+<div class="issue-card"><div class="id">issue_17</div><div class="t">Fix login</div><div class="o">owner: Ada</div></div>
+</div>
+<div class="team">
+<div class="tn">team_ios</div>
+<div class="people"><div class="person">Cal</div></div>
+<div class="issue-card"><div class="id">issue_40</div><div class="t">Push alerts</div><div class="o">owner: Cal</div></div>
+</div>
+</div>
+<aside>
+The running example: an issue tracker with teams.
+
+Ada and Bea are on the Web team, team_web. Cal is on another team, team_ios.
+
+Ada owns issue_17, "Fix login", which belongs to team_web. Cal owns issue_40, "Push alerts", on team_ios. (team_web also has a second issue, issue_18 "Dark mode", owned by Bea; it shows up in the index and query slides so lists have more than one row.)
+
+Keep these names in mind; every slide from here on uses them. Ada is the owner. Bea is a teammate: same team, not the owner. Cal is an outsider.
+
+By the end we want: Ada and Bea both see issue_17 and see each other's changes live; Cal never receives it; Bea can change its status but not its title; and every click paints immediately.
+
+(The ids, issue_17, team_web and so on, are readable ids chosen for the talk. Ids the SDK mints look like issue_9f3a1c04b2e7_0; we get to that with mutations.)
+</aside>
+</section>

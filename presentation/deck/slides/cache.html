@@ -1,0 +1,39 @@
+<section id="cache">
+<h2>The device holds what its watches read</h2>
+<div class="cols" style="grid-template-columns: 1fr 1fr; gap: 64px; align-items: start;">
+<div class="swap" style="display: grid;" data-from="1">
+<div class="si screen" data-on="1"><div class="sh">Web <span class="status provisional">provisional</span></div><div class="skel"></div><div class="skel"></div></div>
+<div class="si screen" data-on="2"><div class="sh">Web <span class="status confirmed">confirmed</span></div><div class="row"><span>Fix login</span><span class="muted">open</span></div><div class="row"><span>Dark mode</span><span class="muted">open</span></div></div>
+<div class="si screen" data-on="3"><div class="sh">Web <span class="status local">local</span></div><div class="row"><span>Fix login</span><span class="muted">open</span></div><div class="row"><span>Dark mode</span><span class="muted">open</span></div></div>
+<div class="si screen" data-on="4"><div class="sh">Fix login <span class="status provisional">provisional</span></div><div class="skel"></div></div>
+</div>
+<div class="panel">
+<div class="ph">Bea's store</div>
+<div class="only si pm muted" data-on="0 1">empty</div>
+<div class="pm" data-from="2">issue_17 · team · team_web</div>
+<div class="pm" data-from="2">issue_17 · title · "Fix login"</div>
+<div class="pm" data-from="2">issue_17 · status · "open"</div>
+<div class="pm" data-from="2">issue_18 · team · team_web</div>
+<div class="pm" data-from="2">issue_18 · title · "Dark mode"</div>
+<div class="pm" data-from="2">issue_18 · status · "open"</div>
+<div class="pm a" data-from="4">issue_17 · labels · ?</div>
+</div>
+</div>
+<aside>
+Last piece: the device. The device's store is not a replica of the database. It holds exactly the triples its watches asked for, plus optimistic writes not yet acknowledged. That is the partial cache. And the same function runs against it.
+
+The question the client asks before painting: did this local run read only keys that the device has been sent? If yes, the local answer is good enough to paint. If not, it waits rather than invent an answer.
+
+[click 1] Bea opens the Web team screen for the first time. Her store is empty. The local run of teamIssues reads issue/team = team_web, a key that was never synced. Status: provisional. The screen does not flash an empty list, which would be a lie; it shows a placeholder and waits.
+
+[click 2] The server answers execution A's result. With it come the triples behind the read set: for each issue, the team triple that selected it, plus the title and status the function read. Six triples. Only what Bea may read. Also the list of keys those triples cover. Status: confirmed.
+
+[click 3] Bea goes to another screen and comes back. If the app keeps one watch of teamIssues open at the app level, the triples stayed. The local run reads the same three keys, and all of them are covered. Status local: it paints from the device, before any round trip, and turns confirmed when the server agrees. In docs/performance.md, a warm local first result was 0.35 ms against 6.98 ms waiting on the server, in-process (no network), so the real gap is bigger.
+
+[click 4] Bea opens issue_17's detail, which reads labels. Labels were never synced to this device: no watch asked for them. That run is provisional until the server sends them. A partial cache is honest about what it does not know.
+
+Housekeeping, for questions: triples are reference-counted across watches; the last unwatch drops them after a short grace (200 ms by default). With IndexedDB persistence, the triples, covered keys, cursors and the outbox survive a reload, so a watch after await client.ready paints from disk. On reconnect, each watch sends a cursor and the server answers with a diff if the cursor is one of its last 8 snapshots, otherwise the whole set.
+
+This is not a full offline replica, and two clients offline at once do not merge: their queued calls replay against the server, one after another, and the server's run wins.
+</aside>
+</section>

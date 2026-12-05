@@ -1,0 +1,19 @@
+<section id="numbers" class="dark">
+<h2>What the mechanisms buy</h2>
+<div class="nums">
+<div class="num"><div class="n">0</div><div class="l">re-runs for a title write, 1,000 watchers who read only status</div></div>
+<div class="num"><div class="n">1</div><div class="l">re-run for 50 teammates watching one team</div></div>
+<div class="num"><div class="n">0.56 ms</div><div class="l">until a mutation shows on the device, before the server answers</div></div>
+</div>
+<aside>
+Three numbers, each one tied to a mechanism from the talk. All three are from docs/performance.md, measured in one process on one machine, single-shot: the docs say to treat them as order of magnitude, a ceiling on CPU, not production latency.
+
+0 re-runs: read sets. 1,000 subscribers to a function that only read status. A title write re-ran nothing and took 0.03 ms. The same write against queries that selected title re-ran all 1,000.
+
+1 re-run: shared executions. 1,000 subscribers across 20 teams, 50 per team; a write on one team. With the membership role, the 50 members of that team share one execution: 1 re-run, 2.57 ms. Written as a per-caller closure it was 50 re-runs, 24.15 ms. The other 950 do not re-run in either case, because their read sets do not touch that team.
+
+0.56 ms: optimistic mutations. 100 subscribers on one shared watch; a mutation that sets status to done. 0.56 ms until the local watch shows it, with the server call held back. The server commit in that bench was 1.48 ms, in memory, without fsync.
+
+Over a real network, the README's sustained-load benchmark (GitHub runner, loopback, 200 subscribers, median of three runs) had another screen showing a write after 26.41 ms typical; with about 15 ms of added delay each way, 56.82 ms.
+</aside>
+</section>
