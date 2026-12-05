@@ -13,6 +13,7 @@ import { SqliteStorage } from "../packages/sdk/src/sdk/server/sqlite.ts";
 import { listenTripleSockets } from "../packages/sdk/src/sdk/server/ws.ts";
 import { onLongBlock, tracePhase, writeTraceSummary } from "../packages/sdk/src/sdk/server/writetrace.ts";
 import { createAppServer } from "./app/server.ts";
+import { argsKey as argsKeyOf } from "../packages/sdk/src/sdk/shared/fnquery.ts";
 import * as appQueries from "./app/queries.ts";
 import { Issue, Member, Team, User, app } from "./app/schema.ts";
 import {
@@ -89,7 +90,29 @@ const server = createAppServer(storage);
 const names = new Map<string, string>();
 for (const [name, fn] of Object.entries(appQueries)) names.set((fn as { hash: string }).hash, name);
 const byQuery = new Map<string, { woke: number; reruns: number; ms: number; changed: number }>();
+/** The last version delivered to each person, per query and args: to tell "never sent" from "not applied". */
+const lastSent = new Map<string, number>();
+// SIM_TRACE_ACTOR=$Auth_u292: log what happens to one person's watches.
+const TRACE = process.env.SIM_TRACE_ACTOR;
+let traceStart = 0;
+const t = () => (traceStart ? ((Date.now() - traceStart) / 1000).toFixed(2) : "-");
+if (TRACE) {
+  const watch = server.functions.watch.bind(server.functions);
+  server.functions.watch = async (message, actor, via) => {
+    const reply = await watch(message, actor, via);
+    if (actor === TRACE) console.log(`TRACE ${t()} watch ${names.get(message.hash.split("@")[0]!) ?? message.hash.slice(0, 8)} ${JSON.stringify(message.args)} resume=${message.resume} since=${message.since} → run ${reply.run} v${reply.version} reset=${reply.reset} result=${JSON.stringify(reply.result).slice(0, 40)}`);
+    return reply;
+  };
+}
 server.functions.inspect = (event) => {
+  if (TRACE && "actor" in event && event.actor === TRACE && event.type !== "commit") {
+    console.log(`TRACE ${t()} ${event.type} ${JSON.stringify({ ...event, type: undefined, actor: undefined }).slice(0, 220)}`);
+  }
+  if (event.type === "deliver") {
+    const argsKey = event.execution.split("\u0000")[1] ?? "";
+    const key = `${event.actor}\u0000${names.get(event.hash) ?? event.hash}\u0000${argsKey}`;
+    if ((lastSent.get(key) ?? -1) < event.version) lastSent.set(key, event.version);
+  }
   if (event.type === "rerun") {
     const entry = byQuery.get(event.hash) ?? { woke: 0, reruns: 0, ms: 0, changed: 0 };
     entry.reruns++;
@@ -155,6 +178,7 @@ console.log(`sim server: ${CLIENTS} users, ${TEAMS} teams, ${ISSUES} issues, see
 await postJson(`${CONDUCTOR}/ready`, { role: "server" });
 const plan = await waitUntil(() => getJson<{ startAt?: number }>(`${CONDUCTOR}/plan`), (value) => typeof value.startAt === "number");
 const startAt = plan.startAt!;
+traceStart = startAt;
 const at = (seconds: number) => startAt + seconds * 1000;
 const sleepUntil = (time: number) => new Promise((resolve) => setTimeout(resolve, Math.max(0, time - Date.now())));
 
@@ -246,6 +270,61 @@ void (async () => {
   }
 })();
 
+// ---- a full audit once writes have stopped and everything has settled ------------------------------
+
+const finalAudit = {
+  checked: 0,
+  skipped: 0,
+  mismatches: [] as Awaited<ReturnType<typeof server.functions.audit>>["mismatches"],
+  count: 0,
+  orphanCount: 0,
+  orphans: [] as string[],
+  runVersion: {} as Record<string, number>,
+  sampleKeys: [] as string[],
+};
+void (async () => {
+  await sleepUntil(at(TIMELINE.quiesce) + 5000);
+  await server.functions.idle();
+  const report = await server.functions.audit(1_000_000);
+  finalAudit.checked = report.checked;
+  finalAudit.skipped = report.skipped;
+  finalAudit.count = report.mismatches.length;
+  finalAudit.mismatches = report.mismatches.slice(0, 25);
+  console.log(`sim server: final audit, ${report.checked} runs, ${report.mismatches.length} wrong, ${report.skipped} skipped`);
+  // Every watch a connection holds must have a live run with its person on it.
+  const state = server.inspectState();
+  const onRun = new Set<string>();
+  for (const run of state.executions) for (const actor of Object.keys(run.actors)) onRun.add(`${actor}\u0000${run.hash}\u0000${JSON.stringify(run.args)}`);
+  const byGroup = new Map<string, string>();
+  for (const run of state.executions) byGroup.set(`${run.hash}\u0000${JSON.stringify(run.args)}`, run.hash);
+  let orphans = 0;
+  for (const connection of state.connections) {
+    for (const key of Object.keys(connection.watching)) {
+      const [hash, args] = key.split("\u0000");
+      // argsKey is canonical JSON of the args; inspect's args are the same object, stringified.
+      const match = state.executions.some((run) => run.hash === hash && run.actors[connection.actor] !== undefined && argsKeyOf(run.args) === args);
+      if (!match) {
+        orphans++;
+        if (finalAudit.orphans.length < 10) finalAudit.orphans.push(`${connection.actor} ${names.get(hash!) ?? hash} ${args}`);
+      }
+    }
+  }
+  finalAudit.orphanCount = orphans;
+  finalAudit.sampleKeys = state.executions
+    .filter((run) => names.get(run.hash) === "myIssues")
+    .slice(0, 3)
+    .map((run) => `${Object.keys(run.actors).join(",")} widened=${run.widened} ${run.keys.length} keys: ${run.keys.slice(0, 30).map((key) => key.replace(/\u0000/g, " ")).join(" | ")}`);
+  // Each person's run version per view, to set against what was sent them.
+  for (const run of state.executions) {
+    for (const actor of Object.keys(run.actors)) {
+      finalAudit.runVersion[`${actor}\u0000${names.get(run.hash) ?? run.hash}\u0000${argsKeyOf(run.args)}`] = run.version;
+    }
+  }
+  console.log(`sim server: ${orphans} watches with no run carrying their person`);
+  const { DEBUG_KEYS } = await import("../packages/sdk/src/sdk/server/fnquery.ts");
+  if (DEBUG_KEYS) console.log("sim server: wake keys", JSON.stringify([...DEBUG_KEYS].sort((a, b) => b[1] - a[1]).slice(0, 15)));
+})();
+
 // ---- the end ------------------------------------------------------------------------------------
 
 await sleepUntil(at(TIMELINE.end));
@@ -264,6 +343,8 @@ await postJson(`${CONDUCTOR}/result`, {
     blocks,
     seconds,
     audit,
+    finalAudit,
+    lastSent: Object.fromEntries(lastSent),
     unhandled: Object.fromEntries(unhandled),
     phases: writeTraceSummary() ?? {},
     byQuery: Object.fromEntries([...byQuery].map(([hash, entry]) => [names.get(hash) ?? hash.slice(0, 8), entry])),

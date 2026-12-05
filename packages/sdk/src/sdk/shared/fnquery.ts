@@ -72,6 +72,9 @@ export class FnQueryError extends Error {
   }
 }
 
+/** A nested ref resolving to at most this many rows scopes the find's field reads to them. */
+const NEST_SCOPES = 4;
+
 /** Per-run caps. `maxKeys` is the read-set budget; past it, fine keys widen. */
 export type FnLimits = {
   maxReads: number;
@@ -551,6 +554,18 @@ export class ReadCapture {
   record(pattern: Pattern): void {
     const [subject, predicate, object] = pattern;
     if (subject !== undefined && predicate !== undefined) {
+      // A row a scoped find reached (`team` of an issue in my list, read by a
+      // rule): one key per field for the find, like a field read. Per row,
+      // they piled up past the key budget and widened to every row.
+      // Decided when the run is sealed: a row its caller may not see keeps
+      // its own key, since what it reads (the row's team) decides whether it
+      // shows, and a write to a hidden row wakes a run only that way.
+      if (object === undefined && this.scoped.has(subject)) {
+        let predicates = this.#rowReads.get(subject);
+        if (!predicates) this.#rowReads.set(subject, (predicates = new Set()));
+        predicates.add(predicate);
+        return;
+      }
       this.#ea(subject, predicate);
       if (object !== undefined) this.#av(predicate, encodeValue(object));
       return;
@@ -575,26 +590,32 @@ export class ReadCapture {
     this.ranges.push({ predicate, ...range, ...(scope ? { scope } : {}) });
   }
 
+  /** One key per field for a find's scope: `title` on the rows of team_7. */
+  #scopedField(scope: { predicate: string; encoded: string }[], predicate: string): boolean {
+    let noted = this.#noted.get(scope);
+    if (!noted) this.#noted.set(scope, (noted = new Set()));
+    if (noted.has(predicate)) return false;
+    noted.add(predicate);
+    for (const equality of scope) {
+      this.points.set(keyAVA(equality.predicate, equality.encoded, predicate), {
+        kind: "ava",
+        filter: equality.predicate,
+        value: equality.encoded,
+        predicate,
+      });
+    }
+    return true;
+  }
+
   noteField(id: string, predicate: string, triples: Triple[]): void {
     this.touched.add(id);
     const scope = this.scoped.get(id);
     if (scope && scope.length > 0) {
       // Every row of one find shares its scope list: record each field once
       // for it, not once per row.
-      let noted = this.#noted.get(scope);
-      if (!noted) this.#noted.set(scope, (noted = new Set()));
-      if (noted.has(predicate)) {
+      if (!this.#scopedField(scope, predicate)) {
         for (const triple of triples) this.#ship(triple);
         return;
-      }
-      noted.add(predicate);
-      for (const equality of scope) {
-        this.points.set(keyAVA(equality.predicate, equality.encoded, predicate), {
-          kind: "ava",
-          filter: equality.predicate,
-          value: equality.encoded,
-          predicate,
-        });
       }
     } else if (!this.fullEntities.has(id) && !this.#covered(predicate)) {
       this.#ea(id, predicate);
@@ -647,7 +668,20 @@ export class ReadCapture {
     }
   }
 
+  /** Rows a find reached and their callers may not see; set by the run. */
+  readonly hidden = new Set<string>();
+  /** Reads of rows a scoped find reached, kept until `seal` knows which were hidden. */
+  readonly #rowReads = new Map<string, Set<string>>();
+
   seal(schema: BuiltSchema, widen: boolean): SealedReadSet {
+    for (const [subject, predicates] of this.#rowReads) {
+      const scope = this.hidden.has(subject) ? undefined : this.scoped.get(subject);
+      for (const predicate of predicates) {
+        if (scope && scope.length > 0) this.#scopedField(scope, predicate);
+        else this.#ea(subject, predicate);
+      }
+    }
+    this.#rowReads.clear();
     for (const id of this.pointReads) {
       if (!this.touched.has(id) && !this.fullEntities.has(id)) {
         this.#e(id);
@@ -1444,10 +1478,19 @@ class QueryDb {
         const matched = this.#semi(entity, field, nested);
         ids = ids === undefined ? matched : intersect(ids, matched);
       }
+      const nestScopes: { predicate: string; encoded: string }[] = [];
       for (const [field, nested] of nestsLeft) {
-        const matched = this.#refNest(entity, field, nested);
+        const targets: string[] = [];
+        const matched = this.#refNest(entity, field, nested, targets);
         ids = ids === undefined ? matched : intersect(ids, matched);
+        for (const id of targets) nestScopes.push({ predicate: predicateOf(entity, field), encoded: encodeValue({ _id: id }) });
       }
+      // `where({ owner: { auth } })` alone: the rows are those whose owner is
+      // the one user it resolved to, so field reads are scoped to that, like a
+      // plain equality. Unscoped, each row's fields were their own keys, and
+      // past the key budget they widened to every row's title, which woke
+      // every person's list on any rename anywhere.
+      if (keyEqualities.length === 0 && nestScopes.length > 0 && nestScopes.length <= NEST_SCOPES) keyEqualities = nestScopes;
     }
     const idList = [...(ids ?? [])].sort();
     // The fields the where matched on prove each row exists, so they load
@@ -1804,6 +1847,7 @@ class QueryDb {
       if (!row) {
         hidden = true;
         this.hiddenRows.add(id);
+        this.log.hidden.add(id);
         continue;
       }
       rows.push(row);

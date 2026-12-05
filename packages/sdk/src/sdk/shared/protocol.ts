@@ -99,6 +99,13 @@ export type FnResultMessage = {
    * none of the triples, and never runs this query itself.
    */
   serverOnly?: true;
+  /**
+   * Which run of this query the result comes from. Versions are a run's own:
+   * when it last changed. A caller moved to another run (their answers
+   * changed) gets that run's result, which can carry an older version; a
+   * client compares versions only within one run.
+   */
+  run?: number;
 };
 
 /** Stop a watch. The same `{ hash, args }` the client subscribed with. */
@@ -132,6 +139,13 @@ export type FnUpdateMessage = {
   exact?: string[];
   /** As on `FnResultMessage`: the result alone, no triples, never run locally. */
   serverOnly?: true;
+  /**
+   * Which run of this query the result comes from. Versions are a run's own:
+   * when it last changed. A caller moved to another run (their answers
+   * changed) gets that run's result, which can carry an older version; a
+   * client compares versions only within one run.
+   */
+  run?: number;
   reset?: boolean;
   triples?: Triple[];
   added?: Triple[];

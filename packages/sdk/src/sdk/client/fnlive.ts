@@ -76,6 +76,18 @@ export class FunctionLive<Result> {
   readonly args: object;
   /** Triples this watch is holding. Refcounted by the client. */
   facts: Triple[] = [];
+  /**
+   * The server run this watch follows (`FnUpdateMessage.run`). Versions are
+   * a run's own; one from another run (the caller was moved, their answers
+   * changed) replaces what this shows, whatever its version.
+   */
+  #run: number | undefined;
+
+  /** Older than what this watch shows, from the run it follows: a late message, to skip. */
+  #stale(message: { run?: number; cursor: number }): boolean {
+    const sameRun = message.run === undefined || this.#run === undefined || message.run === this.#run;
+    return sameRun && this.cursor !== undefined && message.cursor < this.cursor;
+  }
   /** Keys the server said this sync covers. */
   syncedKeys: string[] = [];
   /** Point keys currently indexed for local invalidation. */
@@ -164,7 +176,8 @@ export class FunctionLive<Result> {
     // Before the first reply the server's key for these args is not known
     // yet; an update can arrive first, and is this watch's all the same.
     if (message.hash !== this.query.hash || message.argsKey !== (this.#argsKey ?? argsKey(this.args))) return;
-    if (this.cursor !== undefined && message.cursor < this.cursor) return;
+    if (this.#stale(message)) return;
+    if (message.run !== undefined) this.#run = message.run;
     if (message.serverOnly) {
       this.#takeServerOnly(message);
       return;
@@ -288,10 +301,11 @@ export class FunctionLive<Result> {
       // An update newer than this reply arrived while it was in flight: the
       // server re-ran between answering and the reply being handled here.
       // Applying the reply would put the older result back, for good.
-      if (this.cursor !== undefined && response.cursor < this.cursor) {
+      if (this.#stale(response)) {
         this.#settle();
         return;
       }
+      if (response.run !== undefined) this.#run = response.run;
       if (response.serverOnly) {
         this.#takeServerOnly(response);
         this.#settle();

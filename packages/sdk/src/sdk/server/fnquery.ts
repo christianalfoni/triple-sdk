@@ -92,6 +92,8 @@ type Sub = {
 
 type Exec = {
   id: string;
+  /** A short number for the run, sent with every message (`FnUpdateMessage.run`). */
+  seq: number;
   hash: string;
   args: Record<string, unknown>;
   argsKey: string;
@@ -117,6 +119,12 @@ type Exec = {
   serverOnly: boolean;
   /** Rows its finds reached that its callers may not see (`ExecutedQuery.hidden`). */
   hidden?: ReadonlySet<string>;
+  /**
+   * What the writes queued for a re-run changed, gathered until one runs: it
+   * reloads all of them from its cache, so a re-run that reads past several
+   * writes reflects every one, and the others' re-runs can be skipped.
+   */
+  pending?: Map<string, Set<string>>;
   version: number;
   /**
    * Recent versions, oldest first, each with what changed since the one
@@ -132,6 +140,9 @@ type Exec = {
   snapshot?: { message: FnResultMessage; bytes: number };
 };
 
+/** Temporary: which keys wake which queries. */
+export const DEBUG_KEYS: Map<string, number> | undefined = process.env.SIM_DEBUG_KEYS ? new Map() : undefined;
+
 const emptyRegistry: QueryRegistry = { get: () => undefined };
 
 /** The longest stretch, in ms, that query runs hold the event loop before letting I/O and timers in. */
@@ -144,7 +155,17 @@ const SLICE_MS = 8;
 const UPDATE_HEAD_START_MS = 20;
 
 export class FunctionQueryHost {
-  readonly stats = { runs: 0, matched: 0, delivered: 0, bytes: 0, failed: 0 };
+  readonly stats = {
+    runs: 0,
+    matched: 0,
+    delivered: 0,
+    bytes: 0,
+    failed: 0,
+    /** Re-runs skipped: another re-run had already read past their write. */
+    skipped: 0,
+    /** Re-runs not about a write: an auth change, a caller's changed answers, a retry. */
+    forced: 0,
+  };
   readonly #limits: FnLimits;
   readonly #registry: QueryRegistry;
   readonly #execs = new Map<string, Exec>();
@@ -186,6 +207,8 @@ export class FunctionQueryHost {
     this.stats.delivered = 0;
     this.stats.bytes = 0;
     this.stats.failed = 0;
+    this.stats.skipped = 0;
+    this.stats.forced = 0;
   }
 
   /** Resolves when every re-run scheduled by the writes so far has finished. */
@@ -304,7 +327,7 @@ export class FunctionQueryHost {
       const answers = this.#answers(exec.facts, actor);
       let out: RunOutcome;
       try {
-        out = await this.#execute(exec.query, exec.args, actor);
+        out = (await this.#execute(exec.query, exec.args, actor))!;
       } catch {
         // Over its budget, most likely under load: nothing to compare.
         report.skipped++;
@@ -360,7 +383,7 @@ export class FunctionQueryHost {
     const { query, args, argsKey: key } = this.#parse(message);
     const existing = this.#find(query, key, actor);
     if (existing) return this.#result(existing);
-    const out = await this.#execute(query, args, actor);
+    const out = (await this.#execute(query, args, actor))!;
     return this.#resultFrom(query.hash, key, this.server.storage.version, out);
   }
 
@@ -382,15 +405,21 @@ export class FunctionQueryHost {
     if (!subs) this.#subs.set(actor, (subs = new Map()));
     const subKey = `${query.hash}\u0000${argsKeyValue}`;
     if (via && message.patches) this.#patchable.add(via);
-    if (via) {
+    const sub = subs.get(subKey);
+    // A resume is this connection asking again for a watch it holds. From a
+    // new connection it is a new watch: the old connection's close, which
+    // can arrive after it, takes the old one's count away. Counted as a
+    // resume, the person's count fell to zero, the run was released, and the
+    // new connection was sent nothing more.
+    const held = via ? (this.#watching.get(via)?.get(subKey) ?? 0) : 0;
+    const resuming = message.resume === true && sub !== undefined && (via === undefined || held > 0);
+    if (via && !resuming) {
       let watched = this.#watching.get(via);
       if (!watched) this.#watching.set(via, (watched = new Map()));
-      watched.set(subKey, (watched.get(subKey) ?? 0) + 1);
+      watched.set(subKey, held + 1);
       this.inspect?.({ type: "watch", connection: this.#connectionId(via), actor, hash: query.hash, argsKey: argsKeyValue });
     }
-    const sub = subs.get(subKey);
     const live = sub?.exec && this.#execs.get(sub.exec.id) === sub.exec ? sub.exec : undefined;
-    const resuming = message.resume === true && sub !== undefined;
     if (resuming && live) return this.#account(this.#syncReply(live, message.since));
     let entry = sub;
     if (!resuming) {
@@ -553,7 +582,7 @@ export class FunctionQueryHost {
         const exec = sub.exec;
         if (!exec || this.#execs.get(exec.id) !== exec) continue;
         if (!exec.facts.some((fact) => fact.key === "me")) continue;
-        await this.#rerun(exec, this.server.storage.version, { added: [], removed: [] });
+        await this.#rerun(exec, this.server.storage.version, { added: [], removed: [] }, true);
       }
     }
   }
@@ -567,13 +596,19 @@ export class FunctionQueryHost {
     if (this.#depActors.size === 0) return;
     const changes = writeChanges(delta);
     if (changes.length === 0) return;
+    const written = new Set(changes.map((change) => change.entity));
     for (const actor of this.#answerCandidates(changes)) {
       const subs = this.#subs.get(actor);
       if (!subs) continue;
       for (const sub of [...subs.values()]) {
         const exec = sub.exec;
         if (!exec || this.#execs.get(exec.id) !== exec) continue;
-        if (this.#answers(exec.facts, actor) === exec.answers) continue;
+        // A question about one row can change only when that row is written;
+        // the questions about the caller (their teams, their flags) are asked
+        // again every time, and are few.
+        const again = exec.facts.filter((fact) => fact.subject === undefined || written.has(fact.subject));
+        if (again.length === 0) continue;
+        if (this.#answers(again, actor) === answersOf(again)) continue;
         const match = this.#find(sub.query, sub.argsKey, actor);
         try {
           if (exec.actors.size === 1 && (!match || match === exec)) {
@@ -582,7 +617,7 @@ export class FunctionQueryHost {
             // The write's own pass must not run it a second time. Its cache
             // holds rows it could not see, never re-read since: start empty.
             exec.cache = { lists: new Map(), rows: new Map() };
-            await this.#rerun(exec, version, delta);
+            await this.#rerun(exec, version, delta, true);
             this.#fresh.add(exec);
             continue;
           }
@@ -703,24 +738,56 @@ export class FunctionQueryHost {
     this.#deliver(actor, to, resetMessage(to));
   }
 
-  async #rerun(exec: Exec, version: number, delta: Delta): Promise<void> {
+  /**
+   * Run an execution again after a write at `version`. It is labelled with
+   * the version it actually read: a re-run that waited its turn reads the
+   * store as it is then, and labelled with the write that queued it, it went
+   * out under an older version than one already sent, and clients dropped
+   * it. One that finds the execution already re-run at or past `version`
+   * (another write's re-run got there first) is skipped. `force` runs it
+   * anyway: an auth change, or answers that changed, are not in the version.
+   */
+  async #rerun(exec: Exec, writtenAt: number, delta: Delta, force = false): Promise<void> {
     // Released while this re-run waited its turn.
     if (this.#execs.get(exec.id) !== exec) return;
     this.stats.runs++;
     const rerunAt = this.inspect ? performance.now() : 0;
     const profiling = profileOn();
     const actor = actorFrom(exec);
-    const written = new Map<string, Set<string>>();
+    const pending = (exec.pending ??= new Map());
     for (const change of writeChanges(delta)) {
-      let predicates = written.get(change.entity);
-      if (!predicates) written.set(change.entity, (predicates = new Set()));
+      let predicates = pending.get(change.entity);
+      if (!predicates) pending.set(change.entity, (predicates = new Set()));
       predicates.add(change.attribute);
     }
     const executedAt = profiling ? performance.now() : 0;
-    const out = await this.#execute(exec.query, exec.args, actor, exec.cache, written);
+    const out = await this.#execute(
+      exec.query,
+      exec.args,
+      actor,
+      exec.cache,
+      // Taken when the turn comes: every write queued for it until then.
+      () => {
+        const written = exec.pending ?? new Map<string, Set<string>>();
+        exec.pending = undefined;
+        return written;
+      },
+      // Nothing waiting, and already read past this write: another re-run took it.
+      force ? undefined : () => exec.pending === undefined && exec.version >= writtenAt,
+    );
+    // Already current when its turn came: another re-run read past this write.
+    if (!out) {
+      this.stats.skipped++;
+      return;
+    }
+    if (force) this.stats.forced++;
+    const version = out.version;
     if (profiling) profileAdd("execute", performance.now() - executedAt);
-    // Released while it ran.
+    // Released while it ran, or a later re-run has already been applied.
     if (this.#execs.get(exec.id) !== exec) return;
+    // Strictly older only: a re-run at the same version can still be the one
+    // that reloaded a write another re-run read past without reloading.
+    if (version < exec.version) return;
     // The re-run may have asked other questions about its caller: a row only
     // its owner may see came in. Whoever answers them differently from the
     // caller it ran as is moved to a run of their own, before anyone is sent
@@ -774,6 +841,7 @@ export class FunctionQueryHost {
             kind: "fn",
             hash: exec.hash,
             argsKey: exec.argsKey,
+            run: exec.seq,
             version,
             cursor: version,
             resultHash: hashResult(out.resultJson),
@@ -804,8 +872,10 @@ export class FunctionQueryHost {
     this.#file(exec);
     const movers: { actor: Id; count: number }[] = [];
     for (const [member, count] of exec.actors) {
-      if (member === ranAs) continue;
-      if (this.#answers(asked, member) !== answers) movers.push({ actor: member, count });
+      // The caller it ran as gives these answers by construction; asking
+      // records what their answers read, so a write that changes one of the
+      // new ones finds them.
+      if (this.#answers(asked, member) !== answers && member !== ranAs) movers.push({ actor: member, count });
     }
     for (const { actor } of movers) {
       exec.actors.delete(actor);
@@ -879,7 +949,7 @@ export class FunctionQueryHost {
       if (this.#execs.get(exec.id) !== exec) return;
       exec.cache = { lists: new Map(), rows: new Map() };
       this.#inflight++;
-      void this.#rerun(exec, this.server.storage.version, { added: [], removed: [] })
+      void this.#rerun(exec, this.server.storage.version, { added: [], removed: [] }, true)
         .then(() => this.#retries.delete(exec))
         .catch((again: unknown) => this.#failed(exec, again))
         .finally(() => {
@@ -950,6 +1020,11 @@ export class FunctionQueryHost {
     if (!set) return;
     for (const exec of set) {
       if (hiddenTo !== undefined && exec.hidden?.has(hiddenTo)) continue;
+      if (DEBUG_KEYS && !out.has(exec)) {
+        const kind = key.split("\u0000").slice(0, 2).join(" ");
+        const k = `${exec.hash.slice(0, 8)} ${kind}`;
+        DEBUG_KEYS.set(k, (DEBUG_KEYS.get(k) ?? 0) + 1);
+      }
       out.add(exec);
     }
   }
@@ -1092,7 +1167,7 @@ export class FunctionQueryHost {
     add: number,
   ): Promise<Exec> {
     const cache: FindCache = { lists: new Map(), rows: new Map() };
-    const out = await this.#execute(query, args, actor, cache);
+    const out = (await this.#execute(query, args, actor, cache))!;
     const asked = [...out.facts.asked.values()];
     const shape = shapeOf(asked);
     const answers = answersOf(asked);
@@ -1136,7 +1211,7 @@ export class FunctionQueryHost {
     query: AnyFunctionQuery,
     args: Record<string, unknown>,
     actor: Id,
-    out: ExecutedQuery,
+    out: RunOutcome,
     count: number,
     cache: FindCache,
     facts: CallerFact[],
@@ -1144,9 +1219,11 @@ export class FunctionQueryHost {
     answers: string,
   ): Exec {
     const key = argsKey(args);
-    const id = `${query.hash}\u0000${key}\u0000${this.#nextExec++}`;
+    const seq = this.#nextExec++;
+    const id = `${query.hash}\u0000${key}\u0000${seq}`;
     const exec: Exec = {
       id,
+      seq,
       hash: query.hash,
       args,
       argsKey: key,
@@ -1164,8 +1241,8 @@ export class FunctionQueryHost {
       triples: out.triples,
       serverOnly: isServerOnly(out.triples, out.resultJson),
       ...(out.hidden ? { hidden: out.hidden } : {}),
-      version: this.server.storage.version,
-      history: [{ version: this.server.storage.version, added: [], removed: [] }],
+      version: out.version,
+      history: [{ version: out.version, added: [], removed: [] }],
       widened: out.read.widened,
       cache,
       actors: new Map([[actor, count]]),
@@ -1280,15 +1357,30 @@ export class FunctionQueryHost {
     args: Record<string, unknown>,
     actor: Id,
     cache?: FindCache,
-    written?: ReadonlyMap<string, ReadonlySet<string>>,
-  ): Promise<RunOutcome> {
-    let out: ExecutedQuery | undefined;
+    written?: ReadonlyMap<string, ReadonlySet<string>> | (() => ReadonlyMap<string, ReadonlySet<string>>),
+    skip?: () => boolean,
+  ): Promise<RunOutcome | null> {
+    let out: ExecutedQuery | null = null;
+    // Every change taken so far: an attempt that is tried again keeps them.
+    let taken: Map<string, Set<string>> | undefined;
     for (let attempt = 0; attempt < 8; attempt++) {
       let version = 0;
       const facts = new CallerFacts();
       // A run with `written` is a re-run after a write, for a watch already open.
-      out = await this.#inTurn(() => {
+      out = await this.#inTurn(async () => {
         version = this.server.storage.version;
+        // Decided when its turn comes, not when it was queued.
+        if (skip?.()) return null;
+        const now = typeof written === "function" ? written() : written;
+        if (now) {
+          taken ??= new Map();
+          for (const [entity, predicates] of now) {
+            const known = taken.get(entity);
+            if (known) for (const predicate of predicates) known.add(predicate);
+            else taken.set(entity, new Set(predicates));
+          }
+        }
+        const writtenNow = taken;
         return executeFunctionQuery({
           query,
           args,
@@ -1299,10 +1391,11 @@ export class FunctionQueryHost {
           access: (log) => this.#access(log, actor, facts),
           actor,
           cache,
-          written,
+          written: writtenNow,
         });
       }, written !== undefined ? "update" : "first");
-      if (this.server.storage.version === version) return Object.assign(out, { facts });
+      if (!out) return null;
+      if (this.server.storage.version === version) return Object.assign(out, { facts, version });
     }
     throw new FnQueryError(
       "failed",
@@ -1440,6 +1533,7 @@ export class FunctionQueryHost {
         kind: "fnResult",
         hash: exec.hash,
         argsKey: exec.argsKey,
+        run: exec.seq,
         version: exec.version,
         cursor: exec.version,
         result: exec.result,
@@ -1457,6 +1551,7 @@ export class FunctionQueryHost {
       kind: "fnResult" as const,
       hash: exec.hash,
       argsKey: exec.argsKey,
+      run: exec.seq,
       version: exec.version,
       cursor: exec.version,
       result: exec.result,
@@ -1543,6 +1638,7 @@ function serverOnlyFrame(exec: Exec): FnUpdateMessage {
     kind: "fn",
     hash: exec.hash,
     argsKey: exec.argsKey,
+    run: exec.seq,
     version: exec.version,
     cursor: exec.version,
     resultHash: hashResult(exec.resultJson),
@@ -1553,8 +1649,8 @@ function serverOnlyFrame(exec: Exec): FnUpdateMessage {
   };
 }
 
-/** What a run's execution returned, and what it asked about its caller. */
-type RunOutcome = ExecutedQuery & { facts: CallerFacts };
+/** What a run's execution returned, what it asked about its caller, and the store version it read. */
+type RunOutcome = ExecutedQuery & { facts: CallerFacts; version: number };
 
 function groupKey(hash: string, argsKeyValue: string): string {
   return `${hash}\u0000${argsKeyValue}`;
@@ -1577,6 +1673,7 @@ function resetMessage(exec: Exec): FnUpdateMessage {
     kind: "fn",
     hash: exec.hash,
     argsKey: exec.argsKey,
+    run: exec.seq,
     version: exec.version,
     cursor: exec.version,
     resultHash: hashResult(exec.resultJson),

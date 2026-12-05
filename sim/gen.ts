@@ -12,6 +12,9 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import type { ClientApp, View, ViewKind, startClient as StartClient } from "./app/client.ts";
 import { CLIENTS, HOT_TEAM, TIMELINE, WORDS, authId, membershipsOf, readStamp, rng, stamp, teamId, teamMembers, userId } from "./model.ts";
 import { getJson, postJson, waitUntil } from "./net.ts";
+import { argsKey } from "../packages/sdk/src/sdk/shared/fnquery.ts";
+
+const QUERY_NAMES: Record<ViewKind, string> = { board: "teamIssues", count: "teamCount", mine: "myIssues", detail: "issueDetail", urgent: "urgent" };
 
 // The production bundle, not the source: queries go out under the hashes the build stamped.
 const { startClient } = (await import(new URL("./dist/client.mjs", import.meta.url).href)) as { startClient: typeof StartClient };
@@ -288,7 +291,21 @@ const allViews = () => people.flatMap((person) => person.app.views());
 while (Date.now() < settleBy && allViews().some((view) => view.status !== "confirmed")) await sleep(100);
 say(`${allViews().filter((view) => view.status !== "confirmed").length} views not confirmed after waiting`);
 
-type Mismatch = { user: number; kind: ViewKind; args: Record<string, unknown>; status: string; error?: string; sync: string; queued: number; shown: string; server: string };
+type Mismatch = {
+  user: number;
+  kind: ViewKind;
+  args: Record<string, unknown>;
+  status: string;
+  error?: string;
+  sync: string;
+  queued: number;
+  cursor: number | undefined;
+  sentKey: string;
+  lastUpdate: number;
+  updates: number;
+  shown: string;
+  server: string;
+};
 const check = {
   compared: 0,
   mismatchCount: 0,
@@ -328,6 +345,10 @@ async function worker(): Promise<void> {
             ...(view.error ? { error: view.error } : {}),
             sync: person.app.syncStatus,
             queued: person.app.queued,
+            cursor: view.cursor,
+            sentKey: `${authId(person.user)}\u0000${QUERY_NAMES[view.kind]}\u0000${argsKey(view.args)}`,
+            lastUpdate: Math.round((view.updatedAt - startAt) / 100) / 10,
+            updates: view.updates,
             shown: clip(shown),
             server: clip(truth),
           });

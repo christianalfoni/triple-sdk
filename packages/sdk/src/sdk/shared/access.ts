@@ -66,6 +66,11 @@ export type CallerFact = {
   /** The question in words, for tools. */
   readonly question: string;
   readonly answer: string;
+  /**
+   * The row a question is about ("is issue_17's owner me?"), when it is about
+   * one row: only a write to that row can change its answer.
+   */
+  readonly subject?: Id;
   /** The same question, asked of another caller. */
   ask(store: Readable, actor: Id): string;
 };
@@ -117,6 +122,7 @@ function noteDirect(facts: CallerFacts, path: CompiledPath, label: string, subje
     key,
     question: `${label}: ${subject} is mine`,
     answer: yesNo(held),
+    subject,
     ask: (store, actor) => yesNo(actor !== "" && holdsForward(store, path, actor, subject)),
   });
 }
@@ -130,7 +136,7 @@ export function noteMe(facts: CallerFacts, actor: Id): void {
 function noteSelf(facts: CallerFacts, subject: Id, actor: Id): void {
   const key = `s\u0000${subject}`;
   if (facts.has(key)) return;
-  facts.add({ key, question: `${subject} is me`, answer: yesNo(subject === actor), ask: (_store, other) => yesNo(subject === other) });
+  facts.add({ key, question: `${subject} is me`, answer: yesNo(subject === actor), subject, ask: (_store, other) => yesNo(subject === other) });
 }
 
 /**
@@ -635,7 +641,12 @@ function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): bo
 function holdsNoted(store: Readable, path: CompiledPath, authId: Id, subject: Id, facts: CallerFacts, label: string): boolean {
   const manyAt = path.steps.findIndex((step) => step.kind === "many");
   if (manyAt === -1) {
-    const held = holdsForward(store, path, authId, subject);
+    // Not part of what the run read: whose the row is decides only who it is
+    // shown to, and that is this question, asked again of the run's callers
+    // when the row is written. In the read set it re-ran every caller's run
+    // when an issue none of them could see changed owner.
+    const base = (store as Readable & { base?: Readable }).base ?? store;
+    const held = holdsForward(base, path, authId, subject);
     noteDirect(facts, path, label, subject, held);
     return held;
   }

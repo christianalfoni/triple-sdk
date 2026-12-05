@@ -34,7 +34,7 @@ type Series = [number, number][];
 type ServerReport = {
   seedMs: number;
   commitsTotal: number;
-  stats: { runs: number; matched: number; delivered: number; bytes: number; failed?: number };
+  stats: { runs: number; matched: number; delivered: number; bytes: number; failed?: number; skipped?: number; forced?: number };
   phases?: Record<string, number>;
   byQuery?: Record<string, { woke: number; reruns: number; ms: number; changed: number }>;
   unhandled?: Record<string, number>;
@@ -163,7 +163,7 @@ function finish(problem?: string): void {
   for (const shape of shapes) {
     const values = merge((report) => report.visible[shape] ?? []).map(([, value]) => value);
     if (values.length === 0) continue;
-    lines.push(`| ${shape} | ${values.length} | ${ms(percentile(values, 50))} | ${ms(percentile(values, 95))} | ${ms(percentile(values, 99))} | ${ms(Math.max(...values))} |`);
+    lines.push(`| ${shape} | ${values.length} | ${ms(percentile(values, 50))} | ${ms(percentile(values, 95))} | ${ms(percentile(values, 99))} | ${ms(values.reduce((a, b) => Math.max(a, b), 0))} |`);
   }
   const ackValues = merge((report) => report.acks).map(([, value]) => value);
   lines.push("", `Mutation round trip (sent to confirmed): p50 ${ms(percentile(ackValues, 50))}, p99 ${ms(percentile(ackValues, 99))}, n ${ackValues.length}.`, "");

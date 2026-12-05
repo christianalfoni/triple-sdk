@@ -1728,6 +1728,106 @@ async function testResultPatches(): Promise<void> {
 }
 
 /**
+ * A caller moved to another run (their answers changed) gets that run's
+ * result, whose version can be older than what they were last sent: a run's
+ * version is when it last changed. The client compared versions across runs
+ * and dropped it, and showed the old run's result for good.
+ */
+async function testMovedToAnOlderRun(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
+  type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
+  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
+  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) }).roles({ teammate: "team.members.user.auth" }).rules({ read: ["teammate"] });
+  const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
+  const titles = app.query(async (db, _ctx, { team }: { team: string }) =>
+    (await db.issues.where({ team: { _id: team } as never }).select({ title: true })).map((row) => row.title).sort());
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const seed = server.transaction();
+  seed.edit(Team, "team_web").name = "Web";
+  seed.edit(Team, "team_ios").name = "iOS";
+  for (const [who, team] of [["ada", "team_web"], ["bea", "team_web"], ["cal", "team_ios"]] as const) {
+    server.auth.upsert(who, { isAdmin: false });
+    seed.edit(User, `user_${who}`).name = who;
+    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+    seed.edit(Member, `member_${who}`).team = { _id: team };
+    seed.edit(Member, `member_${who}`).user = { _id: `user_${who}` };
+  }
+  seed.edit(Issue, "issue_1").title = "One";
+  seed.edit(Issue, "issue_1").team = { _id: "team_web" };
+  server.commit(seed);
+  const inProcess = (actor: string): Transport => ({
+    transact: async (message) => server.transact(message, actor),
+    broadcast: async () => {},
+    fn: async (message) => (message.watch ? server.functions.watch(message, actor) : server.functions.run(message, actor)),
+    fnUnwatch: async (message) => server.functions.unwatch(message, actor),
+    stream: (onMessage) => server.subscribe(actor, onMessage),
+  });
+  const until = async (done: () => boolean) => {
+    for (const end = Date.now() + 3000; Date.now() < end && !done(); ) await new Promise((resolve) => setTimeout(resolve, 10));
+    return done();
+  };
+  const clients = ["ada", "bea", "cal"].map((who) => new TripleClient({ app, transport: inProcess(`$Auth_${who}`), auth: `$Auth_${who}` }));
+  const lives = clients.map((client) => {
+    client.connect();
+    return client.watch(titles, { team: "team_web" });
+  });
+  await until(() => lives.every((live) => live.status === "confirmed"));
+  // Cal's run (Web is not his) stays at its first version; the team's moves on.
+  for (const title of ["Two", "Three", "Four"]) {
+    const tx = server.transaction();
+    tx.edit(Issue, "issue_1").title = title;
+    server.commit(tx);
+    await server.functions.idle();
+  }
+  await until(() => JSON.stringify(lives[1]!.data) === JSON.stringify(["Four"]));
+  const leave = server.transaction();
+  leave.delete("member_bea");
+  server.commit(leave);
+  await server.functions.idle();
+  check("a caller moved onto an older run shows that run's result", await until(() => JSON.stringify(lives[1]!.data) === JSON.stringify([])), JSON.stringify(lives[1]!.data));
+  check("…while the team still sees its issue", JSON.stringify(lives[0]!.data) === JSON.stringify(["Four"]));
+  for (const client of clients) client.disconnect();
+}
+
+/**
+ * A client that reconnects resumes its watches on the new connection, and
+ * the old connection's close can reach the server after that. The resume
+ * did not count the new connection's watch, so the close took the count to
+ * zero, the run was released, and the new connection got nothing more.
+ */
+async function testResumeBeforeOldClose(): Promise<void> {
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ title: Fn.not("") })).map((row) => row.title));
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const seed = server.transaction();
+  seed.edit(Issue, "issue_1").title = "A";
+  server.commit(seed);
+  const request = { kind: "fn" as const, schema: app.schema.hash, hash: titles.hash, args: {}, watch: true };
+  const oldSend = (_message: StreamMessage) => {};
+  const stopOld = server.subscribe("user_a", oldSend);
+  await server.functions.watch(request, "user_a", oldSend as never);
+  let latest: unknown;
+  const newSend = (message: StreamMessage) => {
+    const result = (message as { result?: unknown }).result;
+    if (message.kind === "fn" && result !== undefined) latest = result;
+  };
+  server.subscribe("user_a", newSend);
+  await server.functions.watch({ ...request, resume: true, since: 1 }, "user_a", newSend as never);
+  stopOld();
+  const write = server.transaction();
+  write.edit(Issue, "issue_1").title = "B";
+  server.commit(write);
+  await server.functions.idle();
+  check("a watch resumed on a new connection outlives the old connection's close", JSON.stringify(latest) === JSON.stringify(["B"]), JSON.stringify(latest));
+  check("…and stays one run", server.inspectState().executions.length === 1);
+}
+
+/**
  * A write to a row a run found but may not show does not re-run it: urgent
  * issues across every team woke every caller's run when any urgent issue
  * changed status, though most of them could not see it. What decides the
@@ -2556,6 +2656,8 @@ export async function testSecurity(): Promise<void> {
   await testHalfOpenSocketReleases();
   await testSlowConsumer();
   await testResultPatches();
+  await testMovedToAnOlderRun();
+  await testResumeBeforeOldClose();
   await testHiddenRowsDoNotWake();
   await testServerOnlyResults();
   await testWebSocketReconnects();

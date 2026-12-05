@@ -19,9 +19,14 @@ export type View = {
   readonly data: unknown;
   readonly status: string;
   readonly error: string | undefined;
+  /** The last server version this view applied. */
+  readonly cursor: number | undefined;
+  /** When it last changed (ms since epoch), and how many times. */
+  readonly updatedAt: number;
+  readonly updates: number;
 };
 
-type Live = { data?: unknown; status: string; error?: Error; subscribe(listener: () => void): () => void; close(): void };
+type Live = { data?: unknown; status: string; error?: Error; cursor?: number; subscribe(listener: () => void): () => void; close(): void };
 type Query = typeof teamIssues | typeof teamCount | typeof myIssues | typeof issueDetail | typeof urgent;
 
 const QUERIES: Record<ViewKind, Query> = { board: teamIssues, count: teamCount, mine: myIssues, detail: issueDetail, urgent };
@@ -37,7 +42,18 @@ export function startClient(options: { url: string; actor: string; onUpdate?: (v
   function open(slot: string, kind: ViewKind, args: Record<string, unknown>): void {
     close(slot);
     const live = client.watch(QUERIES[kind] as never, args as never) as unknown as Live;
+    let updatedAt = Date.now();
+    let updates = 0;
     const view: View = {
+      get cursor() {
+        return live.cursor;
+      },
+      get updatedAt() {
+        return updatedAt;
+      },
+      get updates() {
+        return updates;
+      },
       kind,
       args,
       get data() {
@@ -50,7 +66,11 @@ export function startClient(options: { url: string; actor: string; onUpdate?: (v
         return live.error?.message;
       },
     };
-    const unsubscribe = live.subscribe(() => options.onUpdate?.(view));
+    const unsubscribe = live.subscribe(() => {
+      updatedAt = Date.now();
+      updates++;
+      options.onUpdate?.(view);
+    });
     views.set(slot, {
       view,
       live,
