@@ -623,6 +623,23 @@ async function testExtract(): Promise<void> {
   const hash = transformed.entries[0]!.hash;
   check("transform stamps the source hash", transformed.code.includes(JSON.stringify(hash)));
 
+  // A call formatted with a trailing comma, as Prettier writes a multi-line
+  // call, must still parse once stamped.
+  const trailing = [
+    'export const listed = app.query(async (db) =>',
+    '  db.issues.where({ status: "open" }),',
+    ');',
+    'export const closed = app.mutation(',
+    '  async (db, _ctx, { id }: { id: string }) => {',
+    '    await db.issues.update(id, { status: "done" });',
+    '  },',
+    ');',
+  ].join("\n");
+  const stamped = transformQueryModule(trailing, "trailing.ts");
+  const ts = (await import("typescript")).default;
+  const parsed = ts.transpileModule(stamped.code, { reportDiagnostics: true, compilerOptions: { target: ts.ScriptTarget.ES2022 } });
+  check("a stamped call with a trailing comma still parses", stamped.entries.length === 2 && (parsed.diagnostics ?? []).length === 0, stamped.code);
+
   const fixtureDir = path.dirname(fileURLToPath(new URL("./fn/queries.ts", import.meta.url)));
   const builtPath = path.join(fixtureDir, "_queries.built.ts");
   const registryPath = path.join(fixtureDir, "_registry.ts");

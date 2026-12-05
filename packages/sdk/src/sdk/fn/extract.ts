@@ -87,7 +87,10 @@ export function transformQueryModule(
     const kind = callKind(call);
     entries.push({ name, hash, line: line + 1, kind });
     if (stamped === undefined || !ts.isStringLiteral(stamped)) {
-      edits.push({ pos: call.end - 1, text: `, ${JSON.stringify(hash)}` });
+      // Right after the function, not before the closing parenthesis: a call
+      // formatted with a trailing comma, `query(fn,\n)`, would become
+      // `query(fn,\n, "hash")`, which does not parse.
+      edits.push({ pos: fn.end, text: `, ${JSON.stringify(hash)}` });
     }
   }
   edits.sort((a, b) => b.pos - a.pos);
