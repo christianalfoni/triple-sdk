@@ -1,0 +1,51 @@
+# The production simulator. Run from the repo root: pnpm sim
+name: triple-sim
+
+x-sim: &sim
+  build:
+    context: ..
+    dockerfile: sim/Dockerfile
+  image: triple-sim:local
+  environment: &env
+    CONDUCTOR: http://conductor:9000
+    SIM_SERVER: ws://server:8080/api/ws
+    SIM_GENS: ${SIM_GENS:-4}
+    SIM_CLIENTS: ${SIM_CLIENTS:-2000}
+    SIM_TEAMS: ${SIM_TEAMS:-50}
+    SIM_ISSUES: ${SIM_ISSUES:-20000}
+    SIM_POWER_SHARE: ${SIM_POWER_SHARE:-0.1}
+    SIM_MAX_STALL_MS: ${SIM_MAX_STALL_MS:-250}
+    SIM_MAX_LIST_P99_MS: ${SIM_MAX_LIST_P99_MS:-500}
+    SIM_MAX_STORM_MS: ${SIM_MAX_STORM_MS:-10000}
+
+services:
+  conductor:
+    <<: *sim
+    command: ["node", "--import", "tsx", "sim/conductor.ts"]
+    volumes:
+      - ./results:/results
+
+  server:
+    <<: *sim
+    command: ["node", "--import", "tsx", "sim/server.ts"]
+    environment:
+      <<: *env
+      # SIM_PROFILE=1 writes a CPU profile of the server to sim/results.
+      NODE_OPTIONS: ${SIM_SERVER_NODE_OPTIONS:-}
+    # Production-like limits: the stall numbers mean something only if the
+    # server cannot borrow the whole machine.
+    cpus: ${SIM_SERVER_CPUS:-2}
+    mem_limit: ${SIM_SERVER_MEM:-2g}
+    volumes:
+      - simdata:/data
+      - ./results:/results
+
+  gen:
+    <<: *sim
+    command: ["node", "--import", "tsx", "sim/gen.ts"]
+    deploy:
+      replicas: ${SIM_GENS:-4}
+    depends_on: [server, conductor]
+
+volumes:
+  simdata: {}

@@ -17,7 +17,8 @@
     "bench:compare": "pnpm --filter triple-sdk exec tsx ../../bench/compare/load/drive.ts",
     "dev": "pnpm --filter triple-sdk dev",
     "presentation:dev": "pnpm --filter presentation dev",
-    "presentation:build": "pnpm --filter presentation build"
+    "presentation:build": "pnpm --filter presentation build",
+    "sim": "sh sim/run.sh"
   },
   "pnpm": {
     "onlyBuiltDependencies": [
