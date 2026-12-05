@@ -94,14 +94,16 @@ for (const [label, query, args] of cases) {
   const first = await time(() => server.functions.run({ kind: "fn", schema, hash: query.hash, args } as never, actor));
   const send = () => {};
   server.subscribe(actor, send);
-  await server.functions.watch({ kind: "fn", schema, hash: query.hash, args, watch: true } as never, actor, send);
+  const reply = await server.functions.watch({ kind: "fn", schema, hash: query.hash, args, watch: true } as never, actor, send);
+  const sent = JSON.stringify(reply);
+  const triples = (reply as { triples?: unknown[] }).triples?.length ?? 0;
   const rerun = await time(async () => {
     const tx = server.transaction();
     tx.edit(Issue, issueId(1)).title = `Renamed ${Math.random()}`;
     server.commit(tx);
     await server.functions.idle();
   });
-  console.log(`${label.padEnd(42)} first run ${first.toFixed(1).padStart(7)} ms   write + re-run ${rerun.toFixed(1).padStart(7)} ms`);
+  console.log(`${label.padEnd(42)} first run ${first.toFixed(1).padStart(7)} ms   write + re-run ${rerun.toFixed(1).padStart(7)} ms   first reply ${(sent.length / 1024).toFixed(0).padStart(5)} KB, ${String(triples).padStart(5)} triples`);
 }
 {
   rmSync(file, { force: true });

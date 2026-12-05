@@ -165,6 +165,10 @@ export class FunctionLive<Result> {
     // yet; an update can arrive first, and is this watch's all the same.
     if (message.hash !== this.query.hash || message.argsKey !== (this.#argsKey ?? argsKey(this.args))) return;
     if (this.cursor !== undefined && message.cursor < this.cursor) return;
+    if (message.serverOnly) {
+      this.#takeServerOnly(message);
+      return;
+    }
     if (message.patch && message.result === undefined) {
       // The rows that changed, against the last server result. Applied and
       // checked against the result's hash; anything off, and the watch reloads
@@ -209,6 +213,22 @@ export class FunctionLive<Result> {
         this.#assign(message.result as Result, true);
       }
       return;
+    }
+    // A new read set: the server sent it with the result, as it does on the
+    // first answer. Take it, rather than re-running the query here just to
+    // find it out: on a large list that re-run, on every update, was most of
+    // what a client spent. Only an optimistic write it overlaps needs the
+    // local run, to keep that write applied.
+    if (message.result !== undefined && message.covered !== undefined) {
+      const read = readSetFromCovered(message.covered, message.exact !== undefined);
+      if (!this.#host.pendingOverlaps(read)) {
+        this.#read = read;
+        this.#host.reindex(this, read);
+        this.status = "confirmed";
+        this.error = undefined;
+        this.#assign(message.result as Result, true);
+        return;
+      }
     }
     void this.#rerun("server");
   }
@@ -269,6 +289,11 @@ export class FunctionLive<Result> {
       // server re-ran between answering and the reply being handled here.
       // Applying the reply would put the older result back, for good.
       if (this.cursor !== undefined && response.cursor < this.cursor) {
+        this.#settle();
+        return;
+      }
+      if (response.serverOnly) {
+        this.#takeServerOnly(response);
         this.#settle();
         return;
       }
@@ -369,6 +394,34 @@ export class FunctionLive<Result> {
       this.#host.noteCovered();
     }
     this.#host.rememberCursor(this.query.hash, argsKey(this.args), message.cursor);
+  }
+
+  /**
+   * A result the server sends without its triples (`serverOnly`): shown as
+   * is. This watch holds no triples, indexes no read set, and claims no keys
+   * as covered, so no local write re-runs it here; the server's next result
+   * is the next answer.
+   */
+  #takeServerOnly(message: FnSyncPatch & { result?: unknown; resultHash?: string }): void {
+    this.#host.applySync(this, message);
+    this.cursor = message.cursor;
+    if (this.syncedKeys.length > 0) {
+      this.syncedKeys = [];
+      this.#host.noteCovered();
+    }
+    this.#host.rememberCursor(this.query.hash, argsKey(this.args), message.cursor);
+    this.#read = undefined;
+    this.#host.reindex(this, undefined);
+    this.#serverResult = message.result as Result;
+    try {
+      this.#serverJson = canonicalJson(message.result);
+    } catch {
+      this.#serverJson = undefined;
+    }
+    this.status = "confirmed";
+    this.error = undefined;
+    this.#assign(message.result as Result, false);
+    this.#emit();
   }
 
   #assign(result: Result, emit: boolean): void {

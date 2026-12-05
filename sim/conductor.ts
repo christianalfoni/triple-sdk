@@ -35,6 +35,8 @@ type ServerReport = {
   seedMs: number;
   commitsTotal: number;
   stats: { runs: number; matched: number; delivered: number; bytes: number; failed?: number };
+  phases?: Record<string, number>;
+  byQuery?: Record<string, { woke: number; reruns: number; ms: number; changed: number }>;
   unhandled?: Record<string, number>;
   sharing: { watches: number; runs: number; groups: number; twins: number; alike: number };
   churn: { joined: number; left: number };
@@ -206,6 +208,24 @@ function finish(problem?: string): void {
         const t = startAt ? ((stall.at - startAt) / 1000).toFixed(1) : "?";
         const inside = server.blocks.filter((block) => block.at <= stall.at && block.at >= stall.at - stall.ms - 5).map((block) => `${block.name} ${Math.round(block.ms)}${block.cpuMs === undefined ? "" : ` (cpu ${Math.round(block.cpuMs)})`}`);
         lines.push(`- ${ms(stall.ms)} at ${t} s: ${inside.length ? inside.join(", ") : "no block of 20 ms recorded"}`);
+      }
+      lines.push("");
+    }
+
+    // Phases.
+    const phases = server.phases ?? {};
+    const names = Object.keys(phases).filter((key) => key.endsWith("N")).map((key) => key.slice(0, -1));
+    if (names.length > 0) {
+      lines.push("Where server time went, by phase (ms; `waitUpdate` and `waitFirst` are re-runs and first runs waiting for their turn):", "", "| phase | n | p50 | p99 | max |", "| --- | ---: | ---: | ---: | ---: |");
+      for (const name of names.sort()) lines.push(`| ${name} | ${phases[`${name}N`]} | ${phases[`${name}P50`]} | ${phases[`${name}P99`]} | ${phases[`${name}Max`]} |`);
+      lines.push("");
+    }
+
+    const byQuery = Object.entries(server.byQuery ?? {});
+    if (byQuery.length > 0) {
+      lines.push("Re-runs after writes, by query:", "", "| query | re-runs | changed | total ms | ms each |", "| --- | ---: | ---: | ---: | ---: |");
+      for (const [name, entry] of byQuery.sort((a, b) => b[1].ms - a[1].ms)) {
+        lines.push(`| ${name} | ${entry.reruns} | ${entry.changed} | ${Math.round(entry.ms)} | ${(entry.ms / Math.max(1, entry.reruns)).toFixed(1)} |`);
       }
       lines.push("");
     }

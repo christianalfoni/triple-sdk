@@ -7,9 +7,13 @@
 import type { Ref } from "../../packages/sdk/src/sdk/shared/types.ts";
 import { Team, User, app } from "./schema.ts";
 
-/** A team's open issues: the board. Shared by the team. */
+/** A team's 50 most urgent open issues: the board, a page as a real list shows. Shared by the team. */
 export const teamIssues = app.query(async (db, _ctx, { team }: { team: Ref<typeof Team> }) =>
-  db.issues.where({ team, status: "open" }).select({ title: true, priority: true, owner: { name: true } }),
+  db.issues
+    .where({ team, status: "open" })
+    .orderBy("priority", "desc")
+    .limit(50)
+    .select({ title: true, priority: true, owner: { name: true } }),
 );
 
 /** How many open issues a team has: the badge. */

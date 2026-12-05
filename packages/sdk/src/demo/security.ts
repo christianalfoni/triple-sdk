@@ -1728,6 +1728,125 @@ async function testResultPatches(): Promise<void> {
 }
 
 /**
+ * A write to a row a run found but may not show does not re-run it: urgent
+ * issues across every team woke every caller's run when any urgent issue
+ * changed status, though most of them could not see it. What decides the
+ * row's visibility still wakes it, and a row that becomes visible shows.
+ */
+async function testHiddenRowsDoNotWake(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
+  type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
+  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
+  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string(), priority: Schema.number(), team: Schema.ref(Team) })
+    .roles({ teammate: "team.members.user.auth" })
+    .rules({ read: ["teammate"] });
+  const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
+  const urgent = app.query(async (db) => (await db.issues.where({ priority: 4, status: "open" }).select({ title: true })).map((row) => row.title).sort());
+  const server = new TripleServer({ app, queries: defineRegistry({ [urgent.hash]: urgent }) });
+  server.auth.upsert("ada", { isAdmin: false });
+  const seed = server.transaction();
+  seed.edit(Team, "team_web").name = "Web";
+  seed.edit(Team, "team_ios").name = "iOS";
+  seed.edit(User, "user_ada").name = "Ada";
+  seed.edit(User, "user_ada").auth = { _id: "$Auth_ada" };
+  seed.edit(Member, "member_ada").team = { _id: "team_web" };
+  seed.edit(Member, "member_ada").user = { _id: "user_ada" };
+  for (const [id, team] of [["issue_1", "team_web"], ["issue_2", "team_ios"]] as const) {
+    seed.edit(Issue, id).title = id;
+    seed.edit(Issue, id).status = "open";
+    seed.edit(Issue, id).priority = 4;
+    seed.edit(Issue, id).team = { _id: team };
+  }
+  server.commit(seed);
+  let last: unknown;
+  const send = (message: StreamMessage) => {
+    const result = (message as { result?: unknown }).result;
+    if (message.kind === "fn" && result !== undefined) last = result;
+  };
+  server.subscribe("$Auth_ada", send);
+  last = (await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: urgent.hash, args: {}, watch: true }, "$Auth_ada", send)).result;
+  check("a run shows only the urgent issues its caller may see", JSON.stringify(last) === JSON.stringify(["issue_1"]), JSON.stringify(last));
+  const write = async (edit: (tx: ReturnType<typeof server.transaction>) => void) => {
+    server.functions.resetStats();
+    const tx = server.transaction();
+    edit(tx);
+    server.commit(tx);
+    await server.functions.idle();
+    return server.functions.stats.runs;
+  };
+  check("a hidden urgent issue closing does not re-run it", (await write((tx) => { tx.edit(Issue, "issue_2").status = "done"; })) === 0);
+  check("…nor one renamed", (await write((tx) => { tx.edit(Issue, "issue_2").title = "Renamed"; })) === 0);
+  check("a visible one closing does", (await write((tx) => { tx.edit(Issue, "issue_1").status = "done"; })) === 1);
+  await write((tx) => { tx.edit(Issue, "issue_2").status = "open"; });
+  await write((tx) => { tx.edit(Issue, "issue_2").team = { _id: "team_web" }; });
+  check("…and a hidden one moving to the caller's team shows", JSON.stringify(last) === JSON.stringify(["Renamed"]), JSON.stringify(last));
+}
+
+/**
+ * A query whose triples are far more than its result (a count over hundreds
+ * of rows) is sent without them: every client showing one number held every
+ * row it counted, and got a diff of them on every write. The client shows the
+ * server's result, and never runs that query itself; a list beside it still
+ * gets its triples.
+ */
+async function testServerOnlyResults(): Promise<void> {
+  const { listenTripleSockets } = await import("../sdk/server/ws.ts");
+  const { WebSocketTransport } = await import("../sdk/client/transport.ts");
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const openCount = app.query(async (db) => (await db.issues.where({ status: "open" })).length);
+  const firstOpen = app.query(async (db) => (await db.issues.where({ status: "open" }).orderBy("title").limit(3)).map((row) => row.title));
+  const close = app.mutation(async (db, _ctx, { id }: { id: string }) => {
+    await db.issues.update(id, { status: "done" });
+  });
+  const server = new TripleServer({
+    app,
+    queries: defineRegistry({ [openCount.hash]: openCount, [firstOpen.hash]: firstOpen }),
+    mutations: defineMutations({ [close.hash]: close }),
+  });
+  const seed = server.transaction();
+  for (let index = 0; index < 600; index++) {
+    const id = `issue_${String(index).padStart(3, "0")}`;
+    seed.edit(Issue, id).title = `Issue ${String(index).padStart(3, "0")}`;
+    seed.edit(Issue, id).status = "open";
+  }
+  server.commit(seed);
+  const reply = await server.functions.run({ kind: "fn", schema: app.schema.hash, hash: openCount.hash, args: {} }, "user_a");
+  check("a count over 600 rows is sent without its triples", reply.serverOnly === true && (reply.triples ?? []).length === 0 && reply.result === 600, JSON.stringify({ serverOnly: reply.serverOnly, triples: reply.triples?.length }));
+  const list = await server.functions.run({ kind: "fn", schema: app.schema.hash, hash: firstOpen.hash, args: {} }, "user_a");
+  check("…while a short list still is", list.serverOnly === undefined && (list.triples ?? []).length > 0);
+
+  const port = 40_000 + Math.floor(Math.random() * 10_000);
+  const listener = await listenTripleSockets(server, port);
+  const client = new TripleClient({ app, transport: new WebSocketTransport(`ws://127.0.0.1:${port}/api/ws?actor=user_a`) });
+  client.connect();
+  const count = client.watch(openCount);
+  const until = async (done: () => boolean, ms = 3000) => {
+    for (const end = Date.now() + ms; Date.now() < end && !done(); ) await new Promise((resolve) => setTimeout(resolve, 20));
+    return done();
+  };
+  check("the client shows the server's count", await until(() => count.status === "confirmed" && count.data === 600), `${count.status} ${count.data}`);
+  check("…holding none of the rows it counts", client.snapshot().length === 0, String(client.snapshot().length));
+  const write = server.transaction();
+  write.edit(Issue, "issue_000").status = "done";
+  server.commit(write);
+  check("a write elsewhere updates it", await until(() => count.data === 599), String(count.data));
+  await client.mutate(close, { id: "issue_001" });
+  check("the client's own write updates it through the server", await until(() => count.data === 598), String(count.data));
+  // Down to a few rows: the triples are worth sending again.
+  const most = server.transaction();
+  for (let index = 2; index < 595; index++) most.edit(Issue, `issue_${String(index).padStart(3, "0")}`).status = "done";
+  server.commit(most);
+  check("when the count is cheap again, its triples come back", await until(() => count.data === 5 && client.snapshot().length > 0), `${count.data} ${client.snapshot().length}`);
+  client.disconnect();
+  await listener.close();
+}
+
+/**
  * Over a real WebSocket, a client that disconnects and connects again keeps
  * working. The transport kept its first socket after it closed, so every
  * request after a reconnect went into a closed socket and was never
@@ -2437,6 +2556,8 @@ export async function testSecurity(): Promise<void> {
   await testHalfOpenSocketReleases();
   await testSlowConsumer();
   await testResultPatches();
+  await testHiddenRowsDoNotWake();
+  await testServerOnlyResults();
   await testWebSocketReconnects();
   await testPatchMismatch();
 }

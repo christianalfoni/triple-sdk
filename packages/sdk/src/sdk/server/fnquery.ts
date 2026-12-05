@@ -113,6 +113,10 @@ type Exec = {
   /** Each row's canonical JSON when the result is an array, so the next re-run can send just the changed rows. */
   elements?: string[];
   triples: Triple[];
+  /** Sent without its triples: they are far more than the result (`isServerOnly`). */
+  serverOnly: boolean;
+  /** Rows its finds reached that its callers may not see (`ExecutedQuery.hidden`). */
+  hidden?: ReadonlySet<string>;
   version: number;
   /**
    * Recent versions, oldest first, each with what changed since the one
@@ -133,8 +137,11 @@ const emptyRegistry: QueryRegistry = { get: () => undefined };
 /** The longest stretch, in ms, that query runs hold the event loop before letting I/O and timers in. */
 const SLICE_MS = 8;
 
-/** How many re-runs in a row go ahead of waiting first runs before one first run gets a turn. */
-const UPDATE_STREAK = 8;
+/**
+ * How much earlier a re-run may have arrived and still go after a waiting
+ * first run. Runs otherwise go in the order they arrived.
+ */
+const UPDATE_HEAD_START_MS = 20;
 
 export class FunctionQueryHost {
   readonly stats = { runs: 0, matched: 0, delivered: 0, bytes: 0, failed: 0 };
@@ -733,10 +740,14 @@ export class FunctionQueryHost {
     // A sorted copy of the whole set just to compare it cost a sort per re-run.
     const diff = diffTriples(exec.triples, out.triples);
     const factsChanged = diff.added.length > 0 || diff.removed.length > 0;
+    const wasServerOnly = exec.serverOnly;
     exec.result = out.result;
     exec.resultJson = out.resultJson;
     exec.elements = out.elements;
     exec.triples = out.triples;
+    exec.serverOnly = isServerOnly(out.triples, out.resultJson);
+    if (out.hidden) exec.hidden = out.hidden;
+    else delete exec.hidden;
     exec.version = version;
     exec.snapshot = undefined;
     if (factsChanged) {
@@ -745,26 +756,33 @@ export class FunctionQueryHost {
     }
     this.#index(exec);
     this.inspect?.({ type: "rerun", version, execution: exec.id, hash: exec.hash, ms: performance.now() - rerunAt, changed: resultChanged });
-    if (!resultChanged && !factsChanged) {
+    // Server-only: the triples are not the client's, only a new result is news.
+    const news = exec.serverOnly || wasServerOnly ? resultChanged || exec.serverOnly !== wasServerOnly : resultChanged || factsChanged;
+    if (!news) {
       if (profiling) profileAdd("diffHash", performance.now() - diffedAt);
       await this.#rehome(exec, movers, version);
       return;
     }
     if (resultChanged) this.stats.delivered++;
     if (profiling) profileAdd("diffHash", performance.now() - diffedAt);
-    const message: FnUpdateMessage = {
-      kind: "fn",
-      hash: exec.hash,
-      argsKey: exec.argsKey,
-      version,
-      cursor: version,
-      resultHash: hashResult(out.resultJson),
-      covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
-      ...(exec.exact ? { exact: [...exec.exact] } : {}),
-      reset: false,
-      ...(resultChanged ? resultChange(previousJson, previousElements, out) : {}),
-      ...(factsChanged ? { added: diff.added, removed: diff.removed } : {}),
-    };
+    // A run that stopped being server-only sends everything again, its
+    // triples included; one that is server-only sends its result alone.
+    const message: FnUpdateMessage =
+      exec.serverOnly || wasServerOnly
+        ? resetMessage(exec)
+        : {
+            kind: "fn",
+            hash: exec.hash,
+            argsKey: exec.argsKey,
+            version,
+            cursor: version,
+            resultHash: hashResult(out.resultJson),
+            covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
+            ...(exec.exact ? { exact: [...exec.exact] } : {}),
+            reset: false,
+            ...(resultChanged ? resultChange(previousJson, previousElements, out) : {}),
+            ...(factsChanged ? { added: diff.added, removed: diff.removed } : {}),
+          };
     this.#deliverAll(exec, message);
     await this.#rehome(exec, movers, version);
   }
@@ -907,9 +925,11 @@ export class FunctionQueryHost {
       this.#collect(out, keyEA(change.entity, change.attribute));
       this.#collect(out, keyMA(change.attribute));
       for (const value of change.values) this.#collect(out, keyAV(change.attribute, value));
+      // A find's own keys: a row it reached but its callers may not see
+      // cannot change its result, so it does not wake it this way.
       for (const pair of pairsOf(change.entity)) {
         const split = pair.indexOf("\u0000");
-        this.#collect(out, keyAVA(pair.slice(0, split), pair.slice(split + 1), change.attribute));
+        this.#collect(out, keyAVA(pair.slice(0, split), pair.slice(split + 1), change.attribute), change.entity);
       }
       const ranges = this.#ranges.get(change.attribute);
       if (!ranges) continue;
@@ -918,16 +938,20 @@ export class FunctionQueryHost {
         // A scoped range wakes only on a row that holds its scope equality.
         const scope = entry.range.scope;
         if (scope && !pairsOf(change.entity).has(`${scope.filter}\u0000${scope.value}`)) continue;
+        if (scope && entry.exec.hidden?.has(change.entity)) continue;
         out.add(entry.exec);
       }
     }
     return out;
   }
 
-  #collect(out: Set<Exec>, key: string): void {
+  #collect(out: Set<Exec>, key: string, hiddenTo?: Id): void {
     const set = this.#byKey.get(key);
     if (!set) return;
-    for (const exec of set) out.add(exec);
+    for (const exec of set) {
+      if (hiddenTo !== undefined && exec.hidden?.has(hiddenTo)) continue;
+      out.add(exec);
+    }
   }
 
   #index(exec: Exec): void {
@@ -1138,6 +1162,8 @@ export class FunctionQueryHost {
       resultJson: out.resultJson,
       ...(out.elements ? { elements: out.elements } : {}),
       triples: out.triples,
+      serverOnly: isServerOnly(out.triples, out.resultJson),
+      ...(out.hidden ? { hidden: out.hidden } : {}),
       version: this.server.storage.version,
       history: [{ version: this.server.storage.version, added: [], removed: [] }],
       widened: out.read.widened,
@@ -1164,24 +1190,26 @@ export class FunctionQueryHost {
    * the budget when it is actually about to start.
    *
    * Two lanes. A re-run after a write keeps a screen that is already open
-   * current, so it goes ahead of a first run for a new watch: during a burst
-   * of connections, existing screens no longer wait behind every newcomer's
-   * first load. Every UPDATE_STREAK updates in a row let one first run
-   * through, so new watches still get served under a stream of writes.
+   * current, so it goes ahead of a first run for a new watch that arrived up
+   * to UPDATE_HEAD_START_MS before it: during a burst of connections, open
+   * screens do not wait behind every newcomer's first load. Older than that,
+   * the first run goes first. A fixed share of turns (one first run after
+   * every 8 re-runs) starved new watches for half a minute when writes woke
+   * hundreds of re-runs each.
    */
-  #lanes: { update: (() => void)[]; first: (() => void)[] } = { update: [], first: [] };
+  #lanes: { update: { start: () => void; at: number }[]; first: { start: () => void; at: number }[] } = { update: [], first: [] };
   #running = false;
-  #streak = 0;
 
   #next(): void {
     if (this.#running) return;
     const lanes = this.#lanes;
-    const takeFirst = lanes.first.length > 0 && (lanes.update.length === 0 || this.#streak >= UPDATE_STREAK);
-    const start = takeFirst ? lanes.first.shift() : lanes.update.shift();
-    if (!start) return;
-    this.#streak = takeFirst ? 0 : this.#streak + 1;
+    const first = lanes.first[0];
+    const update = lanes.update[0];
+    const takeFirst = first !== undefined && (update === undefined || first.at + UPDATE_HEAD_START_MS < update.at);
+    const next = takeFirst ? lanes.first.shift() : lanes.update.shift();
+    if (!next) return;
     this.#running = true;
-    start();
+    next.start();
   }
 
   /** Settles when the commits now flushing are on disk; no query run starts before. */
@@ -1202,10 +1230,13 @@ export class FunctionQueryHost {
   }
 
   async #inTurn<T>(run: () => Promise<T>, lane: "update" | "first"): Promise<T> {
+    const queuedAt = tracing() ? performance.now() : 0;
     await new Promise<void>((start) => {
-      this.#lanes[lane].push(start);
+      this.#lanes[lane].push({ start, at: performance.now() });
       this.#next();
     });
+    // How long it waited for its turn: queueing, not work.
+    if (queuedAt) tracePhase(lane === "update" ? "waitUpdate" : "waitFirst", performance.now() - queuedAt);
     try {
       while (this.#barrier) await this.#barrier;
       await this.#slice();
@@ -1404,6 +1435,22 @@ export class FunctionQueryHost {
     if (since === undefined && exec.snapshot && exec.snapshot.message.version === exec.version) {
       return exec.snapshot.message;
     }
+    if (exec.serverOnly) {
+      const message: FnResultMessage = {
+        kind: "fnResult",
+        hash: exec.hash,
+        argsKey: exec.argsKey,
+        version: exec.version,
+        cursor: exec.version,
+        result: exec.result,
+        resultHash: hashResult(exec.resultJson),
+        reset: true,
+        triples: [],
+        serverOnly: true,
+      };
+      if (since === undefined) exec.snapshot = { message, bytes: JSON.stringify(message).length };
+      return message;
+    }
     const read = { keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened };
     const covered = coveredKeys(read);
     const base = {
@@ -1441,6 +1488,9 @@ export class FunctionQueryHost {
     version: number,
     out: Pick<ExecutedQuery, "result" | "resultJson" | "triples" | "read">,
   ): FnResultMessage {
+    if (isServerOnly(out.triples, out.resultJson)) {
+      return { kind: "fnResult", hash, argsKey: key, version, cursor: version, result: out.result, resultHash: hashResult(out.resultJson), reset: true, triples: [], serverOnly: true };
+    }
     return {
       kind: "fnResult",
       hash,
@@ -1471,6 +1521,38 @@ function whose(exec: Exec): Id | undefined {
   return exec.facts.find((fact) => fact.key === "me")?.answer;
 }
 
+/**
+ * Whether a run's result goes out without its triples: when they are many,
+ * and far more than the result they produce. A count over 1,300 issues sent
+ * 2,500 triples (100 KB) to every client showing one number, and a diff of
+ * them on every write. The client then shows the result as is, and never
+ * runs that query itself.
+ */
+function isServerOnly(triples: readonly Triple[], resultJson: string): boolean {
+  return triples.length > SERVER_ONLY_TRIPLES && triples.length * TRIPLE_BYTES > resultJson.length * SERVER_ONLY_RATIO;
+}
+
+const SERVER_ONLY_TRIPLES = 256;
+const SERVER_ONLY_RATIO = 8;
+/** A rough size of one triple on the wire, to weigh triples against the result. */
+const TRIPLE_BYTES = 48;
+
+/** A server-only run's whole answer: the result, and no triples (releasing any the client held). */
+function serverOnlyFrame(exec: Exec): FnUpdateMessage {
+  return {
+    kind: "fn",
+    hash: exec.hash,
+    argsKey: exec.argsKey,
+    version: exec.version,
+    cursor: exec.version,
+    resultHash: hashResult(exec.resultJson),
+    result: exec.result,
+    reset: true,
+    triples: [],
+    serverOnly: true,
+  };
+}
+
 /** What a run's execution returned, and what it asked about its caller. */
 type RunOutcome = ExecutedQuery & { facts: CallerFacts };
 
@@ -1490,6 +1572,7 @@ function answersOf(facts: readonly CallerFact[]): string {
 
 /** The whole result, replacing what the client holds. */
 function resetMessage(exec: Exec): FnUpdateMessage {
+  if (exec.serverOnly) return serverOnlyFrame(exec);
   return {
     kind: "fn",
     hash: exec.hash,

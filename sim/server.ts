@@ -11,8 +11,9 @@ import { mkdirSync, rmSync } from "node:fs";
 import { PerformanceObserver, monitorEventLoopDelay } from "node:perf_hooks";
 import { SqliteStorage } from "../packages/sdk/src/sdk/server/sqlite.ts";
 import { listenTripleSockets } from "../packages/sdk/src/sdk/server/ws.ts";
-import { onLongBlock, tracePhase } from "../packages/sdk/src/sdk/server/writetrace.ts";
+import { onLongBlock, tracePhase, writeTraceSummary } from "../packages/sdk/src/sdk/server/writetrace.ts";
 import { createAppServer } from "./app/server.ts";
+import * as appQueries from "./app/queries.ts";
 import { Issue, Member, Team, User, app } from "./app/schema.ts";
 import {
   CLIENTS,
@@ -82,6 +83,21 @@ for (const suffix of ["", "-wal", "-shm"]) rmSync(`${DB}${suffix}`, { force: tru
 const storage = new SqliteStorage(DB);
 // The app's server as deployed: the schema and the generated registry.
 const server = createAppServer(storage);
+
+// Per query: how many runs writes woke, how many re-runs, and their time.
+// Through the inspect hook, as a tool would, set after construction.
+const names = new Map<string, string>();
+for (const [name, fn] of Object.entries(appQueries)) names.set((fn as { hash: string }).hash, name);
+const byQuery = new Map<string, { woke: number; reruns: number; ms: number; changed: number }>();
+server.functions.inspect = (event) => {
+  if (event.type === "rerun") {
+    const entry = byQuery.get(event.hash) ?? { woke: 0, reruns: 0, ms: 0, changed: 0 };
+    entry.reruns++;
+    entry.ms += event.ms;
+    if (event.changed) entry.changed++;
+    byQuery.set(event.hash, entry);
+  }
+};
 
 // ---- seed ---------------------------------------------------------------------------------
 
@@ -189,6 +205,7 @@ type Second = {
 };
 const seconds: Second[] = [];
 let lastCpu = process.cpuUsage();
+let lastSharing: ReturnType<typeof server.functions.sharing> | undefined;
 let lastVersion = server.storage.version;
 let lastStats = { ...server.functions.stats };
 const sampler = setInterval(() => {
@@ -205,7 +222,8 @@ const sampler = setInterval(() => {
     runs: stats.runs - lastStats.runs,
     delivered: stats.delivered - lastStats.delivered,
     bytes: stats.bytes - lastStats.bytes,
-    sharing: server.functions.sharing(),
+    // Walks every run: every 5 s, carried between.
+    sharing: (lastSharing = seconds.length % 5 === 0 || !lastSharing ? server.functions.sharing() : lastSharing),
   });
   lag.reset();
   lastVersion = server.storage.version;
@@ -247,6 +265,8 @@ await postJson(`${CONDUCTOR}/result`, {
     seconds,
     audit,
     unhandled: Object.fromEntries(unhandled),
+    phases: writeTraceSummary() ?? {},
+    byQuery: Object.fromEntries([...byQuery].map(([hash, entry]) => [names.get(hash) ?? hash.slice(0, 8), entry])),
   },
 });
 console.log("sim server: report sent");

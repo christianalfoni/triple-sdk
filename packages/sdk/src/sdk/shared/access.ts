@@ -12,7 +12,7 @@
  * key: it filters the real row, and it is never tried against a blank one.
  */
 
-import { AUTH_ENTITY, callerAuth, shareAuthMemory, type AuthSnap } from "./auth.ts";
+import { AUTH_ENTITY, callerAuth, type AuthSnap } from "./auth.ts";
 import { keyAV, keyEA } from "./fnquery.ts";
 import {
   FieldBuilder,
@@ -36,7 +36,7 @@ import {
   type RuleWhereFnInput,
 } from "./schema.ts";
 import { withDelta } from "./store.ts";
-import type { Delta, Id, Readable, Triple, Value } from "./types.ts";
+import type { Delta, Id, Pattern, Readable, Triple, Value } from "./types.ts";
 import { encodeValue, isRef } from "./value.ts";
 
 type Step = { kind: "ref"; predicate: string } | { kind: "many"; predicate: string };
@@ -618,9 +618,6 @@ function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): bo
   // the indexes. The row holds the role when its walk down to that hop lands
   // in the set. The set is per caller, so every row of the query reuses it.
   if (manyAt === -1) return holdsForward(store, path, authId, subject);
-  // A holders view (few rows): walk the row forward once to every
-  // auth id that holds the role, and ask each caller against that set.
-  if (holderStores.has(store)) return cachedHolders(store, path, subject).has(authId);
   const anchors = cachedAnchors(store, path, authId);
   if (anchors.size === 0) return false;
   for (const id of forwardToMany(store, path, subject, manyAt)) {
@@ -649,54 +646,6 @@ function holdsNoted(store: Readable, path: CompiledPath, authId: Id, subject: Id
     if (held) return true;
   }
   return false;
-}
-
-/** Views made by `holdersView`: membership roles resolve per row, not per caller. */
-const holderStores = new WeakSet<object>();
-const holderCache = new WeakMap<object, Map<string, Set<string>>>();
-
-/**
- * A view of `store` for checking callers against a few rows. Each row's role
- * holders are found once, by walking its role path forward to `$Auth`,
- * instead of walking every caller's memberships backwards. Same answers; use
- * a fresh view per batch of checks.
- */
-export function holdersView(store: Readable): Readable {
-  const view: Readable & { version?: number } = {
-    match: (pattern) => store.match(pattern),
-    ...(store.matchSubjects ? { matchSubjects: (ids: string[], predicate: string) => store.matchSubjects!(ids, predicate) } : {}),
-  };
-  Object.defineProperty(view, "version", { get: () => generation(store) });
-  holderStores.add(view);
-  shareAuthMemory(view, store);
-  return view;
-}
-
-/** Every auth id the path reaches from this row. */
-function cachedHolders(store: Readable, path: CompiledPath, subject: Id): Set<string> {
-  let cache = holderCache.get(store);
-  if (!cache) holderCache.set(store, (cache = new Map()));
-  const key = `${subject}\u0000${pathKey(path)}`;
-  const hit = cache.get(key);
-  if (hit) return hit;
-  let ids = new Set<string>([subject]);
-  for (const step of path.steps) {
-    const next = new Set<string>();
-    for (const id of ids) {
-      if (step.kind === "ref") {
-        for (const target of refIds(store, id, step.predicate)) next.add(target);
-      } else {
-        for (const [child] of store.match([undefined, step.predicate, { _id: id }])) next.add(child);
-      }
-    }
-    ids = next;
-  }
-  const holders = new Set<string>();
-  for (const id of ids) {
-    for (const auth of refIds(store, id, path.authPredicate)) holders.add(auth);
-  }
-  cache.set(key, holders);
-  return holders;
 }
 
 /** Per store: the generation the cached team sets were read at, and the sets. */
@@ -940,6 +889,33 @@ function compilePath(root: EntityDef, path: string): CompiledPath {
  * role path through it follows each one, as the reverse walk does.
  */
 function refIds(store: Readable, subject: Id, predicate: string): string[] {
+  // One write wakes many runs at the same version of the store, and their
+  // rules walk the same refs (each issue's owner, each owner's auth): one
+  // store read per hop per row per run was the server's largest cost. Kept
+  // per version of the underlying store; a hit through a recording view is
+  // recorded there as the read it stands for.
+  const view = store as Readable & { base?: Readable; note?: (pattern: Pattern) => void };
+  const base = view.base ?? store;
+  const known = base as unknown as { version?: number; revision?: number };
+  const now = known.version ?? known.revision;
+  if (now === undefined) return readRefIds(store, subject, predicate);
+  let cache = refCache.get(base);
+  if (!cache || cache.generation !== now) refCache.set(base, (cache = { generation: now, refs: new Map() }));
+  const key = `${subject}\u0000${predicate}`;
+  const hit = cache.refs.get(key);
+  if (hit) {
+    view.note?.([subject, predicate, undefined]);
+    return hit;
+  }
+  const out = readRefIds(store, subject, predicate);
+  if (cache.refs.size > 200_000) cache.refs.clear();
+  cache.refs.set(key, out);
+  return out;
+}
+
+const refCache = new WeakMap<object, { generation: number; refs: Map<string, string[]> }>();
+
+function readRefIds(store: Readable, subject: Id, predicate: string): string[] {
   const out: string[] = [];
   for (const [, , value] of store.match([subject, predicate, undefined])) {
     const id = refId(value);

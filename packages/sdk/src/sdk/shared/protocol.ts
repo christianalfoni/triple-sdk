@@ -93,6 +93,12 @@ export type FnResultMessage = {
   widened?: boolean;
   /** With `widened`: the keys as read, which is what the client now holds. */
   exact?: string[];
+  /**
+   * The result without the triples it was computed from: far more than it
+   * produces (a count over a team's issues). The client shows it as is, holds
+   * none of the triples, and never runs this query itself.
+   */
+  serverOnly?: true;
 };
 
 /** Stop a watch. The same `{ hash, args }` the client subscribed with. */
@@ -124,6 +130,8 @@ export type FnUpdateMessage = {
   covered?: string[];
   /** With a widened read set: the keys as read, which is what the client now holds. */
   exact?: string[];
+  /** As on `FnResultMessage`: the result alone, no triples, never run locally. */
+  serverOnly?: true;
   reset?: boolean;
   triples?: Triple[];
   added?: Triple[];

@@ -12,7 +12,6 @@
 import {
   accessAllows,
   checkRoleWrite,
-  holdersView,
   roleReadFilter,
   visibilityRoots,
 } from "../shared/access.ts";
@@ -40,11 +39,13 @@ export function rolesGuard(built: BuiltSchema): Guard | undefined {
   if (!Object.values(entities).some((entity) => modelRules(entity))) return undefined;
   return {
     kind: "roles",
-    // The holders view finds each row's role holders once, however many
-    // triples of that row are asked about.
+    // One caller at a time (a write's author, a collaborator): their roles
+    // walk from their own memberships, cached per caller. The holders view,
+    // which finds every holder of a row, paid off only when a commit was
+    // filtered for every connection; for one author it walked all 560
+    // members of a team to answer about one.
     filterFactory(store) {
-      const view = holdersView(store);
-      return (actor) => roleReadFilter(view, entities, actor);
+      return (actor) => roleReadFilter(store, entities, actor);
     },
     canSee(store, actor, subject) {
       const entity = entities[subjectEntityName(subject)];

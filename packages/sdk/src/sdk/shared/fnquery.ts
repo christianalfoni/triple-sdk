@@ -776,7 +776,13 @@ export class ReadCapture {
 
 /** A store view that records every pattern it is asked for. Policy reads go through this. */
 export function recordingReadable(base: Readable, log: ReadCapture): Readable {
-  const view: Readable & { version: number } = {
+  const view: Readable & { version: number; base: Readable; note(pattern: Pattern): void } = {
+    // For caches keyed by the underlying store: a hit is recorded here as the
+    // read it stands for, so the read set is the same either way.
+    base,
+    note(pattern: Pattern): void {
+      log.record(pattern);
+    },
     get version(): number {
       const version = (base as { version?: number }).version;
       return typeof version === "number" ? version : 0;
@@ -1150,6 +1156,9 @@ class QueryDb {
     this.log.rememberLoaded(subject, flat);
     return this.#proxy(entity, subject, grouped);
   }
+
+  /** Rows a find reached that the caller may not see (`ExecutedQuery.hidden`). */
+  readonly hiddenRows = new Set<string>();
 
   /**
    * Rows loaded in this run, by id. A run reads one version of the store (the
@@ -1780,6 +1789,7 @@ class QueryDb {
     if (uniform === false) return [];
     // A row field read is scoped by the keys: `title` on the rows of team_7.
     for (const id of idList) this.log.scoped.set(id, keyEqualities);
+    let hidden = false;
     for (const id of idList) {
       const grouped = fromCache ? this.cache?.rows.get(id) : prefetched?.get(id);
       // A team-scoped find has one grant answer for every row. Otherwise each
@@ -1791,7 +1801,11 @@ class QueryDb {
           ? this.#proxy(entity, id, grouped)
           : this.#fromGrouped(entity, id, grouped)
         : this.#get(entity, id, false);
-      if (!row) continue;
+      if (!row) {
+        hidden = true;
+        this.hiddenRows.add(id);
+        continue;
+      }
       rows.push(row);
       if (fromCache && this.cache) {
         const stored = this.cache.rows.get(id);
@@ -1801,6 +1815,11 @@ class QueryDb {
       }
       returned.push(id);
     }
+    // Some rows of this find are not the caller's to see. One key for the
+    // whole find (`title` on every row with priority 4) would wake this run
+    // for rows it never read: per-row keys for the rows it shows instead.
+    // Rows entering the find still wake it through the find's own keys.
+    if (hidden) for (const id of idList) this.log.scoped.delete(id);
     this.log.shipCandidates(returned);
     return rows;
   }
@@ -2433,6 +2452,12 @@ export function defineRegistry(
 }
 
 export type ExecutedQuery = {
+  /**
+   * Rows a find reached that the caller may not see. A write to one wakes
+   * this run only through what decides its visibility (recorded as its own
+   * keys), not through the find's keys: hidden, it cannot change the result.
+   */
+  hidden?: ReadonlySet<string>;
   result: unknown;
   resultJson: string;
   /** When the result is an array: each element's canonical JSON, so a re-run can send only the rows that changed. */
@@ -2530,6 +2555,7 @@ export async function executeFunctionQuery(options: {
     ...(elements ? { elements } : {}),
     triples: [...log.shipped.values()],
     read,
+    ...(db.hiddenRows.size > 0 ? { hidden: db.hiddenRows } : {}),
   };
 }
 
