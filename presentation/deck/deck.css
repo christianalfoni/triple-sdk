@@ -307,3 +307,15 @@ x-connector { color: #4A5568; border-width: 3px; }
   border-left: 6px solid #B4531A;
   pointer-events: none;
 }
+
+/* Data tables in step-through slides: a cell lights up on its step only. */
+.steptable td { position: relative; }
+.steptable .cellmark {
+  position: absolute;
+  inset: 0;
+  background: rgba(242, 166, 90, 0.42);
+  box-shadow: inset 0 0 0 3px #B4531A;
+  pointer-events: none;
+}
+.steptable .cellmark.fragment.visible:not(.current-fragment) { opacity: 0; }
+.tname { font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 22px; color: #4A5568; margin: 0; }
