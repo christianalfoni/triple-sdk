@@ -10,15 +10,11 @@
 <tr data-on=""><td>member/team</td><td class="v-col">{ _id: "team_ios" }</td><td class="e-col">member_cal</td></tr>
 <tr data-on="2"><td>member/team</td><td class="v-col">{ _id: "team_web" }</td><td class="e-col">member_ada</td></tr>
 <tr data-on="2"><td>member/team</td><td class="v-col">{ _id: "team_web" }</td><td class="e-col">member_bea</td></tr>
-<tr data-on=""><td>user/auth</td><td class="v-col">{ _id: "$Auth_ada" }</td><td class="e-col">user_ada</td></tr>
-<tr data-on="3"><td>user/auth</td><td class="v-col">{ _id: "$Auth_bea" }</td><td class="e-col">user_bea</td></tr>
-<tr data-on=""><td>user/auth</td><td class="v-col">{ _id: "$Auth_cal" }</td><td class="e-col">user_cal</td></tr>
 </tbody>
 </table>
 <div class="swap" style="align-self: center;">
 <div class="si vstack" data-on="1"><div class="lookup"><span class="ix ave">AVE</span>issue/team = team_web</div><div class="say">the team's issues</div></div>
 <div class="si vstack" data-on="2"><div class="lookup"><span class="ix ave">AVE</span>member/team = team_web</div><div class="say">the team's members</div></div>
-<div class="si vstack" data-on="3"><div class="lookup"><span class="ix ave">AVE</span>user/auth = $Auth_bea</div><div class="say">the signed-in user's row</div></div>
 </div>
 </div>
 <aside>
@@ -27,8 +23,6 @@ The same kind of triples, sorted the other way: attribute first, then value, the
 [click 1] "Which issues belong to team_web?" Attribute issue/team, value team_web: one contiguous range, issue_17 and issue_18. issue_40 sits right next to it but has a different value, so it is not in the range. This is what db.issues.where({ team }) does.
 
 [click 2] "Who is on team_web?" The same lookup, a different attribute: member/team = team_web gives member_ada and member_bea. This is a reverse relation. Team has no list of members stored anywhere. When the schema says a team has members, it means exactly this lookup.
-
-[click 3] "Which user row belongs to the signed-in caller?" user/auth = $Auth_bea gives user_bea. $Auth_bea is the auth row the server writes for Bea from her verified token. This lookup is where every access check starts; two slides from now.
 
 Why only two indexes? There is no third, value-first index (VAE). Every read in the SDK names the attribute, so a value-first index would only slow writes down. Range reads, like "createdAt after t", use a sorted view of the AVE keys of that one attribute, built when a range read asks for it and dropped on the next write to that attribute.
 </aside>

@@ -10,6 +10,7 @@
   "eav",
   "ave",
   "noindex",
+  "auth",
   "schema",
   "roles",
   "rules",

@@ -1,0 +1,44 @@
+<section id="auth">
+<h2>Auth: who is asking</h2>
+<div class="cols" style="grid-template-columns: 700px 1fr; align-items: start;">
+<div class="code">
+<span class="ln" data-on="1"><span class="k">const</span> AppSchema = Schema.configure({</span>
+<span class="ln" data-on="1">  auth: { isAdmin: Schema.boolean() },</span>
+<span class="ln" data-on="1">});</span>
+<span class="ln"> </span>
+<span class="ln" data-on="2"><span class="k">const</span> User = AppSchema.from({</span>
+<span class="ln" data-on="2">  name: Schema.string(),</span>
+<span class="ln" data-on="2">  auth: Schema.ref(<span class="s">"$Auth"</span>),</span>
+<span class="ln" data-on="2">});</span>
+<span class="ln"> </span>
+<span class="ln" data-on="3">app.query(<span class="k">async</span> (db, { auth }) =&gt; …)</span>
+</div>
+<div class="vstack" style="gap: 36px;">
+<table class="table mono tight">
+<thead><tr><th>entity</th><th>attribute</th><th>value</th></tr></thead>
+<tbody>
+<tr data-from="1" data-on="1"><td class="e-col">$Auth_bea</td><td>$Auth/isAdmin</td><td class="v-col">false</td></tr>
+<tr data-from="2" data-on="2"><td class="e-col">user_bea</td><td>user/name</td><td class="v-col">"Bea"</td></tr>
+<tr data-from="2" data-on="2"><td class="e-col">user_bea</td><td>user/auth</td><td class="v-col">{ _id: "$Auth_bea" }</td></tr>
+</tbody>
+</table>
+<div class="swap">
+<div class="si vstack" data-on="1"><div class="lookup">Bea signs in</div><div class="say">the server writes her auth row</div></div>
+<div class="si vstack" data-on="2"><div class="lookup">Bea’s user row</div><div class="say">ordinary app data, pointing at it</div></div>
+<div class="si vstack" data-on="3"><div class="lookup">auth._id = "$Auth_bea"</div><div class="say">every run knows who is asking</div></div>
+<div class="si vstack" data-on="4"><div class="lookup">db.auths ✗</div><div class="say">only the server writes $Auth</div></div>
+</div>
+</div>
+</div>
+<aside>Before the schema and the rules, one more piece: who is asking. Every connection has a caller, and the SDK gives that caller a row of its own, so the rules can treat "the signed-in person" as data like everything else.
+
+[click 1] Schema.configure declares the auth fields: here one boolean, isAdmin. They can only be primitives: string, number, boolean, oneOf, never a ref. That declaration creates a built-in model called $Auth. When Bea connects, the server verifies her token and writes her auth row through the normal commit path (server.auth.upsert): $Auth_bea, with isAdmin false. The id is the caller.
+
+[click 2] The app's own users are ordinary data. A User row points at its auth row with Schema.ref("$Auth"): user_bea has user/auth pointing at $Auth_bea. That one ref is the bridge between "who is signed in" and everything in the app: the teams Bea is on, the issues she owns.
+
+[click 3] In a query or a mutation, the second argument carries auth: Bea's auth row, or null when the connection has no caller. auth._id is the caller. The client's own auth option only labels its local runs; the server always uses the verified connection.
+
+[click 4] Clients cannot write $Auth. A mutation's db has no auths collection, and mutate and transact reject it. Only the server writes it, from a verified token. That is why the rules can trust it: on the next slides, every role ends at an auth row, and "$auth.isAdmin" reads a flag on it.
+
+Source: docs/schema-and-access.md (the auth section and "Clients cannot write $Auth"); the attribute names come from predicateOf in shared/schema.ts, so the auth field is $Auth/isAdmin.</aside>
+</section>
