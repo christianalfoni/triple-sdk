@@ -4,6 +4,14 @@
  * on a 1920×1080 canvas scaled to the window and pages through them.
  *
  *   → / Space / PageDown / click    next step (a fragment, else the next slide)
+ *
+ * Steps. A slide's clicks are numbered 1, 2, 3…; before the first click it is
+ * at step 0. Besides `.fragment`, two attributes take part:
+ *   data-on="0 2 3"   the element has class `on` while the step is one of these
+ *   data-from="2"     the element has class `shown` from step 2 on
+ * While anything is `on`, the slide has class `lit`, so the deck can dim the
+ * rest. The slide's `data-step` is the current step, and a slide with steps
+ * gets a row of progress dots.
  *   ← / PageUp                      back
  *   Home / End                      first / last slide
  *   n                               speaker notes
@@ -81,7 +89,39 @@ function fragments(section: HTMLElement): HTMLElement[] {
 }
 
 function steps(section: HTMLElement): number {
-  return new Set(fragments(section).map((fragment, index) => fragment.dataset.fragmentIndex ?? `i${index}`)).size;
+  const fragmentSteps = new Set(fragments(section).map((fragment, index) => fragment.dataset.fragmentIndex ?? `i${index}`)).size;
+  let most = 0;
+  for (const element of section.querySelectorAll<Element>("[data-on], [data-from]")) {
+    for (const token of `${element.getAttribute("data-on") ?? ""} ${element.getAttribute("data-from") ?? ""}`.split(/\s+/)) {
+      if (token) most = Math.max(most, Number(token));
+    }
+  }
+  return Math.max(fragmentSteps, most);
+}
+
+/** Light what this step names, show what has appeared, and draw the progress dots. */
+function stepState(section: HTMLElement): void {
+  let anyOn = false;
+  for (const element of section.querySelectorAll<Element>("[data-on]")) {
+    const on = (element.getAttribute("data-on") ?? "").split(/\s+/).includes(String(step));
+    element.classList.toggle("on", on);
+    if (on && !element.closest(".caption")) anyOn = true;
+  }
+  for (const element of section.querySelectorAll<Element>("[data-from]")) {
+    element.classList.toggle("shown", step >= Number(element.getAttribute("data-from")));
+  }
+  section.classList.toggle("lit", anyOn);
+  section.dataset.step = String(step);
+  const total = steps(section);
+  let dots = section.querySelector<HTMLElement>(":scope > .progress");
+  if (total > 0 && !dots) {
+    dots = document.createElement("div");
+    dots.className = "progress";
+    section.append(dots);
+  }
+  if (dots) {
+    dots.innerHTML = Array.from({ length: total }, (_, index) => `<span class="${index < step ? "done" : ""}"></span>`).join("");
+  }
 }
 
 function render(): void {
@@ -93,6 +133,7 @@ function render(): void {
     fragment.classList.toggle("visible", position < step);
     fragment.classList.toggle("current-fragment", position === step - 1);
   });
+  stepState(section);
   notes.textContent = section.querySelector("aside")?.textContent?.trim() ?? "";
   counter.textContent = `${current + 1} / ${slides.length}`;
   history.replaceState(null, "", `#slide-${current + 1}`);
@@ -192,6 +233,11 @@ function drawConnector(connector: HTMLElement): void {
   const svgNs = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(svgNs, "svg");
   svg.setAttribute("class", "connector");
+  // An arrow can light up or appear on a step like any other element.
+  for (const name of ["data-on", "data-from"]) {
+    const value = connector.getAttribute(name);
+    if (value !== null) svg.setAttribute(name, value);
+  }
   svg.setAttribute("width", "1");
   svg.setAttribute("height", "1");
   svg.innerHTML = `${

@@ -1,29 +1,5 @@
 <section id="indexes" data-transition="fade">
-<div class="head">
-<p class="eyebrow">Data · two indexes</p>
-<h2>Two indexes answer every read</h2>
-</div>
-<div class="row">
-<div class="card cool">
-<p class="kicker">EAV · ENTITY, ATTRIBUTE, VALUE</p>
-<h3>“What is this entity?”</h3>
-<table class="tbl mono">
-<tr class="hrow"><th style="width:32%">entity</th><th style="width:38%">attribute</th><th>value</th></tr>
-<tr><td>issue_17</td><td>issue/owner</td><td>user_ada</td></tr>
-<tr><td>issue_17</td><td>issue/status</td><td>"open"</td></tr>
-<tr><td>issue_17</td><td>issue/title</td><td>"Fix login"</td></tr>
-</table>
-</div>
-<div class="card warm">
-<p class="kicker o">AVE · ATTRIBUTE, VALUE, ENTITY</p>
-<h3>“Which rows have this value?”</h3>
-<table class="tbl mono">
-<tr class="hrow"><th style="width:38%">attribute</th><th style="width:32%">value</th><th>entity</th></tr>
-<tr><td>issue/owner</td><td>user_ada</td><td>issue_17</td></tr>
-<tr><td>issue/owner</td><td>user_ada</td><td>issue_18</td></tr>
-<tr><td>issue/status</td><td>"open"</td><td>issue_17</td></tr>
-</table>
-</div>
-</div>
-<aside>Two indexes over the same triples. EAV, entity-attribute-value, answers "give me this entity": load issue_17 in one scan. AVE, attribute-value-entity, answers "which entities have owner = Ada" or "status = open". Because the attribute comes first in AVE, this one index acts as an index on every field of every model: adding a field needs no CREATE INDEX. A where like team = web and status = open looks up whichever value has fewer rows, here the team, using the store's counts, and checks status on those rows. The live read set has the same shape: the team is a key and status is scoped to it, so a status write on another team does not wake the query. That is what a hand-written composite index on team and status would buy, without declaring one. A range on one field uses a sorted view of that attribute, built when first needed (the memory store). These two indexes also shape the read-set keys we will see later: an EAV read records (entity, attribute); an AVE lookup records (attribute, value).</aside>
+<div class="title"><div class="eyebrow">Data · two indexes</div><h2>Two indexes answer every read</h2></div>
+<div class="cols"><div class="stack"><div class="kicker">EAV · entity first</div><table class="table mono"><tr><th>entity</th><th>attribute</th><th>value</th></tr><tr><td data-on="1">issue_17</td><td data-on="1">issue/owner</td><td data-on="1">user_ada</td></tr><tr><td data-on="1">issue_17</td><td data-on="1">issue/status</td><td data-on="1">"open"</td></tr><tr><td data-on="1">issue_17</td><td data-on="1">issue/title</td><td data-on="1">"Fix login"</td></tr></table></div><div class="stack"><div class="kicker">AVE · attribute first</div><table class="table mono"><tr><th>attribute</th><th>value</th><th>entity</th></tr><tr><td data-on="2 3">issue/owner</td><td data-on="2">user_ada</td><td data-on="2">issue_17</td></tr><tr><td data-on="2 3">issue/owner</td><td data-on="2">user_ada</td><td data-on="2">issue_18</td></tr><tr><td data-on="3">issue/status</td><td data-on="">"open"</td><td data-on="">issue_17</td></tr></table></div></div><div class="caption"><div class="cap" data-on="0">The same triples, sorted two ways</div><div class="cap" data-on="1">“What is issue_17?” One scan of <b>EAV</b></div><div class="cap" data-on="2">“Which issues does Ada own?” One scan of <b>AVE</b></div><div class="cap" data-on="3">The attribute leads, so <b>every field is indexed</b>: no CREATE INDEX</div></div>
+<aside>Clicks: 1. What is issue_17? 2. Which issues does Ada own? 3. every field indexed — Two indexes over the same triples. EAV, entity-attribute-value, answers "give me this entity": load issue_17 in one scan. AVE, attribute-value-entity, answers "which entities have owner = Ada" or "status = open". Because the attribute comes first in AVE, this one index acts as an index on every field of every model: adding a field needs no CREATE INDEX. A where like team = web and status = open looks up whichever value has fewer rows, here the team, using the store's counts, and checks status on those rows. The live read set has the same shape: the team is a key and status is scoped to it, so a status write on another team does not wake the query. That is what a hand-written composite index on team and status would buy, without declaring one. A range on one field uses a sorted view of that attribute, built when first needed (the memory store). These two indexes also shape the read-set keys we will see later: an EAV read records (entity, attribute); an AVE lookup records (attribute, value).</aside>
 </section>

@@ -1,21 +1,5 @@
-<section id="seed" class="dark" data-transition="fade">
-<div class="head">
-<p class="eyebrow">Writing · the seed</p>
-<h2>One seed, same values on both sides</h2>
-</div>
-<div class="split-even">
-<div class="col">
-<p class="code">{ now: <span class="st">1764849600000</span>, nonce: <span class="st">"9f2c4a7b1e03"</span> }<br>db.<span class="fn">now</span>()&#160;&#160;&#160;&#160;&#160;&#160;&#160;<span class="cm">→</span> 1764849600000<br>db.<span class="fn">id</span>(Issue)&#160;&#160;<span class="cm">→</span> issue_9f2c4a7b1e03_0</p>
-</div>
-<div class="col">
-<p class="code">{ now: <span class="st">1764849600000</span>, nonce: <span class="st">"9f2c4a7b1e03"</span> }<br>db.<span class="fn">now</span>()&#160;&#160;&#160;&#160;&#160;&#160;&#160;<span class="cm">→</span> 1764849600000<br>db.<span class="fn">id</span>(Issue)&#160;&#160;<span class="cm">→</span> issue_9f2c4a7b1e03_0</p>
-</div>
-</div>
-<ol class="steps">
-<li>The client picks the seed: <span class="c">now</span>, and a 12-hex-character <span class="c">nonce</span> from <span class="c">crypto.getRandomValues</span>.</li>
-<li>It sends <span class="c">{ hash, args, seed }</span>. The server runs the function with that seed, not its own clock.</li>
-<li>Same branches taken: same ids, same <span class="c">closedAt</span>. The optimistic rows <b>are</b> the committed rows, so nothing is renamed or re-keyed.</li>
-<li>Different branches (someone already closed issue_17): the server’s delta commits, and the ack replaces those subjects.</li>
-</ol>
-<aside>The seed is what makes running the same function twice safe. Values here are illustrative. Without a seed, the client run would stamp closedAt with its clock and the server with its own, and a created row would get two different ids; the client would then have to swap ids after the ack, and the screen would flicker. With the seed, db.now() returns the seed's timestamp on every call in that run, and db.id(Issue) returns issue_ plus the nonce plus a counter, so the first id is _0, then _1. The counter is inside the run, so the same branches mint the same ids. Caveat from comparison.md: they agree only on the same path. If the server takes a different branch, for example the issue was already closed, the client's minted ids are discarded on rebase and the server's delta is what commits. The seed is also the idempotency key, which is the next slide.</aside>
+<section id="seed" data-transition="fade">
+<div class="title"><div class="eyebrow">Writing · the seed</div><h2>One seed, same values on both sides</h2></div>
+<div class="cols"><div class="stack"><div class="kicker">ADA’S DEVICE</div><div class="code small"><span class="ln" data-on="1">seed = { now: <span class="n">1764849600000</span>,</span><span class="ln" data-on="1">         nonce: <span class="s">"9f2c4a7b1e03"</span> }</span><span class="ln" data-on="3">db.<span class="f">now</span>()      → <span class="n">1764849600000</span></span><span class="ln" data-on="3">db.<span class="f">id</span>(Issue)  → issue_9f2c4a7b1e03_0</span></div></div><div class="stack"><div class="kicker">THE SERVER</div><div class="code small"><span class="ln" data-on="2">seed = { now: <span class="n">1764849600000</span>,</span><span class="ln" data-on="2">         nonce: <span class="s">"9f2c4a7b1e03"</span> }</span><span class="ln" data-on="3">db.<span class="f">now</span>()      → <span class="n">1764849600000</span></span><span class="ln" data-on="3">db.<span class="f">id</span>(Issue)  → issue_9f2c4a7b1e03_0</span></div></div></div><div class="caption"><div class="cap" data-on="0">Time and ids come from a seed, not the clock</div><div class="cap" data-on="1">The client picks the seed</div><div class="cap" data-on="2">The server runs the function <b>with that seed</b></div><div class="cap" data-on="3">Same values: <b>nothing is renamed or re-keyed</b></div></div>
+<aside>Clicks: 1. the client picks 2. the server uses it 3. same values — The seed is what makes running the same function twice safe. Values here are illustrative. Without a seed, the client run would stamp closedAt with its clock and the server with its own, and a created row would get two different ids; the client would then have to swap ids after the ack, and the screen would flicker. With the seed, db.now() returns the seed's timestamp on every call in that run, and db.id(Issue) returns issue_ plus the nonce plus a counter, so the first id is _0, then _1. The counter is inside the run, so the same branches mint the same ids. Caveat from comparison.md: they agree only on the same path. If the server takes a different branch, for example the issue was already closed, the client's minted ids are discarded on rebase and the server's delta is what commits. The seed is also the idempotency key, which is the next slide.</aside>
 </section>

@@ -1,26 +1,5 @@
-<section id="guard" data-transition="fade" style="gap:24px">
-<div class="head">
-<p class="eyebrow">Access · why checking is cheap</p>
-<h2>1,000 subscribers checked in under 1 ms</h2>
-</div>
-<div class="split">
-<div class="col">
-<p class="code" style="font-size:24px; line-height:1.45; padding:20px 26px"><span class="cm">// the write</span><br>issue_17.title = <span class="st">"Login times out"</span><br><span class="cm">// for each of 1,000 connected clients:</span><br><span class="cm">// may it receive this change?</span><br>read: [<span class="st">"owner"</span>, <span class="st">"teammate"</span>]</p>
-<ol class="steps">
-<li>Walk issue_17’s roles once: team_web → 50 members.</li>
-<li>Each client gets a <b>signature</b>: what decides its view.</li>
-<li>One filtered change per signature: 1,000 clients, 2 answers.</li>
-</ol>
-<p class="code" style="font-size:21px; line-height:1.4; padding:18px 24px"><span class="cm">// signature = auth flags | teammate before, after</span><br>Ada, on team_web&#160;&#160;&#160;<span class="st">isAdmin=false | 1 1</span><br>Bea, on team_web&#160;&#160;&#160;<span class="st">isAdmin=false | 1 1</span><br>Cal, another team&#160;&#160;<span class="st">isAdmin=false | 0 0</span></p>
-</div>
-<div class="col">
-<p class="cs" style="font-size:24px">Checking each subscriber separately</p>
-<div class="row" style="gap:16px; align-items:center"><div style="width:440px; height:36px; background:#CFC8B8; border-radius:6px"></div><p class="small">11.2 ms</p></div>
-<p class="cs" style="font-size:24px">Resolving the row’s role holders once</p>
-<div class="row" style="gap:16px; align-items:center"><div style="width:192px; height:36px; background:#E8A46F; border-radius:6px"></div><p class="small">4.9 ms</p></div>
-<p class="cs" style="font-size:24px">One filtered change per signature</p>
-<div class="row" style="gap:16px; align-items:center"><div style="width:31px; height:36px; background:#2348B8; border-radius:6px"></div><p class="small"><b>0.78 ms</b></p></div>
-</div>
-</div>
-<aside>The non-intuitive part is that checking every subscriber is cheap. Now walk the example: a title change on issue_17, 1,000 people connected, 50 on team_web. One: the write touched one row. Two: the server walks that row's role once, from issue_17 to team_web to its 50 members to their auth ids; that is the set of people who hold the teammate role, found with one walk instead of one per subscriber. Three: each subscriber gets a signature, a short string of everything that decides what they may see of this change: the auth flags the rules read, then one bit per role, do I hold it on issue_17, before and after the write. Ada and Bea, both on team_web, get the same signature; Cal on another team gets a different one. Finding the bit is a set lookup, is my auth id in the holders set. Four: subscribers with the same signature see the same thing, so the filtered change is built once per signature: 1,000 subscribers produce 2 answers, the 50 members and everyone else. The bars are the progression on the same write and setup: checking each subscriber separately 11.2 ms, resolving the row's role holders once 4.9 ms, one filtered change per signature 0.78 ms. Bar lengths are to scale. One Guard, packages/sdk/src/sdk/server/guard.ts, applies the same rules on every path listed.</aside>
+<section id="guard" data-transition="fade">
+<div class="title"><div class="eyebrow">Access · why checking is cheap</div><h2>1,000 clients checked in under 1 ms</h2></div>
+<div class="stack" style="gap:34px"><div class="bar-row" data-from="1"><div class="label">Each client checked alone</div><div class="bar" style="width:100%; background:#CFC8B8"><b>11.2 ms</b></div></div><div class="bar-row" data-from="2"><div class="label">The row’s roles walked once</div><div class="bar" style="width:44%; background:#E8A46F"><b>4.9 ms</b></div></div><div class="bar-row" data-from="3"><div class="label">One answer per signature</div><div class="bar" style="width:7%; background:var(--blue)"><b>0.78 ms</b></div></div></div><div class="caption"><div class="cap" data-on="0">Ada renames issue_17 with 1,000 clients connected</div><div class="cap" data-on="1">Asking each client separately</div><div class="cap" data-on="2">Walking issue_17’s roles <b>once</b></div><div class="cap" data-on="3">Clients with the same answers share <b>one filtered change</b>: 2 answers</div></div>
+<aside>Clicks: 1. one by one 2. the row's roles once 3. one per signature — The non-intuitive part is that checking every subscriber is cheap. Now walk the example: a title change on issue_17, 1,000 people connected, 50 on team_web. One: the write touched one row. Two: the server walks that row's role once, from issue_17 to team_web to its 50 members to their auth ids; that is the set of people who hold the teammate role, found with one walk instead of one per subscriber. Three: each subscriber gets a signature, a short string of everything that decides what they may see of this change: the auth flags the rules read, then one bit per role, do I hold it on issue_17, before and after the write. Ada and Bea, both on team_web, get the same signature; Cal on another team gets a different one. Finding the bit is a set lookup, is my auth id in the holders set. Four: subscribers with the same signature see the same thing, so the filtered change is built once per signature: 1,000 subscribers produce 2 answers, the 50 members and everyone else. The bars are the progression on the same write and setup: checking each subscriber separately 11.2 ms, resolving the row's role holders once 4.9 ms, one filtered change per signature 0.78 ms. Bar lengths are to scale. One Guard, packages/sdk/src/sdk/server/guard.ts, applies the same rules on every path listed.</aside>
 </section>

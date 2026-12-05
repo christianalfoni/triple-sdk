@@ -1,23 +1,5 @@
 <section id="triples" data-transition="fade">
-<div class="head">
-<p class="eyebrow">Data · the building block</p>
-<h2>One field is one fact: a triple</h2>
-</div>
-<div class="split-even">
-<div class="col">
-<p class="code">{<br>&#160;&#160;_id: <span class="st">"issue_17"</span>,<br>&#160;&#160;title: <span class="st">"Fix login"</span>,<br>&#160;&#160;status: <span class="st">"open"</span>,<br>&#160;&#160;notes: <span class="st">"Fails on Safari"</span>,<br>&#160;&#160;tags: [<span class="st">"auth"</span>, <span class="st">"safari"</span>],<br>&#160;&#160;owner: { _id: <span class="st">"user_ada"</span> },<br>}</p>
-</div>
-<div class="col">
-<table class="tbl mono">
-<tr class="hrow"><th style="width:30%">entity</th><th style="width:34%">attribute</th><th>value</th></tr>
-<tr><td>issue_17</td><td>issue/title</td><td>"Fix login"</td></tr>
-<tr><td>issue_17</td><td>issue/status</td><td>"open"</td></tr>
-<tr><td>issue_17</td><td>issue/notes</td><td>"Fails on Safari"</td></tr>
-<tr class="win"><td>issue_17</td><td>issue/tags</td><td>"auth"</td></tr>
-<tr class="win"><td>issue_17</td><td>issue/tags</td><td>"safari"</td></tr>
-<tr><td>issue_17</td><td>issue/owner</td><td>→ user_ada</td></tr>
-</table>
-</div>
-</div>
-<aside>Definition first: a triple is entity, attribute, value. The entity is the row id, issue_17. The attribute is the field, namespaced by the model: field title on issue is issue/title. The value is the field value; a reference is stored as the target id. So one row becomes a handful of facts. Because each field is its own fact, a write to the title is a different fact from a write to the status, and the engine can tell them apart when deciding who needs to re-run. Lists: a field declared with .multiple(), like tags, is stored as one triple per item, issue_17 issue/tags "auth" and issue_17 issue/tags "safari". The store is a set of triples, so a list has no order and no duplicates. Adding a tag adds one triple; removing a tag removes one. A mutation that updates the field with a whole list replaces it: the old item triples are removed and the new ones added. A list of refs works the same way, one triple per referenced id. The values here are illustrative, not from the repo.</aside>
+<div class="title"><div class="eyebrow">Data · the building block</div><h2>One field is one fact: a triple</h2></div>
+<div class="cols"><div class="code"><span class="ln" data-on="">{</span><span class="ln" data-on="">  _id: <span class="s">"issue_17"</span>,</span><span class="ln" data-on="1">  title: <span class="s">"Fix login"</span>,</span><span class="ln" data-on="2">  status: <span class="s">"open"</span>,</span><span class="ln" data-on="2">  notes: <span class="s">"Fails on Safari"</span>,</span><span class="ln" data-on="3">  tags: [<span class="s">"auth"</span>, <span class="s">"safari"</span>],</span><span class="ln" data-on="4">  owner: { _id: <span class="s">"user_ada"</span> },</span><span class="ln" data-on="">}</span></div><table class="table mono"><tr><th>entity</th><th>attribute</th><th>value</th></tr><tr><td data-on="1">issue_17</td><td data-on="1">issue/title</td><td data-on="1">"Fix login"</td></tr><tr><td data-on="2">issue_17</td><td data-on="2">issue/status</td><td data-on="2">"open"</td></tr><tr><td data-on="2">issue_17</td><td data-on="2">issue/notes</td><td data-on="2">"Fails on Safari"</td></tr><tr><td data-on="3">issue_17</td><td data-on="3">issue/tags</td><td data-on="3">"auth"</td></tr><tr><td data-on="3">issue_17</td><td data-on="3">issue/tags</td><td data-on="3">"safari"</td></tr><tr><td data-on="4">issue_17</td><td data-on="4">issue/owner</td><td data-on="4">→ user_ada</td></tr></table></div><div class="caption"><div class="cap" data-on="0">issue_17 as the app sees it, and as the store holds it</div><div class="cap" data-on="1">One field of one row: <b>(entity, attribute, value)</b></div><div class="cap" data-on="2">Each field is its own fact</div><div class="cap" data-on="3">A list is <b>one triple per item</b></div><div class="cap" data-on="4">A ref is the target’s <b>id</b></div></div>
+<aside>Clicks: 1. title 2. status and notes 3. a list 4. a ref — Definition first: a triple is entity, attribute, value. The entity is the row id, issue_17. The attribute is the field, namespaced by the model: field title on issue is issue/title. The value is the field value; a reference is stored as the target id. So one row becomes a handful of facts. Because each field is its own fact, a write to the title is a different fact from a write to the status, and the engine can tell them apart when deciding who needs to re-run. Lists: a field declared with .multiple(), like tags, is stored as one triple per item, issue_17 issue/tags "auth" and issue_17 issue/tags "safari". The store is a set of triples, so a list has no order and no duplicates. Adding a tag adds one triple; removing a tag removes one. A mutation that updates the field with a whole list replaces it: the old item triples are removed and the new ones added. A list of refs works the same way, one triple per referenced id. The values here are illustrative, not from the repo.</aside>
 </section>

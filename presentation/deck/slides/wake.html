@@ -1,18 +1,5 @@
-<section id="wake" class="dark" data-transition="fade">
-<div class="head">
-<p class="eyebrow">Reading · invalidation</p>
-<h2>A write wakes only the runs it hits</h2>
-</div>
-<p class="code"><span class="kw">const</span> openCount = app.<span class="fn">query</span>(<span class="kw">async</span> (db, { auth }) =&gt;<br>&#160;&#160;(<span class="kw">await</span> db.issues.<span class="fn">where</span>({ owner: { auth }, status: <span class="st">"open"</span> })).length);<br><span class="cm">// read set for Ada: (issue/owner, user_ada), (issue/status, "open")</span></p>
-<div class="row">
-<div class="card">
-<h3>Write A · the title</h3>
-<p class="badge">openCount: 0 re-runs</p>
-</div>
-<div class="card">
-<h3>Write B · the status</h3>
-<p class="badge">openCount: 1 re-run</p>
-</div>
-</div>
-<aside>Invalidation is a lookup, not a scan of subscribers. A committed write is a set of triple changes; each change is looked up in the hash maps of recorded keys: (E), (E, A), (A, V), (Model, A); ranges are tested only against intervals subscribed on that attribute. openCount here is a status-only reader I wrote for this slide, modelled on the bench's open-count function. Write A changes issue_17's title: openCount never read a title, so it is not woken. Ada's openForMe from earlier did select title, so that one re-runs, which is exactly right. Write B changes status from open to done: (A, V) keys wake when the old or new value equals V, so the open count re-runs. The new result goes out only when its canonical JSON changed; the triple diff only when the triple set changed. The client keeps the same index over its local watches, so a pending optimistic write also only re-runs the local watches it touches.</aside>
+<section id="wake" data-transition="fade">
+<div class="title"><div class="eyebrow">Reading · invalidation</div><h2>A write wakes only the runs it hits</h2></div>
+<div class="cols"><div class="stack"><div class="kicker">openCount’s read set, for Ada</div><table class="table mono"><tr><th>key</th></tr><tr><td data-on="">(issue/owner, user_ada)</td></tr><tr><td data-on="2">(issue/status, "open")</td></tr></table></div><div class="stack"><div class="card " data-on="1"><div class="kicker">WRITE A</div><h3>issue_17.title → “Login times out”</h3><div class="body">No key names issue/title</div></div><div class="card " data-on="2"><div class="kicker">WRITE B</div><h3>issue_17.status → done</h3><div class="body">The old value matches (issue/status, "open")</div></div></div></div><div class="caption"><div class="cap" data-on="0">Two writes to issue_17</div><div class="cap" data-on="1">The title write matches nothing: <b>0 re-runs, nothing sent</b></div><div class="cap" data-on="2">The status write matches a key: <b>1 re-run</b></div></div>
+<aside>Clicks: 1. a title write 2. a status write — Invalidation is a lookup, not a scan of subscribers. A committed write is a set of triple changes; each change is looked up in the hash maps of recorded keys: (E), (E, A), (A, V), (Model, A); ranges are tested only against intervals subscribed on that attribute. openCount here is a status-only reader I wrote for this slide, modelled on the bench's open-count function. Write A changes issue_17's title: openCount never read a title, so it is not woken. Ada's openForMe from earlier did select title, so that one re-runs, which is exactly right. Write B changes status from open to done: (A, V) keys wake when the old or new value equals V, so the open count re-runs. The new result goes out only when its canonical JSON changed; the triple diff only when the triple set changed. The client keeps the same index over its local watches, so a pending optimistic write also only re-runs the local watches it touches.</aside>
 </section>

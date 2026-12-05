@@ -1,21 +1,5 @@
 <section id="mutation" data-transition="fade">
-<div class="head">
-<p class="eyebrow">Writing · mutations</p>
-<h2>A mutation is a function too</h2>
-</div>
-<div class="split-even">
-<div class="col">
-<p class="code"><span class="kw">export const</span> closeIssue = app.<span class="fn">mutation</span>(<br>&#160;&#160;<span class="kw">async</span> (db, _ctx, { id }) =&gt; {<br>&#160;&#160;&#160;&#160;<span class="kw">await</span> db.issues.<span class="fn">update</span>(id, {<br>&#160;&#160;&#160;&#160;&#160;&#160;status: <span class="st">"done"</span>,<br>&#160;&#160;&#160;&#160;&#160;&#160;closedAt: db.<span class="fn">now</span>(),<br>&#160;&#160;&#160;&#160;});<br>&#160;&#160;});<br><br><span class="cm">// on the client</span><br>client.<span class="fn">mutate</span>(closeIssue, { id: <span class="st">"issue_17"</span> });</p>
-</div>
-<table class="tbl">
-<tr class="hrow"><th style="width:48%">Call</th><th>Effect</th></tr>
-<tr><td class="c">db.issues.get(id)</td><td>The row or null. Sees this run’s earlier writes.</td></tr>
-<tr><td class="c">db.issues.update(id, patch)</td><td>Sets fields. A list replaces the list (slide 3).</td></tr>
-<tr><td class="c">db.issues.create(data)</td><td>A new row, id from <span class="c">db.id</span>.</td></tr>
-<tr><td class="c">db.issues.remove(id)</td><td>Deletes it and inbound refs.</td></tr>
-<tr><td class="c">db.now()</td><td>The seed’s timestamp, the same on every call.</td></tr>
-<tr><td class="c">db.id(Issue)</td><td><span class="c">issue_&lt;nonce&gt;_0</span>, then <span class="c">_1</span>.</td></tr>
-</table>
-</div>
-<aside>Mutations are hashed and registered exactly like queries. The client runs closeIssue first, against its local rows, to paint. The server runs the same function again, inside one transaction, and that run is what is stored. Inside a mutation, db has only the model collections, db.issues.get, update, create and remove, plus db.now() and db.id(); there is no top-level db.get or db.set. create mints its id with db.id. There are no Date.now or random ids inside the function: db.now() and db.id() come from a seed, and that is the subject of the next two slides. Validation: a value that does not match the field is rejected at the write, on the client and again on the server. The mutation db has no auth collection: clients cannot write $Auth at all.</aside>
+<div class="title"><div class="eyebrow">Writing · mutations</div><h2>A mutation is a function too</h2></div>
+<div class="cols left-wide"><div class="code small"><span class="ln" data-on=""><span class="k">export</span> <span class="k">const</span> closeIssue = app.<span class="f">mutation</span>(</span><span class="ln" data-on="">  <span class="k">async</span> (db, _ctx, { id }) =&gt; {</span><span class="ln" data-on="1">    <span class="k">await</span> db.issues.<span class="f">update</span>(id, {</span><span class="ln" data-on="1">      status: <span class="s">"done"</span>,</span><span class="ln" data-on="2">      closedAt: db.<span class="f">now</span>(),</span><span class="ln" data-on="">    });</span><span class="ln" data-on="">  });</span><span class="ln" data-on=""> </span><span class="ln" data-on="3">client.<span class="f">mutate</span>(closeIssue, { id: <span class="s">"issue_17"</span> });</span></div><div class="stack"><div class="card " data-on="1"><div class="kicker">UPDATE</div><h3>Set fields on issue_17</h3></div><div class="card " data-on="2"><div class="kicker">db.now()</div><h3>Time from the seed</h3></div><div class="card blue" data-on="3"><div class="kicker">MUTATE</div><h3>Runs on the device first</h3></div></div></div>
+<aside>Clicks: 1. update 2. db.now 3. client.mutate — Mutations are hashed and registered exactly like queries. The client runs closeIssue first, against its local rows, to paint. The server runs the same function again, inside one transaction, and that run is what is stored. Inside a mutation, db has only the model collections, db.issues.get, update, create and remove, plus db.now() and db.id(); there is no top-level db.get or db.set. create mints its id with db.id. There are no Date.now or random ids inside the function: db.now() and db.id() come from a seed, and that is the subject of the next two slides. Validation: a value that does not match the field is rejected at the write, on the client and again on the server. The mutation db has no auth collection: clients cannot write $Auth at all.</aside>
 </section>

@@ -1,23 +1,5 @@
 <section id="sharing" data-transition="fade">
-<div class="head">
-<p class="eyebrow">Access · sharing and fan-out</p>
-<h2>Same grants, one execution</h2>
-</div>
-<!-- write 0,140,300,120  exec 400,140,380,120  frame 880,140,300,120  s1 1344,0,320,120  s2 1344,140,320,120  s3 1344,280,320,120  bus x=1262 -->
-<div class="host" style="height:400px">
-<div class="node warm" style="left:0; top:140px; width:300px; height:120px"><p class="nh">Commit</p><p class="nt">status, team_web</p></div>
-<div class="node cool" style="left:400px; top:140px; width:380px; height:120px"><p class="nh">One execution</p><p class="nm">hash · args · team_web</p></div>
-<div class="node" style="left:880px; top:140px; width:300px; height:120px"><p class="nh">One frame</p><p class="nt">JSON encoded once</p></div>
-<div class="node" style="left:1344px; top:0; width:320px; height:120px"><p class="nh">Member 1</p><p class="nt">team_web</p></div>
-<div class="node" style="left:1344px; top:140px; width:320px; height:120px"><p class="nh">Member 2</p><p class="nt">team_web</p></div>
-<div class="node" style="left:1344px; top:280px; width:320px; height:120px"><p class="nh">48 more</p><p class="nt">team_web</p></div>
-<x-connector x1="300" y1="200" x2="400" y2="200"></x-connector>
-<x-connector x1="780" y1="200" x2="880" y2="200"></x-connector>
-<x-connector x1="1180" y1="200" x2="1262" y2="200" head="none"></x-connector>
-<x-connector x1="1262" y1="60" x2="1262" y2="340" head="none"></x-connector>
-<x-connector x1="1262" y1="60" x2="1344" y2="60"></x-connector>
-<x-connector x1="1262" y1="200" x2="1344" y2="200"></x-connector>
-<x-connector x1="1262" y1="340" x2="1344" y2="340"></x-connector>
-</div>
-<aside>Read the diagram left to right. 1: a commit changes a status on team_web. 2: the server looks up which executions it touches. All 50 members of team_web watching the same function with the same arguments resolve to the same access class, team_web, so there is exactly one execution, and it re-runs once. 3: the result is encoded to JSON once. 4: that same string is written to every subscriber's socket. A new watcher joining also does not broadcast; it attaches to the running execution and gets the cached frame. What does not share: different arguments; a function that reads auth (like openForMe) is keyed per caller; and a read rule written as a callback, which is per caller. Honest footnote: README lists encode-once as a speed technique, but the encode-once vs per-subscriber stringify comparison in docs/performance.md was not faster in that harness; the big win here is the single re-run. The 2.57 ms is the in-process access-class bench in docs/performance.md; the escape hatch two slides back shows a rule that is about the row only, so it still shares.</aside>
+<div class="title"><div class="eyebrow">Access · sharing</div><h2>Same grants, one execution</h2></div>
+<div class="flow"><div class="node dashed" data-on="1"><div class="nh">Status write</div><div class="nm">team_web</div></div><div class="arrow"></div><div class="node blue" data-on="2"><div class="nh">One run</div><div class="nm">hash · args · team_web</div></div><div class="arrow"></div><div class="node " data-on="3"><div class="nh">One frame</div><div class="nm">encoded once</div></div><div class="arrow"></div><div class="node " data-on="4"><div class="nh">50 screens</div><div class="nm">team_web’s members</div></div></div><div class="caption"><div class="cap" data-on="0">People whose rules resolve the same way share one run</div><div class="cap" data-on="1">A write on team_web</div><div class="cap" data-on="2"><b>One run</b> for everyone with team_web’s grants</div><div class="cap" data-on="3">Its result is encoded <b>once</b></div><div class="cap" data-on="4">…and sent to 50 screens: <b>2.57 ms</b> with 1,000 people connected</div></div>
+<aside>Clicks: 1. the write 2. one run 3. one frame 4. 50 screens — Read the diagram left to right. 1: a commit changes a status on team_web. 2: the server looks up which executions it touches. All 50 members of team_web watching the same function with the same arguments resolve to the same access class, team_web, so there is exactly one execution, and it re-runs once. 3: the result is encoded to JSON once. 4: that same string is written to every subscriber's socket. A new watcher joining also does not broadcast; it attaches to the running execution and gets the cached frame. What does not share: different arguments; a function that reads auth (like openForMe) is keyed per caller; and a read rule written as a callback, which is per caller. Honest footnote: README lists encode-once as a speed technique, but the encode-once vs per-subscriber stringify comparison in docs/performance.md was not faster in that harness; the big win here is the single re-run. The 2.57 ms is the in-process access-class bench in docs/performance.md; the escape hatch two slides back shows a rule that is about the row only, so it still shares.</aside>
 </section>

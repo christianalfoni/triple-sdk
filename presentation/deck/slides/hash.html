@@ -1,28 +1,5 @@
 <section id="hash" data-transition="fade">
-<div class="head">
-<p class="eyebrow">Reading · the wire</p>
-<h2>The wire carries a hash, not source</h2>
-</div>
-<div class="flow">
-<div class="fstep">
-<p class="nm">1 · build</p>
-<p class="nh">Vite plugin</p>
-</div>
-<x-shape kind="arrow-right" class="farrow"></x-shape>
-<div class="fstep">
-<p class="nm">2 · bundle</p>
-<p class="nh">Hash stamped</p>
-</div>
-<x-shape kind="arrow-right" class="farrow"></x-shape>
-<div class="fstep cool">
-<p class="nm">3 · request</p>
-<p class="nh">{ hash, args }</p>
-</div>
-<x-shape kind="arrow-right" class="farrow"></x-shape>
-<div class="fstep">
-<p class="nm">4 · server</p>
-<p class="nh">Registry lookup</p>
-</div>
-</div>
-<aside>This is how the same function runs in two places without shipping code over the wire. At build time the Vite plugin functionQueries (or the fn:extract script) finds every exported query and mutation, prints the abstract syntax tree with comments removed and whitespace collapsed, and hashes that text. The wire form is astHash@schemaHash; the schema half is a fingerprint of entities, fields, types, refs, and the roles and rules. The generated registry imports the functions; the server only runs what it imported. Renaming a local variable changes the hash on purpose: the printer cannot know whether a name is load-bearing. To keep old clients working across a deploy you list previous hashes explicitly; there is no automatic expiry. A schema fingerprint the server does not accept freezes the client: watches go outdated, mutations reject with schema_mismatch.</aside>
+<div class="title"><div class="eyebrow">Reading · the wire</div><h2>The wire carries a hash, not source</h2></div>
+<div class="flow"><div class="node " data-on="1"><div class="num">1 · BUILD</div><div class="nh">Vite plugin hashes each function</div></div><div class="arrow"></div><div class="node " data-on="2"><div class="num">2 · BUNDLE</div><div class="nh">The hash is stamped in</div></div><div class="arrow"></div><div class="node blue" data-on="3"><div class="num">3 · REQUEST</div><div class="nh">{ hash, args }</div></div><div class="arrow"></div><div class="node " data-on="4"><div class="num">4 · SERVER</div><div class="nh">Runs the function under that hash</div></div></div><div class="caption"><div class="cap" data-on="0">Queries and mutations travel as a hash</div><div class="cap" data-on="1">The syntax tree is hashed: <b>comments and formatting don’t count</b></div><div class="cap" data-on="2">The client bundle carries <b>hash@schema</b></div><div class="cap" data-on="3">No code, no query language on the wire</div><div class="cap" data-on="4">Unknown hash: an error. <b>Nothing evaluates a string from the client</b></div></div>
+<aside>Clicks: 1. build 2. bundle 3. request 4. server — This is how the same function runs in two places without shipping code over the wire. At build time the Vite plugin functionQueries (or the fn:extract script) finds every exported query and mutation, prints the abstract syntax tree with comments removed and whitespace collapsed, and hashes that text. The wire form is astHash@schemaHash; the schema half is a fingerprint of entities, fields, types, refs, and the roles and rules. The generated registry imports the functions; the server only runs what it imported. Renaming a local variable changes the hash on purpose: the printer cannot know whether a name is load-bearing. To keep old clients working across a deploy you list previous hashes explicitly; there is no automatic expiry. A schema fingerprint the server does not accept freezes the client: watches go outdated, mutations reject with schema_mismatch.</aside>
 </section>
