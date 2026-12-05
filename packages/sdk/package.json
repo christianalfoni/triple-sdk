@@ -7,6 +7,7 @@
     "dev": "concurrently -n server,client -c blue,green \"npm:dev:server\" \"npm:dev:client\"",
     "dev:server": "tsx watch src/demo/server/main.ts",
     "dev:client": "vite",
+    "lab": "concurrently -n server,client -c blue,green \"tsx watch src/lab/server.ts\" \"vite --config vite.lab.config.ts\"",
     "typecheck": "tsc --noEmit",
     "smoke": "tsx src/demo/smoke.ts",
     "bench": "tsx src/demo/bench.ts",
