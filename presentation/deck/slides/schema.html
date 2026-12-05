@@ -1,31 +1,14 @@
 <section id="schema">
 <h2>The schema</h2>
-<div class="code" style="font-size: 25px;">
-<span class="ln"><span class="k">const</span> AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });</span>
-<span class="ln"> </span>
-<span class="ln"><span class="k">const</span> User = AppSchema.from({ name: Schema.string(), auth: Schema.ref(<span class="s">"$Auth"</span>) });</span>
-<span class="ln"><span class="k">const</span> Team = AppSchema.from({ name: Schema.string(), members: Schema.many(() =&gt; Member, <span class="s">"team"</span>) });</span>
-<span class="ln"><span class="k">const</span> Member = AppSchema.from({ team: Schema.ref(Team), user: Schema.ref(User) });</span>
-<span class="ln"><span class="k">const</span> Issue = AppSchema.from({</span>
-<span class="ln">  title: Schema.string(),</span>
-<span class="ln">  status: Schema.oneOf(<span class="s">"open"</span>, <span class="s">"done"</span>),</span>
-<span class="ln">  createdAt: Schema.number(),</span>
-<span class="ln">  labels: Schema.string().multiple(),</span>
-<span class="ln">  owner: Schema.ref(User),</span>
-<span class="ln">  team: Schema.ref(Team),</span>
-<span class="ln">});</span>
-<span class="ln"> </span>
-<span class="ln"><span class="k">export const</span> app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });</span>
-</div>
+<div class="cols" style="grid-template-columns: auto auto; gap: 48px; align-items: start; justify-content: center;"><div class="code" style="font-size: 25px;"><span class="ln"><span class="k">const</span> User = AppSchema.from({</span><span class="ln">  name: Schema.string(),</span><span class="ln">  auth: Schema.ref(<span class="s">"$Auth"</span>),</span><span class="ln">});</span><span class="ln"> </span><span class="ln"><span class="k">const</span> Team = AppSchema.from({</span><span class="ln">  name: Schema.string(),</span><span class="ln">  members: Schema.many(() =&gt; Member, <span class="s">"team"</span>),</span><span class="ln">});</span><span class="ln"> </span><span class="ln"><span class="k">const</span> Member = AppSchema.from({</span><span class="ln">  team: Schema.ref(Team),</span><span class="ln">  user: Schema.ref(User),</span><span class="ln">});</span></div><div class="code" style="font-size: 25px;"><span class="ln"><span class="k">const</span> Issue = AppSchema.from({</span><span class="ln">  title: Schema.string(),</span><span class="ln">  status: Schema.oneOf(<span class="s">"open"</span>, <span class="s">"done"</span>),</span><span class="ln">  createdAt: Schema.number(),</span><span class="ln">  labels: Schema.string().multiple(),</span><span class="ln">  owner: Schema.ref(User),</span><span class="ln">  team: Schema.ref(Team),</span><span class="ln">});</span></div></div>
 <aside>
 This is the SDK's real schema API, for our example. It types the app; underneath, everything is still the three-column table.
 
-Walk through it from the bottom:
-- build gives each model its name: the key. issue: Issue is why the attributes are issue/title, issue/status. It is also the id prefix: ids minted for this model start with issue_. And it names the collection a query uses: db.issues.
+Not on the slide: build, which registers the models under names. build({ issue: Issue, … }) gives each model its name: the key. issue: Issue is why the attributes are issue/title, issue/status. It is also the id prefix: ids minted for this model start with issue_. And it names the collection a query uses: db.issues.
 - Schema.string().multiple() is the labels list: two labels, two triples.
 - Schema.ref(User) is a ref: one triple whose value is { _id }.
 - Schema.many(() => Member, "team") on Team stores nothing at all. It means "the Member rows whose team is this team", which is the AVE lookup member/team = team_web from two slides ago.
-- configure({ auth }) declares the signed-in caller. It creates a model called $Auth. The server writes those rows from the verified token; clients cannot write them. User.auth is an ordinary ref from app data to that auth row: that is how "Bea's user row" connects to "the person on this connection". isAdmin is just an example auth field; we do not use it in this talk.
+- User.auth is the ref from the last slide: an ordinary ref from app data to the caller's auth row, which configure({ auth }) declared.
 
 Two honest footnotes, for questions:
 - Team and Member refer to each other. In real code TypeScript needs a type alias on each side of that cycle (packages/sdk/src/sdk/shared/roles.type-test.ts has the compiling version). I left it out to fit the slide.

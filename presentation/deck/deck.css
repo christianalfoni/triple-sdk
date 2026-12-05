@@ -319,3 +319,6 @@ section .swap > .si:not(.on) { opacity: 0; }
 
 /* A word inside a code line that lights on its step */
 .code .ln span.on { background: var(--amber-soft); box-shadow: 0 0 0 3px var(--amber); border-radius: 4px; }
+
+/* A label row that groups the rows below it in a table. */
+.table tr.grp td { font-family: var(--mono); font-size: 20px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); border-bottom: 0; padding-top: 22px; padding-bottom: 4px; }
