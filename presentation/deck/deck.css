@@ -290,3 +290,20 @@ x-connector { color: #4A5568; border-width: 3px; }
 
 /* Headers line up with their column. */
 .tbl th { text-align: left; }
+
+/* Step-through slides: a stack of panels in one place, and marker bars over
+   lines of code. Each shows only while it is the current step. */
+.stack { display: grid; }
+.stack > * { grid-area: 1 / 1; }
+.stack.stepping > .fragment.visible:not(.current-fragment),
+.code .mark.fragment.visible:not(.current-fragment) { opacity: 0; }
+.stack:has(> .fragment.visible) > .intro { opacity: 0; }
+.code { position: relative; }
+.code .mark {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background: rgba(242, 166, 90, 0.28);
+  border-left: 6px solid #B4531A;
+  pointer-events: none;
+}
