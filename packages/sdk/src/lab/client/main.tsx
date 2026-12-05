@@ -208,16 +208,16 @@ function Inspector() {
 
   // The writes, newest first: each commit with what it woke, re-ran and sent.
   const writes = useMemo(() => {
-    const byVersion = new Map<number, { commit?: InspectEvent; match?: InspectEvent; reruns: InspectEvent[]; delivers: InspectEvent[]; splits: InspectEvent[] }>();
+    const byVersion = new Map<number, { commit?: InspectEvent; match?: InspectEvent; reruns: InspectEvent[]; delivers: InspectEvent[]; moves: InspectEvent[] }>();
     for (const event of events) {
       if (!("version" in event)) continue;
       let entry = byVersion.get(event.version);
-      if (!entry) byVersion.set(event.version, (entry = { reruns: [], delivers: [], splits: [] }));
+      if (!entry) byVersion.set(event.version, (entry = { reruns: [], delivers: [], moves: [] }));
       if (event.type === "commit") entry.commit = event;
       else if (event.type === "match") entry.match = event;
       else if (event.type === "rerun") entry.reruns.push(event);
       else if (event.type === "deliver") entry.delivers.push(event);
-      else if (event.type === "split") entry.splits.push(event);
+      else if (event.type === "move") entry.moves.push(event);
     }
     return [...byVersion.entries()].filter(([, entry]) => entry.commit).sort((a, b) => b[0] - a[0]);
   }, [events]);
@@ -283,12 +283,12 @@ function Inspector() {
                     </div>
                   );
                 })}
-                {entry.splits.map((event, index) => {
-                  const split = event as Extract<InspectEvent, { type: "split" }>;
+                {entry.moves.map((event, index) => {
+                  const move = event as Extract<InspectEvent, { type: "move" }>;
                   return (
                     <div className="step split" key={`s${index}`}>
-                      <span className="label">split</span>
-                      {fn(split.hash)} · was shared by {split.actors.map(who).join(", ")} · now one run each: a row or field only some may see
+                      <span className="label">moved</span>
+                      {who(move.actor)} · {fn(move.hash)} · their answers no longer match the run they were on
                     </div>
                   );
                 })}
@@ -331,7 +331,12 @@ function Inspector() {
                     <summary>
                       run for {Object.keys(run.actors).map(who).join(", ")} · {run.resultBytes} B · v{run.version}
                     </summary>
-                    <div className="kv"><span>access</span><code>{run.accessKey || "(none)"}</code></div>
+                    <div className="kv top"><span>asked</span>
+                      <div>
+                        {run.asked.length === 0 ? <div className="key">nothing about the caller</div> : null}
+                        {run.asked.map((fact) => <div key={fact.question} className="key">{fact.question} → {fact.answer}</div>)}
+                      </div>
+                    </div>
                     <div className="kv top"><span>read set</span>
                       <div>{run.keys.map((key) => <div key={key} className="key">{key}</div>)}
                         {run.ranges.map((range, index) => <div key={`g${index}`} className="key">{range.predicate} range</div>)}
