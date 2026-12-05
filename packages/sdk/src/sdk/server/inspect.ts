@@ -1,0 +1,69 @@
+/**
+ * Watching a server work, for tools: what was committed, which runs a write
+ * woke, how long they took, what each connection was sent. Off unless
+ * `new TripleServer({ inspect })` is given a listener; with none, every hook
+ * is one `undefined` check.
+ */
+
+import type { Id, Triple } from "../shared/types.ts";
+
+/** A connection, numbered in the order the server first saw it. */
+export type ConnectionId = number;
+
+export type InspectEvent =
+  | { type: "commit"; version: number; actor: Id; at: number; added: Triple[]; removed: Triple[] }
+  | {
+      type: "match";
+      version: number;
+      /** The executions this write woke, by id. */
+      woke: string[];
+      /** How many executions were live when the write was looked up. */
+      live: number;
+      ms: number;
+    }
+  | { type: "rerun"; version: number; execution: string; hash: string; ms: number; changed: boolean }
+  | {
+      type: "deliver";
+      version: number;
+      execution: string;
+      hash: string;
+      connection: ConnectionId;
+      actor: Id;
+      /** A patch of the rows that changed, or the whole result. */
+      kind: "patch" | "whole";
+      bytes: number;
+    }
+  | { type: "connect" | "disconnect"; connection: ConnectionId; actor: Id }
+  | { type: "watch" | "unwatch"; connection: ConnectionId; actor: Id; hash: string; argsKey: string };
+
+export type InspectedExecution = {
+  id: string;
+  hash: string;
+  args: Record<string, unknown>;
+  /** What the callers' rules resolve to; callers with the same key share this run. */
+  accessKey: string;
+  /** Who shares it, with how many watches each. */
+  actors: Record<Id, number>;
+  /** The read set: the keys a write is looked up in. */
+  keys: string[];
+  ranges: { predicate: string; gt?: string; gte?: string; lt?: string; lte?: string; scope?: { filter: string; value: string } }[];
+  widened: boolean;
+  version: number;
+  resultBytes: number;
+  result: unknown;
+};
+
+export type InspectedConnection = {
+  id: ConnectionId;
+  actor: Id;
+  /** `hash\0argsKey` of each watch, with its count. */
+  watching: Record<string, number>;
+  patches: boolean;
+};
+
+export type InspectState = {
+  version: number;
+  triples: Triple[];
+  executions: InspectedExecution[];
+  connections: InspectedConnection[];
+};

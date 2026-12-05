@@ -1184,6 +1184,48 @@ async function testDeferredFlush(): Promise<void> {
 }
 
 /**
+ * The inspect hook sees a write go through: its commit, the run it woke, the
+ * re-run, and what the watching connection was sent. The snapshot shows the
+ * live run with its read set and who shares it, and the connection's watch.
+ */
+async function testInspect(): Promise<void> {
+  const { TripleServer: Server } = await import("../sdk/server/server.ts");
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => row.title));
+  const events: { type: string; [key: string]: unknown }[] = [];
+  const server = new Server({ app, queries: defineRegistry({ [titles.hash]: titles }), inspect: (event) => events.push(event) });
+  const seed = server.transaction();
+  seed.edit(Issue, "issue_1").title = "One";
+  seed.edit(Issue, "issue_1").status = "open";
+  server.commit(seed);
+  const send = (_message: StreamMessage) => {};
+  server.subscribe("user_a", send);
+  await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true }, "user_a", send);
+  const state = server.inspectState();
+  const execution = state.executions[0];
+  check("the snapshot holds the store", state.triples.length === 2, String(state.triples.length));
+  check("…the live run, shared by its caller, with a read set", state.executions.length === 1 && execution?.actors["user_a"] === 1 && (execution?.keys.length ?? 0) > 0, JSON.stringify(execution?.keys));
+  check("…and the connection with its watch", state.connections.length === 1 && Object.keys(state.connections[0]!.watching).length === 1);
+
+  events.length = 0;
+  const write = server.transaction();
+  write.edit(Issue, "issue_1").title = "One, renamed";
+  server.commit(write);
+  await server.functions.idle();
+  await tick();
+  const types = events.map((event) => event.type);
+  check("a write is seen committed, matched, re-run and delivered, in that order",
+    JSON.stringify(types.filter((type) => ["commit", "match", "rerun", "deliver"].includes(type))) === JSON.stringify(["commit", "match", "rerun", "deliver"]),
+    types.join(","));
+  const match = events.find((event) => event.type === "match") as { woke: string[] } | undefined;
+  check("…the match names the run it woke", match?.woke[0] === execution?.id);
+  const deliver = events.find((event) => event.type === "deliver") as { kind: string; bytes: number } | undefined;
+  check("…and the delivery says what was sent", deliver?.kind === "whole" && (deliver?.bytes ?? 0) > 0, JSON.stringify(deliver));
+}
+
+/**
  * A connection that closes without unwatching releases its watches. Before,
  * only an unwatch message did, so every closed tab left its executions cached
  * and re-running on writes for as long as the server lived.
@@ -2060,6 +2102,7 @@ export async function testSecurity(): Promise<void> {
   await testReuseStaleness();
   await testPerConnectionUpdates();
   await testDeferredFlush();
+  await testInspect();
   await testDisconnectReleases();
   await testHalfOpenSocketReleases();
   await testSlowConsumer();

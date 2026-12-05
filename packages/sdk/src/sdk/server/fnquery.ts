@@ -14,6 +14,7 @@
  * matching execution once. The new result is sent only when it changed.
  */
 
+import type { InspectEvent, InspectState } from "./inspect.ts";
 import type { Guard } from "./guard.ts";
 import { accessAllows, accessGrants } from "../shared/access.ts";
 import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
@@ -169,7 +170,50 @@ export class FunctionQueryHost {
     });
   }
 
+  /** Set by the server when it was given `inspect`. */
+  inspect: ((event: InspectEvent) => void) | undefined;
+
+  /** A number per connection, for tools, in the order the server first saw it. */
+  readonly #connectionIds = new WeakMap<Send, number>();
+  #nextConnection = 1;
+
+  #connectionId(send: Send): number {
+    let id = this.#connectionIds.get(send);
+    if (id === undefined) this.#connectionIds.set(send, (id = this.#nextConnection++));
+    return id;
+  }
+
+  /** Live executions and connections, for `TripleServer.inspectState()`. */
+  inspectState(): Omit<InspectState, "version" | "triples"> {
+    const executions = [...this.#execs.values()].map((exec) => ({
+      id: exec.id,
+      hash: exec.hash,
+      args: exec.args,
+      accessKey: exec.accessKey,
+      actors: Object.fromEntries(exec.actors),
+      keys: [...exec.pointKeys],
+      ranges: exec.ranges.map((range) => ({ ...range })),
+      widened: exec.widened,
+      version: exec.version,
+      resultBytes: exec.resultJson.length,
+      result: exec.result,
+    }));
+    const connections = [];
+    for (const [actor, sends] of this.#sends) {
+      for (const send of sends) {
+        connections.push({
+          id: this.#connectionId(send),
+          actor,
+          watching: Object.fromEntries(this.#watching.get(send) ?? []),
+          patches: this.#patchable.has(send),
+        });
+      }
+    }
+    return { executions, connections };
+  }
+
   attach(actor: Id, send: Send): void {
+    this.inspect?.({ type: "connect", connection: this.#connectionId(send), actor });
     let sends = this.#sends.get(actor);
     if (!sends) this.#sends.set(actor, (sends = new Set()));
     sends.add(send);
@@ -187,6 +231,7 @@ export class FunctionQueryHost {
    * no unwatch, and its executions used to stay cached for good.
    */
   detach(actor: Id, send: Send): void {
+    this.inspect?.({ type: "disconnect", connection: this.#connectionId(send), actor });
     const sends = this.#sends.get(actor);
     if (sends) {
       sends.delete(send);
@@ -228,6 +273,7 @@ export class FunctionQueryHost {
       let watched = this.#watching.get(via);
       if (!watched) this.#watching.set(via, (watched = new Map()));
       watched.set(subKey, (watched.get(subKey) ?? 0) + 1);
+      this.inspect?.({ type: "watch", connection: this.#connectionId(via), actor, hash: query.hash, argsKey: argsKeyValue });
     }
     const sub = subs.get(subKey);
     const resuming = message.resume === true && sub !== undefined;
@@ -265,6 +311,7 @@ export class FunctionQueryHost {
       const left = watched.get(subKey)! - 1;
       if (left > 0) watched.set(subKey, left);
       else watched.delete(subKey);
+      this.inspect?.({ type: "unwatch", connection: this.#connectionId(via!), actor, hash: query.hash, argsKey: argsKey(args) });
     }
     this.#drop(actor, subKey, 1);
   }
@@ -337,7 +384,9 @@ export class FunctionQueryHost {
     await this.#moveClasses(delta);
     if (profiling) profileAdd("moveClasses", performance.now() - movedAt);
     const affectedAt = profiling ? performance.now() : 0;
+    const matchedAt = this.inspect ? performance.now() : 0;
     const execs = [...this.#affected(delta)].filter((exec) => !this.#fresh.delete(exec));
+    this.inspect?.({ type: "match", version, woke: execs.map((exec) => exec.id), live: this.#execs.size, ms: performance.now() - matchedAt });
     if (profiling) {
       profileAdd("affected", performance.now() - affectedAt);
       profileCount("affectedN", execs.length);
@@ -492,6 +541,7 @@ export class FunctionQueryHost {
 
   async #rerun(exec: Exec, version: number, delta: Delta): Promise<void> {
     this.stats.runs++;
+    const rerunAt = this.inspect ? performance.now() : 0;
     const profiling = profileOn();
     const actor = actorFrom(exec);
     const written = new Map<string, Set<string>>();
@@ -528,6 +578,7 @@ export class FunctionQueryHost {
       if (exec.history.length > FACT_HISTORY) exec.history.shift();
     }
     this.#index(exec);
+    this.inspect?.({ type: "rerun", version, execution: exec.id, hash: exec.hash, ms: performance.now() - rerunAt, changed: resultChanged });
     if (!resultChanged && !factsChanged) {
       if (profiling) profileAdd("diffHash", performance.now() - diffedAt);
       return;
@@ -1033,6 +1084,16 @@ export class FunctionQueryHost {
         const bytes = frame(which);
         this.stats.bytes += bytes.length;
         const asWhole = whole && which !== whole ? () => ({ message: whole, encoded: frame(whole) }) : undefined;
+        this.inspect?.({
+          type: "deliver",
+          version: message.version,
+          execution: exec.id,
+          hash: exec.hash,
+          connection: this.#connectionId(send),
+          actor,
+          kind: which.patch ? "patch" : "whole",
+          bytes: bytes.length,
+        });
         if (profiling) {
           const started = performance.now();
           send(which, bytes, asWhole);

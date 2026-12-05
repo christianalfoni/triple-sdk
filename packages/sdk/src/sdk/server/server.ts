@@ -46,6 +46,7 @@ import { tracePhase } from "./writetrace.ts";
 import type { MutationRegistry } from "../shared/fnmutate.ts";
 import { MutationHost } from "./fnmutate.ts";
 import { FunctionQueryHost } from "./fnquery.ts";
+import type { InspectEvent, InspectState } from "./inspect.ts";
 import type { QueryRegistry, FnLimits } from "../shared/fnquery.ts";
 
 export type TripleServerOptions<A extends AnyApp = AnyApp> = {
@@ -86,6 +87,12 @@ export type TripleServerOptions<A extends AnyApp = AnyApp> = {
   mutations?: MutationRegistry;
   /** Per-run caps for function queries. Defaults are in `defaultFnLimits`. */
   fnLimits?: Partial<FnLimits>;
+  /**
+   * Hear what the server does, for tools: commits, which runs a write woke,
+   * re-runs, what each connection was sent. See `inspectState()` for a
+   * snapshot. Off when omitted, at the cost of one check per hook.
+   */
+  inspect?: (event: InspectEvent) => void;
 };
 
 type Subscriber = {
@@ -152,6 +159,8 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     this.#adopt(options);
     this.auth = new ConnectionAuth<AuthOf<A>>(this);
     this.functions = new FunctionQueryHost(this, options.queries, options.fnLimits);
+    this.#inspect = options.inspect;
+    this.functions.inspect = options.inspect;
     this.mutations = new MutationHost(this, options.mutations);
   }
 
@@ -390,9 +399,34 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     return { kind: "ok", delta, fanOut: this.#prepareFanOut(delta, actor) };
   }
 
+  readonly #inspect: ((event: InspectEvent) => void) | undefined;
+
+  #inspectCommit(entry: LogEntry): void {
+    this.#inspect?.({
+      type: "commit",
+      version: entry.version,
+      actor: entry.actor,
+      at: entry.at,
+      added: entry.delta.added,
+      removed: entry.delta.removed,
+    });
+  }
+
+  /**
+   * A snapshot for tools: every triple, every live execution with its read
+   * set and who shares it, and every connection with what it watches.
+   */
+  inspectState(): InspectState {
+    const { version, triples } = this.storage.snapshot();
+    return { version, triples, ...this.functions.inspectState() };
+  }
+
   #applyNow(delta: Delta, actor: Id): LogEntry | null {
     const entry = this.storage.apply(delta, actor);
-    if (entry) this.#guard?.applied?.(entry.delta);
+    if (entry) {
+      this.#guard?.applied?.(entry.delta);
+      this.#inspectCommit(entry);
+    }
     return entry;
   }
 
@@ -418,7 +452,11 @@ export class TripleServer<A extends AnyApp = AnyApp> {
             defer ? { defer: true } : undefined,
           )
         : batch.map((item) => this.storage.apply(item.delta, item.actor));
-      for (const entry of applied) if (entry) this.#guard?.applied?.(entry.delta);
+      for (const entry of applied) {
+        if (!entry) continue;
+        this.#guard?.applied?.(entry.delta);
+        this.#inspectCommit(entry);
+      }
     } catch (cause) {
       const reason = cause instanceof Error ? cause.message : String(cause);
       for (const item of batch) {
@@ -992,6 +1030,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     if (profiling) profileAdd("storageApply", performance.now() - appliedAt);
     if (entry) {
       this.#guard?.applied?.(entry.delta);
+      this.#inspectCommit(entry);
       this.#compactIfDue(entry.version);
       const kickedAt = profiling ? performance.now() : 0;
       this.functions.afterWrite(entry.delta, entry.version);
