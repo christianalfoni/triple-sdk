@@ -54,7 +54,7 @@ export const closeIssue = app.mutation(async (db, _ctx, { issueId }: { issueId: 
 });
 ```
 
-`db.issues.get` takes the ref. `db.now()` is the seed the client sent, so the client and the server write the same `closedAt` when they take the same path. `db.id(Issue)` mints an id from that same seed. See [Mutations](mutations.md).
+`db.issues.get` takes the ref. `db.now()` is the server's clock on the server; the client paints with its own and the ack replaces it. `db.id(Issue)` mints an id from the seed the client sent, so both sides mint the same id when they take the same path. See [Mutations](mutations.md).
 
 ## Server
 

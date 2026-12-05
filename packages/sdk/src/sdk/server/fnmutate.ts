@@ -156,6 +156,9 @@ export class MutationHost {
         store: view,
         schema: this.server.built,
         seed,
+        // The server decides the time: a client's clock can be wrong, or set
+        // on purpose. Ids still come from the seed, so they match the client's.
+        now: Date.now(),
         actor,
         visible: (subject) => this.#visible(subject, actor, view),
       });

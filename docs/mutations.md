@@ -25,7 +25,7 @@ A mutation reaches rows through the same model names a query uses.
 | `db.issues.update(id, patch)` | Sets fields. A list field replaces the list. |
 | `db.issues.create(fields)` | Mints an id from the seed and writes the row. Refused when that id already names a row. |
 | `db.issues.remove(id)` | Deletes the row and inbound refs. |
-| `db.now()` | The seed's timestamp. Every call in the run returns the same number. |
+| `db.now()` | On the server, the server's clock; in the client's optimistic run, the seed's time, which the ack replaces. Every call in a run returns the same number. A client's clock can be wrong or forged, and a time a mutation writes is shared data, so the server decides it. |
 | `db.id(Issue)` | An id derived from the seed and a counter: `issue_<nonce>_0`, then `_1`. |
 
 Each model only takes its own ids: `db.issues.update(userId, …)` is refused.
