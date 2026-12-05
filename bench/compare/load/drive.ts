@@ -171,10 +171,26 @@ async function phaseStep<T>(label: string, ms: number, work: Promise<T>): Promis
 
 function tsx(script: string, env: Record<string, string>): ChildProcess {
   const mine = epoch;
+  // Its own process group: pnpm starts tsx, which starts node, and killing
+  // pnpm alone left the node server running on its port. The next phase's
+  // server could not bind it, and its clients reached the old server instead.
   const child = spawn("pnpm", ["--filter", "triple-sdk", "exec", "tsx", script], {
     cwd: repo,
     env: { ...process.env, ...env, NODE_PATH: resolve(compare, "node_modules") },
+    detached: true,
   });
+  const killOne = child.kill.bind(child);
+  child.kill = (signal?: NodeJS.Signals | number) => {
+    try {
+      if (child.pid !== undefined) {
+        process.kill(-child.pid, signal ?? "SIGTERM");
+        return true;
+      }
+    } catch {
+      // The group is gone already.
+    }
+    return killOne(signal);
+  };
   children.add(child);
   child.on("close", () => children.delete(child));
   const drop = () => {
