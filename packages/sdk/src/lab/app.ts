@@ -46,15 +46,15 @@ export const teamIssues = app.query(async (db, _ctx, { team }: { team: Ref<typeo
   db.issues.where({ team, status: "open" }).select({ title: true, owner: { name: true } }),
 );
 
-/** The caller's own issues: an answer per person. */
+/** The caller's own issues, with their notes, which only the owner may read: an answer per person. */
 export const myIssues = app.query(async (db, { auth }) =>
-  db.issues.where({ owner: { auth } }).select({ title: true, status: true }),
+  db.issues.where({ owner: { auth } }).select({ title: true, status: true, notes: true }),
 );
 
-/** One issue, with its notes: only the owner may read them. */
+/** One issue. Teammates looking at the same issue share one run. */
 export const issueDetail = app.query(async (db, _ctx, { id }: { id: string }) => {
   const issue = await db.issues.get(id);
-  return issue ? { title: issue.title, status: issue.status, notes: issue.notes ?? null } : null;
+  return issue ? { title: issue.title, status: issue.status, owner: issue.owner._id } : null;
 });
 
 // ---- mutations ------------------------------------------------------------

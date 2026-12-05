@@ -39,6 +39,7 @@ input { font: inherit; }
 .pane li.sel { outline: 2px solid var(--amber); }
 .pane li.done .title { text-decoration: line-through; color: var(--muted); }
 .pane li .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane li .note { display: block; font-size: 12px; color: var(--muted); white-space: normal; }
 .pane li .owner { font-size: 12px; color: var(--muted); }
 .pane li button { border: 0; background: transparent; color: var(--muted); padding: 0 4px; }
 .pane li button:hover { color: var(--ok); }
@@ -73,6 +74,7 @@ input { font: inherit; }
 .minus { color: #FF9A8A; }
 .step { font: 12.5px/1.6 var(--mono); color: #C9D2E1; }
 .step .label { display: inline-block; width: 72px; color: var(--amber); }
+.step.split { color: #FFD29A; }
 .shared { margin-left: auto; font-size: 12px; color: #9AA6BB; }
 .kv { display: grid; grid-template-columns: 72px 1fr; gap: 8px; font-size: 12.5px; }
 .kv.top { align-items: start; }

@@ -71,8 +71,8 @@ function UserPane({ person }: { person: Person }) {
     () => client.watch(teamIssues, { team: { _id: person.team } }) as never,
     [client],
   );
-  const mine = useLive<{ _id: string; title: string; status: string }[]>(() => client.watch(myIssues, {}) as never, [client]);
-  const detail = useLive<{ title: string; status: string; notes: string | null } | null>(
+  const mine = useLive<{ _id: string; title: string; status: string; notes?: string }[]>(() => client.watch(myIssues, {}) as never, [client]);
+  const detail = useLive<{ title: string; status: string; owner: string } | null>(
     () => (selected ? (client.watch(issueDetail, { id: selected }) as never) : null),
     [client, selected],
   );
@@ -143,7 +143,7 @@ function UserPane({ person }: { person: Person }) {
         <ul>
           {(mine.data ?? []).map((issue) => (
             <li key={issue._id} className={issue.status === "done" ? "done" : ""} onClick={() => setSelected(issue._id)}>
-              <span className="title">{issue.title}</span>
+              <span className="title">{issue.title}{issue.notes ? <span className="note">{issue.notes}</span> : null}</span>
               {issue.status === "done" ? (
                 <button title="reopen" onClick={(event) => { event.stopPropagation(); void run(client.mutate(reopenIssue, { id: issue._id })); }}>↺</button>
               ) : null}
@@ -158,7 +158,7 @@ function UserPane({ person }: { person: Person }) {
           <div>
             <div className="dtitle">{detail.data.title}</div>
             <div className="dline">status: {detail.data.status}</div>
-            <div className="dline">notes: {detail.data.notes ?? <em>not readable</em>}</div>
+            <div className="dline">owner: {detail.data.owner.replace("user_", "")}</div>
           </div>
         ) : selected ? <em>not visible to {person.name}</em> : <em>click an issue</em>}
       </section>
@@ -208,15 +208,16 @@ function Inspector() {
 
   // The writes, newest first: each commit with what it woke, re-ran and sent.
   const writes = useMemo(() => {
-    const byVersion = new Map<number, { commit?: InspectEvent; match?: InspectEvent; reruns: InspectEvent[]; delivers: InspectEvent[] }>();
+    const byVersion = new Map<number, { commit?: InspectEvent; match?: InspectEvent; reruns: InspectEvent[]; delivers: InspectEvent[]; splits: InspectEvent[] }>();
     for (const event of events) {
       if (!("version" in event)) continue;
       let entry = byVersion.get(event.version);
-      if (!entry) byVersion.set(event.version, (entry = { reruns: [], delivers: [] }));
+      if (!entry) byVersion.set(event.version, (entry = { reruns: [], delivers: [], splits: [] }));
       if (event.type === "commit") entry.commit = event;
       else if (event.type === "match") entry.match = event;
       else if (event.type === "rerun") entry.reruns.push(event);
       else if (event.type === "deliver") entry.delivers.push(event);
+      else if (event.type === "split") entry.splits.push(event);
     }
     return [...byVersion.entries()].filter(([, entry]) => entry.commit).sort((a, b) => b[0] - a[0]);
   }, [events]);
@@ -279,6 +280,15 @@ function Inspector() {
                     <div className="step" key={`x${index}`}>
                       <span className="label">re-ran</span>
                       {runName(rerun.execution, rerun.hash)} · {rerun.ms.toFixed(2)} ms · {rerun.changed ? "changed" : "same result"}
+                    </div>
+                  );
+                })}
+                {entry.splits.map((event, index) => {
+                  const split = event as Extract<InspectEvent, { type: "split" }>;
+                  return (
+                    <div className="step split" key={`s${index}`}>
+                      <span className="label">split</span>
+                      {fn(split.hash)} · was shared by {split.actors.map(who).join(", ")} · now one run each: a row or field only some may see
                     </div>
                   );
                 })}
