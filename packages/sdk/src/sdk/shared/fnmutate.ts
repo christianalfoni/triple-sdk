@@ -3,9 +3,12 @@
  * and, later, inside one transaction on the server. The client sends the hash,
  * the args, and a seed — never the source.
  *
- * `db.now()` and `db.id()` read the seed, so a run that takes the same path
- * mints the same values on both sides. If the server saw different data, its
- * delta and its subject snapshots win and the client rebases.
+ * `db.id()` reads the seed's nonce, so a run that takes the same path mints
+ * the same ids on both sides. `db.now()` is the server's clock on the server:
+ * a client's clock can be wrong, or changed on purpose, and the time a
+ * mutation writes is shared data. The client's run uses the seed's time for
+ * its optimistic paint, and the ack replaces it. If the server saw different
+ * data, its delta and its subject snapshots win and the client rebases.
  */
 
 import { checkRoleWrite, rowMatches } from "./access.ts";
@@ -77,7 +80,8 @@ type PatchOf<E extends EntityDef> = Partial<{
 /**
  * The seed half of a mutation's `db`. Rows are read and written through the
  * models (`db.issues.get`, `.update`, `.create`, `.remove`), the same names a
- * query uses. `now` and `id` are pure functions of the seed.
+ * query uses. `id` is a pure function of the seed; `now` is the server's
+ * clock on the server and the seed's time in the client's optimistic run.
  */
 export type MutDb = {
   now(): number;
@@ -199,6 +203,11 @@ export async function executeMutation(options: {
   store: Readable;
   schema: BuiltSchema;
   seed: MutationSeed;
+  /**
+   * What `db.now()` returns. The server passes its own clock; the client
+   * leaves it out and paints with the seed's time.
+   */
+  now?: number;
   /** The connection's caller. Writes are checked against the rules when this is set. */
   actor?: Id;
   visible?: (subject: Id) => boolean;
@@ -297,7 +306,7 @@ export async function executeMutation(options: {
   };
   const db: MutDb = {
     now() {
-      return options.seed.now;
+      return options.now ?? options.seed.now;
     },
     id(entity) {
       const id = `${entityName(entity)}_${options.seed.nonce}_${minted++}`;

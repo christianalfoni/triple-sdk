@@ -54,7 +54,7 @@ Convex and Triplit are the two neighbors this harness actually runs. The design 
 
 **Schema change is a fingerprint.** `previous` hashes are a list you maintain. There is no online migration framework. Electric and Zero sit on Postgres, which already has one.
 
-**`db.now()` and `db.id()` agree only on the same path.** A branch the server does not take mints nothing, and the client's minted id is discarded on rebase. Replicache's client-generated ids are the ids, by protocol. Ours are the ids when the runs match.
+**`db.id()` agrees only on the same path, and `db.now()` is the server's.** A branch the server does not take mints nothing, and the client's minted id is discarded on rebase. Replicache's client-generated ids are the ids, by protocol. Ours are the ids when the runs match.
 
 ## Sources
 

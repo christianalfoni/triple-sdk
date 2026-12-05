@@ -117,7 +117,11 @@ export async function testMutations(): Promise<void> {
     },
     "$Auth_a",
   );
-  check("the owner closes the issue", once.kind === "ack" && once.result === seed.now, JSON.stringify(once));
+  check("the owner closes the issue", once.kind === "ack", JSON.stringify(once));
+  // The seed says 2023. The server's clock decides the time it writes, so a
+  // wrong or forged client clock never reaches shared data.
+  const written = once.kind === "ack" ? (once.result as number) : 0;
+  check("db.now() on the server is the server's clock, not the seed's", written !== seed.now && Math.abs(written - Date.now()) < 60_000, String(written));
   const again = await host.mutations.run(
     {
       kind: "mutate",
@@ -198,7 +202,7 @@ async function testClientRoundTrip(): Promise<void> {
   block = false;
   for (const release of waiters.splice(0)) release();
   const closedAt = await closing;
-  check("the server result is the seeded time", closedAt === calls[0]?.seed.now, String(closedAt));
+  check("the server result is the server's time", closedAt !== null && Math.abs(closedAt - Date.now()) < 60_000, String(closedAt));
   await flush();
   check("the watch stays closed after the ack", live.data === 0, String(live.data));
 

@@ -836,8 +836,11 @@ serialized, inside one transaction: one cell, one writer. There is no
 multi-writer compare-and-swap. If the server saw different data, its delta
 wins and the client rebases.
 
-`db.now()` and `db.id(entity)` read a seed the client chose and sent. The same
-path mints the same values. A different path is the server's result.
+`db.id(entity)` reads a seed the client chose and sent: the same path mints the
+same ids. A different path is the server's result. `db.now()` is the server's
+clock on the server, and the seed's time only in the client's optimistic run;
+the ack replaces it. A client's clock can be wrong or forged, and a time a
+mutation writes is shared data.
 
 `.mutate()` is the mutate grant. Omit it and writes use the query grant. `.write()` is a deprecated alias. An explicit
 empty list denies every write. A rejection removes the optimistic delta and throws
