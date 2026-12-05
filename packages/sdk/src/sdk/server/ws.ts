@@ -29,8 +29,8 @@ type SocketSend = (
  * updates for it are held, and only the newest per query is kept (as a whole
  * result, so no patch chain breaks); they go out when the socket drains. Past
  * `closeBytes` the connection is closed: its client reconnects with backoff
- * and catches up from its cursor, instead of the server buffering for it
- * without end.
+ * and its watches resume from their cursors, instead of the server buffering
+ * for it without end.
  */
 export type SocketLimits = { holdBytes: number; closeBytes: number };
 const defaultLimits: SocketLimits = { holdBytes: 256 * 1024, closeBytes: 8 * 1024 * 1024 };
@@ -79,7 +79,7 @@ export function encodeServerText(text: string): Buffer {
  * token. A client transact or mutate that touches `$Auth` is rejected.
  *
  * Client text frames:
- *   {"op":"subscribe","since"?:number}
+ *   {"op":"subscribe"}
  *   {"op":"fn","id":number,"body":FnRequestMessage}
  *   {"op":"unwatch","body":FnUnwatchMessage}
  *   {"op":"transact","id":number,"body":TransactMessage}
@@ -260,7 +260,7 @@ async function onClient(
   send: SocketSend,
   setStop: (stop: () => void) => void,
 ): Promise<void> {
-  let message: { op?: string; id?: number; since?: number; body?: unknown };
+  let message: { op?: string; id?: number; body?: unknown };
   try {
     message = JSON.parse(text) as typeof message;
   } catch {
@@ -268,7 +268,7 @@ async function onClient(
   }
   try {
     if (message.op === "subscribe") {
-      const stop = server.subscribe(actor, send, message.since);
+      const stop = server.subscribe(actor, send);
       setStop(stop);
       return;
     }

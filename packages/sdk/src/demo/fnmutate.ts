@@ -161,7 +161,6 @@ async function testClientRoundTrip(): Promise<void> {
   let fail = false;
   const calls: { hash: string; seed: { now: number; nonce: string } }[] = [];
   const transport: Transport = {
-    query: async (message) => host.query(message, "$Auth_a"),
     transact: async (message) => host.transact(message, "$Auth_a"),
     broadcast: async () => {},
     fn: async (message) =>
@@ -175,7 +174,7 @@ async function testClientRoundTrip(): Promise<void> {
       if (gate) await new Promise<void>((resolve) => (gate = resolve));
       return host.mutations.run(message, "$Auth_a");
     },
-    deltas: () => () => {},
+    stream: () => () => {},
   };
   // The gate above assigns over itself. Use a waiter list instead.
   const waiters: (() => void)[] = [];
@@ -214,14 +213,13 @@ async function testClientRoundTrip(): Promise<void> {
     app,
     auth: "$Auth_a",
     transport: {
-      query: async (message) => host.query(message, "$Auth_a"),
       transact: async (message) => host.transact(message, "$Auth_a"),
       broadcast: async () => {},
       fn: async (message) =>
         message.watch ? host.functions.watch(message, "$Auth_a") : host.functions.run(message, "$Auth_a"),
       fnUnwatch: async (message) => host.functions.unwatch(message, "$Auth_a"),
       mutate: async (message) => host.mutations.run(message, "$Auth_b"),
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   const status = reader.watch(openCount);

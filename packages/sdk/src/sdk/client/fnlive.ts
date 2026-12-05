@@ -145,11 +145,8 @@ export class FunctionLive<Result> {
     await this.#load();
   }
 
-  onLocal(delta: { added: Triple[]; removed: Triple[] }, remote = false): void {
+  onLocal(delta: { added: Triple[]; removed: Triple[] }): void {
     if (this.#closed || !this.#read) return;
-    // A remote commit is followed by the function result. Re-running here walks
-    // the whole read set on the subscriber's event loop, ahead of that result.
-    if (remote) return;
     if (
       !overlapsReadSet(this.#read, delta, (entity, predicate) =>
         this.#host.view().match([entity, predicate, undefined]).map((triple) => encodeValue(triple[2])),

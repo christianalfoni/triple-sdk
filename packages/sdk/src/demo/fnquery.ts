@@ -544,7 +544,6 @@ async function testClient(): Promise<void> {
     },
   };
   const transport: Transport = {
-    query: async (message) => server.query(message, "user_a"),
     transact: (message) =>
       new Promise((resolve) => {
         gate.open = () => {
@@ -557,10 +556,7 @@ async function testClient(): Promise<void> {
     fnUnwatch: async (message) => {
       server.functions.unwatch(message, "user_a");
     },
-    deltas: (getSince, onMessage) => {
-      const since = getSince();
-      return server.subscribe("user_a", onMessage, since > 0 ? since : undefined);
-    },
+    stream: (onMessage) => server.subscribe("user_a", onMessage),
   };
   const client = new TripleClient({ app, transport, auth: "user_a" });
   const live = client.watch(openCount);
@@ -622,6 +618,12 @@ async function testExtract(): Promise<void> {
   check("extract finds openForMe", transformed.entries.length === 1 && transformed.entries[0]?.name === "openForMe");
   const hash = transformed.entries[0]!.hash;
   check("transform stamps the source hash", transformed.code.includes(JSON.stringify(hash)));
+  const trailing = transformQueryModule("export const one = app.query(async (db) =>\n  db.issues.where({}),\n);\n", "trailing.ts");
+  check(
+    "a call that ends in a comma is stamped without a second one",
+    /,\s*"[0-9a-f]{32}"\);/.test(trailing.code) && !/,\s*,/.test(trailing.code),
+    trailing.code,
+  );
 
   const fixtureDir = path.dirname(fileURLToPath(new URL("./fn/queries.ts", import.meta.url)));
   const builtPath = path.join(fixtureDir, "_queries.built.ts");
@@ -891,26 +893,6 @@ async function testAccessClass(): Promise<void> {
     dee?.slice(0, 160),
   );
   for (const stop of stops) stop();
-
-  let pushed = false;
-  const stopPush = fresh.subscribe("$Auth_a", (message) => {
-    if (message.kind === "delta") pushed = true;
-  });
-  const after = fresh.transaction();
-  after.edit(AIssue, "issue_0").title = "After ack";
-  const ack = fresh.transact(
-    {
-      kind: "transact",
-      schema: accessSchema.hash,
-      mutationId: "ack-before-fanout",
-      operations: after.build().operations,
-    },
-    "$Auth_a",
-  );
-  check("the ack returns before the fan-out", ack.kind === "ack" && pushed === false);
-  await new Promise((resolve) => setImmediate(resolve));
-  check("the fan-out arrives on the next turn", pushed);
-  stopPush();
 }
 
 async function testFieldRules(): Promise<void> {
@@ -1637,7 +1619,6 @@ async function testCoverage(): Promise<void> {
     auth: "user_a",
     fnGraceMs: 40,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async () => {
         await rejectedAck;
         return { kind: "reject", mutationId: "m", reason: "no" };
@@ -1652,7 +1633,7 @@ async function testCoverage(): Promise<void> {
       fnUnwatch: async (message) => {
         server.functions.unwatch(message, "user_a");
       },
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
 
@@ -2014,7 +1995,6 @@ async function testFirstPaint(): Promise<void> {
     app,
     auth: "user_a",
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async (message) => {
         if (held.write) await new Promise<void>((resolve) => writeWaiters.push(resolve));
         return server.transact(message, "user_a");
@@ -2029,7 +2009,7 @@ async function testFirstPaint(): Promise<void> {
       fnUnwatch: async (message) => {
         server.functions.unwatch(message, "user_a");
       },
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
 
@@ -2084,7 +2064,6 @@ async function testFirstPaint(): Promise<void> {
     app,
     auth: "user_a",
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async (message) => {
         if (held.write) await new Promise<void>((resolve) => writeWaiters.push(resolve));
         return { kind: "reject" as const, mutationId: message.mutationId, reason: "no" };
@@ -2099,7 +2078,7 @@ async function testFirstPaint(): Promise<void> {
       fnUnwatch: async (message) => {
         server.functions.unwatch(message, "user_a");
       },
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   held.fn = true;
@@ -2126,7 +2105,6 @@ async function testFirstPaint(): Promise<void> {
     app,
     auth: "user_a",
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async () => new Promise(() => {}),
       broadcast: async () => {},
       fn: async (message) => {
@@ -2138,7 +2116,7 @@ async function testFirstPaint(): Promise<void> {
       fnUnwatch: async (message) => {
         server.functions.unwatch(message, "user_a");
       },
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   const warmed = overlapping.watch(counted);
@@ -2215,7 +2193,6 @@ async function testGrace(server: TripleServer): Promise<void> {
     auth: "user_a",
     fnGraceMs: 40,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),
       broadcast: async () => {},
       fn: async (message) => {
@@ -2225,7 +2202,7 @@ async function testGrace(server: TripleServer): Promise<void> {
       fnUnwatch: async (message) => {
         server.functions.unwatch(message, "user_a");
       },
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   const a = client.watch(openCount);
@@ -2264,7 +2241,6 @@ async function testWarm(server: TripleServer): Promise<void> {
   });
   const persistence = memoryPersistence();
   const transport: Transport = {
-    query: async (message) => server.query(message, "user_a"),
     transact: async (message) => server.transact(message, "user_a"),
     broadcast: async () => {},
     fn: async (message) => {
@@ -2281,7 +2257,7 @@ async function testWarm(server: TripleServer): Promise<void> {
     fnUnwatch: async (message) => {
       server.functions.unwatch(message, "user_a");
     },
-    deltas: () => () => {},
+    stream: () => () => {},
   };
   const client = new TripleClient({
     app,
@@ -2316,7 +2292,6 @@ async function testWarm(server: TripleServer): Promise<void> {
     auth: "user_a",
     persistence,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),
       broadcast: async () => {},
       fn: async (message) => {
@@ -2325,7 +2300,7 @@ async function testWarm(server: TripleServer): Promise<void> {
         return server.functions.watch(message, "user_a");
       },
       fnUnwatch: async () => {},
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   const again = restored.watch(openCount);
@@ -2352,7 +2327,6 @@ async function testSchemaChange(): Promise<void> {
   const evolved = Evolved.build({ who: Who, item: Item });
   const store = memoryPersistence({
     schema: "00000000",
-    version: 4,
     triples: [
       ["item_1", "item/title", "Keep"],
       ["item_1", "item/status", "open"],
@@ -2370,14 +2344,11 @@ async function testSchemaChange(): Promise<void> {
     app: evolved,
     persistence: store,
     transport: {
-      query: async () => {
-        throw new Error("no query");
-      },
       transact: async () => {
         throw new Error("no transact");
       },
       broadcast: async () => {},
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   await client.ready;
@@ -2397,12 +2368,11 @@ async function testSchemaChange(): Promise<void> {
   const snap = store.snapshot()!;
   check(
     "the rewritten cache is the kept triples, with empty cursors",
-    snap.version === 0 &&
-      snap.epoch === undefined &&
+    snap.epoch === undefined &&
       snap.cursors.length === 0 &&
       snap.covered.length === 0 &&
       snap.triples.length === 4,
-    `version=${snap.version} triples=${snap.triples.length} cursors=${snap.cursors.length}`,
+    `triples=${snap.triples.length} cursors=${snap.cursors.length}`,
   );
   client.disconnect();
 }
@@ -2417,7 +2387,6 @@ async function testUnreadableResync(): Promise<void> {
   const seen: { since?: number }[] = [];
   const cache = memoryPersistence({
     schema: "00000000",
-    version: 9,
     epoch: 4,
     triples: [
       // The owner's auth link, so the local run can match `owner: { auth }`.
@@ -2439,7 +2408,6 @@ async function testUnreadableResync(): Promise<void> {
     auth: AUTH_A,
     persistence: cache,
     transport: {
-      query: async (message) => server.query(message, AUTH_A),
       transact: async (message) => server.transact(message, AUTH_A),
       broadcast: async () => {},
       fn: async (message) => {
@@ -2450,7 +2418,7 @@ async function testUnreadableResync(): Promise<void> {
       fnUnwatch: async (message) => {
         server.functions.unwatch(message, AUTH_A);
       },
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   await reader.ready;
@@ -2495,14 +2463,13 @@ async function testPersistence(server: TripleServer): Promise<void> {
     fnGraceMs: 30,
     persistence: store,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),
       broadcast: async () => {},
       fn: async (message) => server.functions.watch(message, "user_a"),
       fnUnwatch: async (message) => {
         server.functions.unwatch(message, "user_a");
       },
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   const live = client.watch(openCount);
@@ -2536,7 +2503,6 @@ async function testPersistence(server: TripleServer): Promise<void> {
   const mismatched = memoryPersistence({
     schema: "00000000",
     epoch: 4,
-    version: 9,
     triples: [["issue_a1", "issue/title", "stale"]],
     outbox: [carried, dropped],
     cursors: [["watch", 3]],
@@ -2548,10 +2514,9 @@ async function testPersistence(server: TripleServer): Promise<void> {
     auth: "user_a",
     persistence: mismatched,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),
       broadcast: async () => {},
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   moved.onRejected((id) => rejected.push(id));
@@ -2569,8 +2534,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
   );
   check(
     "a schema change clears cursors and covered keys and keeps the carried call",
-    rewritten.version === 0 &&
-      rewritten.epoch === undefined &&
+    rewritten.epoch === undefined &&
       rewritten.cursors.length === 0 &&
       rewritten.covered.length === 0 &&
       rewritten.outbox.length === 1 &&
@@ -2585,7 +2549,6 @@ async function testPersistence(server: TripleServer): Promise<void> {
   const seeds: { now: number; nonce: string }[] = [];
   const replayed = memoryPersistence({
     schema: schema.hash,
-    version: 2,
     epoch: 1,
     triples: [],
     cursors: [],
@@ -2597,7 +2560,6 @@ async function testPersistence(server: TripleServer): Promise<void> {
     auth: "user_a",
     persistence: replayed,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),
       broadcast: async () => {},
       mutate: async (message) => {
@@ -2610,7 +2572,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
           result: message.seed.now,
         };
       },
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   await restored.ready;
@@ -2626,7 +2588,6 @@ async function testPersistence(server: TripleServer): Promise<void> {
 
   const gated = memoryPersistence({
     schema: schema.hash,
-    version: 1,
     triples: [],
     outbox: [],
     cursors: [],
@@ -2644,12 +2605,11 @@ async function testPersistence(server: TripleServer): Promise<void> {
     auth: "user_a",
     persistence: gated,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async () => {
         throw new Error("offline");
       },
       broadcast: async () => {},
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   const queued = waiting.transact((tx) => {
@@ -2668,7 +2628,6 @@ async function testPersistence(server: TripleServer): Promise<void> {
   let deliver: (message: { kind: "hello"; epoch: number; version: number; schema: string }) => void = () => {};
   const epochStore = memoryPersistence({
     schema: schema.hash,
-    version: 5,
     epoch: 1,
     triples: [["issue_a1", predicate, "kept"]],
     outbox: [{ mutationId: "m-keep", operations: [{ op: "delete", subject: "issue_a1" }], delta: { added: [], removed: [] } }],
@@ -2680,10 +2639,9 @@ async function testPersistence(server: TripleServer): Promise<void> {
     auth: "user_a",
     persistence: epochStore,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: () => new Promise(() => {}),
       broadcast: async () => {},
-      deltas: (_since, onMessage) => {
+      stream: (onMessage) => {
         deliver = onMessage as typeof deliver;
         return () => {};
       },
@@ -2696,8 +2654,8 @@ async function testPersistence(server: TripleServer): Promise<void> {
   const afterEpoch = epochStore.snapshot()!;
   check(
     "a new epoch drops the stored triples and keeps the outbox",
-    afterEpoch.triples.length === 0 && afterEpoch.version === 0 && afterEpoch.outbox.length === 1 && afterEpoch.outbox[0]?.mutationId === "m-keep",
-    `triples=${afterEpoch.triples.length} version=${afterEpoch.version} outbox=${afterEpoch.outbox.length}`,
+    afterEpoch.triples.length === 0 && afterEpoch.outbox.length === 1 && afterEpoch.outbox[0]?.mutationId === "m-keep",
+    `triples=${afterEpoch.triples.length} outbox=${afterEpoch.outbox.length}`,
   );
   epochClient.disconnect();
 
@@ -2706,7 +2664,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
   await import("fake-indexeddb/auto");
   const idb = indexedDbPersistence({ name: `triple-test-${Math.random().toString(16).slice(2)}` });
   await idb.write({
-    meta: { schema: schema.hash, version: 3, epoch: 1 },
+    meta: { schema: schema.hash, epoch: 1 },
     putTriples: [
       ["issue_a1", predicate, "one"],
       ["issue_a2", predicate, "two"],
@@ -2717,7 +2675,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
     covered: ["watch"],
   });
   await idb.write({
-    meta: { schema: schema.hash, version: 4, epoch: 1 },
+    meta: { schema: schema.hash, epoch: 2 },
     putTriples: [["issue_a3", predicate, "three"]],
     deleteTripleKeys: [tripleKey(["issue_a2", predicate, "two"])],
   });
@@ -2726,7 +2684,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
   check(
     "IndexedDB applies puts and deletes in one flush",
     ids.join(",") === "issue_a1,issue_a3" &&
-      loaded?.version === 4 &&
+      loaded?.epoch === 2 &&
       loaded.outbox[0]?.call?.seed.nonce === "abc12345" &&
       loaded.cursors[0]?.[1] === 3,
     ids.join(","),
@@ -2740,7 +2698,6 @@ async function testReconnect(server: TripleServer): Promise<void> {
     app,
     auth: "user_a",
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),
       broadcast: async () => {},
       fn: async (message) => {
@@ -2754,7 +2711,7 @@ async function testReconnect(server: TripleServer): Promise<void> {
       fnUnwatch: async (message) => {
         server.functions.unwatch(message, "user_a");
       },
-      deltas: (_getSince, onMessage) => {
+      stream: (onMessage) => {
         onMessage({
           kind: "hello",
           epoch: server.epoch,

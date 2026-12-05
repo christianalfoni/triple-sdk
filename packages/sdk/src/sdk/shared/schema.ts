@@ -18,7 +18,7 @@
  *
  * The schema is configured first (`auth`, when the app has callers), models are
  * derived from it with `from`, and `build` assembles them. `build` STAMPS each
- * entity with its key (a hidden symbol property), which is how `Query.from(Todo)`
+ * entity with its key (a hidden symbol property), which is how `db.todos` reads
  * and `tx.edit(Todo, …)` know the predicate namespace without being handed the
  * registry — see `entityName`.
  *
@@ -33,7 +33,7 @@
 import type { FunctionQuery, QuerySets, QueryWhere } from "./fnquery.ts";
 import type { FunctionMutation, MutSets } from "./fnmutate.ts";
 import type { Id, Value } from "./types.ts";
-import type { ValueOfField } from "./query.ts";
+import type { ValueOfField } from "./result.ts";
 
 export type FieldType = "string" | "number" | "boolean" | "ref" | "object" | "collab";
 
@@ -603,7 +603,7 @@ export class BuiltSchema<Es extends Entities = Entities> {
     readonly rawWrites = false,
   ) {
     // The key IS the name: stamp it onto each entity so standalone call sites
-    // (Query.from(Todo), tx.edit(Todo, …)) can resolve predicates later.
+    // (tx.edit(Todo, …), tx.create(Todo, …)) can resolve predicates later.
     for (const [name, entity] of Object.entries(entities)) {
       const stamped = (entity as { [ENTITY_NAME]?: string })[ENTITY_NAME];
       if (stamped !== undefined && stamped !== name) {

@@ -26,7 +26,6 @@ export type PersistedSnapshot = {
   /** Who the cache was filled for. A different caller does not inherit it. */
   auth?: string;
   epoch?: number;
-  version: number;
   triples: Triple[];
   outbox: PersistedOutboxEntry[];
   cursors: [string, number][];
@@ -40,7 +39,7 @@ export type PersistedSnapshot = {
  * change that then puts back the triples that still validate).
  */
 export type PersistenceBatch = {
-  meta: { schema: string; auth?: string; epoch?: number; version: number };
+  meta: { schema: string; auth?: string; epoch?: number };
   putTriples: Triple[];
   deleteTripleKeys: string[];
   outbox?: PersistedOutboxEntry[];
@@ -58,7 +57,6 @@ type MemoryState = {
   schema: string;
   auth?: string;
   epoch?: number;
-  version: number;
   triples: Map<string, Triple>;
   outbox: PersistedOutboxEntry[];
   cursors: Map<string, number>;
@@ -79,7 +77,6 @@ function cloneSnapshot(state: MemoryState): PersistedSnapshot {
     schema: state.schema,
     ...(state.auth !== undefined ? { auth: state.auth } : {}),
     ...(state.epoch !== undefined ? { epoch: state.epoch } : {}),
-    version: state.version,
     triples: [...state.triples.values()].map((triple) => structuredClone(triple)),
     outbox: structuredClone(state.outbox),
     cursors: [...state.cursors],
@@ -92,7 +89,6 @@ function stateFromSnapshot(snapshot: PersistedSnapshot): MemoryState {
     schema: snapshot.schema,
     ...(snapshot.auth !== undefined ? { auth: snapshot.auth } : {}),
     ...(snapshot.epoch !== undefined ? { epoch: snapshot.epoch } : {}),
-    version: snapshot.version,
     triples: new Map(snapshot.triples.map((triple) => [tripleKey(triple), structuredClone(triple)])),
     outbox: structuredClone(snapshot.outbox),
     cursors: new Map(snapshot.cursors),
@@ -112,7 +108,6 @@ export function memoryPersistence(initial?: PersistedSnapshot | null): MemoryPer
     async write(batch) {
       const next: MemoryState = state ?? {
         schema: batch.meta.schema,
-        version: batch.meta.version,
         triples: new Map(),
         outbox: [],
         cursors: new Map(),
@@ -123,7 +118,6 @@ export function memoryPersistence(initial?: PersistedSnapshot | null): MemoryPer
       if (batch.meta.auth !== undefined) next.auth = batch.meta.auth;
       else delete next.auth;
       next.schema = batch.meta.schema;
-      next.version = batch.meta.version;
       if (batch.replaceTriples) next.triples.clear();
       for (const key of batch.deleteTripleKeys) next.triples.delete(key);
       for (const triple of batch.putTriples) next.triples.set(tripleKey(triple), structuredClone(triple));
@@ -143,7 +137,7 @@ export function memoryPersistence(initial?: PersistedSnapshot | null): MemoryPer
 
 const STORES = ["triples", "meta", "outbox", "cursors", "covered"] as const;
 
-type MetaRecord = { schema: string; version: number; epoch?: number; auth?: string };
+type MetaRecord = { schema: string; epoch?: number; auth?: string };
 
 function transactionDone(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -189,7 +183,7 @@ export function indexedDbPersistence(options?: { name?: string }): ClientPersist
       const coveredReq = tx.objectStore("covered").getAllKeys();
       await done;
       const meta = metaReq.result as MetaRecord | undefined;
-      if (!meta || typeof meta.schema !== "string" || typeof meta.version !== "number") return null;
+      if (!meta || typeof meta.schema !== "string") return null;
       const triples: Triple[] = [];
       for (const value of triplesReq.result as unknown[]) {
         if (Array.isArray(value) && value.length === 3) triples.push(value as Triple);
@@ -209,7 +203,6 @@ export function indexedDbPersistence(options?: { name?: string }): ClientPersist
         schema: meta.schema,
         ...(typeof meta.auth === "string" ? { auth: meta.auth } : {}),
         ...(meta.epoch !== undefined ? { epoch: meta.epoch } : {}),
-        version: meta.version,
         triples,
         outbox,
         cursors,
@@ -225,7 +218,7 @@ export function indexedDbPersistence(options?: { name?: string }): ClientPersist
       if (batch.replaceTriples) triples.clear();
       for (const key of batch.deleteTripleKeys) triples.delete(key);
       for (const triple of batch.putTriples) triples.put(triple, tripleKey(triple));
-      const meta: MetaRecord = { schema: batch.meta.schema, version: batch.meta.version };
+      const meta: MetaRecord = { schema: batch.meta.schema };
       if (batch.meta.epoch !== undefined) meta.epoch = batch.meta.epoch;
       if (batch.meta.auth !== undefined) meta.auth = batch.meta.auth;
       tx.objectStore("meta").put(meta, "meta");

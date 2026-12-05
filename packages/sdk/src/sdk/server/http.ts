@@ -6,9 +6,13 @@
  * Node's http module. Replacing it with a WebSocket binding for realtime (SPEC §7)
  * means writing a sibling file, not editing TripleServer.
  *
- *   POST /api/query      → QueryResultMessage
+ *   POST /api/fn         → FnResultMessage (run or watch a query function)
+ *   POST /api/fn/unwatch
+ *   POST /api/mutate     → AckMessage | RejectMessage
  *   POST /api/transact   → AckMessage | RejectMessage
- *   GET  /api/subscribe  → text/event-stream of DeltaMessage (SPEC §7.7)
+ *   POST /api/collab, /api/presence, /api/broadcast
+ *   GET  /api/subscribe  → text/event-stream of StreamMessage (SPEC §7.7):
+ *                          hello, query-function updates, collab, rooms, broadcasts
  *
  * It is also where identity lives (SPEC §7.4). The transport authenticated the
  * connection, so the transport — not the message body — says who is writing.
@@ -22,7 +26,6 @@ import type {
   FnRequestMessage,
   FnUnwatchMessage,
   MutateMessage,
-  QueryMessage,
   RoomMessage,
   StreamMessage,
   TransactMessage,
@@ -47,7 +50,7 @@ export function createHttpHandler(server: TripleServer, resolveAuth: ResolveAuth
       if (actor === null) return json(res, 401, { error: "Not authenticated" });
 
       // Server-Sent Events over plain node:http — no dependency, and the wire
-      // format is readable by eye: one `data:` line per DeltaMessage.
+      // format is readable by eye: one `data:` line per StreamMessage.
       res.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
@@ -55,26 +58,17 @@ export function createHttpHandler(server: TripleServer, resolveAuth: ResolveAuth
       });
       res.write(":connected\n\n");
 
-      // `since` present → replay the backlog after that version first (§7.3).
-      // Absent → live only: a fresh client gets state from its queries, not history.
-      const sinceParam = url.searchParams.get("since");
-      const since = sinceParam === null ? undefined : Number(sinceParam);
-
-      const unsubscribe = server.subscribe(
-        actor,
-        (message: StreamMessage, encoded?: string) => {
-          // Backpressure (§11.4): a reader that cannot keep up gets DROPPED, not
-          // buffered without bound — reconnecting replays the log, so dropping is
-          // safe by construction. The log makes the cheap option the correct one.
-          if (res.writableLength > 1_000_000) {
-            res.destroy();
-            return;
-          }
-          // Shared function updates arrive already encoded, once per execution.
-          res.write(`data: ${encoded ?? JSON.stringify(message)}\n\n`);
-        },
-        since,
-      );
+      const unsubscribe = server.subscribe(actor, (message: StreamMessage, encoded?: string) => {
+        // Backpressure (§11.4): a reader that cannot keep up gets DROPPED, not
+        // buffered without bound. On reconnect its watches resume from their
+        // cursors, so dropping is safe.
+        if (res.writableLength > 1_000_000) {
+          res.destroy();
+          return;
+        }
+        // Shared function updates arrive already encoded, once per execution.
+        res.write(`data: ${encoded ?? JSON.stringify(message)}\n\n`);
+      });
 
       // Pings keep proxies from timing out the idle stream — and double as the
       // session heartbeat: a revoked session's stream ends within one interval.
@@ -181,28 +175,6 @@ export function createHttpHandler(server: TripleServer, resolveAuth: ResolveAuth
         return json(res, 409, { error: result.reason, code: "schema-mismatch" });
       }
       return json(res, 200, result);
-    }
-
-    if (req.method === "POST" && url.pathname === "/api/query") {
-      const actor = resolveAuth(req);
-      if (actor === null) return json(res, 401, { error: "Not authenticated" });
-
-      let message: QueryMessage;
-      try {
-        message = JSON.parse(await readBody(req)) as QueryMessage;
-      } catch {
-        return json(res, 400, { error: "Malformed JSON body" });
-      }
-      try {
-        return json(res, 200, server.query(message, actor));
-      } catch (cause) {
-        if (cause instanceof SchemaMismatchError) {
-          // §7.3 — refuse loudly rather than answer with predicates the other side
-          // does not have (which reads as "no data").
-          return json(res, 409, { error: cause.message, code: "schema-mismatch" });
-        }
-        throw cause;
-      }
     }
 
     if (req.method === "POST" && url.pathname === "/api/transact") {

@@ -87,7 +87,9 @@ export function transformQueryModule(
     const kind = callKind(call);
     entries.push({ name, hash, line: line + 1, kind });
     if (stamped === undefined || !ts.isStringLiteral(stamped)) {
-      edits.push({ pos: call.end - 1, text: `, ${JSON.stringify(hash)}` });
+      // `app.query(fn,)` already ends in a comma: add the hash without another.
+      const separator = call.arguments.hasTrailingComma ? " " : ", ";
+      edits.push({ pos: call.end - 1, text: `${separator}${JSON.stringify(hash)}` });
     }
   }
   edits.sort((a, b) => b.pos - a.pos);

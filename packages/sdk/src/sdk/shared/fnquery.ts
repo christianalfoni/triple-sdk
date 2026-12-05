@@ -41,12 +41,13 @@ import {
   type AnyFieldBuilder,
   type Collection,
   type EntityDef,
+  type FieldType,
   type ReadGuarded,
 } from "./schema.ts";
 import { fieldReadable, uniformAccess } from "./access.ts";
 import { callerAuth } from "./auth.ts";
 import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
-import type { EntityResult, ValueOfField } from "./query.ts";
+import type { EntityResult, ValueOfField } from "./result.ts";
 import type { Delta, Id, Pattern, Readable, Ref, Triple, Value } from "./types.ts";
 import { compareEncoded, isRef, encodeValue, tripleKey } from "./value.ts";
 
@@ -921,9 +922,9 @@ type SelectedValue<E, K extends keyof E, Spec> = ManyOf<E[K]> extends never
       ? Selected<ManyOf<E[K]>, Spec>[]
       : never;
 
-type StoredValue<B> = B extends FieldBuilder<never, true, boolean, unknown>
+type StoredValue<B> = B extends FieldBuilder<FieldType, true, boolean, unknown>
   ? ValueOfField<B>[]
-  : B extends FieldBuilder<never, false, true, unknown>
+  : B extends FieldBuilder<FieldType, false, true, unknown>
     ? ValueOfField<B> | undefined
     : ValueOfField<B>;
 

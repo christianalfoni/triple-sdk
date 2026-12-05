@@ -14,8 +14,6 @@ import {
   type FnUnwatchMessage,
   type MutateMessage,
   type RoomMessage,
-  type QueryMessage,
-  type QueryResultMessage,
   type RejectMessage,
   type StreamMessage,
   type TransactMessage,
@@ -33,7 +31,6 @@ export function reconnectDelay(attempt: number, random = Math.random()): number 
 }
 
 export interface Transport {
-  query(message: QueryMessage): Promise<QueryResultMessage>;
   transact(message: TransactMessage): Promise<AckMessage | RejectMessage>;
   broadcast(message: BroadcastMessage): Promise<void>;
   /** §6.11 — run or watch a registered function. Optional so older transports still typecheck. */
@@ -44,36 +41,24 @@ export interface Transport {
   collab?(message: CollabMessage): Promise<CollabResultMessage | RejectMessage>;
   presence?(message: RoomMessage): Promise<{ peers: { auth: string; state: unknown }[] }>;
   /**
-   * Open a live delta stream (SPEC §7.7). `getSince` is consulted on every
-   * (re)connect so a reconnect resumes from the client's current version (§7.3);
-   * a client at version 0 subscribes live-only — state comes from queries, not
-   * history. Returns a disconnect function.
+   * Open the stream (SPEC §7.7): `hello` first, then query-function updates,
+   * collaborative-text updates, presence rosters and ephemeral broadcasts. It
+   * reconnects on its own; on each (re)connect the client's watches resume
+   * from their cursors. Returns a disconnect function.
    */
-  deltas(
-    getSince: () => number,
+  stream(
     onMessage: (message: StreamMessage) => void,
     onStatus?: (status: "live" | "reconnecting") => void,
   ): () => void;
 }
 
-/** HTTP for request/response, Server-Sent Events for the delta stream. */
+/** HTTP for request/response, Server-Sent Events for the stream. */
 export class HttpTransport implements Transport {
   constructor(
     private readonly baseUrl = "/api",
-    /** Sent with every request AND the delta stream — where auth rides. */
+    /** Sent with every request AND the stream — where auth rides. */
     private readonly headers: Record<string, string> = {},
   ) {}
-
-  async query(message: QueryMessage): Promise<QueryResultMessage> {
-    const res = await fetch(`${this.baseUrl}/query`, {
-      method: "POST",
-      headers: { ...this.headers, "content-type": "application/json" },
-      body: JSON.stringify(message),
-    });
-    if (res.status === 409) throw new SchemaMismatchError();
-    if (!res.ok) throw new Error(`query failed: ${res.status}`);
-    return (await res.json()) as QueryResultMessage;
-  }
 
   async fn(message: FnRequestMessage): Promise<FnResultMessage> {
     const res = await fetch(`${this.baseUrl}/fn`, {
@@ -150,8 +135,7 @@ export class HttpTransport implements Transport {
     return (await res.json()) as AckMessage | RejectMessage;
   }
 
-  deltas(
-    getSince: () => number,
+  stream(
     onMessage: (message: StreamMessage) => void,
     onStatus?: (status: "live" | "reconnecting") => void,
   ): () => void {
@@ -163,9 +147,7 @@ export class HttpTransport implements Transport {
       while (!stopped) {
         controller = new AbortController();
         try {
-          const since = getSince();
-          const query = since > 0 ? `?since=${since}` : "";
-          const res = await fetch(`${this.baseUrl}/subscribe${query}`, {
+          const res = await fetch(`${this.baseUrl}/subscribe`, {
             headers: { ...this.headers, accept: "text/event-stream" },
             signal: controller.signal,
           });
@@ -228,10 +210,6 @@ export class WebSocketTransport implements Transport {
 
   constructor(private readonly url: string) {}
 
-  async query(): Promise<QueryResultMessage> {
-    throw new Error("WebSocket transport answers function watches, not declarative queries");
-  }
-
   async transact(message: TransactMessage): Promise<AckMessage | RejectMessage> {
     return (await this.#rpc("transact", message)) as AckMessage | RejectMessage;
   }
@@ -253,8 +231,7 @@ export class WebSocketTransport implements Transport {
     return this.#rpc("mutate", message) as Promise<AckMessage | RejectMessage>;
   }
 
-  deltas(
-    getSince: () => number,
+  stream(
     onMessage: (message: StreamMessage) => void,
     onStatus?: (status: "live" | "reconnecting") => void,
   ): () => void {
@@ -262,8 +239,7 @@ export class WebSocketTransport implements Transport {
     this.#stopped = false;
     void this.#open().then((socket) => {
       onStatus?.("live");
-      const since = getSince();
-      socket.send(JSON.stringify({ op: "subscribe", ...(since > 0 ? { since } : {}) }));
+      socket.send(JSON.stringify({ op: "subscribe" }));
     });
     return () => {
       this.#stopped = true;
