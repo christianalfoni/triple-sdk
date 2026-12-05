@@ -43,7 +43,7 @@ import {
   type EntityDef,
   type ReadGuarded,
 } from "./schema.ts";
-import { fieldReadable, uniformAccess, type PerCallerNote } from "./access.ts";
+import { fieldReadable, noteMe, uniformAccess, type CallerFacts } from "./access.ts";
 import { callerAuth } from "./auth.ts";
 import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
 import type { EntityResult, ValueOfField } from "./query.ts";
@@ -996,8 +996,8 @@ export interface Db {
 
 export type FnAccess = {
   canSee?(subject: Id): boolean;
-  /** Field checks record here whether a per-caller role decided one (`PerCallerNote`). */
-  note?: PerCallerNote;
+  /** Every question the rules ask about the caller in this run, recorded (`CallerFacts`). */
+  facts?: CallerFacts;
   allow?(triple: Triple): boolean;
   /** Set on the server, where the store still holds every row. */
   actor?: Id;
@@ -1801,7 +1801,7 @@ class QueryDb {
     if (!this.access.canSee) return ids.length > 0 && equalities.length > 0 ? true : undefined;
     const actor = this.access.actor;
     if (!actor || ids.length === 0 || equalities.length === 0) return undefined;
-    return uniformAccess(this.base, entity, actor, equalities);
+    return uniformAccess(this.base, entity, actor, equalities, this.access.facts);
   }
 
   /** One query per attribute for the whole id list, instead of one query per row. */
@@ -1939,7 +1939,7 @@ class QueryDb {
       // Through the recording view: what a field rule reads (the owner, for
       // an owner-only field) is part of what this answer depends on. Read
       // through the plain store, a change of owner left the field as it was.
-      if (actor && !fieldReadable(this.#recording, entity, actor, subject, field, this.access.note)) return undefined;
+      if (actor && !fieldReadable(this.#recording, entity, actor, subject, field, this.access.facts)) return undefined;
       const predicate = predicateOf(entity, field);
       this.#complete(subject, grouped, predicate);
       const triples = grouped.get(predicate) ?? [];
@@ -2308,73 +2308,6 @@ export const Query = {
 };
 
 /**
- * Sharing key. A function that reads `auth` is keyed by the caller as well as
- * the role inputs. So is one that can reach a model whose read rules answer
- * per caller (a direct role like `owner.auth`, or a callback): the access key
- * names those models as `per:<names>`, and only queries that can reach one of
- * them pay for it.
- */
-export function executionKey(
-  query: { hash: string; readsMe: boolean },
-  args: string,
-  accessKey: string,
-  actor: string,
-): string {
-  const base = `${query.hash}\u0000${args}\u0000${accessKey}`;
-  return query.readsMe || reachesPerCaller(query, accessKey) ? `${base}\u0000${actor}` : base;
-}
-
-/** The models an access key says answer per caller. */
-export function perCallerModels(accessKey: string): string[] {
-  const part = accessKey.split("|").find((item) => item.startsWith("per:"));
-  return part ? part.slice("per:".length).split(",") : [];
-}
-
-/** Can this query reach a model this access key answers per caller? Unknown reach counts as yes. */
-export function reachesPerCaller(query: object, accessKey: string): boolean {
-  const per = perCallerModels(accessKey);
-  if (per.length === 0) return false;
-  const reached = reachedModels.get(query);
-  if (reached === undefined || reached === "all") return true;
-  return per.some((name) => reached.has(name));
-}
-
-const reachedModels = new WeakMap<object, ReadonlySet<string> | "all">();
-
-/**
- * Record which models a query can reach, by name. The server does this once
- * per registered query: `modelsNamed` reads the source, and the server adds
- * every model a ref or relation leads to from those, since a `select` or a
- * `follow` can go there.
- */
-export function setReachedModels(query: object, models: ReadonlySet<string> | "all"): void {
-  reachedModels.set(query, models);
-}
-
-/**
- * The collections a query names on its first parameter: `db.issues` → "issues".
- * Any other use of it (`db[key]`, passing `db` along, destructuring) is "all",
- * because the reader cannot see what that reaches.
- */
-export function collectionsNamed(fn: Function): ReadonlySet<string> | "all" {
-  const parsed = parameters(fn.toString());
-  if (!parsed) return "all";
-  const db = parsed.params[0]?.replace(/=[\s\S]*$/, "").trim();
-  if (!db) return new Set();
-  if (!/^[A-Za-z_$][\w$]*$/.test(db)) return "all";
-  const name = db.replace(/\$/g, "\\$");
-  const uses = [...parsed.body.matchAll(new RegExp(`(?<![\\w$.])${name}(?![\\w$])`, "g"))];
-  const out = new Set<string>();
-  for (const use of uses) {
-    const after = parsed.body.slice((use.index ?? 0) + use[0].length);
-    const member = /^\s*\.\s*([A-Za-z_$][\w$]*)/.exec(after);
-    if (!member) return "all";
-    out.add(member[1]!);
-  }
-  return out;
-}
-
-/**
  * May this function read the caller? This decides, before any run, whether
  * callers can share an execution, so it errs toward "yes": a query is shared
  * only when its source shows it cannot reach `auth` — no second parameter, a
@@ -2522,12 +2455,6 @@ export async function executeFunctionQuery(options: {
   /** Predicates this re-run's write changed, per entity. Absent on the first run. */
   written?: ReadonlyMap<string, ReadonlySet<string>>;
   /**
-   * This run's result goes to every caller in the access class. Reading
-   * `auth` then fails the run instead of handing one caller's answer to the
-   * rest. The server sets it whenever `readsCaller` said the query is safe to share.
-   */
-  shared?: boolean;
-  /**
    * The read-set keys the server recorded for this query, on the client. A
    * find with several equalities then starts from the one the server started
    * from, so the local run records the same keys and counts as covered. The
@@ -2544,14 +2471,15 @@ export async function executeFunctionQuery(options: {
   let returned: unknown;
   try {
     const auth = callerAuth(options.store, options.schema.entities, options.actor);
-    const hash = options.query.hash;
-    const ctx = options.shared
+    // A run that records what it asks about its caller records reading `auth`
+    // as "who I am": nobody else gives that answer, so the run is theirs alone.
+    const facts = access.facts;
+    const actor = options.actor ?? "";
+    const ctx = facts
       ? {
-          get auth(): never {
-            throw new FnQueryError(
-              "failed",
-              `Function query "${hash}" read auth in a run shared across callers. Name the context parameter so the build can see it.`,
-            );
+          get auth() {
+            noteMe(facts, actor);
+            return auth;
           },
         }
       : { auth };

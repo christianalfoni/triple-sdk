@@ -12,8 +12,8 @@
  * key: it filters the real row, and it is never tried against a blank one.
  */
 
-import { callerAuth, shareAuthMemory, type AuthSnap } from "./auth.ts";
-import { keyAV, keyEA, type SealedReadSet } from "./fnquery.ts";
+import { AUTH_ENTITY, callerAuth, shareAuthMemory, type AuthSnap } from "./auth.ts";
+import { keyAV, keyEA } from "./fnquery.ts";
 import {
   FieldBuilder,
   entityModels,
@@ -40,8 +40,6 @@ import { withDelta } from "./store.ts";
 import type { Delta, Id, Readable, Triple, Value } from "./types.ts";
 import { encodeValue, isRef } from "./value.ts";
 
-const emptyDeps = (): SealedReadSet => ({ keys: new Set(), ranges: [], widened: false });
-
 type Step = { kind: "ref"; predicate: string } | { kind: "many"; predicate: string };
 
 type CompiledPath = { kind: "path"; steps: Step[]; authPredicate: string };
@@ -56,89 +54,90 @@ type CompiledRole = CompiledPath | CompiledCompare | { kind: "flag"; field: stri
 
 const compiledRoles = new WeakMap<EntityDef, Map<string, CompiledRole>>();
 
-/** Inputs that decide whether two callers see the same rows. */
-export function accessGrants(
-  store: Readable,
-  schema: { entities: Record<string, EntityDef> },
-  actor: Id,
-): { key: string; deps: SealedReadSet } {
-  const auth = callerAuth(store, schema.entities, actor);
-  const parts: string[] = [];
-  const keys = new Set<string>();
-  if (!schema.entities["$Auth"]) {
-    return { key: "*", deps: emptyDeps() };
+
+/**
+ * One question a run's rules asked about its caller, with the answer they
+ * got: "is team_web one of mine?" → "yes". A run's answer depends on its
+ * caller only through these, so anyone who gives the same answers to every
+ * question a run asked would get the same result: they can share it.
+ */
+export type CallerFact = {
+  /** Identifies the question. Two runs asking the same thing use the same key. */
+  readonly key: string;
+  /** The question in words, for tools. */
+  readonly question: string;
+  readonly answer: string;
+  /** The same question, asked of another caller. */
+  ask(store: Readable, actor: Id): string;
+};
+
+/** The questions one run asked about its caller, in the order it first asked them. */
+export class CallerFacts {
+  readonly asked = new Map<string, CallerFact>();
+
+  has(key: string): boolean {
+    return this.asked.has(key);
   }
-  parts.push(authFields(auth, flagFields(schema.entities)));
-  // Models whose read rules can answer differently for this caller than for
-  // someone with the same flags and memberships. The key names them; a query
-  // that can reach one of them is keyed by the caller (`executionKey`).
-  const perCaller = new Set<string>();
-  let anyRules = false;
-  for (const [name, entity] of Object.entries(schema.entities)) {
-    if (name === "$Auth") continue;
-    const fn = modelRules(entity);
-    const roles = modelRoles(entity);
-    if (!fn) continue;
-    anyRules = true;
-    const role: Record<string, boolean> = {};
-    for (const [roleName, path] of Object.entries(roles ?? {})) {
-      const compiled = compileRole(entity, path);
-      role[roleName] = compiled.kind === "flag" ? auth?.[compiled.field] === true : false;
-    }
-    // Every list a read passes through: the row's, and each field's. A list the
-    // caller's flags already grant reads nothing about the caller. One that is
-    // not granted, and names a direct role (`owner.auth`), can answer
-    // differently per caller. Whether it did is up to the run: one that never
-    // needed such a role to decide a row or a field is shared (see
-    // `PerCallerNote`). A where is applied later, to the row the query found.
-    const list = ruleList(fn);
-    const reads = [list?.read, ...Object.values(list?.fields ?? {}).map((bits) => bits?.read)];
-    for (const terms of reads) {
-      if (!terms || grantedByFlags(terms, role)) continue;
-      for (const roleName of rolesNamed(terms)) {
-        const path = roles?.[roleName];
-        if (path === undefined) continue;
-        // A comparison role reads an auth field, which is in the key already:
-        // callers with the same orgId share. Only a direct path is per caller.
-        if (perCallerRoles(entity).has(roleName)) perCaller.add(name);
-      }
-    }
-    for (const [roleName, path] of Object.entries(roles ?? {})) {
-      const compiled = compileRole(entity, path);
-      if (compiled.kind !== "path") continue;
-      if (compiled.steps.some((step) => step.kind === "many")) {
-        const ids = [...anchorIds(store, compiled, actor, keys)].sort();
-        parts.push(`pick:${name}:${roleName}:${ids.join(",")}`);
-      }
-    }
+
+  add(fact: CallerFact): void {
+    if (!this.asked.has(fact.key)) this.asked.set(fact.key, fact);
   }
-  if (!anyRules) return { key: "*", deps: emptyDeps() };
-  parts.sort();
-  if (perCaller.size > 0) parts.push(`per:${[...perCaller].sort().join(",")}`);
-  return { key: parts.join("|"), deps: { keys, ranges: [], widened: false } };
+}
+
+const YES = "yes";
+const NO = "no";
+const yesNo = (held: boolean) => (held ? YES : NO);
+
+/** `$auth.<field>`: a flag, or a field a comparison role compares. */
+function noteField(facts: CallerFacts, entities: Record<string, EntityDef>, auth: AuthSnap, field: string): void {
+  const key = `f\u0000${field}`;
+  if (facts.has(key)) return;
+  const text = (snap: AuthSnap) => JSON.stringify(snap?.[field] ?? null);
+  facts.add({ key, question: `my ${field}`, answer: text(auth), ask: (store, actor) => text(callerAuth(store, entities, actor)) });
+}
+
+/** A membership role: is this anchor (a team) one of mine? */
+function noteAnchor(facts: CallerFacts, path: CompiledPath, label: string, anchor: Id, held: boolean): void {
+  const key = `a\u0000${pathKey(path)}\u0000${anchor}`;
+  if (facts.has(key)) return;
+  facts.add({
+    key,
+    question: `${label}: ${anchor} is mine`,
+    answer: yesNo(held),
+    ask: (store, actor) => yesNo(actor !== "" && anchorIds(store, path, actor).has(anchor)),
+  });
+}
+
+/** A direct role (`owner.auth`): does this row's path lead to me? */
+function noteDirect(facts: CallerFacts, path: CompiledPath, label: string, subject: Id, held: boolean): void {
+  const key = `d\u0000${pathKey(path)}\u0000${subject}`;
+  if (facts.has(key)) return;
+  facts.add({
+    key,
+    question: `${label}: ${subject} is mine`,
+    answer: yesNo(held),
+    ask: (store, actor) => yesNo(actor !== "" && holdsForward(store, path, actor, subject)),
+  });
+}
+
+/** Who the caller is. Asked by a rule written as a callback, or by a query that reads `auth`. */
+export function noteMe(facts: CallerFacts, actor: Id): void {
+  facts.add({ key: "me", question: "who I am", answer: actor, ask: (_store, other) => other });
+}
+
+/** The auth model's own rule: is this auth row mine? */
+function noteSelf(facts: CallerFacts, subject: Id, actor: Id): void {
+  const key = `s\u0000${subject}`;
+  if (facts.has(key)) return;
+  facts.add({ key, question: `${subject} is me`, answer: yesNo(subject === actor), ask: (_store, other) => yesNo(subject === other) });
 }
 
 /**
- * Set by a run that wants to know whether its answer could differ between
- * callers with the same access key. `perCaller` turns true when a role the key
- * does not carry (a direct path like `owner.auth`) decided a row or a field.
+ * No rules means the model is public. A rule function that omits `read` denies.
+ * With `facts`, every question the rules ask about the caller is recorded.
  */
-export type PerCallerNote = { perCaller: boolean };
-
-/** No rules means the model is public. A rule function that omits `read` denies. */
-export function accessAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id, note?: PerCallerNote): boolean {
-  if (note && !note.perCaller) {
-    const rules = modelRules(entity);
-    const terms = rules ? ruleList(rules)?.read : undefined;
-    if (terms && namesPerCaller(entity, terms)) {
-      // Allowed with every per-caller role off: the same for everyone with
-      // this key. Otherwise a per-caller role decides: this caller may own
-      // the row, or someone else with the same key may.
-      if (decideShared(store, entity, actor, subject)?.read === true) return true;
-      note.perCaller = true;
-    }
-  }
-  const decision = decide(store, entity, actor, subject);
+export function accessAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id, facts?: CallerFacts): boolean {
+  const decision = decide(store, entity, actor, subject, undefined, facts);
   if (!decision) return true;
   return decision.read === true;
 }
@@ -375,7 +374,7 @@ export function fieldReadable(
   actor: Id,
   subject: Id,
   field: string,
-  note?: PerCallerNote,
+  facts?: CallerFacts,
 ): boolean {
   // No read rule on this field: the row's own visibility is the answer, and
   // that is checked elsewhere. Deciding the whole row just to find no entry
@@ -384,12 +383,7 @@ export function fieldReadable(
   if (!fn) return true;
   const list = ruleList(fn);
   if (list && list.fields?.[field]?.read === undefined) return true;
-  const terms = list?.fields?.[field]?.read;
-  if (note && !note.perCaller && terms && namesPerCaller(entity, terms)) {
-    if (decideShared(store, entity, actor, subject)?.fields?.[field]?.read === true) return true;
-    note.perCaller = true;
-  }
-  const decision = decide(store, entity, actor, subject);
+  const decision = decide(store, entity, actor, subject, undefined, facts);
   if (!decision) return true;
   const bit = decision.fields?.[field]?.read;
   if (bit === undefined) return true;
@@ -405,6 +399,7 @@ export function uniformAccess(
   entity: EntityDef,
   actor: Id,
   equalities: readonly { predicate: string; encoded: string }[],
+  facts?: CallerFacts,
 ): boolean | undefined {
   const fn = modelRules(entity);
   if (!fn) return true;
@@ -412,7 +407,8 @@ export function uniformAccess(
   if (!list) return undefined;
   // An omitted read denies every row.
   if (!list.read) return false;
-  const auth = callerAuth(store, entityModels(entity) ?? {}, actor);
+  const entities = entityModels(entity) ?? {};
+  const auth = callerAuth(store, entities, actor);
   const roles = modelRoles(entity) ?? {};
   // A role that holds for every row this find can return, without looking at
   // any one of them:
@@ -428,8 +424,12 @@ export function uniformAccess(
     const path = roles[name];
     if (path === undefined) return false;
     const compiled = compileRole(entity, path);
-    if (compiled.kind === "flag") return auth?.[compiled.field] === true;
+    if (compiled.kind === "flag") {
+      if (facts) noteField(facts, entities, auth, compiled.field);
+      return auth?.[compiled.field] === true;
+    }
     if (compiled.kind === "compare") {
+      if (facts) noteField(facts, entities, auth, compiled.field);
       // `where({ orgId })` under ["$auth.orgId", "=", "orgId"]: every row found
       // has the caller's orgId, or none does. Other operators are asked per row.
       if (compiled.steps.length > 0 || compiled.op !== "=") return false;
@@ -445,7 +445,10 @@ export function uniformAccess(
     if (manyAt !== 1 || !first || first.kind !== "ref") return false;
     const equality = equalities.find((entry) => entry.predicate === first.predicate);
     if (!equality || !equality.encoded.startsWith("r:")) return false;
-    return cachedAnchors(store, compiled, auth._id).has(equality.encoded.slice(2));
+    const anchor = equality.encoded.slice(2);
+    const held = cachedAnchors(store, compiled, auth._id).has(anchor);
+    if (facts) noteAnchor(facts, compiled, `${entityName(entity)}.${name}`, anchor, held);
+    return held;
   };
   for (const term of list.read) {
     // A where reads the row, so a clause with one is asked per row.
@@ -528,50 +531,25 @@ function perCallerRoles(entity: EntityDef): ReadonlySet<string> {
 
 const perCallerCache = new WeakMap<EntityDef, ReadonlySet<string>>();
 
-function namesPerCaller(entity: EntityDef, terms: readonly RuleTermInput[]): boolean {
-  const names = perCallerRoles(entity);
-  return names.size > 0 && rolesNamed(terms).some((name) => names.has(name));
-}
-
-/**
- * The decision with every per-caller role off. Turning a role off can only
- * take an allow away, so what this allows, the caller's own decision allows
- * too, and so does everyone's with the same access key.
- */
-function decideShared(store: Readable, entity: EntityDef, actor: Id, subject: Id): RuleDecision | undefined {
+function decide(
+  store: Readable,
+  entity: EntityDef,
+  actor: Id,
+  subject: Id,
+  after?: Readable,
+  facts?: CallerFacts,
+): RuleDecision | undefined {
   const fn = modelRules(entity);
   if (!fn) return undefined;
-  const list = ruleList(fn);
-  if (!list) return undefined;
-  const auth = callerAuth(store, entityModels(entity) ?? {}, actor);
+  const entities = entityModels(entity) ?? {};
+  const auth = callerAuth(store, entities, actor);
   const now = generation(store);
-  let cache = decisionCache.get(store);
-  if (!cache || cache.generation !== now) decisionCache.set(store, (cache = { generation: now, decisions: new Map() }));
-  const key = `${authFields(auth)}\u0000${actor}\u0000${subject}\u0000${entityName(entity)}\u0000shared`;
-  const hit = cache.decisions.get(key);
-  if (hit) return hit;
-  const roles = modelRoles(entity) ?? {};
-  const off = perCallerRoles(entity);
-  const role = lazyRecord(Object.keys(roles), (name) => {
-    if (off.has(name)) return false;
-    const compiled = compileRole(entity, roles[name]!);
-    if (compiled.kind === "flag") return auth?.[compiled.field] === true;
-    if (compiled.kind === "compare") return compareHolds(store, compiled, auth, subject);
-    return auth?._id ? holds(store, compiled, auth._id, subject) : false;
-  });
-  const decision = decideList(store, entity, list, role, subject);
-  if (cache.decisions.size > 50_000) cache.decisions.clear();
-  cache.decisions.set(key, decision);
-  return decision;
-}
-
-function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id, after?: Readable): RuleDecision | undefined {
-  const fn = modelRules(entity);
-  if (!fn) return undefined;
-  const auth = callerAuth(store, entityModels(entity) ?? {}, actor);
-  const now = generation(store);
-  let cache = decisionCache.get(store);
-  if (!cache || cache.generation !== now) decisionCache.set(store, (cache = { generation: now, decisions: new Map() }));
+  // A run that records its questions keeps its own decisions: one cached by
+  // another run would skip the questions, and this run would not know it
+  // asked them.
+  const owner = facts ?? store;
+  let cache = decisionCache.get(owner);
+  if (!cache || cache.generation !== now) decisionCache.set(owner, (cache = { generation: now, decisions: new Map() }));
   const decisions = cache.decisions;
   const key = `${authFields(auth)}\u0000${actor}\u0000${subject}\u0000${entityName(entity)}${after ? `\u0000after:${viewId(after)}` : ""}`;
   const hit = decisions.get(key);
@@ -583,9 +561,18 @@ function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id, afte
   const roles = modelRoles(entity) ?? {};
   const role = lazyRecord(Object.keys(roles), (name) => {
     const compiled = compileRole(entity, roles[name]!);
-    if (compiled.kind === "flag") return auth?.[compiled.field] === true;
-    if (compiled.kind === "compare") return compareHolds(store, compiled, auth, subject);
-    return auth?._id ? holds(store, compiled, auth._id, subject) : false;
+    if (compiled.kind === "flag") {
+      if (facts) noteField(facts, entities, auth, compiled.field);
+      return auth?.[compiled.field] === true;
+    }
+    if (compiled.kind === "compare") {
+      if (facts) noteField(facts, entities, auth, compiled.field);
+      return compareHolds(store, compiled, auth, subject);
+    }
+    if (!auth?._id) return false;
+    return facts
+      ? holdsNoted(store, compiled, auth._id, subject, facts, `${entityName(entity)}.${name}`)
+      : holds(store, compiled, auth._id, subject);
   });
   const afterRole = after
     ? lazyRecord(Object.keys(roles), (name) => {
@@ -596,6 +583,12 @@ function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id, afte
       })
     : undefined;
   const list = ruleList(fn);
+  // A callback reads the caller as it likes. The auth model's own rule asks
+  // one thing: is this row the caller's own.
+  if (!list && facts) {
+    if (entityName(entity) === AUTH_ENTITY) noteSelf(facts, subject, actor);
+    else noteMe(facts, actor);
+  }
   const decision = list
     ? decideList(store, entity, list, role, subject, after && afterRole ? { store: after, role: afterRole } : undefined)
     : fn({ auth, role, row: rowOf(store, entity, subject) }) ?? {};
@@ -631,6 +624,28 @@ function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): bo
   if (anchors.size === 0) return false;
   for (const id of forwardToMany(store, path, subject, manyAt)) {
     if (anchors.has(id)) return true;
+  }
+  return false;
+}
+
+/**
+ * `holds`, recording what it asked about the caller. A direct role is one
+ * question about this row. A membership role is one question per anchor the
+ * row leads to, asked in order until one is the caller's: every row of a
+ * team asks the same question, so a run over a team asks it once.
+ */
+function holdsNoted(store: Readable, path: CompiledPath, authId: Id, subject: Id, facts: CallerFacts, label: string): boolean {
+  const manyAt = path.steps.findIndex((step) => step.kind === "many");
+  if (manyAt === -1) {
+    const held = holdsForward(store, path, authId, subject);
+    noteDirect(facts, path, label, subject, held);
+    return held;
+  }
+  const anchors = cachedAnchors(store, path, authId);
+  for (const id of forwardToMany(store, path, subject, manyAt)) {
+    const held = anchors.has(id);
+    noteAnchor(facts, path, label, id, held);
+    if (held) return true;
   }
   return false;
 }
@@ -1069,25 +1084,33 @@ export function assertRolePaths(entities: Record<string, EntityDef>): void {
   }
 }
 
-/** A clause grants from auth booleans alone when every role it names is a flag that holds. A where is ignored here. */
-/** The role names a verb list mentions, as plain entries or inside a clause. */
-function rolesNamed(terms: readonly RuleTermInput[]): string[] {
-  return terms.flatMap((term) => (typeof term === "string" ? [term] : [...(term.roles ?? [])]));
+/**
+ * The terms of a list with the ones that name no per-caller role first. A
+ * list is an "or", so the order does not change the answer, only what is
+ * asked to reach it: when a teammate clause already allows the row, nobody
+ * is asked whether they own it, and callers who own different rows can still
+ * share the run.
+ */
+function sharedFirst(entity: EntityDef, terms: readonly RuleTermInput[]): readonly RuleTermInput[] {
+  const known = orderedTerms.get(terms);
+  if (known) return known;
+  const per = perCallerRoles(entity);
+  const asks = (term: RuleTermInput) => (typeof term === "string" ? [term] : (term.roles ?? [])).some((name) => per.has(name));
+  const ordered = per.size === 0 ? terms : [...terms.filter((term) => !asks(term)), ...terms.filter(asks)];
+  orderedTerms.set(terms, ordered);
+  return ordered;
 }
 
-function grantedByFlags(
-  terms: readonly RuleTermInput[] | undefined,
-  role: Readonly<Record<string, boolean>>,
-): boolean {
-  if (!terms) return false;
-  return terms.some((term) => {
-    const names = typeof term === "string" ? [term] : term.roles;
-    if (!names || names.length === 0) return false;
-    return names.every((name) => role[name] === true);
-  });
+const orderedTerms = new WeakMap<readonly RuleTermInput[], readonly RuleTermInput[]>();
+
+/** A clause's roles, per-caller ones last: the clause is an "and". */
+function sharedRolesFirst(entity: EntityDef, names: readonly string[]): readonly string[] {
+  if (names.length < 2) return names;
+  const per = perCallerRoles(entity);
+  return per.size === 0 ? names : [...names.filter((name) => !per.has(name)), ...names.filter((name) => per.has(name))];
 }
 
-/** Any entry allows. A string is that one role. A clause requires every named role, then the where. */
+/** Any entry allows. A string is that one role. A clause requires its where, then every named role. */
 type AfterState = { store: Readable; role: Readonly<Record<string, boolean>> };
 
 function decideList(
@@ -1098,7 +1121,8 @@ function decideList(
   subject: Id,
   after?: AfterState,
 ): RuleDecision {
-  const allow = (terms: readonly RuleTermInput[]) => terms.some((term) => termAllows(store, entity, subject, term, role, after));
+  const allow = (terms: readonly RuleTermInput[]) =>
+    sharedFirst(entity, terms).some((term) => termAllows(store, entity, subject, term, role, after));
   // Each verb is decided when it is read, once: a read check never decides
   // `update`, so it never resolves the roles only `update` names.
   const verbs = (bits: Record<string, readonly RuleTermInput[] | undefined>) =>
@@ -1159,8 +1183,10 @@ function termAllows(
 ): boolean {
   if (typeof term === "string") return role[term] === true;
   const names = term.roles ?? [];
-  if (!names.every((name) => role[name] === true)) return false;
+  // The row's own fields first, then the roles, shared ones first: a clause
+  // the row does not match never asks about the caller.
   if (term.where && !rowWhere(store, entity, subject, term.where)) return false;
+  if (!sharedRolesFirst(entity, names).every((name) => role[name] === true)) return false;
   if (term.after) {
     // Judged on the row as the write leaves it. With no such row (a read
     // check), the clause cannot hold: fail closed.

@@ -34,13 +34,17 @@ export type InspectEvent =
       bytes: number;
     }
   | {
-      type: "split";
+      /**
+       * A caller left a run because their answers to its questions about the
+       * caller no longer match: a write changed an answer, or a re-run asked
+       * something new.
+       */
+      type: "move";
       version: number;
-      /** The shared run that ended: a re-run needed a per-caller role. */
-      execution: string;
       hash: string;
-      /** Each now has a run of their own. */
-      actors: Id[];
+      actor: Id;
+      from: string;
+      to: string;
     }
   | { type: "connect" | "disconnect"; connection: ConnectionId; actor: Id }
   | { type: "watch" | "unwatch"; connection: ConnectionId; actor: Id; hash: string; argsKey: string };
@@ -49,8 +53,8 @@ export type InspectedExecution = {
   id: string;
   hash: string;
   args: Record<string, unknown>;
-  /** What the callers' rules resolve to; callers with the same key share this run. */
-  accessKey: string;
+  /** What the run asked about its caller, and the answers. Everyone on it gives these answers. */
+  asked: { question: string; answer: string }[];
   /** Who shares it, with how many watches each. */
   actors: Record<Id, number>;
   /** The read set: the keys a write is looked up in. */

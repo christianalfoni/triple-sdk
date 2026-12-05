@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import * as Y from "yjs";
 import { TripleClient, memoryPersistence, type Transport } from "../sdk/client/index.ts";
 import { TripleServer } from "../sdk/server/server.ts";
-import { accessAllows, rowWriteAllowed } from "../sdk/shared/access.ts";
+import { CallerFacts, accessAllows, rowWriteAllowed } from "../sdk/shared/access.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { FunctionQuery, Query as Fn, defineRegistry, executeFunctionQuery, readsCaller } from "../sdk/shared/fnquery.ts";
 import { SchemaMismatchError, type StreamMessage } from "../sdk/shared/protocol.ts";
@@ -411,17 +411,22 @@ async function testReadsCaller(): Promise<void> {
     check(`readsCaller: ${label} → ${expected}`, readsCaller(fn) === expected, fn.toString());
   }
 
-  // The net: a run marked shared that touches auth fails, rather than answering for everyone.
+  // The net, whatever the source reading says: a run that reads auth records
+  // "who I am" among what it asked about its caller, an answer nobody else
+  // gives, so the run is never shared.
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const app = AppSchema.build({ doc: AppSchema.from({ title: Schema.string() }) });
   const sneaky = new FunctionQuery(async (_db, c) => c.auth?._id ?? null);
-  let failed = false;
-  try {
-    await executeFunctionQuery({ query: sneaky, args: {}, store: new TripleServer({ app }).storage, schema: app.schema, actor: "$Auth_x", shared: true });
-  } catch {
-    failed = true;
-  }
-  check("a shared run that reads auth fails closed", failed);
+  const facts = new CallerFacts();
+  await executeFunctionQuery({
+    query: sneaky,
+    args: {},
+    store: new TripleServer({ app }).storage,
+    schema: app.schema,
+    actor: "$Auth_x",
+    access: () => ({ actor: "$Auth_x", facts }),
+  });
+  check("a run that reads auth records who its caller is", facts.asked.get("me")?.answer === "$Auth_x", JSON.stringify([...facts.asked.keys()]));
 }
 
 /**
@@ -1303,6 +1308,45 @@ async function testSharingDecidedByRun(): Promise<void> {
     resultFor(openTitles.hash, "$Auth_ada") === JSON.stringify(["Dark mode", "Fix sign-in", "Secret launch"]) &&
       resultFor(openTitles.hash, "$Auth_bea") === JSON.stringify(["Dark mode", "Fix sign-in"]),
     `${resultFor(openTitles.hash, "$Auth_ada")} / ${resultFor(openTitles.hash, "$Auth_bea")}`);
+
+  // Joining another team asks nothing new of a run about Web: Bea stays on it.
+  const join = server.transaction();
+  join.edit(Member, "member_bea_ios").team = { _id: "team_ios" };
+  join.edit(Member, "member_bea_ios").user = { _id: "user_bea" };
+  server.commit(join);
+  await server.functions.idle();
+  check("a teammate on a second team still shares the team's run", runsOf(teamTitles.hash, web).length === 1, String(runsOf(teamTitles.hash, web).length));
+  const asked = runsOf(teamTitles.hash, web)[0]?.asked.map((fact) => `${fact.question} → ${fact.answer}`) ?? [];
+  check("…which asked one thing about its callers", JSON.stringify(asked) === JSON.stringify(["issue.teammate: team_web is mine → yes"]), JSON.stringify(asked));
+
+  // Bea leaves Web. Her answer changes, so she alone moves; she now sees
+  // only what she owns there.
+  for (const list of sent.values()) list.length = 0;
+  const leave = server.transaction();
+  leave.delete("member_bea");
+  server.commit(leave);
+  await server.functions.idle();
+  check("leaving a team moves only the caller who left", runsOf(teamTitles.hash, web).length === 2, String(runsOf(teamTitles.hash, web).length));
+  check("…who now sees only the issue she owns", resultFor(teamTitles.hash, "$Auth_bea", web) === JSON.stringify(["Dark mode"]), resultFor(teamTitles.hash, "$Auth_bea", web));
+  check("…while the team's run is unchanged", resultFor(teamTitles.hash, "$Auth_ada", web) === JSON.stringify(["Dark mode", "Fix sign-in"]), resultFor(teamTitles.hash, "$Auth_ada", web));
+  check("…and nothing was sent to Ada", sent.get("$Auth_ada")!.filter((message) => message.includes(teamTitles.hash)).length === 0, sent.get("$Auth_ada")!.join("\n").slice(0, 400));
+
+  // Cal, on iOS, watches Web's titles: he sees none. A Web issue is renamed
+  // while he cannot see it, then he joins Web. His run must show the new
+  // title, not one remembered from before he could see the row.
+  await watch(teamTitles.hash, "$Auth_cal", web);
+  check("an outsider sees none of a team's issues", resultFor(teamTitles.hash, "$Auth_cal", web) === JSON.stringify([]), resultFor(teamTitles.hash, "$Auth_cal", web));
+  const hidden = server.transaction();
+  hidden.edit(Issue, "issue_18").title = "Dark theme";
+  server.commit(hidden);
+  await server.functions.idle();
+  const joinWeb = server.transaction();
+  joinWeb.edit(Member, "member_cal_web").team = { _id: "team_web" };
+  joinWeb.edit(Member, "member_cal_web").user = { _id: "user_cal" };
+  server.commit(joinWeb);
+  await server.functions.idle();
+  check("joining a team shows its rows as they are now", resultFor(teamTitles.hash, "$Auth_cal", web) === JSON.stringify(["Dark theme", "Fix sign-in"]), resultFor(teamTitles.hash, "$Auth_cal", web));
+  check("…on the team's run, now that his answers match it", runsOf(teamTitles.hash, web).find((run) => run.actors["$Auth_cal"])?.actors["$Auth_ada"] === 1);
 
   // Leaving releases every run, shared or split.
   for (const [who] of people) server.functions.detach(`$Auth_${who}`, sends.get(`$Auth_${who}`)! as never);

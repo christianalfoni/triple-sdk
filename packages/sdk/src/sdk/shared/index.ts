@@ -21,7 +21,6 @@ export {
   defineRegistry,
   encodedInRange,
   executeFunctionQuery,
-  executionKey,
   hashResult,
   hashText,
   isFunctionQuery,
