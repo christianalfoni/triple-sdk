@@ -1,12 +1,12 @@
 /*
- * Triple SDK deck. A 1920×1080 canvas, read from the back of a room.
+ * The deck's base: a 1920×1080 canvas, read from the back of a room.
+ * Tokens, type, code, tables, and the step mechanics the runner drives.
+ * Add components below as the presentation needs them.
  *
- * One idea per click: whatever a step is about lights up in amber, and the
- * rest of what can light dims. The runner (presentation/src/main.ts) sets
+ * The runner (presentation/src/main.ts) sets, per click:
  *   .on      on an element whose data-on names the current step
  *   .shown   on an element whose data-from step has been reached
- *   .lit     on the slide while anything is on
- * and draws the progress dots.
+ *   .lit     on the slide while anything (outside a .caption) is on
  */
 
 :root {
@@ -56,77 +56,19 @@ section.dark { background: var(--night); color: #EEF1F6; }
   color: var(--amber-ink);
 }
 .dark .eyebrow { color: var(--amber); }
-h1 {
-  font-family: var(--display);
-  font-size: 148px;
-  font-weight: 600;
-  line-height: 0.98;
-  letter-spacing: -0.035em;
-}
-h2 {
-  font-family: var(--display);
-  font-size: 76px;
-  font-weight: 600;
-  line-height: 1.04;
-  letter-spacing: -0.025em;
-  max-width: 1600px;
-}
-h3 {
-  font-family: var(--display);
-  font-size: 44px;
-  font-weight: 600;
-  line-height: 1.12;
-  letter-spacing: -0.015em;
-}
-.kicker {
-  font-family: var(--mono);
-  font-size: 22px;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--blue);
-}
-.dark .kicker { color: #8AB4FF; }
-.ok { color: var(--ok); font-weight: 700; }
-.no { color: var(--no); font-weight: 700; }
-.dark .ok { color: #6FD3A1; }
-.dark .no { color: #FF8A7A; }
+h1 { font-family: var(--display); font-size: 148px; font-weight: 600; line-height: 0.98; letter-spacing: -0.035em; }
+h2 { font-family: var(--display); font-size: 76px; font-weight: 600; line-height: 1.04; letter-spacing: -0.025em; max-width: 1600px; }
+h3 { font-family: var(--display); font-size: 44px; font-weight: 600; line-height: 1.12; letter-spacing: -0.015em; }
 
-/* ---- Layout ---------------------------------------------------------- */
+/* ---- Steps ------------------------------------------------------------ */
 
-.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 64px; align-items: center; }
-.cols.left-wide { grid-template-columns: 1.25fr 1fr; }
-.cols.right-wide { grid-template-columns: 1fr 1.25fr; }
-.cols.three { grid-template-columns: repeat(3, 1fr); gap: 36px; align-items: stretch; }
-.cols.four { grid-template-columns: repeat(4, 1fr); gap: 28px; align-items: stretch; }
-.stack { display: flex; flex-direction: column; gap: 28px; }
-.row { display: flex; gap: 28px; align-items: center; }
-
-/* ---- Captions: one line per step, in one place ----------------------- */
-
-.caption { display: grid; min-height: 120px; align-items: end; }
-.caption > .cap {
-  grid-area: 1 / 1;
-  font-family: var(--display);
-  font-size: 52px;
-  font-weight: 500;
-  line-height: 1.12;
-  letter-spacing: -0.015em;
-  opacity: 0;
-  transform: translateY(10px);
-  transition: opacity var(--ease), transform var(--ease);
-}
-.caption > .cap.on { opacity: 1; transform: none; }
-.caption > .cap b { color: var(--amber-ink); font-weight: 600; }
-.dark .caption > .cap b { color: var(--amber); }
-
-/* ---- What can light up ----------------------------------------------- */
-
-[data-on] { transition: opacity var(--ease), background-color var(--ease), box-shadow var(--ease), color var(--ease); }
-section.lit [data-on]:not(.on):not(.cap):not(.si) { opacity: 0.3; }
-[data-from] { transition: opacity var(--ease), transform var(--ease); }
+[data-on], [data-from] { transition: opacity var(--ease), transform var(--ease), background-color var(--ease), box-shadow var(--ease); }
+/* While something is lit, what else could light dims. */
+section.lit [data-on]:not(.on) { opacity: 0.3; }
+/* Not there until its step. */
 [data-from]:not(.shown) { opacity: 0; transform: translateY(14px); }
 
-/* ---- Code ------------------------------------------------------------ */
+/* ---- Code ------------------------------------------------------------- */
 
 .code {
   font-family: var(--mono);
@@ -137,29 +79,19 @@ section.lit [data-on]:not(.on):not(.cap):not(.si) { opacity: 0.3; }
   border-radius: 20px;
   padding: 26px 0;
   white-space: pre;
-  color: var(--ink);
   overflow: hidden;
 }
-.code.small { font-size: 22px; }
-.code.tiny { font-size: 19px; }
+/* One line per .ln, so a line can light up: <span class="ln" data-on="2">…</span> */
 .code .ln { display: block; padding: 0 32px; border-left: 6px solid transparent; }
 .code .ln.on { background: var(--amber-soft); border-left-color: var(--amber); }
 .code .k { color: var(--blue); font-weight: 600; }
-.code .f { color: #6B3FA0; }
 .code .s { color: #A0441C; }
 .code .c { color: var(--muted); font-style: italic; }
-.code .n { color: var(--ok); }
 .dark .code { background: var(--night-2); border-color: #2C3446; color: #EEF1F6; }
 
-/* ---- Tables ---------------------------------------------------------- */
+/* ---- Tables ----------------------------------------------------------- */
 
-.table { border-collapse: separate; border-spacing: 0; font-size: 30px; width: 100%; }
-.table.mono td { font-family: var(--mono); font-size: 26px; }
-.table.small td { font-size: 24px; padding: 10px 18px; }
-.table.mono.small td { font-size: 22px; }
-/* A caption that shares a column with what it narrates takes only its height. */
-.stack > .caption { min-height: 0; }
-.stack > .caption > .cap { font-size: 44px; }
+.table { border-collapse: separate; border-spacing: 0; font-size: 30px; }
 .table th {
   font-family: var(--mono);
   font-size: 20px;
@@ -172,166 +104,12 @@ section.lit [data-on]:not(.on):not(.cap):not(.si) { opacity: 0.3; }
   border-bottom: 2px solid var(--rule);
 }
 .table td { padding: 14px 22px; border-bottom: 1px solid var(--rule); }
-.table td.on { background: var(--amber-soft); box-shadow: inset 0 -3px 0 var(--amber); font-weight: 600; }
-.table td.num { text-align: right; font-variant-numeric: tabular-nums; }
-.tname { font-family: var(--mono); font-size: 22px; color: var(--muted); margin-bottom: 6px; }
+.table.mono td { font-family: var(--mono); font-size: 26px; }
+.table td.on, .table tr.on td { background: var(--amber-soft); box-shadow: inset 0 -3px 0 var(--amber); }
 
-/* ---- Cards and diagram nodes ----------------------------------------- */
-
-.card {
-  background: var(--panel);
-  border: 2px solid var(--rule);
-  border-radius: 24px;
-  padding: 34px 38px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.card.blue { background: var(--blue-soft); border-color: #B9C5EC; }
-.card.on, .node.on { background: var(--amber-soft); border-color: var(--amber); box-shadow: 0 0 0 4px var(--amber); }
-.card .body { font-size: 30px; line-height: 1.35; color: var(--muted); }
-.dark .card { background: var(--night-2); border-color: #2C3446; }
-.dark .card.on { background: #3A2A18; }
-
-.node {
-  background: var(--panel);
-  border: 2px solid var(--rule);
-  border-radius: 18px;
-  padding: 22px 26px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-.node .num { font-family: var(--mono); font-size: 20px; color: var(--muted); letter-spacing: 0.08em; }
-.node .nh { font-family: var(--display); font-size: 34px; font-weight: 600; line-height: 1.12; }
-.node .nm { font-family: var(--mono); font-size: 24px; color: var(--blue); }
-.node.dashed { border-style: dashed; }
-
-/* A row of nodes joined by arrows. */
-.flow { display: flex; align-items: stretch; gap: 0; }
-.flow > .node { flex: 1; }
-.flow > .arrow { flex: 0 0 64px; position: relative; }
-.flow > .arrow::before {
-  content: "";
-  position: absolute;
-  left: 12px;
-  right: 18px;
-  top: 50%;
-  border-top: 3px solid var(--muted);
-}
-.flow > .arrow::after {
-  content: "";
-  position: absolute;
-  right: 10px;
-  top: calc(50% - 9px);
-  border: 9px solid transparent;
-  border-left: 12px solid var(--muted);
-  border-right: 0;
-}
-
-/* Lanes: a grid of rows (who) and columns (when). */
-.lanes { display: grid; grid-template-columns: 200px repeat(6, 1fr); gap: 18px 20px; align-items: stretch; }
-.lanes > .lane {
-  font-family: var(--mono);
-  font-size: 22px;
-  letter-spacing: 0.12em;
-  color: var(--muted);
-  align-self: center;
-}
-.lanes > .gap { min-height: 128px; border-radius: 18px; background: repeating-linear-gradient(90deg, transparent 0 14px, rgba(0,0,0,0.035) 14px 16px); }
-
-svg.connector path { transition: stroke var(--ease); }
-svg.connector.on path { stroke: var(--amber); }
-
-/* ---- Numbers --------------------------------------------------------- */
-
-.big { font-family: var(--display); font-size: 120px; font-weight: 600; line-height: 1; letter-spacing: -0.03em; }
-.bar-row { display: grid; grid-template-columns: 560px 1fr; gap: 28px; align-items: center; }
-.bar-row .label { font-size: 30px; }
-.bar { height: 44px; border-radius: 10px; background: var(--rule); position: relative; }
-.bar > b {
-  position: absolute;
-  left: calc(100% + 18px);
-  top: 50%;
-  transform: translateY(-50%);
-  font-family: var(--mono);
-  font-size: 28px;
-  white-space: nowrap;
-}
-
-/* A little phone, for what a person sees. */
-.phone {
-  background: var(--panel);
-  border: 2px solid var(--rule);
-  border-radius: 28px;
-  padding: 24px 22px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-height: 330px;
-}
-.phone .bar-title { font-family: var(--display); font-size: 28px; font-weight: 600; }
-.phone .chip {
-  align-self: flex-start;
-  font-family: var(--mono);
-  font-size: 18px;
-  padding: 4px 12px;
-  border-radius: 999px;
-  background: var(--panel-2);
-}
-.phone .chip.conf { background: #D7EFE2; color: var(--ok); }
-.phone .chip.loc { background: var(--blue-soft); color: var(--blue); }
-.phone .chip.prov { background: var(--amber-soft); color: var(--amber-ink); }
-.phone .item { font-size: 24px; padding: 10px 12px; border-radius: 10px; background: var(--paper); }
-.phone .item.gone { text-decoration: line-through; color: var(--muted); }
-.phone .skel { height: 22px; border-radius: 8px; background: var(--panel-2); }
-
-/* ---- Progress dots --------------------------------------------------- */
+/* ---- Progress dots (drawn by the runner on slides with steps) ---------- */
 
 .progress { position: absolute; right: 128px; bottom: 52px; display: flex; gap: 12px; }
 .progress span { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--rule); transition: background var(--ease), border-color var(--ease); }
 .progress span.done { background: var(--amber); border-color: var(--amber); }
 .dark .progress span { border-color: #3A4357; }
-
-/* ---- Swap: one panel per step, in one place --------------------------- */
-
-.swap { display: grid; }
-.swap > .si { grid-area: 1 / 1; opacity: 0; transform: translateY(10px); transition: opacity var(--ease), transform var(--ease); }
-.swap > .si.on { opacity: 1; transform: none; }
-
-/* ---- Result boxes: what a run returns, to whom ------------------------- */
-
-.result { background: var(--panel); border: 2px solid var(--rule); border-radius: 18px; padding: 18px 24px; display: flex; flex-direction: column; gap: 6px; }
-.result .who { font-family: var(--mono); font-size: 22px; color: var(--muted); }
-.result .rows { font-family: var(--mono); font-size: 24px; line-height: 1.45; white-space: pre; }
-.result.on { border-color: var(--amber); box-shadow: 0 0 0 4px var(--amber); background: var(--amber-soft); }
-
-.badge { display: inline-block; font-family: var(--mono); font-size: 30px; padding: 10px 20px; border-radius: 12px; background: var(--blue-soft); color: var(--blue); }
-.badge.warn { background: var(--amber-soft); color: var(--amber-ink); }
-
-/* ---- Timeline: what a thread does over time ---------------------------- */
-
-.tl { display: flex; flex-direction: column; gap: 14px; }
-.tl .track { display: grid; grid-template-columns: 220px 1fr; gap: 20px; align-items: center; }
-.tl .who { font-family: var(--mono); font-size: 22px; color: var(--muted); text-align: right; }
-.tl .lane { position: relative; height: 64px; border-radius: 12px; background: var(--panel-2); }
-.tl .blk {
-  position: absolute;
-  top: 6px;
-  bottom: 6px;
-  border-radius: 8px;
-  background: var(--blue);
-  color: #fff;
-  font-family: var(--mono);
-  font-size: 20px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-  white-space: nowrap;
-}
-.tl .blk.bad { background: var(--no); }
-.tl .blk.io { background: var(--ok); }
-.tl .blk.wait { background: repeating-linear-gradient(45deg, #CFC8B8 0 10px, #E2DCCF 10px 20px); color: var(--ink); }
-.tl .label { font-family: var(--display); font-size: 34px; font-weight: 600; margin-top: 8px; }
