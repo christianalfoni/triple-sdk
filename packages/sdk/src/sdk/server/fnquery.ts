@@ -234,6 +234,82 @@ export class FunctionQueryHost {
     return { executions, connections };
   }
 
+  /**
+   * For tools: how well runs are shared right now. `watches` counts watches
+   * (a caller on two tabs is two); `groups` is distinct (query, args);
+   * `twins` are runs that asked the same and got the same answers as a filed
+   * run, which should not happen; `alike` counts groups where two runs that
+   * do not ask "who I am" hold the same result: a hint that a question was
+   * asked that did not need to be.
+   */
+  sharing(): { watches: number; runs: number; groups: number; twins: number; alike: number } {
+    let watches = 0;
+    let twins = 0;
+    const groups = new Map<string, Exec[]>();
+    for (const exec of this.#execs.values()) {
+      for (const count of exec.actors.values()) watches += count;
+      if (!exec.filed) twins++;
+      const key = groupKey(exec.hash, exec.argsKey);
+      const list = groups.get(key);
+      if (list) list.push(exec);
+      else groups.set(key, [exec]);
+    }
+    let alike = 0;
+    for (const list of groups.values()) {
+      if (list.length < 2) continue;
+      const seen = new Set<string>();
+      for (const exec of list) {
+        if (exec.facts.some((fact) => fact.key === "me")) continue;
+        if (seen.has(exec.resultJson)) {
+          alike++;
+          break;
+        }
+        seen.add(exec.resultJson);
+      }
+    }
+    return { watches, runs: this.#execs.size, groups: groups.size, twins, alike };
+  }
+
+  /**
+   * For tools: recompute up to `limit` live runs from scratch, each for one of
+   * its callers picked at random, sharing nothing, and report any whose
+   * shared result differs, or whose caller does not give the run's answers.
+   * Only compared while no write is being handled, start to finish; a run
+   * caught mid-update is counted as skipped.
+   */
+  async audit(limit = 8): Promise<{
+    checked: number;
+    skipped: number;
+    mismatches: { execution: string; hash: string; args: Record<string, unknown>; actor: Id; problem: string; shared: string; fresh: string }[];
+  }> {
+    const report = { checked: 0, skipped: 0, mismatches: [] as Awaited<ReturnType<FunctionQueryHost["audit"]>>["mismatches"] };
+    const pool = [...this.#execs.values()];
+    for (let picked = 0; picked < limit && pool.length > 0; picked++) {
+      const exec = pool.splice(Math.floor(Math.random() * pool.length), 1)[0]!;
+      const members = [...exec.actors.keys()];
+      const actor = members[Math.floor(Math.random() * members.length)];
+      if (actor === undefined || this.#inflight > 0) {
+        report.skipped++;
+        continue;
+      }
+      const version = this.server.storage.version;
+      const answers = this.#answers(exec.facts, actor);
+      const out = await this.#execute(exec.query, exec.args, actor);
+      if (this.#inflight > 0 || this.server.storage.version !== version || this.#execs.get(exec.id) !== exec) {
+        report.skipped++;
+        continue;
+      }
+      report.checked++;
+      const clip = (text: string) => (text.length > 600 ? `${text.slice(0, 600)}…` : text);
+      if (out.resultJson !== exec.resultJson) {
+        report.mismatches.push({ execution: exec.id, hash: exec.hash, args: exec.args, actor, problem: "result", shared: clip(exec.resultJson), fresh: clip(out.resultJson) });
+      } else if (answers !== exec.answers && exec.actors.has(actor)) {
+        report.mismatches.push({ execution: exec.id, hash: exec.hash, args: exec.args, actor, problem: "answers", shared: exec.answers, fresh: answers });
+      }
+    }
+    return report;
+  }
+
   attach(actor: Id, send: Send): void {
     this.inspect?.({ type: "connect", connection: this.#connectionId(send), actor });
     let sends = this.#sends.get(actor);
