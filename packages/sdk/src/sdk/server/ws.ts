@@ -48,6 +48,12 @@ function acceptKey(key: string): string {
   return createHash("sha1").update(key + GUID).digest("base64");
 }
 
+/** A server-to-client control frame (close, pong): unmasked, at most 125 bytes. */
+function controlFrame(first: number, payload: Buffer): Buffer {
+  const body = payload.subarray(0, 125);
+  return Buffer.concat([Buffer.from([first, body.length]), body]);
+}
+
 /** One server-to-client text frame. The buffer is safe to write to many sockets. */
 export function encodeServerText(text: string): Buffer {
   const payload = Buffer.from(text);
@@ -145,11 +151,22 @@ export function listenTripleSockets(
     // One send per connection: it is how the server tells this connection's
     // watches from the actor's other connections.
     const send: SocketSend = (message, encoded, whole) => write(socket, message, encoded, whole);
-    const parser = createParser((text) => {
-      void onClient(server, actor, text, send, (stop) => {
-        unsubscribe = stop;
-      });
-    });
+    const parser = createParser(
+      (text) => {
+        void onClient(server, actor, text, send, (stop) => {
+          unsubscribe = stop;
+        });
+      },
+      (opcode, payload) => {
+        if (socket.destroyed) return;
+        if (opcode === 0x9) {
+          socket.write(controlFrame(0x8a, payload));
+          return;
+        }
+        // Echo the status code and end: `close` then releases the watches.
+        socket.end(controlFrame(0x88, payload.subarray(0, 2)));
+      },
+    );
     if (head.length > 0) parser(head);
     socket.on("data", (chunk: Buffer) => {
       // The synchronous part of every message in this chunk: parsing, and
@@ -302,7 +319,7 @@ async function onClient(
   }
 }
 
-function createParser(onText: (text: string) => void): (chunk: Buffer) => void {
+function createParser(onText: (text: string) => void, onControl: (opcode: number, payload: Buffer) => void): (chunk: Buffer) => void {
   let buffer = Buffer.alloc(0);
   let fragments = "";
   return (chunk) => {
@@ -332,8 +349,17 @@ function createParser(onText: (text: string) => void): (chunk: Buffer) => void {
       if (mask) {
         for (let i = 0; i < payload.length; i++) payload[i] = (payload[i] ?? 0) ^ (mask[i % 4] ?? 0);
       }
-      if (opcode === 0x8) return;
-      if (opcode === 0x9) continue;
+      // Close, and ping: answered, as the protocol requires. A close went
+      // unanswered, so the client waited out its own timeout while the server
+      // kept the connection, and every watch on it, live.
+      if (opcode === 0x8) {
+        onControl(opcode, payload);
+        return;
+      }
+      if (opcode === 0x9) {
+        onControl(opcode, payload);
+        continue;
+      }
       if (opcode === 0x1 || opcode === 0x0) {
         fragments += payload.toString("utf8");
         if (fin) {

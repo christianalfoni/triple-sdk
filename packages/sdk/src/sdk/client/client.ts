@@ -31,6 +31,7 @@ import {
   type MutationSeed,
 } from "../shared/fnmutate.ts";
 import {
+  argsKey,
   coveredKeys,
   isFunctionQuery,
   keyAV,
@@ -163,6 +164,13 @@ export class TripleClient {
   #factRefs = new Map<string, { triple: Triple; count: number; timer?: ReturnType<typeof setTimeout> }>();
   #covered = new Set<string>();
   #cursors = new Map<string, number>();
+  /**
+   * A closed watch's facts, kept with its cursor through the grace period. A
+   * watch reopened on the same query and args sends that cursor, and the
+   * server answers with only what changed since: it must hold these facts,
+   * or they expire from under it and it shows nothing.
+   */
+  #parked = new Map<string, { facts: Triple[]; timer: ReturnType<typeof setTimeout> }>();
   /** Keys whose last watch closed, kept until the grace timer so a re-watch is still local. */
   #graceKeys = new Set<string>();
   #seenHello = false;
@@ -943,6 +951,15 @@ export class TripleClient {
         this.#persist();
       },
       cursorFor: (hash, argsKey) => this.#cursors.get(`${hash}\u0000${argsKey}`),
+      adoptParked: (hash, argsKey) => {
+        const key = `${hash}\u0000${argsKey}`;
+        const parked = this.#parked.get(key);
+        if (!parked) return undefined;
+        clearTimeout(parked.timer);
+        this.#parked.delete(key);
+        this.#holdFacts(parked.facts);
+        return parked.facts;
+      },
       rememberCursor: (hash, argsKey, cursor) => {
         this.#cursors.set(`${hash}\u0000${argsKey}`, cursor);
         this.#cursorsDirty = true;
@@ -953,6 +970,7 @@ export class TripleClient {
         const fn = live as FunctionLive<any>;
         const keys = fn.syncedKeys;
         this.#releaseFacts(fn.facts, true);
+        this.#park(`${fn.query.hash}\u0000${argsKey(fn.args)}`, fn.facts);
         fn.facts = [];
         fn.syncedKeys = [];
         this.#fnLives.delete(fn);
@@ -960,6 +978,29 @@ export class TripleClient {
         this.#graceCovered(keys);
       },
     };
+  }
+
+  /**
+   * Keep a closed watch's facts for the grace period, for a watch reopened
+   * with its cursor to take over. Unclaimed, they expire with the grace, and
+   * so does the cursor: a later watch asks for the whole result.
+   */
+  #park(key: string, facts: Triple[]): void {
+    const previous = this.#parked.get(key);
+    if (previous) clearTimeout(previous.timer);
+    if (!this.#cursors.has(key)) {
+      this.#parked.delete(key);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (this.#parked.get(key)?.timer !== timer) return;
+      this.#parked.delete(key);
+      this.#cursors.delete(key);
+      this.#cursorsDirty = true;
+      this.#persist();
+    }, this.#fnGraceMs);
+    timer.unref?.();
+    this.#parked.set(key, { facts, timer });
   }
 
   #rebuildCovered(): void {

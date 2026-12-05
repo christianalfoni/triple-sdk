@@ -226,9 +226,15 @@ export class WebSocketTransport implements Transport {
   #socket?: WebSocket;
   #opening?: Promise<WebSocket>;
   #next = 1;
-  #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  /** Requests waiting for a reply, each with the socket it went out on. */
+  #pending = new Map<number, { socket: WebSocket; resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   #onMessage?: (message: StreamMessage) => void;
+  #getSince?: () => number;
+  #onStatus?: (status: "live" | "reconnecting") => void;
+  /** The app asked to be offline (`client.disconnect()`): send nothing until `deltas` again. */
   #stopped = false;
+  #attempt = 0;
+  #retry?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly url: string) {}
 
@@ -247,6 +253,8 @@ export class WebSocketTransport implements Transport {
   }
 
   async fnUnwatch(message: FnUnwatchMessage): Promise<void> {
+    // Offline, the server released every watch when the socket closed.
+    if (this.#stopped) return;
     const socket = await this.#open();
     socket.send(JSON.stringify({ op: "unwatch", body: message }));
   }
@@ -263,19 +271,54 @@ export class WebSocketTransport implements Transport {
     onStatus?: (status: "live" | "reconnecting") => void,
   ): () => void {
     this.#onMessage = onMessage;
+    this.#getSince = getSince;
+    this.#onStatus = onStatus;
     this.#stopped = false;
-    void this.#open().then((socket) => {
-      onStatus?.("live");
-      const since = getSince();
-      socket.send(JSON.stringify({ op: "subscribe", ...(since > 0 ? { since } : {}) }));
-    });
+    this.#attempt = 0;
+    this.#subscribe();
     return () => {
       this.#stopped = true;
-      this.#socket?.close();
+      if (this.#retry) clearTimeout(this.#retry);
+      this.#retry = undefined;
+      // Let go now, not when the close handshake finishes: a `connect()`
+      // right after must open a fresh socket, not reuse one that is closing.
+      const socket = this.#socket;
+      this.#opening = undefined;
+      if (socket) {
+        this.#forget(socket);
+        socket.close();
+      }
     };
   }
 
+  /** Open (or reuse) the socket and ask for the stream. The server greets with `hello`. */
+  #subscribe(): void {
+    this.#open().then(
+      (socket) => {
+        if (this.#stopped) return;
+        this.#attempt = 0;
+        this.#onStatus?.("live");
+        const since = this.#getSince?.() ?? 0;
+        socket.send(JSON.stringify({ op: "subscribe", ...(since > 0 ? { since } : {}) }));
+      },
+      () => this.#reconnect(),
+    );
+  }
+
+  /** The connection dropped without the app asking: try again, backing off. */
+  #reconnect(): void {
+    if (this.#stopped || this.#retry || !this.#onMessage) return;
+    this.#onStatus?.("reconnecting");
+    this.#retry = setTimeout(() => {
+      this.#retry = undefined;
+      if (!this.#stopped) this.#subscribe();
+    }, reconnectDelay(this.#attempt++));
+  }
+
   #rpc(op: string, body: unknown): Promise<unknown> {
+    // Offline by request: fail now. A mutation goes to the client's outbox
+    // and is sent when it connects again.
+    if (this.#stopped) return Promise.reject(new Error("WebSocket transport is offline"));
     const open = this.#socket;
     if (open && open.readyState === WebSocket.OPEN) return this.#sendNow(open, op, body);
     return this.#open().then((socket) => this.#sendNow(socket, op, body));
@@ -284,22 +327,48 @@ export class WebSocketTransport implements Transport {
   #sendNow(socket: WebSocket, op: string, body: unknown): Promise<unknown> {
     const id = this.#next++;
     const result = new Promise((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject });
+      this.#pending.set(id, { socket, resolve, reject });
     });
     socket.send(JSON.stringify({ op, id, body }));
     return result;
   }
 
+  /**
+   * Stop using a socket: the next request opens a new one (it was kept, and
+   * every request after a reconnect went into a closed socket), and what went
+   * out on it fails, so a mutation falls back to the outbox instead of
+   * waiting for a reply that will not come.
+   */
+  #forget(socket: WebSocket): void {
+    if (this.#socket === socket) this.#socket = undefined;
+    const lost = new Error("WebSocket closed before the reply");
+    for (const [id, entry] of this.#pending) {
+      if (entry.socket !== socket) continue;
+      this.#pending.delete(id);
+      entry.reject(lost);
+    }
+  }
+
   #open(): Promise<WebSocket> {
     if (this.#socket && this.#socket.readyState === WebSocket.OPEN) return Promise.resolve(this.#socket);
     if (this.#opening) return this.#opening;
-    this.#opening = new Promise((resolve, reject) => {
+    const opening = new Promise<WebSocket>((resolve, reject) => {
       const socket = new WebSocket(this.url);
+      let opened = false;
       socket.addEventListener("open", () => {
+        // Abandoned while it was opening (`disconnect()` let go of it).
+        if (this.#opening !== opening) {
+          socket.close();
+          reject(new Error("WebSocket transport is offline"));
+          return;
+        }
+        opened = true;
         this.#socket = socket;
         resolve(socket);
       });
-      socket.addEventListener("error", () => reject(new Error(`WebSocket failed: ${this.url}`)));
+      socket.addEventListener("error", () => {
+        if (!opened) reject(new Error(`WebSocket failed: ${this.url}`));
+      });
       socket.addEventListener("message", (event) => {
         const data = typeof event.data === "string" ? event.data : "";
         let message: { op?: string; id?: number; message?: string; code?: string; body?: unknown; kind?: string };
@@ -333,9 +402,15 @@ export class WebSocketTransport implements Transport {
         }
       });
       socket.addEventListener("close", () => {
-        if (!this.#stopped) this.#onMessage = this.#onMessage;
+        if (this.#opening === opening) this.#opening = undefined;
+        const current = this.#socket === socket;
+        if (!opened) reject(new Error(`WebSocket closed: ${this.url}`));
+        this.#forget(socket);
+        // Dropped under us, not replaced or stopped: come back.
+        if (opened && current) this.#reconnect();
       });
     });
-    return this.#opening;
+    this.#opening = opening;
+    return opening;
   }
 }

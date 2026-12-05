@@ -62,6 +62,8 @@ export type FnLiveHost = {
   unconfirmed(): boolean;
   noteCovered(): void;
   cursorFor(hash: string, argsKey: string): number | undefined;
+  /** The facts a closed watch on this query and args left, now held for this one; with them its cursor still holds. */
+  adoptParked(hash: string, argsKey: string): Triple[] | undefined;
   rememberCursor(hash: string, argsKey: string, cursor: number): void;
   reindex(live: FunctionLive<any>, read: SealedReadSet | undefined): void;
   release(live: FunctionLive<any>): void;
@@ -230,7 +232,16 @@ export class FunctionLive<Result> {
     } else if (!this.#serverJson) {
       this.status = "provisional";
     }
-    const since = this.cursor ?? this.#host.cursorFor(this.query.hash, argsKey(this.args));
+    let since = this.cursor;
+    if (since === undefined) {
+      // A cursor left by a closed watch: take over its facts first, so a reply
+      // of "nothing changed since" has them to stand on.
+      if (this.facts.length === 0) {
+        const parked = this.#host.adoptParked(this.query.hash, argsKey(this.args));
+        if (parked) this.facts = parked;
+      }
+      since = this.#host.cursorFor(this.query.hash, argsKey(this.args));
+    }
     try {
       const response = await this.#host.request({
         kind: "fn",

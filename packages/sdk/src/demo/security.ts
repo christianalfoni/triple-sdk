@@ -1672,6 +1672,89 @@ async function testResultPatches(): Promise<void> {
   await listener.close();
 }
 
+/**
+ * Over a real WebSocket, a client that disconnects and connects again keeps
+ * working. The transport kept its first socket after it closed, so every
+ * request after a reconnect went into a closed socket and was never
+ * answered; the server ignored the client's close frame, so it kept the
+ * connection and its watches until a timeout; and nothing reconnected a
+ * connection the server dropped.
+ */
+async function testWebSocketReconnects(): Promise<void> {
+  const { listenTripleSockets } = await import("../sdk/server/ws.ts");
+  const { WebSocketTransport } = await import("../sdk/client/transport.ts");
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ title: Fn.not("") })).map((row) => row.title).sort());
+  const rename = app.mutation(async (db, _ctx, { title }: { title: string }) => {
+    await db.issues.update("issue_1", { title });
+  });
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }), mutations: defineMutations({ [rename.hash]: rename }) });
+  const seed = server.transaction();
+  seed.edit(Issue, "issue_1").title = "A";
+  server.commit(seed);
+  const port = 40_000 + Math.floor(Math.random() * 10_000);
+  let listener = await listenTripleSockets(server, port);
+  const client = new TripleClient({ app, transport: new WebSocketTransport(`ws://127.0.0.1:${port}/api/ws?actor=user_a`) });
+  client.connect();
+  const live = client.watch(titles);
+  const until = async (done: () => boolean, ms = 3000) => {
+    for (const end = Date.now() + ms; Date.now() < end && !done(); ) await new Promise((resolve) => setTimeout(resolve, 20));
+    return done();
+  };
+  const answered = <T,>(promise: Promise<T>, ms = 2000) =>
+    Promise.race([promise.then(() => true, () => false), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms))]);
+  const serverTitle = () => server.storage.match(["issue_1", "issue/title", undefined])[0]?.[2];
+  await until(() => live.status === "confirmed");
+
+  client.disconnect();
+  client.connect();
+  check("after a reconnect, a query is answered", await answered(client.run(titles)));
+  check("…and so is a write", (await answered(client.mutate(rename, { title: "B" }))) && serverTitle() === "B", String(serverTitle()));
+
+  client.disconnect();
+  check("a write made offline returns at once", await answered(client.mutate(rename, { title: "C" }), 200));
+  check("…and is not sent while offline", serverTitle() === "B", String(serverTitle()));
+  client.connect();
+  check("…but arrives after reconnecting", await until(() => serverTitle() === "C"), String(serverTitle()));
+  check("…and the watch shows it", await until(() => JSON.stringify(live.data) === JSON.stringify(["C"])), JSON.stringify(live.data));
+
+  const connections = () => server.functions.inspectState().connections.length;
+  check("connected once", await until(() => connections() === 1), String(connections()));
+  client.disconnect();
+  check("the server lets go of a closed connection at once", await until(() => connections() === 0, 300), String(connections()));
+
+  client.connect();
+  await until(() => live.status === "confirmed" && connections() === 1);
+  // The server goes away and comes back.
+  await listener.close();
+  listener = await listenTripleSockets(server, port);
+  const later = server.transaction();
+  later.edit(Issue, "issue_1").title = "D";
+  server.commit(later);
+  check("a connection the server dropped comes back by itself", await until(() => JSON.stringify(live.data) === JSON.stringify(["D"]), 5000), JSON.stringify(live.data));
+  client.disconnect();
+  await listener.close();
+
+  // Reopening a watch on the same query and args right after closing it: the
+  // server answers "nothing changed since your cursor", and the new watch must
+  // hold the facts the closed one left. It held none, so they expired after
+  // the grace period and it showed an empty list for good.
+  const port2 = 40_000 + Math.floor(Math.random() * 10_000);
+  const listener2 = await listenTripleSockets(server, port2);
+  const quick = new TripleClient({ app, transport: new WebSocketTransport(`ws://127.0.0.1:${port2}/api/ws?actor=user_b`), fnGraceMs: 20 });
+  quick.connect();
+  const first = quick.watch(titles);
+  await until(() => first.status === "confirmed");
+  first.close();
+  const again = quick.watch(titles);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  check("a watch reopened at once still shows its rows after the grace period", JSON.stringify(again.data) === JSON.stringify(["D"]) && again.status === "confirmed", `${again.status} ${JSON.stringify(again.data)}`);
+  quick.disconnect();
+  await listener2.close();
+}
+
 /** A patch that does not fit the client's last result makes the watch fetch the whole result again. */
 async function testPatchMismatch(): Promise<void> {
   const AppSchema = Schema.configure({ rawWrites: true });
@@ -2297,6 +2380,7 @@ export async function testSecurity(): Promise<void> {
   await testHalfOpenSocketReleases();
   await testSlowConsumer();
   await testResultPatches();
+  await testWebSocketReconnects();
   await testPatchMismatch();
 }
 
