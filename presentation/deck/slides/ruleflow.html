@@ -1,0 +1,15 @@
+<section id="ruleflow" data-transition="fade" style="gap:36px">
+<div class="head">
+<p class="eyebrow">Access · how rules run</p>
+<h2>Rules run on the server, and cost a lookup</h2>
+</div>
+<div class="split" style="align-items:center">
+<p class="code" style="font-size:26px; line-height:1.5; padding:28px 32px">teammate: <span class="st">"team.members.user.auth"</span><br><br><span class="cm">// once per run: Ada’s teams</span><br>Ada → her member rows → { team_web }<br><br><span class="cm">// per row: one step, one lookup</span><br>issue_17.team → team_web&#160;&#160;<span class="st">✓</span><br>issue_42.team → team_api&#160;&#160;<span class="st">✗</span></p>
+<div class="col" style="gap:20px">
+<div class="card cool" style="padding:22px 28px"><p class="kicker">QUERY RUN</p><h3>Every row it reads</h3></div>
+<div class="card warm" style="padding:22px 28px"><p class="kicker o">WRITE</p><h3>Before it commits</h3></div>
+<div class="card" style="padding:22px 28px"><p class="kicker">LIVE STREAM</p><h3>Once per signature</h3></div>
+</div>
+</div>
+<aside>Where and how the rules from the last two slides actually run. Where: on the server, at three points. One, a query run checks every row it reads, and only rows the caller may see enter the result; a field rule like notes is checked as the field is read. Two, a write is checked before it commits, against the row as it is now, so you cannot make yourself the owner of an issue you do not own: the role comes from the current row. Three, the live stream of row changes is filtered once per signature, which is the 1,000-subscriber slide coming up. The device runs the same functions, but nothing there is trusted: its cache only ever holds what the server sent it. How it can be cheap, with the teammate role as the example. The role is a path: issue, its team, the team's members, each member's user, that user's auth. For a query, the caller is fixed and there are many rows, so the server walks that path backwards once per run, from Ada's auth row through the indexes to her member rows and their teams: the set team_web. Each row then costs one step, issue to its team, and a set lookup. When the query itself is filtered to one team, the answer is the same for every row, so it is asked once, not 500 times. For the live stream it is the opposite shape: one changed row, many callers, so the row is walked forward once to everyone who holds the role, and each caller is a lookup in that set. Three more things keep it small. Roles resolve lazily: a read only resolves the roles the read rule names, so a role used only for updates is never walked on a read. Decisions are cached per caller and row until the data changes. And the triples a rule reads, like the membership rows, go into the query's read set, so when Bea leaves the team the query re-runs and the issue leaves her result. One guard: a run shared between many callers that meets a row whose rule answers per person fails instead of answering for everyone. Numbers: a write on one team re-ran one shared run for its 50 members in 2.57 ms; filtering one change for 1,000 stream subscribers took 0.78 ms.</aside>
+</section>
