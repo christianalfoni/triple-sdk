@@ -105,7 +105,8 @@ function stepState(section: HTMLElement): void {
   for (const element of section.querySelectorAll<Element>("[data-on]")) {
     const on = (element.getAttribute("data-on") ?? "").split(/\s+/).includes(String(step));
     element.classList.toggle("on", on);
-    if (on && !element.closest(".caption")) anyOn = true;
+    // A caption line or a swap panel being shown is not a reason to dim the rest.
+    if (on && !element.closest(".caption") && !element.classList.contains("si")) anyOn = true;
   }
   for (const element of section.querySelectorAll<Element>("[data-from]")) {
     element.classList.toggle("shown", step >= Number(element.getAttribute("data-from")));

@@ -122,7 +122,7 @@ h3 {
 /* ---- What can light up ----------------------------------------------- */
 
 [data-on] { transition: opacity var(--ease), background-color var(--ease), box-shadow var(--ease), color var(--ease); }
-section.lit [data-on]:not(.on):not(.cap) { opacity: 0.3; }
+section.lit [data-on]:not(.on):not(.cap):not(.si) { opacity: 0.3; }
 [data-from] { transition: opacity var(--ease), transform var(--ease); }
 [data-from]:not(.shown) { opacity: 0; transform: translateY(14px); }
 
@@ -293,3 +293,45 @@ svg.connector.on path { stroke: var(--amber); }
 .progress span { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--rule); transition: background var(--ease), border-color var(--ease); }
 .progress span.done { background: var(--amber); border-color: var(--amber); }
 .dark .progress span { border-color: #3A4357; }
+
+/* ---- Swap: one panel per step, in one place --------------------------- */
+
+.swap { display: grid; }
+.swap > .si { grid-area: 1 / 1; opacity: 0; transform: translateY(10px); transition: opacity var(--ease), transform var(--ease); }
+.swap > .si.on { opacity: 1; transform: none; }
+
+/* ---- Result boxes: what a run returns, to whom ------------------------- */
+
+.result { background: var(--panel); border: 2px solid var(--rule); border-radius: 18px; padding: 18px 24px; display: flex; flex-direction: column; gap: 6px; }
+.result .who { font-family: var(--mono); font-size: 22px; color: var(--muted); }
+.result .rows { font-family: var(--mono); font-size: 24px; line-height: 1.45; white-space: pre; }
+.result.on { border-color: var(--amber); box-shadow: 0 0 0 4px var(--amber); background: var(--amber-soft); }
+
+.badge { display: inline-block; font-family: var(--mono); font-size: 30px; padding: 10px 20px; border-radius: 12px; background: var(--blue-soft); color: var(--blue); }
+.badge.warn { background: var(--amber-soft); color: var(--amber-ink); }
+
+/* ---- Timeline: what a thread does over time ---------------------------- */
+
+.tl { display: flex; flex-direction: column; gap: 14px; }
+.tl .track { display: grid; grid-template-columns: 220px 1fr; gap: 20px; align-items: center; }
+.tl .who { font-family: var(--mono); font-size: 22px; color: var(--muted); text-align: right; }
+.tl .lane { position: relative; height: 64px; border-radius: 12px; background: var(--panel-2); }
+.tl .blk {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  border-radius: 8px;
+  background: var(--blue);
+  color: #fff;
+  font-family: var(--mono);
+  font-size: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.tl .blk.bad { background: var(--no); }
+.tl .blk.io { background: var(--ok); }
+.tl .blk.wait { background: repeating-linear-gradient(45deg, #CFC8B8 0 10px, #E2DCCF 10px 20px); color: var(--ink); }
+.tl .label { font-family: var(--display); font-size: 34px; font-weight: 600; margin-top: 8px; }
