@@ -19,6 +19,15 @@ import {
   type TransactMessage,
 } from "../shared/protocol.ts";
 
+/**
+ * A request that got no answer because the connection went away (or was
+ * never there). Nothing was decided: asked again once connected, it may
+ * well succeed. Any other error is the server's answer.
+ */
+export class ConnectionLost extends Error {
+  override readonly name = "ConnectionLost";
+}
+
 export { SchemaMismatchError } from "../shared/protocol.ts";
 
 /**
@@ -298,7 +307,7 @@ export class WebSocketTransport implements Transport {
   #rpc(op: string, body: unknown): Promise<unknown> {
     // Offline by request: fail now. A mutation goes to the client's outbox
     // and is sent when it connects again.
-    if (this.#stopped) return Promise.reject(new Error("WebSocket transport is offline"));
+    if (this.#stopped) return Promise.reject(new ConnectionLost("WebSocket transport is offline"));
     const open = this.#socket;
     if (open && open.readyState === WebSocket.OPEN) return this.#sendNow(open, op, body);
     return this.#open().then((socket) => this.#sendNow(socket, op, body));
@@ -321,7 +330,7 @@ export class WebSocketTransport implements Transport {
    */
   #forget(socket: WebSocket): void {
     if (this.#socket === socket) this.#socket = undefined;
-    const lost = new Error("WebSocket closed before the reply");
+    const lost = new ConnectionLost("WebSocket closed before the reply");
     for (const [id, entry] of this.#pending) {
       if (entry.socket !== socket) continue;
       this.#pending.delete(id);
@@ -339,7 +348,7 @@ export class WebSocketTransport implements Transport {
         // Abandoned while it was opening (`disconnect()` let go of it).
         if (this.#opening !== opening) {
           socket.close();
-          reject(new Error("WebSocket transport is offline"));
+          reject(new ConnectionLost("WebSocket transport is offline"));
           return;
         }
         opened = true;
@@ -347,7 +356,7 @@ export class WebSocketTransport implements Transport {
         resolve(socket);
       });
       socket.addEventListener("error", () => {
-        if (!opened) reject(new Error(`WebSocket failed: ${this.url}`));
+        if (!opened) reject(new ConnectionLost(`WebSocket failed: ${this.url}`));
       });
       socket.addEventListener("message", (event) => {
         const data = typeof event.data === "string" ? event.data : "";
@@ -384,15 +393,20 @@ export class WebSocketTransport implements Transport {
       socket.addEventListener("close", () => {
         if (this.#opening === opening) this.#opening = undefined;
         const current = this.#socket === socket;
-        if (!opened) reject(new Error(`WebSocket closed: ${this.url}`));
+        if (!opened) reject(new ConnectionLost(`WebSocket closed: ${this.url}`));
         this.#forget(socket);
         // Dropped under us, not replaced or stopped: come back.
         if (opened && current) this.#reconnect();
       });
     });
     // Whoever asked handles a failure; this keeps one nobody waits on from
-    // becoming an unhandled rejection, which ends a Node process.
-    opening.catch(() => {});
+    // becoming an unhandled rejection, which ends a Node process. A failed
+    // attempt is let go of whatever ended it: Node's WebSocket can fire
+    // `error` and never `close`, and every later attempt was handed this
+    // rejected one again without opening a socket, reconnecting for good.
+    opening.catch(() => {
+      if (this.#opening === opening) this.#opening = undefined;
+    });
     this.#opening = opening;
     return opening;
   }

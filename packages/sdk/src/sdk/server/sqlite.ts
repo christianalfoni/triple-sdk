@@ -59,6 +59,10 @@ parentPort.on("message", () => {
 });
 `;
 
+/** Entries kept of each cache before starting over. */
+const FIELD_CACHE = 500_000;
+const COUNT_CACHE = 10_000;
+
 export class SqliteStorage implements StorageAdapter {
   readonly #db: DatabaseSync;
   readonly epoch: number;
@@ -244,7 +248,42 @@ export class SqliteStorage implements StorageAdapter {
     return this.#version;
   }
 
+  /**
+   * Reads of one row's field, and capped counts of one value, kept until a
+   * write changes them. Runs re-read the same rows after every write (each
+   * re-run loads its rows' fields; each find counts its equalities to pick
+   * one): at 1,000 clients those SQLite reads were a fifth of the server's
+   * time. This store makes every write, so it drops exactly what each one
+   * touched.
+   */
+  readonly #fields = new Map<string, Triple[]>();
+  /** By predicate and encoded value, then by cap. */
+  readonly #counts = new Map<string, Map<number, number>>();
+
+  #forget(triple: Triple): void {
+    this.#fields.delete(`${triple[0]}\u0000${triple[1]}`);
+    this.#counts.delete(`${triple[1]}\u0000${encodeValue(triple[2])}`);
+  }
+
+  #remember(subject: Id, predicate: Id, triples: Triple[]): void {
+    if (this.#fields.size >= FIELD_CACHE) this.#fields.clear();
+    this.#fields.set(`${subject}\u0000${predicate}`, triples);
+  }
+
   match([s, p, o]: Pattern): Triple[] {
+    if (s !== undefined && p !== undefined) {
+      const key = `${s}\u0000${p}`;
+      let triples = this.#fields.get(key);
+      if (!triples) {
+        triples = (this.#stmt.sp!.all(s, p) as { subject: string; predicate: string; object: string }[]).map(
+          (r): Triple => [r.subject, r.predicate, decodeValue(r.object)],
+        );
+        this.#remember(s, p, triples);
+      }
+      if (o === undefined) return triples.slice();
+      const encoded = encodeValue(o);
+      return triples.filter((triple) => encodeValue(triple[2]) === encoded);
+    }
     const eo = o === undefined ? undefined : encodeValue(o);
     const rows = (
       s !== undefined && p !== undefined && eo !== undefined ? this.#stmt.spo!.all(s, p, eo)
@@ -300,6 +339,11 @@ export class SqliteStorage implements StorageAdapter {
       const wrote = performance.now();
       this.#db.exec("COMMIT");
       this.#version = version;
+      for (const entry of out) {
+        if (!entry) continue;
+        for (const triple of entry.delta.added) this.#forget(triple);
+        for (const triple of entry.delta.removed) this.#forget(triple);
+      }
       for (const entry of out) if (entry) journalWrite(this, entry.version, entry.delta);
       if (options?.defer) this.#unsynced = true;
       else this.#syncNow();
@@ -366,7 +410,17 @@ export class SqliteStorage implements StorageAdapter {
 
   /** Capped: counting a 60,000-row value costs more than the choice it informs. */
   count(predicate: Id, encoded: string, cap: number): number {
-    return (this.#stmt.countPo!.get(predicate, encoded, cap) as { n: number }).n;
+    const key = `${predicate}\u0000${encoded}`;
+    let byCap = this.#counts.get(key);
+    const known = byCap?.get(cap);
+    if (known !== undefined) return known;
+    const n = (this.#stmt.countPo!.get(predicate, encoded, cap) as { n: number }).n;
+    if (!byCap) {
+      if (this.#counts.size >= COUNT_CACHE) this.#counts.clear();
+      this.#counts.set(key, (byCap = new Map()));
+    }
+    byCap.set(cap, n);
+    return n;
   }
 
   matchValueIn(subjects: Id[], predicate: Id, encoded: string): Triple[] {
@@ -377,10 +431,28 @@ export class SqliteStorage implements StorageAdapter {
   }
 
   matchSubjects(subjects: Id[], predicate: Id): Triple[] {
-    const rows = this.#stmt.subjectsIn!.all(JSON.stringify(subjects), predicate) as {
+    const out: Triple[] = [];
+    const missing: Id[] = [];
+    for (const subject of new Set(subjects)) {
+      const known = this.#fields.get(`${subject}\u0000${predicate}`);
+      if (known) for (const triple of known) out.push(triple);
+      else missing.push(subject);
+    }
+    if (missing.length === 0) return out;
+    const rows = this.#stmt.subjectsIn!.all(JSON.stringify(missing), predicate) as {
       subject: string; predicate: string; object: string;
     }[];
-    return rows.map((r) => [r.subject, r.predicate, decodeValue(r.object)]);
+    const found = new Map<Id, Triple[]>();
+    for (const r of rows) {
+      const triple: Triple = [r.subject, r.predicate, decodeValue(r.object)];
+      out.push(triple);
+      const list = found.get(r.subject);
+      if (list) list.push(triple);
+      else found.set(r.subject, [triple]);
+    }
+    // A row without the field is remembered too, as none.
+    for (const subject of missing) this.#remember(subject, predicate, found.get(subject) ?? []);
+    return out;
   }
 
   topSubjects(

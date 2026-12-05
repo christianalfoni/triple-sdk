@@ -2027,6 +2027,34 @@ async function testWebSocketReconnects(): Promise<void> {
   check("a watch reopened at once still shows its rows after the grace period", JSON.stringify(again.data) === JSON.stringify(["D"]) && again.status === "confirmed", `${again.status} ${JSON.stringify(again.data)}`);
   quick.disconnect();
   await listener2.close();
+
+  // A watch whose first request the connection cut off, before any reply:
+  // it has no cursor yet. On reconnect only watches with a cursor asked
+  // again, so it stayed in error ("WebSocket closed before the reply") for good.
+  // The server is down for a moment too: a reconnect attempt that failed
+  // was handed to every later one, and the client never connected again.
+  const port3 = 40_000 + Math.floor(Math.random() * 10_000);
+  let listener3 = await listenTripleSockets(server, port3);
+  const cut = new TripleClient({ app, transport: new WebSocketTransport(`ws://127.0.0.1:${port3}/api/ws?actor=user_c`) });
+  cut.connect();
+  await cut.run(titles);
+  const watch = server.functions.watch.bind(server.functions);
+  let hold = true;
+  server.functions.watch = async (...args) => {
+    while (hold) await new Promise((resolve) => setTimeout(resolve, 10));
+    return watch(...args);
+  };
+  const cutOff = cut.watch(titles);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await listener3.close();
+  hold = false;
+  server.functions.watch = watch;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  check("a watch cut off before its first reply is not an error", cutOff.status !== "error", `${cutOff.status} ${cutOff.error?.message}`);
+  listener3 = await listenTripleSockets(server, port3);
+  check("…and asks again once reconnected", await until(() => cutOff.status === "confirmed" && JSON.stringify(cutOff.data) === JSON.stringify(["D"]), 5000), `${cutOff.status} ${cutOff.error?.message} ${JSON.stringify(cutOff.data)} sync=${cut.syncStatus}`);
+  cut.disconnect();
+  await listener3.close();
 }
 
 /** A patch that does not fit the client's last result makes the watch fetch the whole result again. */

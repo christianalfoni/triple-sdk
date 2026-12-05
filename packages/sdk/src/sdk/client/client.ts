@@ -656,7 +656,9 @@ export class TripleClient {
           queueMicrotask(() => {
             if (!this.#disconnect) return;
             for (const live of this.#fnLives) {
-              if (live.cursor !== undefined) void live.refresh();
+              // A watch whose first request the old connection cut off has
+              // no cursor, and asks again too.
+              if (live.cursor !== undefined || live.awaitingConnection) void live.refresh();
             }
           });
         }

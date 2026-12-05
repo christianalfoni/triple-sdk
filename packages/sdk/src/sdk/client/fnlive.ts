@@ -7,6 +7,7 @@
  * than flash an empty one. Local writes re-run immediately; ack and reject rebase.
  */
 
+import { ConnectionLost } from "./transport.ts";
 import {
   argsKey,
   applyResultPatch,
@@ -156,6 +157,9 @@ export class FunctionLive<Result> {
   }
 
   /** Re-ask with the cursor. The server diffs, or resets if the cursor aged out. */
+  /** Its last request was cut off by the connection: ask again when it is back. */
+  awaitingConnection = false;
+
   async refresh(): Promise<void> {
     if (this.#closed || this.status === "outdated") return;
     await this.#load();
@@ -277,6 +281,7 @@ export class FunctionLive<Result> {
       }
       since = this.#host.cursorFor(this.query.hash, argsKey(this.args));
     }
+    this.awaitingConnection = false;
     try {
       const response = await this.#host.request({
         kind: "fn",
@@ -343,6 +348,13 @@ export class FunctionLive<Result> {
       }
     } catch (cause) {
       if (this.#closed) return;
+      if (cause instanceof ConnectionLost) {
+        // Not an answer: the client asks again when it reconnects. What it
+        // shows meanwhile (a local run, or an earlier result) stays.
+        this.awaitingConnection = true;
+        this.#settle();
+        return;
+      }
       this.status = cause instanceof SchemaMismatchError ? "outdated" : "error";
       this.error = cause instanceof Error ? cause : new Error(String(cause));
     }
