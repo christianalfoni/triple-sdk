@@ -1,15 +1,23 @@
-<section id="ruleflow" data-transition="fade" style="gap:36px">
+<section id="ruleflow" data-transition="fade" style="gap:48px">
 <div class="head">
 <p class="eyebrow">Access · how rules run</p>
-<h2>Rules run on the server, and cost a lookup</h2>
+<h2>A query, through the rules</h2>
 </div>
-<div class="split" style="align-items:center">
-<p class="code" style="font-size:26px; line-height:1.5; padding:28px 32px">teammate: <span class="st">"team.members.user.auth"</span><br><br><span class="cm">// once per run: Ada’s teams</span><br>Ada → her member rows → { team_web }<br><br><span class="cm">// per row: one step, one lookup</span><br>issue_17.team → team_web&#160;&#160;<span class="st">✓</span><br>issue_42.team → team_api&#160;&#160;<span class="st">✗</span></p>
-<div class="col" style="gap:20px">
-<div class="card cool" style="padding:22px 28px"><p class="kicker">QUERY RUN</p><h3>Every row it reads</h3></div>
-<div class="card warm" style="padding:22px 28px"><p class="kicker o">WRITE</p><h3>Before it commits</h3></div>
-<div class="card" style="padding:22px 28px"><p class="kicker">LIVE STREAM</p><h3>Once per signature</h3></div>
+<!-- top row y0 h150: x 0,346,692,1038,1384 w280. bottom row y250 h150: read set under #2, screen under #5 -->
+<div class="host" style="height:400px">
+<div class="node cool" style="left:0; top:0; width:280px; height:150px"><p class="nh">Ada watches</p><p class="nt">team_web’s issues</p></div>
+<div class="node" style="left:346px; top:0; width:280px; height:150px"><p class="nh">Ada’s teams</p><p class="nt">once per run: { team_web }</p></div>
+<div class="node" style="left:692px; top:0; width:280px; height:150px"><p class="nh">Find</p><p class="nt">500 rows on the index</p></div>
+<div class="node warm" style="left:1038px; top:0; width:280px; height:150px"><p class="nh">Row rule</p><p class="nt">one answer for all 500</p></div>
+<div class="node warm" style="left:1384px; top:0; width:280px; height:150px"><p class="nh">Field rule</p><p class="nt">notes: owner only</p></div>
+<div class="node" style="left:346px; top:250px; width:280px; height:150px; border-style:dashed"><p class="nh">Read set</p><p class="nt">her member rows: leaving re-runs it</p></div>
+<div class="node cool" style="left:1384px; top:250px; width:280px; height:150px"><p class="nh">Ada’s screen</p><p class="nt">only what she may see</p></div>
+<x-connector x1="280" y1="75" x2="346" y2="75"></x-connector>
+<x-connector x1="626" y1="75" x2="692" y2="75"></x-connector>
+<x-connector x1="972" y1="75" x2="1038" y2="75"></x-connector>
+<x-connector x1="1318" y1="75" x2="1384" y2="75"></x-connector>
+<x-connector x1="486" y1="150" x2="486" y2="250" style="border-style:dashed"></x-connector>
+<x-connector x1="1524" y1="150" x2="1524" y2="250"></x-connector>
 </div>
-</div>
-<aside>Where and how the rules from the last two slides actually run. Where: on the server, at three points. One, a query run checks every row it reads, and only rows the caller may see enter the result; a field rule like notes is checked as the field is read. Two, a write is checked before it commits, against the row as it is now, so you cannot make yourself the owner of an issue you do not own: the role comes from the current row. Three, the live stream of row changes is filtered once per signature, which is the 1,000-subscriber slide coming up. The device runs the same functions, but nothing there is trusted: its cache only ever holds what the server sent it. How it can be cheap, with the teammate role as the example. The role is a path: issue, its team, the team's members, each member's user, that user's auth. For a query, the caller is fixed and there are many rows, so the server walks that path backwards once per run, from Ada's auth row through the indexes to her member rows and their teams: the set team_web. Each row then costs one step, issue to its team, and a set lookup. When the query itself is filtered to one team, the answer is the same for every row, so it is asked once, not 500 times. For the live stream it is the opposite shape: one changed row, many callers, so the row is walked forward once to everyone who holds the role, and each caller is a lookup in that set. Three more things keep it small. Roles resolve lazily: a read only resolves the roles the read rule names, so a role used only for updates is never walked on a read. Decisions are cached per caller and row until the data changes. And the triples a rule reads, like the membership rows, go into the query's read set, so when Bea leaves the team the query re-runs and the issue leaves her result. One guard: a run shared between many callers that meets a row whose rule answers per person fails instead of answering for everyone. Numbers: a write on one team re-ran one shared run for its 50 members in 2.57 ms; filtering one change for 1,000 stream subscribers took 0.78 ms.</aside>
+<aside>One query, through the rules, left to right. Ada watches team_web's issues, and the read rule includes teammate: "team.members.user.auth". First, once per run, the server finds Ada's teams: it walks the role path backwards from her auth row through the indexes, to her member rows and their teams, here the set team_web. Second, the query finds its 500 rows on the index, as any query would. Third, the row rule. Normally each row costs one step, issue to its team, and a lookup in Ada's set. Here the query itself is filtered to team_web, so the answer is the same for every row and is asked once, not 500 times. Fourth, field rules apply as fields are read: notes is readable by its owner only, so Ada gets notes on her own issues and not on the others. Then the result goes to her screen. The dashed line is what makes it live: the membership rows the rule read go into the query's read set, so if Ada leaves the team, or joins another, the query re-runs and her result changes with it. Rules resolve lazily, only the roles the rule names, and each decision is cached per caller and row until the data changes. Two other places run the same rules on the server: a write is checked before it commits, against the row as it is now, so a write cannot grant itself the role it needs; and the live stream of row changes is filtered once per signature, which is the 1,000-subscriber slide. The device runs the same functions, but nothing there is trusted: its cache only holds what the server sent. One guard: a run shared between many callers that meets a row whose rule answers per person fails rather than answering for everyone. Numbers: a write on one team re-ran one shared run for its 50 members in 2.57 ms.</aside>
 </section>
