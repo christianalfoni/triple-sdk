@@ -19,6 +19,8 @@ import {
   overlapsReadSet,
   Query,
   readSetFromCovered,
+  applyResultPatch,
+  resultSplices,
   wireHash,
   type SealedReadSet,
 } from "../sdk/shared/fnquery.ts";
@@ -2326,6 +2328,44 @@ async function testWarm(server: TripleServer): Promise<void> {
   restored.disconnect();
 }
 
+/**
+ * A list result's patch is several splices: a row leaving the top of a board
+ * while another comes in at the bottom is two small ones, not every row in
+ * between. Random edits: the patch always rebuilds the new list.
+ */
+function testResultSplices(): void {
+  console.log("\nA list result's patch: the rows that changed, wherever they are");
+  const board = Array.from({ length: 50 }, (_, index) => `row ${index}`);
+  const next = board.slice();
+  next.splice(3, 1);
+  next.push("new row");
+  const splices = resultSplices(board, next);
+  check("a row out at the top and one in at the bottom are two splices", JSON.stringify(splices) === JSON.stringify([{ at: 3, remove: 1, insert: 0 }, { at: 50, remove: 0, insert: 1 }]), JSON.stringify(splices));
+  let seed = 7;
+  const random = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  let wrong = 0;
+  for (let trial = 0; trial < 5000; trial++) {
+    const before = Array.from({ length: Math.floor(random() * 60) }, (_, index) => `r${index}`);
+    const after = before.slice();
+    for (let edit = Math.floor(random() * 10); edit > 0; edit--) {
+      const roll = random();
+      if (roll < 0.33 && after.length > 0) after.splice(Math.floor(random() * after.length), 1);
+      else if (roll < 0.66) after.splice(Math.floor(random() * (after.length + 1)), 0, `new ${trial} ${edit}`);
+      else if (after.length > 0) after[Math.floor(random() * after.length)] = `changed ${trial} ${edit}`;
+    }
+    const found = resultSplices(before, after);
+    if (!found) continue;
+    let shift = 0;
+    const patch = found.map((splice) => {
+      const from = splice.at + shift;
+      shift += splice.insert - splice.remove;
+      return { at: splice.at, remove: splice.remove, insert: after.slice(from, from + splice.insert) };
+    });
+    if (JSON.stringify(applyResultPatch(before, patch)) !== JSON.stringify(after)) wrong++;
+  }
+  check("5,000 random edits: every patch rebuilds the new list", wrong === 0, `${wrong} wrong`);
+}
+
 async function testSchemaChange(): Promise<void> {
   const Evolved = Schema.configure();
   const Who = Evolved.from({ name: Schema.string() });
@@ -2554,6 +2594,7 @@ async function testPersistence(server: TripleServer): Promise<void> {
   check("the kept triple is visible before any resync", moved.snapshot().some((triple) => triple[2] === "stale"));
   moved.disconnect();
 
+  testResultSplices();
   await testSchemaChange();
   await testUnreadableResync();
 

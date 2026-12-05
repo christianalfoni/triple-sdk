@@ -84,6 +84,8 @@ type Person = {
   seq: number;
   random: () => number;
   offline: boolean;
+  /** When it last came online: earlier writes reach it as catch-up, not live. */
+  onlineSince: number;
 };
 
 const members = teamMembers();
@@ -110,7 +112,9 @@ function onUpdate(person: Person, view: View): void {
     // The first answer is what was already there, not something arriving.
     if (first) continue;
     const stamped = readStamp(title);
-    if (stamped && !stamped.writer.startsWith(person.tag)) sample(visible[view.kind], Date.now() - stamped.at);
+    // A write made while this client was away arrives as catch-up when it
+    // reconnects: the storm's recovery measures that, not write-to-visible.
+    if (stamped && !stamped.writer.startsWith(person.tag) && stamped.at >= person.onlineSince) sample(visible[view.kind], Date.now() - stamped.at);
   }
   if (seen.size > 5000) seen.clear();
 }
@@ -201,6 +205,7 @@ async function act(person: Person): Promise<void> {
     person.app.goOffline();
     await sleep(3000 + person.random() * 7000);
     person.app.goOnline();
+    person.onlineSince = Date.now();
     person.offline = false;
     return;
   }
@@ -235,6 +240,7 @@ await Promise.all(
       seq: 0,
       random,
       offline: false,
+      onlineSince: Date.now(),
     };
     person.app = startClient({ url: SERVER, actor: authId(user), onUpdate: (view) => onUpdate(person, view) });
     people.push(person);
@@ -263,7 +269,10 @@ void (async () => {
   await Promise.all(
     people.map(async (person) => {
       await sleep(Math.random() * 1000);
-      if (!person.offline) person.app.goOnline();
+      if (!person.offline) {
+        person.app.goOnline();
+        person.onlineSince = Date.now();
+      }
     }),
   );
   const deadline = dropped + 15_000;

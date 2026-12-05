@@ -22,6 +22,9 @@
 import { TripleClient } from "../sdk/client/index.ts";
 import { WebSocketTransport } from "../sdk/client/transport.ts";
 import { TripleServer } from "../sdk/server/server.ts";
+import { SqliteStorage } from "../sdk/server/sqlite.ts";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { listenTripleSockets } from "../sdk/server/ws.ts";
 import { canonicalJson, defineRegistry, executeFunctionQuery, Query } from "../sdk/shared/fnquery.ts";
 import type { StreamMessage } from "../sdk/shared/protocol.ts";
@@ -478,7 +481,10 @@ async function runPhase(phase: "open" | "ruled", seed: number, steps: number): P
   // Odd seeds list owner first, even seeds teammate first.
   const built = makeApp(phase === "ruled", seed % 2 === 0);
   const query = makeQuery(built.app);
-  const server = new TripleServer({ app: built.app, queries: defineRegistry({ [query.hash]: query }) });
+  // QUERIES_SQLITE=1: on SQLite, as in production, where caches keep what
+  // the store's write journal says no write has touched.
+  const storage = process.env.QUERIES_SQLITE ? new SqliteStorage(join(tmpdir(), `queries-${process.pid}-${phase}-${seed}.db`)) : undefined;
+  const server = new TripleServer({ app: built.app, queries: defineRegistry({ [query.hash]: query }), ...(storage ? { storage } : {}) });
   const model: Model = { issues: new Map(), teams: new Map(), members: new Map(), users: new Map(), admins: new Set() };
   seedData(r, built, server, model, 40);
 

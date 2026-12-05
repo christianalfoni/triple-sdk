@@ -38,7 +38,7 @@ import {
   encodedInRange,
   executeFunctionQuery,
   hashResult,
-  resultSplice,
+  resultSplices,
   parseWireHash,
   keyAV,
   keyAVA,
@@ -91,6 +91,8 @@ type Sub = {
 };
 
 type Exec = {
+  /** The read set the last update sent carried: an update with the same one leaves it out. */
+  sentCover?: string;
   id: string;
   /** A short number for the run, sent with every message (`FnUpdateMessage.run`). */
   seq: number;
@@ -139,9 +141,6 @@ type Exec = {
   /** Full reset for a fresh watch. Reused until the execution changes. */
   snapshot?: { message: FnResultMessage; bytes: number };
 };
-
-/** Temporary: which keys wake which queries. */
-export const DEBUG_KEYS: Map<string, number> | undefined = process.env.SIM_DEBUG_KEYS ? new Map() : undefined;
 
 const emptyRegistry: QueryRegistry = { get: () => undefined };
 
@@ -851,7 +850,12 @@ export class FunctionQueryHost {
             ...(resultChanged ? resultChange(previousJson, previousElements, out) : {}),
             ...(factsChanged ? { added: diff.added, removed: diff.removed } : {}),
           };
-    this.#deliverAll(exec, message);
+    // A board's read set is a few KB of keys and rarely changes: sent on
+    // every update, it was most of each update's bytes.
+    const cover = message.covered ? `${message.covered.join("\n")}\n\n${message.exact?.join("\n") ?? ""}` : undefined;
+    const sameCover = cover !== undefined && cover === exec.sentCover;
+    if (cover !== undefined) exec.sentCover = cover;
+    this.#deliverAll(exec, message, undefined, sameCover);
     await this.#rehome(exec, movers, version);
   }
 
@@ -1020,11 +1024,6 @@ export class FunctionQueryHost {
     if (!set) return;
     for (const exec of set) {
       if (hiddenTo !== undefined && exec.hidden?.has(hiddenTo)) continue;
-      if (DEBUG_KEYS && !out.has(exec)) {
-        const kind = key.split("\u0000").slice(0, 2).join(" ");
-        const k = `${exec.hash.slice(0, 8)} ${kind}`;
-        DEBUG_KEYS.set(k, (DEBUG_KEYS.get(k) ?? 0) + 1);
-      }
       out.add(exec);
     }
   }
@@ -1456,10 +1455,13 @@ export class FunctionQueryHost {
    * One JSON string for every subscriber of this execution. The transport
    * writes that string; it does not encode the message again per socket.
    */
-  #deliverAll(exec: Exec, message: FnUpdateMessage, only?: Id): void {
+  #deliverAll(exec: Exec, full: FnUpdateMessage, only?: Id, sameCover = false): void {
     const profiling = profileOn();
     const targets: Id[] = only ? [only] : [...exec.actors.keys()];
     const subKey = `${exec.query.hash}\u0000${exec.argsKey}`;
+    // Without the read set when it is the one the last update carried: a
+    // connection on this run has it. One that connects later is sent `full`.
+    const message = sameCover ? withoutCover(full) : full;
     // A patch goes to connections that apply patches; the rest get the whole
     // result, as before.
     const whole: FnUpdateMessage | undefined = message.patch ? withoutPatch(message, exec.result) : undefined;
@@ -1480,7 +1482,7 @@ export class FunctionQueryHost {
     for (const actor of targets) {
       const sends = this.#sends.get(actor);
       if (!sends || sends.size === 0) {
-        this.#latest.set(`${actor}\u0000${exec.id}`, whole ?? message);
+        this.#latest.set(`${actor}\u0000${exec.id}`, full.patch ? withoutPatch(full, exec.result) : full);
         continue;
       }
       for (const send of sends) {
@@ -1694,6 +1696,12 @@ const FACT_HISTORY = 8;
 
 const NO_CHANGE = { added: [] as Triple[], removed: [] as Triple[] };
 
+/** The same update without its read set: the receiver keeps the one it has. */
+function withoutCover(message: FnUpdateMessage): FnUpdateMessage {
+  const { covered: _covered, exact: _exact, ...rest } = message;
+  return rest;
+}
+
 /** The same update with the whole result instead of a patch. */
 function withoutPatch(message: FnUpdateMessage, result: unknown): FnUpdateMessage {
   const { patch: _patch, ...rest } = message;
@@ -1724,11 +1732,21 @@ function resultChange(
   out: { result: unknown; resultJson: string; elements?: string[] },
 ): { result: unknown } | { patch: NonNullable<FnUpdateMessage["patch"]> } {
   if (!previousElements || !out.elements || !Array.isArray(out.result)) return { result: out.result };
-  const { at, remove, insert } = resultSplice(previousElements, out.elements);
+  const splices = resultSplices(previousElements, out.elements);
+  if (!splices) return { result: out.result };
+  // Inserted rows are taken from the new list in order: each splice's rows
+  // follow the rows kept before it.
   let bytes = 0;
-  for (let i = at; i < at + insert; i++) bytes += out.elements[i]!.length + 1;
+  let shift = 0;
+  const sent: { at: number; remove: number; insert: unknown[] }[] = [];
+  for (const splice of splices) {
+    const from = splice.at + shift;
+    for (let i = from; i < from + splice.insert; i++) bytes += out.elements[i]!.length + 1;
+    sent.push({ at: splice.at, remove: splice.remove, insert: out.result.slice(from, from + splice.insert) });
+    shift += splice.insert - splice.remove;
+  }
   if (bytes * 2 > out.resultJson.length) return { result: out.result };
-  return { patch: { base: hashResult(previousJson), at, remove, insert: out.result.slice(at, at + insert) } };
+  return { patch: { base: hashResult(previousJson), splices: sent } };
 }
 
 /** The net change across consecutive versions: a triple added then removed is neither. */

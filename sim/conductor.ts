@@ -36,7 +36,7 @@ type ServerReport = {
   commitsTotal: number;
   stats: { runs: number; matched: number; delivered: number; bytes: number; failed?: number; skipped?: number; forced?: number };
   phases?: Record<string, number>;
-  byQuery?: Record<string, { woke: number; reruns: number; ms: number; changed: number }>;
+  byQuery?: Record<string, { woke: number; reruns: number; ms: number; changed: number; sent?: number; sentBytes?: number; whole?: number }>;
   unhandled?: Record<string, number>;
   sharing: { watches: number; runs: number; groups: number; twins: number; alike: number };
   churn: { joined: number; left: number };
@@ -141,7 +141,8 @@ function finish(problem?: string): void {
   const checkMismatches = gens.reduce((sum, report) => sum + report.check.mismatchCount, 0);
   const compared = gens.reduce((sum, report) => sum + report.check.compared, 0);
   verdicts.push({ check: "clients show the server's answer (final check)", value: `${checkMismatches} of ${compared}`, limit: "0", pass: checkMismatches === 0 && compared > 0 && gens.length === GENS });
-  const longestStall = Math.max(0, ...(server?.stalls.map((stall) => stall.ms) ?? []), ...(server?.seconds.map((second) => second.lagMax) ?? []));
+  // From the start on: the seed and start-up are not the run.
+  const longestStall = Math.max(0, ...(server?.stalls.filter((stall) => startAt === undefined || stall.at >= startAt).map((stall) => stall.ms) ?? []), ...(server?.seconds.filter((second) => second.t >= 0).map((second) => second.lagMax) ?? []));
   verdicts.push({ check: "longest server stall", value: ms(longestStall), limit: `< ${LIMITS.stallMs} ms`, pass: server !== undefined && longestStall < LIMITS.stallMs });
   const listP99 = percentile(merge((report) => report.visible.board ?? []).map(([, value]) => value), 99);
   verdicts.push({ check: "write-to-visible p99, team board", value: ms(listP99), limit: `< ${LIMITS.listP99Ms} ms`, pass: listP99 < LIMITS.listP99Ms });
@@ -223,9 +224,11 @@ function finish(problem?: string): void {
 
     const byQuery = Object.entries(server.byQuery ?? {});
     if (byQuery.length > 0) {
-      lines.push("Re-runs after writes, by query:", "", "| query | re-runs | changed | total ms | ms each |", "| --- | ---: | ---: | ---: | ---: |");
+      lines.push("Re-runs after writes, by query:", "", "| query | re-runs | changed | total ms | ms each | updates sent | of them whole | MB sent | KB each |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
       for (const [name, entry] of byQuery.sort((a, b) => b[1].ms - a[1].ms)) {
-        lines.push(`| ${name} | ${entry.reruns} | ${entry.changed} | ${Math.round(entry.ms)} | ${(entry.ms / Math.max(1, entry.reruns)).toFixed(1)} |`);
+        const sent = entry.sent ?? 0;
+        const bytes = entry.sentBytes ?? 0;
+        lines.push(`| ${name} | ${entry.reruns} | ${entry.changed} | ${Math.round(entry.ms)} | ${(entry.ms / Math.max(1, entry.reruns)).toFixed(1)} | ${sent} | ${entry.whole ?? 0} | ${(bytes / 1e6).toFixed(1)} | ${(bytes / Math.max(1, sent) / 1024).toFixed(1)} |`);
       }
       lines.push("");
     }

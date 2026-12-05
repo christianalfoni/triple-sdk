@@ -1828,7 +1828,14 @@ class QueryDb {
     for (const equality of keyEqualities) this.log.noteEquality(equality.predicate, equality.encoded);
     const rows: EntityRow<E>[] = [];
     const returned: string[] = [];
-    const uniform = this.#uniformGrant(entity, equalities, idList);
+    // A nested ref resolved to its row (`owner: { auth }` → user_7) is an
+    // equality for this too.
+    const known = new Set(equalities.map((equality) => `${equality.predicate}\u0000${equality.encoded}`));
+    const uniform = this.#uniformGrant(
+      entity,
+      [...equalities, ...keyEqualities.filter((equality) => !known.has(`${equality.predicate}\u0000${equality.encoded}`))],
+      idList,
+    );
     if (uniform === false) return [];
     // A row field read is scoped by the keys: `title` on the rows of team_7.
     for (const id of idList) this.log.scoped.set(id, keyEqualities);
@@ -2603,29 +2610,114 @@ export async function executeFunctionQuery(options: {
   };
 }
 
+/** One change to a list result: at `at` in the previous list, `remove` rows go and `insert` come in. */
+export type ResultSplice = { at: number; remove: number; insert: number };
+
+/** Past this many rows added or removed, a list result is sent whole. */
+const MAX_EDITS = 16;
+
 /**
- * The span of an array result that changed between two runs, from each
- * element's canonical JSON: the rows before the first difference and after the
- * last one stay. `at` is where to splice, `remove` how many old rows go,
- * `insert` how many new rows come in from `next`.
+ * The changes between two list results, from each element's canonical JSON,
+ * as splices on the previous list in order (Myers' diff). One splice covering
+ * everything from the first change to the last made a board whose row left at
+ * the top while another came in at the bottom resend nearly every row.
+ * Undefined past `MAX_EDITS` rows added or removed.
  */
-export function resultSplice(prev: readonly string[], next: readonly string[]): { at: number; remove: number; insert: number } {
-  let at = 0;
-  const shortest = Math.min(prev.length, next.length);
-  while (at < shortest && prev[at] === next[at]) at++;
-  let tail = 0;
-  while (tail < shortest - at && prev[prev.length - 1 - tail] === next[next.length - 1 - tail]) tail++;
-  return { at, remove: prev.length - at - tail, insert: next.length - at - tail };
+export function resultSplices(prev: readonly string[], next: readonly string[]): ResultSplice[] | undefined {
+  const n = prev.length;
+  const m = next.length;
+  const max = Math.min(n + m, MAX_EDITS);
+  const offset = max + 1;
+  const v = new Int32Array(2 * offset + 1);
+  const trace: Int32Array[] = [];
+  let found = -1;
+  for (let d = 0; d <= max && found < 0; d++) {
+    trace.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[offset + k - 1]! < v[offset + k + 1]!) ? v[offset + k + 1]! : v[offset + k - 1]! + 1;
+      let y = x - k;
+      while (x < n && y < m && prev[x] === next[y]) {
+        x++;
+        y++;
+      }
+      v[offset + k] = x;
+      if (x >= n && y >= m) {
+        found = d;
+        break;
+      }
+    }
+  }
+  if (found < 0) return undefined;
+  // Walk back: each step removed a previous row or inserted a next one.
+  const removed: boolean[] = new Array(n).fill(false);
+  const inserted: boolean[] = new Array(m).fill(false);
+  let x = n;
+  let y = m;
+  for (let d = found; d > 0; d--) {
+    const before = trace[d]!;
+    const k = x - y;
+    const down = k === -d || (k !== d && before[offset + k - 1]! < before[offset + k + 1]!);
+    const prevK = down ? k + 1 : k - 1;
+    const prevX = before[offset + prevK]!;
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      x--;
+      y--;
+    }
+    if (down) inserted[prevY] = true;
+    else removed[prevX] = true;
+    x = prevX;
+    y = prevY;
+  }
+  // Runs of removed and inserted rows between kept ones become splices.
+  const splices: ResultSplice[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if ((i < n && removed[i]) || (j < m && inserted[j])) {
+      const at = i;
+      let remove = 0;
+      let insert = 0;
+      while (i < n && removed[i]) {
+        i++;
+        remove++;
+      }
+      while (j < m && inserted[j]) {
+        j++;
+        insert++;
+      }
+      while (i < n && removed[i]) {
+        i++;
+        remove++;
+      }
+      const last = splices[splices.length - 1];
+      if (last && last.at + last.remove === at) {
+        last.remove += remove;
+        last.insert += insert;
+      } else {
+        splices.push({ at, remove, insert });
+      }
+      continue;
+    }
+    i++;
+    j++;
+  }
+  return splices;
 }
 
 /**
  * Apply a row patch to the previous result. The caller checks the hash of
  * what comes out against the message's `resultHash`.
  */
-export function applyResultPatch(prev: unknown, patch: { at: number; remove: number; insert: unknown[] }): unknown[] | undefined {
-  if (!Array.isArray(prev) || patch.at > prev.length || patch.at + patch.remove > prev.length) return undefined;
+export function applyResultPatch(prev: unknown, splices: readonly { at: number; remove: number; insert: unknown[] }[]): unknown[] | undefined {
+  if (!Array.isArray(prev)) return undefined;
   const next = prev.slice();
-  next.splice(patch.at, patch.remove, ...patch.insert);
+  // From the last: each splice's `at` is a position in the previous list.
+  for (let index = splices.length - 1; index >= 0; index--) {
+    const splice = splices[index]!;
+    if (splice.at > prev.length || splice.at + splice.remove > prev.length) return undefined;
+    next.splice(splice.at, splice.remove, ...splice.insert);
+  }
   return next;
 }
 

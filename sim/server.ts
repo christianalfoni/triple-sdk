@@ -89,7 +89,13 @@ const server = createAppServer(storage);
 // Through the inspect hook, as a tool would, set after construction.
 const names = new Map<string, string>();
 for (const [name, fn] of Object.entries(appQueries)) names.set((fn as { hash: string }).hash, name);
-const byQuery = new Map<string, { woke: number; reruns: number; ms: number; changed: number }>();
+type QueryCounts = { woke: number; reruns: number; ms: number; changed: number; sent: number; sentBytes: number; whole: number };
+const byQuery = new Map<string, QueryCounts>();
+const countsOf = (hash: string): QueryCounts => {
+  let entry = byQuery.get(hash);
+  if (!entry) byQuery.set(hash, (entry = { woke: 0, reruns: 0, ms: 0, changed: 0, sent: 0, sentBytes: 0, whole: 0 }));
+  return entry;
+};
 /** The last version delivered to each person, per query and args: to tell "never sent" from "not applied". */
 const lastSent = new Map<string, number>();
 // SIM_TRACE_ACTOR=$Auth_u292: log what happens to one person's watches.
@@ -112,13 +118,16 @@ server.functions.inspect = (event) => {
     const argsKey = event.execution.split("\u0000")[1] ?? "";
     const key = `${event.actor}\u0000${names.get(event.hash) ?? event.hash}\u0000${argsKey}`;
     if ((lastSent.get(key) ?? -1) < event.version) lastSent.set(key, event.version);
+    const entry = countsOf(event.hash);
+    entry.sent++;
+    entry.sentBytes += event.bytes;
+    if (event.kind === "whole") entry.whole++;
   }
   if (event.type === "rerun") {
-    const entry = byQuery.get(event.hash) ?? { woke: 0, reruns: 0, ms: 0, changed: 0 };
+    const entry = countsOf(event.hash);
     entry.reruns++;
     entry.ms += event.ms;
     if (event.changed) entry.changed++;
-    byQuery.set(event.hash, entry);
   }
 };
 
@@ -280,7 +289,6 @@ const finalAudit = {
   orphanCount: 0,
   orphans: [] as string[],
   runVersion: {} as Record<string, number>,
-  sampleKeys: [] as string[],
 };
 void (async () => {
   await sleepUntil(at(TIMELINE.quiesce) + 5000);
@@ -310,10 +318,6 @@ void (async () => {
     }
   }
   finalAudit.orphanCount = orphans;
-  finalAudit.sampleKeys = state.executions
-    .filter((run) => names.get(run.hash) === "myIssues")
-    .slice(0, 3)
-    .map((run) => `${Object.keys(run.actors).join(",")} widened=${run.widened} ${run.keys.length} keys: ${run.keys.slice(0, 30).map((key) => key.replace(/\u0000/g, " ")).join(" | ")}`);
   // Each person's run version per view, to set against what was sent them.
   for (const run of state.executions) {
     for (const actor of Object.keys(run.actors)) {
@@ -321,8 +325,6 @@ void (async () => {
     }
   }
   console.log(`sim server: ${orphans} watches with no run carrying their person`);
-  const { DEBUG_KEYS } = await import("../packages/sdk/src/sdk/server/fnquery.ts");
-  if (DEBUG_KEYS) console.log("sim server: wake keys", JSON.stringify([...DEBUG_KEYS].sort((a, b) => b[1] - a[1]).slice(0, 15)));
 })();
 
 // ---- the end ------------------------------------------------------------------------------------

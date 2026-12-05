@@ -133,7 +133,8 @@ export type FnUpdateMessage = {
    * result whose hash is `base`. The client splices `insert` in at `at` after
    * removing `remove` rows, and checks the outcome against `resultHash`.
    */
-  patch?: { base: string; at: number; remove: number; insert: unknown[] };
+  /** The rows that changed: splices on the previous result, each `at` a position in it. */
+  patch?: { base: string; splices: { at: number; remove: number; insert: unknown[] }[] };
   covered?: string[];
   /** With a widened read set: the keys as read, which is what the client now holds. */
   exact?: string[];

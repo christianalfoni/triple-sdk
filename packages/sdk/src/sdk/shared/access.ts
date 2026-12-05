@@ -12,6 +12,7 @@
  * key: it filters the real row, and it is never tried against a blank one.
  */
 
+import { writtenBetween } from "./journal.ts";
 import { AUTH_ENTITY, callerAuth, type AuthSnap } from "./auth.ts";
 import { keyAV, keyEA } from "./fnquery.ts";
 import {
@@ -425,8 +426,11 @@ export function uniformAccess(
   //    `where({ team })` under `team.members.user.auth`: every row has that
   //    team, so the answer is whether it is one of the caller's teams, which
   //    the access class already tracks.
-  // A direct role (`owner.auth`) is left to the rows: its answer rides on a
-  // read (`user/auth`) this shortcut would not record.
+  //  - a direct role whose first hop is the equality being found, as in
+  //    `where({ owner: user_7 })` under `owner.auth`: every row has that
+  //    owner, so the answer is whether user_7 is the caller, one question.
+  //    Only where questions are recorded: its answer rides on a read
+  //    (`user/auth`) that is the question's, not the run's.
   const holdsForAll = (name: string): boolean => {
     const path = roles[name];
     if (path === undefined) return false;
@@ -449,6 +453,16 @@ export function uniformAccess(
     if (!auth?._id) return false;
     const manyAt = compiled.steps.findIndex((step) => step.kind === "many");
     const first = compiled.steps[0];
+    if (manyAt === -1 && facts && first && first.kind === "ref") {
+      const equality = equalities.find((entry) => entry.predicate === first.predicate);
+      if (!equality || !equality.encoded.startsWith("r:")) return false;
+      const target = equality.encoded.slice(2);
+      const rest: CompiledPath = { ...compiled, steps: compiled.steps.slice(1) };
+      const base = (store as Readable & { base?: Readable }).base ?? store;
+      const held = holdsForward(base, rest, auth._id, target);
+      noteDirect(facts, rest, `${entityName(entity)}.${name}`, target, held);
+      return held;
+    }
     if (manyAt !== 1 || !first || first.kind !== "ref") return false;
     const equality = equalities.find((entry) => entry.predicate === first.predicate);
     if (!equality || !equality.encoded.startsWith("r:")) return false;
@@ -911,7 +925,14 @@ function refIds(store: Readable, subject: Id, predicate: string): string[] {
   const now = known.version ?? known.revision;
   if (now === undefined) return readRefIds(store, subject, predicate);
   let cache = refCache.get(base);
-  if (!cache || cache.generation !== now) refCache.set(base, (cache = { generation: now, refs: new Map() }));
+  if (!cache) refCache.set(base, (cache = { generation: now, refs: new Map() }));
+  else if (cache.generation !== now) {
+    // Only what the store wrote since is stale, when its journal says what that was.
+    const written = writtenBetween(base, cache.generation, now);
+    if (!written || written.length > 10_000) cache.refs.clear();
+    else for (const [writtenSubject, writtenPredicate] of written) cache.refs.delete(`${writtenSubject}\u0000${writtenPredicate}`);
+    cache.generation = now;
+  }
   const key = `${subject}\u0000${predicate}`;
   const hit = cache.refs.get(key);
   if (hit) {

@@ -90,6 +90,8 @@ export class FunctionLive<Result> {
   }
   /** Keys the server said this sync covers. */
   syncedKeys: string[] = [];
+  /** The read set the server last sent; an update without one keeps it. */
+  #cover: { covered: string[]; exact: boolean } | undefined;
   /** Point keys currently indexed for local invalidation. */
   indexedKeys: string[] = [];
   cursor: number | undefined;
@@ -187,7 +189,7 @@ export class FunctionLive<Result> {
       // checked against the result's hash; anything off, and the watch reloads
       // for the whole result.
       const next = this.#serverJson !== undefined && hashResult(this.#serverJson) === message.patch.base
-        ? applyResultPatch(this.#serverResult, message.patch)
+        ? applyResultPatch(this.#serverResult, message.patch.splices)
         : undefined;
       let nextJson: string | undefined;
       try {
@@ -232,8 +234,9 @@ export class FunctionLive<Result> {
     // find it out: on a large list that re-run, on every update, was most of
     // what a client spent. Only an optimistic write it overlaps needs the
     // local run, to keep that write applied.
-    if (message.result !== undefined && message.covered !== undefined) {
-      const read = readSetFromCovered(message.covered, message.exact !== undefined);
+    const cover = message.covered !== undefined ? { covered: message.covered, exact: message.exact !== undefined } : this.#cover;
+    if (message.result !== undefined && cover !== undefined) {
+      const read = readSetFromCovered(cover.covered, cover.exact);
       if (!this.#host.pendingOverlaps(read)) {
         this.#read = read;
         this.#host.reindex(this, read);
@@ -402,6 +405,7 @@ export class FunctionLive<Result> {
     this.#host.applySync(this, message);
     this.cursor = message.cursor;
     if (message.covered) {
+      this.#cover = { covered: message.covered, exact: message.exact !== undefined };
       // A widened read set wakes on whole attributes, which says nothing about
       // which rows are here. The exact keys, when sent, are what is held.
       this.syncedKeys = message.exact ?? message.covered;

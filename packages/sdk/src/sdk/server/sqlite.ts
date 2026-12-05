@@ -29,6 +29,7 @@
  * the log across a server restart instead of resyncing from scratch.
  */
 
+import { journalWrite } from "../shared/journal.ts";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { closeSync, fdatasync, fdatasyncSync, openSync } from "node:fs";
 import { Worker } from "node:worker_threads";
@@ -299,6 +300,7 @@ export class SqliteStorage implements StorageAdapter {
       const wrote = performance.now();
       this.#db.exec("COMMIT");
       this.#version = version;
+      for (const entry of out) if (entry) journalWrite(this, entry.version, entry.delta);
       if (options?.defer) this.#unsynced = true;
       else this.#syncNow();
       tracePhase("wal", performance.now() - wrote);
