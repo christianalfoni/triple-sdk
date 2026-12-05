@@ -30,10 +30,14 @@ const who = (actor: string) => NAMES[actor] ?? actor;
 
 type Live<T> = { data: T | undefined; status: string };
 
-function useLive<T>(open: () => { data: T | undefined; status: string; subscribe(listener: () => void): () => void; close(): void }, deps: unknown[]): Live<T> {
+function useLive<T>(open: () => { data: T | undefined; status: string; subscribe(listener: () => void): () => void; close(): void } | null, deps: unknown[]): Live<T> {
   const [state, setState] = useState<Live<T>>({ data: undefined, status: "loading" });
   useEffect(() => {
     const live = open();
+    if (!live) {
+      setState({ data: undefined, status: "—" });
+      return;
+    }
     const update = () => setState({ data: live.data, status: live.status });
     const stop = live.subscribe(update);
     // The status changes without new data (local → confirmed), so look again now and then.
@@ -69,7 +73,7 @@ function UserPane({ person }: { person: Person }) {
   );
   const mine = useLive<{ _id: string; title: string; status: string }[]>(() => client.watch(myIssues, {}) as never, [client]);
   const detail = useLive<{ title: string; status: string; notes: string | null } | null>(
-    () => client.watch(issueDetail, { id: selected ?? "issue_none" }) as never,
+    () => (selected ? (client.watch(issueDetail, { id: selected }) as never) : null),
     [client, selected],
   );
 
@@ -174,7 +178,7 @@ type State = InspectState & { names: Record<string, string> };
 function Inspector() {
   const [events, setEvents] = useState<InspectEvent[]>([]);
   const [state, setState] = useState<State | undefined>();
-  const [tab, setTab] = useState<"writes" | "runs" | "store" | "connections">("writes");
+  const [tab, setTab] = useState<"store" | "connections" | "queries" | "writes">("store");
   const [order, setOrder] = useState<"eav" | "ave">("eav");
   const [filter, setFilter] = useState("");
   const refresh = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -216,6 +220,17 @@ function Inspector() {
     }
     return [...byVersion.entries()].filter(([, entry]) => entry.commit).sort((a, b) => b[0] - a[0]);
   }, [events]);
+  const queries = useMemo(() => {
+    const groups = new Map<string, { hash: string; args: Record<string, unknown>; runs: NonNullable<typeof state>["executions"] }>();
+    for (const execution of state?.executions ?? []) {
+      const key = `${execution.hash}\u0000${JSON.stringify(execution.args)}`;
+      let group = groups.get(key);
+      if (!group) groups.set(key, (group = { hash: execution.hash, args: execution.args, runs: [] }));
+      group.runs.push(execution);
+    }
+    return [...groups.values()].sort((a, b) => fn(a.hash).localeCompare(fn(b.hash)) || JSON.stringify(a.args).localeCompare(JSON.stringify(b.args)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state]);
   const latest = writes[0]?.[1].commit;
   const fresh = new Set(latest && latest.type === "commit" ? latest.added.map((triple) => JSON.stringify(triple)) : []);
 
@@ -230,10 +245,10 @@ function Inspector() {
       <header>
         <div className="brand">Server</div>
         <nav>
-          {(["writes", "runs", "store", "connections"] as const).map((name) => (
+          {(["store", "connections", "queries", "writes"] as const).map((name) => (
             <button key={name} className={tab === name ? "on" : ""} onClick={() => setTab(name)}>
               {name}
-              {name === "runs" ? ` ${state?.executions.length ?? 0}` : name === "store" ? ` ${state?.triples.length ?? 0}` : name === "connections" ? ` ${state?.connections.length ?? 0}` : ""}
+              {name === "queries" ? ` ${queries.length}` : name === "store" ? ` ${state?.triples.length ?? 0}` : name === "connections" ? ` ${state?.connections.length ?? 0}` : ""}
             </button>
           ))}
         </nav>
@@ -282,23 +297,41 @@ function Inspector() {
         </div>
       ) : null}
 
-      {tab === "runs" ? (
+      {tab === "queries" ? (
         <div className="scroll">
-          {(state?.executions ?? []).map((execution) => (
-            <div className="run" key={execution.id}>
-              <div className="rhead">
-                <b>{fn(execution.hash)}</b>({JSON.stringify(execution.args) === "{}" ? "" : JSON.stringify(execution.args)})
-                <span className="shared">shared by {Object.entries(execution.actors).map(([actor, count]) => `${who(actor)}${count > 1 ? ` ×${count}` : ""}`).join(", ")}</span>
-              </div>
-              <div className="kv"><span>access</span><code>{execution.accessKey || "(none)"}</code></div>
-              <div className="kv"><span>result</span><code>{execution.resultBytes} B at v{execution.version}</code></div>
-              <div className="kv top"><span>read set</span>
-                <div>{execution.keys.map((key) => <div key={key} className="key">{key}</div>)}
-                  {execution.ranges.map((range, index) => <div key={`g${index}`} className="key">{range.predicate} range</div>)}
+          {queries.length === 0 ? <div className="empty">No query is being watched.</div> : null}
+          {queries.map((query) => {
+            const users = query.runs.flatMap((run) => Object.keys(run.actors));
+            return (
+              <div className="run" key={`${query.hash}${JSON.stringify(query.args)}`}>
+                <div className="rhead">
+                  <b>{fn(query.hash)}</b>({JSON.stringify(query.args) === "{}" ? "" : JSON.stringify(query.args)})
                 </div>
+                <div className="users">
+                  <span className="label">used by</span>
+                  {users.map((actor) => <span key={actor} className="who">{who(actor)}</span>)}
+                </div>
+                <div className="runs-note">
+                  {query.runs.length === 1
+                    ? users.length > 1 ? "one run on the server, shared" : "one run on the server"
+                    : `${query.runs.length} runs on the server, one per person`}
+                </div>
+                {query.runs.map((run) => (
+                  <details key={run.id} className="runbox">
+                    <summary>
+                      run for {Object.keys(run.actors).map(who).join(", ")} · {run.resultBytes} B · v{run.version}
+                    </summary>
+                    <div className="kv"><span>access</span><code>{run.accessKey || "(none)"}</code></div>
+                    <div className="kv top"><span>read set</span>
+                      <div>{run.keys.map((key) => <div key={key} className="key">{key}</div>)}
+                        {run.ranges.map((range, index) => <div key={`g${index}`} className="key">{range.predicate} range</div>)}
+                      </div>
+                    </div>
+                  </details>
+                ))}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : null}
 

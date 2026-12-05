@@ -86,3 +86,12 @@ input { font: inherit; }
 .triples th { text-align: left; color: #9AA6BB; font-weight: 400; padding: 4px 8px; border-bottom: 1px solid #262E3F; position: sticky; top: 0; background: #11151E; }
 .triples td { padding: 3px 8px; border-bottom: 1px solid #1C2330; }
 .triples tr.fresh td { background: rgba(232, 137, 42, 0.22); }
+
+.users { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
+.users .label { width: 72px; font: 12.5px var(--mono); color: var(--amber); }
+.who { background: #1E2738; border: 1px solid #2F3A52; border-radius: 999px; padding: 1px 10px; font-size: 13px; }
+.runs-note { font-size: 12.5px; color: #9AA6BB; margin: 2px 0 6px 78px; }
+.runbox { margin-left: 78px; font-size: 12.5px; color: #C9D2E1; }
+.runbox summary { cursor: pointer; color: #9AA6BB; padding: 2px 0; }
+.runbox[open] summary { margin-bottom: 4px; }
+.empty { color: #9AA6BB; font-size: 13px; }
