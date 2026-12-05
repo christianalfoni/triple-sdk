@@ -43,7 +43,7 @@ import {
   type EntityDef,
   type ReadGuarded,
 } from "./schema.ts";
-import { fieldReadable, uniformAccess } from "./access.ts";
+import { fieldReadable, uniformAccess, type PerCallerNote } from "./access.ts";
 import { callerAuth } from "./auth.ts";
 import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
 import type { EntityResult, ValueOfField } from "./query.ts";
@@ -996,6 +996,8 @@ export interface Db {
 
 export type FnAccess = {
   canSee?(subject: Id): boolean;
+  /** Field checks record here whether a per-caller role decided one (`PerCallerNote`). */
+  note?: PerCallerNote;
   allow?(triple: Triple): boolean;
   /** Set on the server, where the store still holds every row. */
   actor?: Id;
@@ -1034,6 +1036,13 @@ class QueryDb {
     private readonly written?: ReadonlyMap<string, ReadonlySet<string>>,
     private readonly knows?: (key: string) => boolean,
   ) {}
+
+  /** The store as access checks see it: every read lands in this run's read set. */
+  get #recording(): Readable {
+    return (this.#recordingView ??= recordingReadable(this.base, this.log));
+  }
+
+  #recordingView: Readable | undefined;
 
   async get<E extends EntityDef>(entity: E, id: Id | Ref): Promise<EntityRow<E> | null> {
     return this.#timed(() => this.#get(entity, typeof id === "string" ? id : id._id, true));
@@ -1927,7 +1936,10 @@ class QueryDb {
       const builder = entity[field];
       if (!(builder instanceof FieldBuilder)) return undefined;
       const actor = this.access.actor;
-      if (actor && !fieldReadable(this.base, entity, actor, subject, field)) return undefined;
+      // Through the recording view: what a field rule reads (the owner, for
+      // an owner-only field) is part of what this answer depends on. Read
+      // through the plain store, a change of owner left the field as it was.
+      if (actor && !fieldReadable(this.#recording, entity, actor, subject, field, this.access.note)) return undefined;
       const predicate = predicateOf(entity, field);
       this.#complete(subject, grouped, predicate);
       const triples = grouped.get(predicate) ?? [];

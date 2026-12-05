@@ -1184,6 +1184,132 @@ async function testDeferredFlush(): Promise<void> {
 }
 
 /**
+ * Whether callers share a run is decided by the run. The rules can answer per
+ * caller (`owner.auth`), but a run that never needed such a role to decide a
+ * row or a field gives everyone with the same access key the same answer.
+ * When a re-run does need one, the run splits, and no caller is ever sent
+ * what only another may see.
+ */
+async function testSharingDecidedByRun(): Promise<void> {
+  const { TripleServer: Server } = await import("../sdk/server/server.ts");
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
+  type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
+  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
+  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  const Issue = AppSchema.from({
+    title: Schema.string(),
+    status: Schema.string(),
+    notes: Schema.string().optional(),
+    owner: Schema.ref(User),
+    team: Schema.ref(Team),
+  })
+    .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
+    .rules({ read: ["owner", "teammate"], fields: { notes: { read: ["owner"] } } });
+  const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
+  const teamTitles = app.query(async (db, _ctx, { team }: { team: string }) =>
+    (await db.issues.where({ team: { _id: team } as never }).select({ title: true })).map((row) => row.title).sort());
+  const teamNotes = app.query(async (db, _ctx, { team }: { team: string }) =>
+    (await db.issues.where({ team: { _id: team } as never }).select({ title: true, notes: true })).map((row) => `${row.title}:${row.notes ?? "-"}`).sort());
+  const openTitles = app.query(async (db) =>
+    (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => row.title).sort());
+  const server = new Server({
+    app,
+    queries: defineRegistry({ [teamTitles.hash]: teamTitles, [teamNotes.hash]: teamNotes, [openTitles.hash]: openTitles }),
+  });
+  const people = [["ada", "web"], ["bea", "web"], ["cal", "ios"]] as const;
+  for (const [who] of people) server.auth.upsert(who, { isAdmin: false });
+  const seed = server.transaction();
+  seed.edit(Team, "team_web").name = "Web";
+  seed.edit(Team, "team_ios").name = "iOS";
+  for (const [who, team] of people) {
+    seed.edit(User, `user_${who}`).name = who;
+    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+    seed.edit(Member, `member_${who}`).team = { _id: `team_${team}` };
+    seed.edit(Member, `member_${who}`).user = { _id: `user_${who}` };
+  }
+  const issue = (id: string, title: string, owner: string, team: string, notes?: string) => {
+    const tx = server.transaction();
+    const row = tx.edit(Issue, id);
+    row.title = title;
+    row.status = "open";
+    row.owner = { _id: `user_${owner}` };
+    row.team = { _id: `team_${team}` };
+    if (notes) row.notes = notes;
+    return tx;
+  };
+  server.commit(seed);
+  server.commit(issue("issue_17", "Fix login", "ada", "web", "Safari"));
+  server.commit(issue("issue_18", "Dark mode", "bea", "web"));
+
+  const sent = new Map<string, string[]>();
+  const sends = new Map<string, (message: StreamMessage) => void>();
+  for (const [who] of people) {
+    const actor = `$Auth_${who}`;
+    sent.set(actor, []);
+    const send = (message: StreamMessage) => sent.get(actor)!.push(JSON.stringify(message));
+    sends.set(actor, send);
+    server.subscribe(actor, send);
+  }
+  const watch = (hash: string, actor: string, args: Record<string, unknown> = {}) =>
+    server.functions.watch({ kind: "fn", schema: app.schema.hash, hash, args, watch: true }, actor, sends.get(actor));
+  const runsOf = (hash: string, args: Record<string, unknown> = {}) =>
+    server.inspectState().executions.filter((run) => run.hash === hash && JSON.stringify(run.args) === JSON.stringify(args));
+  const resultFor = (hash: string, actor: string, args: Record<string, unknown> = {}) =>
+    JSON.stringify(runsOf(hash, args).find((run) => run.actors[actor])?.result);
+
+  // Ada and Bea, both on Web, watching Web's titles at the same moment.
+  const web = { team: "team_web" };
+  await Promise.all([watch(teamTitles.hash, "$Auth_ada", web), watch(teamTitles.hash, "$Auth_bea", web)]);
+  check("teammates share a run the owner rule never decided", runsOf(teamTitles.hash, web).length === 1, String(runsOf(teamTitles.hash, web).length));
+
+  // The same rows with the owner-only notes: each sees their own.
+  await watch(teamNotes.hash, "$Auth_ada", web);
+  await watch(teamNotes.hash, "$Auth_bea", web);
+  check("…but a query that reads an owner-only field runs per caller", runsOf(teamNotes.hash, web).length === 2);
+  check("…and the owner sees the notes", resultFor(teamNotes.hash, "$Auth_ada", web) === JSON.stringify(["Dark mode:-", "Fix login:Safari"]), resultFor(teamNotes.hash, "$Auth_ada", web));
+  check("…where a teammate does not", resultFor(teamNotes.hash, "$Auth_bea", web) === JSON.stringify(["Dark mode:-", "Fix login:-"]), resultFor(teamNotes.hash, "$Auth_bea", web));
+
+  // Every open issue: all on Web so far, so teammate decides every row.
+  await watch(openTitles.hash, "$Auth_ada");
+  await watch(openTitles.hash, "$Auth_bea");
+  check("a query over every team shares while teammate decides every row", runsOf(openTitles.hash).length === 1);
+
+  // Ada files an issue on iOS. Only her owner role lets her see it.
+  for (const list of sent.values()) list.length = 0;
+  server.commit(issue("issue_50", "Secret launch", "ada", "ios"));
+  await server.functions.idle();
+  check("a row only its owner may see splits the shared run", runsOf(openTitles.hash).length === 2, String(runsOf(openTitles.hash).length));
+  check("…the owner sees it", resultFor(openTitles.hash, "$Auth_ada") === JSON.stringify(["Dark mode", "Fix login", "Secret launch"]), resultFor(openTitles.hash, "$Auth_ada"));
+  check("…the teammate does not", resultFor(openTitles.hash, "$Auth_bea") === JSON.stringify(["Dark mode", "Fix login"]), resultFor(openTitles.hash, "$Auth_bea"));
+  // Nothing of the row: its title, or any triple of it. (Its id does reach
+  // her, in the read-set keys of her own run, which read the row to deny it.
+  // That predates sharing by verdict and is a separate question.)
+  const leaked = sent.get("$Auth_bea")!.filter((message) => {
+    const parsed = JSON.parse(message) as { result?: unknown; triples?: Triple[]; added?: Triple[] };
+    const rows = [...(parsed.triples ?? []), ...(parsed.added ?? [])];
+    return JSON.stringify(parsed.result ?? null).includes("Secret") || rows.some((triple) => triple[0] === "issue_50");
+  });
+  check("…and was never sent it", leaked.length === 0, leaked.join("\n"));
+  check("…while the run the new row does not touch stays shared", runsOf(teamTitles.hash, web).length === 1);
+
+  // After the split, each run still follows writes.
+  const rename = server.transaction();
+  rename.edit(Issue, "issue_17").title = "Fix sign-in";
+  server.commit(rename);
+  await server.functions.idle();
+  check("after a split, both runs follow writes",
+    resultFor(openTitles.hash, "$Auth_ada") === JSON.stringify(["Dark mode", "Fix sign-in", "Secret launch"]) &&
+      resultFor(openTitles.hash, "$Auth_bea") === JSON.stringify(["Dark mode", "Fix sign-in"]),
+    `${resultFor(openTitles.hash, "$Auth_ada")} / ${resultFor(openTitles.hash, "$Auth_bea")}`);
+
+  // Leaving releases every run, shared or split.
+  for (const [who] of people) server.functions.detach(`$Auth_${who}`, sends.get(`$Auth_${who}`)! as never);
+  check("leaving releases every run", server.inspectState().executions.length === 0, String(server.inspectState().executions.length));
+}
+
+/**
  * The schema hash must not depend on what compiled the SDK. A rule is hashed
  * as text; one hashed by its own source read differently under tsx (spaces
  * stripped) and Vite (spaces kept), so a tsx server froze every browser
@@ -1716,10 +1842,10 @@ async function testPerQuerySharing(): Promise<void> {
     await server.functions.idle();
     return server.functions.stats.runs;
   };
-  // A team rename re-runs the team query once, shared by Ada and Bea, and the
-  // helper query once each: it passes `db` along, so the source reading
-  // cannot tell what it reaches and keys it by the caller.
-  check("a query that only reads teams shares its run, though docs have an owner rule", (await reruns((tx) => { tx.edit(Team, "team_1").name = "Platform team"; })) === 3, `${server.functions.stats.runs} re-runs`);
+  // A team rename re-runs the team query once, shared by Ada and Bea. So is
+  // the helper query: it passes `db` along, so the source reading cannot tell
+  // what it reaches, but its run never needed the owner rule to decide.
+  check("a query that only reads teams shares its run, though docs have an owner rule", (await reruns((tx) => { tx.edit(Team, "team_1").name = "Platform team"; })) === 2, `${server.functions.stats.runs} re-runs`);
   const docTx = server.transaction();
   docTx.edit(Doc, "doc_ada").title = "Plan 2";
   server.functions.resetStats();
@@ -2120,6 +2246,7 @@ export async function testSecurity(): Promise<void> {
   await testReuseStaleness();
   await testPerConnectionUpdates();
   await testDeferredFlush();
+  await testSharingDecidedByRun();
   await testSchemaHashIgnoresCompiler();
   await testInspect();
   await testDisconnectReleases();

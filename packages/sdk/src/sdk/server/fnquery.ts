@@ -16,7 +16,7 @@
 
 import type { InspectEvent, InspectState } from "./inspect.ts";
 import type { Guard } from "./guard.ts";
-import { accessAllows, accessGrants } from "../shared/access.ts";
+import { accessAllows, accessGrants, type PerCallerNote } from "../shared/access.ts";
 import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
 import { FieldBuilder, collectionName, isMany, manyTarget, refTarget, subjectEntityName, type BuiltSchema } from "../shared/schema.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
@@ -107,6 +107,12 @@ type Exec = {
   widened: boolean;
   cache: FindCache;
   actors: Map<Id, number>;
+  /**
+   * Shared because the run never needed a per-caller role, though the query
+   * can reach rows where one decides. A re-run that needs one splits it into
+   * one run per caller (`#split`).
+   */
+  mayNeedCaller?: true;
   /** Full reset for a fresh watch. Reused until the execution changes. */
   snapshot?: { message: FnResultMessage; bytes: number };
 };
@@ -244,8 +250,8 @@ export class FunctionQueryHost {
   }
 
   async run(message: FnRequestMessage, actor: Id): Promise<FnResultMessage> {
-    const { query, args, argsKey: key, id } = this.#parse(message, actor);
-    const existing = this.#execs.get(id);
+    const { query, args, argsKey: key, accessKey } = this.#parse(message, actor);
+    const existing = this.#lookup(query, key, accessKey, actor);
     if (existing) return this.#result(existing);
     const out = await this.#execute(query, args, actor);
     return this.#resultFrom(query.hash, key, this.server.storage.version, out);
@@ -278,7 +284,7 @@ export class FunctionQueryHost {
     const sub = subs.get(subKey);
     const resuming = message.resume === true && sub !== undefined;
     if (resuming) {
-      const existing = this.#execs.get(executionKey(query, argsKeyValue, accessKey, actor));
+      const existing = this.#lookup(query, argsKeyValue, accessKey, actor);
       if (existing) return this.#account(this.#syncReply(existing, message.since));
     }
     if (!resuming) {
@@ -286,10 +292,9 @@ export class FunctionQueryHost {
       else subs.set(subKey, { query, args, argsKey: argsKeyValue, count: 1 });
     }
     const add = resuming ? sub!.count : 1;
-    const id = executionKey(query, argsKeyValue, accessKey, actor);
     // A settled execution already has its frame. Building the reply here skips
     // the extra promise `#ensure` would allocate around a value it already has.
-    const settled = this.#execs.get(id);
+    const settled = this.#lookup(query, argsKeyValue, accessKey, actor);
     if (settled) {
       settled.actors.set(actor, (settled.actors.get(actor) ?? 0) + add);
       return this.#handoff(settled, message.since);
@@ -418,7 +423,7 @@ export class FunctionQueryHost {
         const subs = this.#subs.get(actor);
         if (!subs) continue;
         for (const sub of subs.values()) {
-          const exec = this.#execs.get(executionKey(sub.query, sub.argsKey, next.key, actor));
+          const exec = this.#lookup(sub.query, sub.argsKey, next.key, actor);
           if (exec) await this.#rerun(exec, this.server.storage.version, { added: [], removed: [] });
         }
         continue;
@@ -519,27 +524,35 @@ export class FunctionQueryHost {
     if (!subs) return;
     for (const sub of subs.values()) {
       this.#release(actor, sub, from, sub.count);
-      const id = `${sub.query.hash}\u0000${sub.argsKey}\u0000${to}`;
-      const existed = this.#execs.has(id);
+      const existed = this.#lookup(sub.query, sub.argsKey, to, actor) !== undefined;
       const exec = await this.#ensure(sub.query, sub.args, sub.argsKey, to, actor, sub.count);
       if (!existed) this.#fresh.add(exec);
-      this.#deliver(actor, exec, {
-        kind: "fn",
-        hash: exec.hash,
-        argsKey: exec.argsKey,
-        version: exec.version,
-        cursor: exec.version,
-        resultHash: hashResult(exec.resultJson),
-        result: exec.result,
-        reset: true,
-        triples: exec.triples,
-        covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
-        ...(exec.exact ? { exact: [...exec.exact] } : {}),
-      });
+      this.#deliver(actor, exec, resetMessage(exec));
+    }
+  }
+
+  /**
+   * A shared run whose re-run needed a per-caller role: someone with this
+   * access key may now see something another may not. Each caller gets a run
+   * of their own and their whole result. Rare: a row that only its owner may
+   * see, or an owner-only field, came into a query that had none.
+   */
+  async #split(exec: Exec, version: number): Promise<void> {
+    this.#unindex(exec);
+    this.#execs.delete(exec.id);
+    const actors = [...exec.actors];
+    exec.actors.clear();
+    this.inspect?.({ type: "split", version, execution: exec.id, hash: exec.hash, actors: actors.map(([actor]) => actor) });
+    for (const [actor, count] of actors) {
+      this.#latest.delete(`${actor}\u0000${exec.id}`);
+      const own = await this.#ensure(exec.query, exec.args, exec.argsKey, exec.accessKey, actor, count);
+      this.#deliver(actor, own, resetMessage(own));
     }
   }
 
   async #rerun(exec: Exec, version: number, delta: Delta): Promise<void> {
+    // Released, or split, while this re-run waited its turn.
+    if (this.#execs.get(exec.id) !== exec) return;
     this.stats.runs++;
     const rerunAt = this.inspect ? performance.now() : 0;
     const profiling = profileOn();
@@ -553,6 +566,10 @@ export class FunctionQueryHost {
     const executedAt = profiling ? performance.now() : 0;
     const out = await this.#execute(exec.query, exec.args, actor, exec.cache, written);
     if (profiling) profileAdd("execute", performance.now() - executedAt);
+    if (exec.mayNeedCaller && out.perCaller) {
+      await this.#split(exec, version);
+      return;
+    }
     const diffedAt = profiling ? performance.now() : 0;
     this.#unindex(exec);
     exec.pointKeys = [...out.read.keys];
@@ -681,6 +698,23 @@ export class FunctionQueryHost {
     }
   }
 
+  /**
+   * Whether this query's runs are keyed by what the run did rather than up
+   * front: it can reach a model whose read rules name a per-caller role
+   * (`owner.auth`), and it does not read `auth` itself. A run that never
+   * needed such a role to decide a row or field is shared.
+   */
+  #decidedByRun(query: AnyFunctionQuery, accessKey: string): boolean {
+    return !query.readsMe && reachesPerCaller(query, accessKey);
+  }
+
+  /** The live run this caller's watch belongs to: the shared one if there is one, else their own. */
+  #lookup(query: AnyFunctionQuery, argsKeyValue: string, accessKey: string, actor: Id): Exec | undefined {
+    const own = this.#execs.get(executionKey(query, argsKeyValue, accessKey, actor));
+    if (own || !this.#decidedByRun(query, accessKey)) return own;
+    return this.#execs.get(sharedKey(query, argsKeyValue, accessKey));
+  }
+
   async #ensure(
     query: AnyFunctionQuery,
     args: Record<string, unknown>,
@@ -690,19 +724,26 @@ export class FunctionQueryHost {
     add: number,
   ): Promise<Exec> {
     const id = executionKey(query, argsKeyValue, accessKey, actor);
-    const existing = this.#execs.get(id);
-    if (existing) {
-      existing.actors.set(actor, (existing.actors.get(actor) ?? 0) + add);
-      return existing;
-    }
-    const flight = this.#starting.get(id);
-    if (flight) {
+    const shared = this.#decidedByRun(query, accessKey) ? sharedKey(query, argsKeyValue, accessKey) : undefined;
+    for (;;) {
+      const existing = this.#lookup(query, argsKeyValue, accessKey, actor);
+      if (existing) {
+        existing.actors.set(actor, (existing.actors.get(actor) ?? 0) + add);
+        return existing;
+      }
+      // A first run decided by the run is in flight under the shared key until
+      // it knows. If it turns out to be someone else's own run, look again.
+      const flight = this.#starting.get(id) ?? (shared ? this.#starting.get(shared) : undefined);
+      if (!flight) break;
       const exec = await flight;
-      exec.actors.set(actor, (exec.actors.get(actor) ?? 0) + add);
-      return exec;
+      if (exec.id === id || exec.id === shared) {
+        exec.actors.set(actor, (exec.actors.get(actor) ?? 0) + add);
+        return exec;
+      }
     }
-    const started = this.#start(id, query, args, accessKey, actor, add, { lists: new Map(), rows: new Map() });
-    this.#starting.set(id, started);
+    const flightId = shared ?? id;
+    const started = this.#start(flightId, query, args, accessKey, actor, add, { lists: new Map(), rows: new Map() });
+    this.#starting.set(flightId, started);
     return started;
   }
 
@@ -717,12 +758,15 @@ export class FunctionQueryHost {
   ): Promise<Exec> {
     try {
       const out = await this.#execute(query, args, actor, cache);
-      const raced = this.#execs.get(id);
+      const raced = this.#lookup(query, argsKey(args), accessKey, actor);
       if (raced) {
         raced.actors.set(actor, (raced.actors.get(actor) ?? 0) + add);
         return raced;
       }
-      const exec = this.#adopt(id, query, args, accessKey, actor, out, add, cache);
+      const decided = this.#decidedByRun(query, accessKey);
+      const key = decided && out.perCaller ? executionKey(query, argsKey(args), accessKey, actor) : id;
+      const exec = this.#adopt(key, query, args, accessKey, actor, out, add, cache);
+      if (decided && !out.perCaller) exec.mayNeedCaller = true;
       this.#index(exec);
       return exec;
     } finally {
@@ -736,9 +780,9 @@ export class FunctionQueryHost {
     accessKey: string,
     count: number,
   ): void {
-    const id = executionKey(sub.query, sub.argsKey, accessKey, actor);
-    const exec = this.#execs.get(id);
+    const exec = this.#lookup(sub.query, sub.argsKey, accessKey, actor);
     if (!exec) return;
+    const id = exec.id;
     const next = (exec.actors.get(actor) ?? 0) - count;
     if (next > 0) {
       exec.actors.set(actor, next);
@@ -888,10 +932,11 @@ export class FunctionQueryHost {
     actor: Id,
     cache?: FindCache,
     written?: ReadonlyMap<string, ReadonlySet<string>>,
-  ): Promise<ExecutedQuery> {
+  ): Promise<RunOutcome> {
     let out: ExecutedQuery | undefined;
     for (let attempt = 0; attempt < 8; attempt++) {
       let version = 0;
+      const note: PerCallerNote = { perCaller: false };
       // A run with `written` is a re-run after a write, for a watch already open.
       out = await this.#inTurn(() => {
         version = this.server.storage.version;
@@ -902,14 +947,14 @@ export class FunctionQueryHost {
           schema: this.server.built,
           limits: this.#limits,
           widen: true,
-          access: (log) => this.#access(log, actor, query),
+          access: (log) => this.#access(log, actor, query, note),
           actor,
           cache,
           written,
           shared: !query.readsMe,
         });
       }, written !== undefined ? "update" : "first");
-      if (this.server.storage.version === version) return out;
+      if (this.server.storage.version === version) return Object.assign(out, { perCaller: note.perCaller });
     }
     throw new FnQueryError(
       "failed",
@@ -917,7 +962,7 @@ export class FunctionQueryHost {
     );
   }
 
-  #access(log: Parameters<typeof recordingReadable>[1], actor: Id, query?: AnyFunctionQuery) {
+  #access(log: Parameters<typeof recordingReadable>[1], actor: Id, query?: AnyFunctionQuery, note?: PerCallerNote) {
     const recording: Readable = recordingReadable(this.server.storage, log);
     // A run shared between callers must not meet a row whose read rules answer
     // per caller: the source reading said it could not, so if it does, the
@@ -925,8 +970,11 @@ export class FunctionQueryHost {
     const accessKey = this.#grants.get(actor)?.key ?? "";
     const forbidden =
       query && !query.readsMe && !reachesPerCaller(query, accessKey) ? new Set(perCallerModels(accessKey)) : undefined;
+    // Only a run whose key waits on its verdict pays for the shared check.
+    const noting = note && query && this.#decidedByRun(query, accessKey) ? note : undefined;
     return {
       actor,
+      ...(noting ? { note: noting } : {}),
       canSee: (subject: Id) => {
         const name = subjectEntityName(subject);
         if (forbidden?.has(name)) {
@@ -937,7 +985,7 @@ export class FunctionQueryHost {
         }
         const entity = this.server.built.entities[name];
         if (!entity) return false;
-        return accessAllows(recording, entity, actor, subject);
+        return accessAllows(recording, entity, actor, subject, noting);
       },
     };
   }
@@ -1174,6 +1222,31 @@ export class FunctionQueryHost {
       ...(out.read.exact ? { exact: [...out.read.exact] } : {}),
     };
   }
+}
+
+/** What a run's execution returned, and whether a per-caller role decided anything in it. */
+type RunOutcome = ExecutedQuery & { perCaller: boolean };
+
+/** The key of a run shared by every caller with this access key. */
+function sharedKey(query: { hash: string }, argsKeyValue: string, accessKey: string): string {
+  return `${query.hash}\u0000${argsKeyValue}\u0000${accessKey}`;
+}
+
+/** The whole result, replacing what the client holds. */
+function resetMessage(exec: Exec): FnUpdateMessage {
+  return {
+    kind: "fn",
+    hash: exec.hash,
+    argsKey: exec.argsKey,
+    version: exec.version,
+    cursor: exec.version,
+    resultHash: hashResult(exec.resultJson),
+    result: exec.result,
+    reset: true,
+    triples: exec.triples,
+    covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
+    ...(exec.exact ? { exact: [...exec.exact] } : {}),
+  };
 }
 
 function actorFrom(exec: Exec): Id {

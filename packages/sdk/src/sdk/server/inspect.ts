@@ -33,6 +33,15 @@ export type InspectEvent =
       kind: "patch" | "whole";
       bytes: number;
     }
+  | {
+      type: "split";
+      version: number;
+      /** The shared run that ended: a re-run needed a per-caller role. */
+      execution: string;
+      hash: string;
+      /** Each now has a run of their own. */
+      actors: Id[];
+    }
   | { type: "connect" | "disconnect"; connection: ConnectionId; actor: Id }
   | { type: "watch" | "unwatch"; connection: ConnectionId; actor: Id; hash: string; argsKey: string };
 

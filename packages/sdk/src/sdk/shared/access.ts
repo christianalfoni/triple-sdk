@@ -87,9 +87,10 @@ export function accessGrants(
     }
     // Every list a read passes through: the row's, and each field's. A list the
     // caller's flags already grant reads nothing about the caller. One that is
-    // not granted, and names a direct role (`owner.auth`), answers differently
-    // per caller, so the run is keyed by the caller. A where is applied later,
-    // to the row the query found.
+    // not granted, and names a direct role (`owner.auth`), can answer
+    // differently per caller. Whether it did is up to the run: one that never
+    // needed such a role to decide a row or a field is shared (see
+    // `PerCallerNote`). A where is applied later, to the row the query found.
     const list = ruleList(fn);
     const reads = [list?.read, ...Object.values(list?.fields ?? {}).map((bits) => bits?.read)];
     for (const terms of reads) {
@@ -97,10 +98,9 @@ export function accessGrants(
       for (const roleName of rolesNamed(terms)) {
         const path = roles?.[roleName];
         if (path === undefined) continue;
-        const compiled = compileRole(entity, path);
         // A comparison role reads an auth field, which is in the key already:
         // callers with the same orgId share. Only a direct path is per caller.
-        if (compiled.kind === "path" && !compiled.steps.some((step) => step.kind === "many")) perCaller.add(name);
+        if (perCallerRoles(entity).has(roleName)) perCaller.add(name);
       }
     }
     for (const [roleName, path] of Object.entries(roles ?? {})) {
@@ -118,8 +118,26 @@ export function accessGrants(
   return { key: parts.join("|"), deps: { keys, ranges: [], widened: false } };
 }
 
+/**
+ * Set by a run that wants to know whether its answer could differ between
+ * callers with the same access key. `perCaller` turns true when a role the key
+ * does not carry (a direct path like `owner.auth`) decided a row or a field.
+ */
+export type PerCallerNote = { perCaller: boolean };
+
 /** No rules means the model is public. A rule function that omits `read` denies. */
-export function accessAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id): boolean {
+export function accessAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id, note?: PerCallerNote): boolean {
+  if (note && !note.perCaller) {
+    const rules = modelRules(entity);
+    const terms = rules ? ruleList(rules)?.read : undefined;
+    if (terms && namesPerCaller(entity, terms)) {
+      // Allowed with every per-caller role off: the same for everyone with
+      // this key. Otherwise a per-caller role decides: this caller may own
+      // the row, or someone else with the same key may.
+      if (decideShared(store, entity, actor, subject)?.read === true) return true;
+      note.perCaller = true;
+    }
+  }
   const decision = decide(store, entity, actor, subject);
   if (!decision) return true;
   return decision.read === true;
@@ -357,6 +375,7 @@ export function fieldReadable(
   actor: Id,
   subject: Id,
   field: string,
+  note?: PerCallerNote,
 ): boolean {
   // No read rule on this field: the row's own visibility is the answer, and
   // that is checked elsewhere. Deciding the whole row just to find no entry
@@ -365,6 +384,11 @@ export function fieldReadable(
   if (!fn) return true;
   const list = ruleList(fn);
   if (list && list.fields?.[field]?.read === undefined) return true;
+  const terms = list?.fields?.[field]?.read;
+  if (note && !note.perCaller && terms && namesPerCaller(entity, terms)) {
+    if (decideShared(store, entity, actor, subject)?.fields?.[field]?.read === true) return true;
+    note.perCaller = true;
+  }
   const decision = decide(store, entity, actor, subject);
   if (!decision) return true;
   const bit = decision.fields?.[field]?.read;
@@ -485,6 +509,62 @@ const decisionCache = new WeakMap<object, { generation: number; decisions: Map<s
  * The rules' answer for one caller and one row. `after`, for a write, is the
  * state the write leaves: a clause's `after` part is judged there.
  */
+/**
+ * The roles whose answer is the caller's own: a direct path to $Auth, like
+ * `owner.auth`. The access key carries flags, compared auth fields and the
+ * caller's memberships, never these.
+ */
+function perCallerRoles(entity: EntityDef): ReadonlySet<string> {
+  const known = perCallerCache.get(entity);
+  if (known) return known;
+  const names = new Set<string>();
+  for (const [name, path] of Object.entries(modelRoles(entity) ?? {})) {
+    const compiled = compileRole(entity, path);
+    if (compiled.kind === "path" && !compiled.steps.some((step) => step.kind === "many")) names.add(name);
+  }
+  perCallerCache.set(entity, names);
+  return names;
+}
+
+const perCallerCache = new WeakMap<EntityDef, ReadonlySet<string>>();
+
+function namesPerCaller(entity: EntityDef, terms: readonly RuleTermInput[]): boolean {
+  const names = perCallerRoles(entity);
+  return names.size > 0 && rolesNamed(terms).some((name) => names.has(name));
+}
+
+/**
+ * The decision with every per-caller role off. Turning a role off can only
+ * take an allow away, so what this allows, the caller's own decision allows
+ * too, and so does everyone's with the same access key.
+ */
+function decideShared(store: Readable, entity: EntityDef, actor: Id, subject: Id): RuleDecision | undefined {
+  const fn = modelRules(entity);
+  if (!fn) return undefined;
+  const list = ruleList(fn);
+  if (!list) return undefined;
+  const auth = callerAuth(store, entityModels(entity) ?? {}, actor);
+  const now = generation(store);
+  let cache = decisionCache.get(store);
+  if (!cache || cache.generation !== now) decisionCache.set(store, (cache = { generation: now, decisions: new Map() }));
+  const key = `${authFields(auth)}\u0000${actor}\u0000${subject}\u0000${entityName(entity)}\u0000shared`;
+  const hit = cache.decisions.get(key);
+  if (hit) return hit;
+  const roles = modelRoles(entity) ?? {};
+  const off = perCallerRoles(entity);
+  const role = lazyRecord(Object.keys(roles), (name) => {
+    if (off.has(name)) return false;
+    const compiled = compileRole(entity, roles[name]!);
+    if (compiled.kind === "flag") return auth?.[compiled.field] === true;
+    if (compiled.kind === "compare") return compareHolds(store, compiled, auth, subject);
+    return auth?._id ? holds(store, compiled, auth._id, subject) : false;
+  });
+  const decision = decideList(store, entity, list, role, subject);
+  if (cache.decisions.size > 50_000) cache.decisions.clear();
+  cache.decisions.set(key, decision);
+  return decision;
+}
+
 function decide(store: Readable, entity: EntityDef, actor: Id, subject: Id, after?: Readable): RuleDecision | undefined {
   const fn = modelRules(entity);
   if (!fn) return undefined;

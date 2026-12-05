@@ -37,7 +37,14 @@ const STATUSES = ["draft", "open", "blocked", "done"] as const;
 const TAGS = ["bug", "ui", "api", "perf", "docs"];
 const TITLES = ["Login", "Search", "Billing", "Export", "Import", "Zebra", "Ａlpha", "😀 emoji", "apple", "Login"];
 
-function makeApp(ruled: boolean) {
+/**
+ * `teammateFirst` lists the teammate clause before `owner` in the read rule.
+ * The rules mean the same either way, but a run checks a list in order and
+ * stops at the first role that allows. With teammate first, `owner` is often
+ * never asked on the row, so only the notes rule reads the owner; that read
+ * was once missing from the read set, and a new owner kept the old notes.
+ */
+function makeApp(ruled: boolean, teammateFirst = false) {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() }, rawWrites: true });
   const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   // Team and Member refer to each other, so each side is typed explicitly.
@@ -66,7 +73,9 @@ function makeApp(ruled: boolean) {
     ? AppSchema.from(fields)
         .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
         .rules({
-          read: ["owner", "admin", { roles: ["teammate"], where: { status: Query.not("draft") } }],
+          read: teammateFirst
+            ? [{ roles: ["teammate"], where: { status: Query.not("draft") } }, "owner", "admin"]
+            : ["owner", "admin", { roles: ["teammate"], where: { status: Query.not("draft") } }],
           update: ["owner", "admin"],
           fields: { notes: { read: ["owner", "admin"] } },
         })
@@ -466,7 +475,8 @@ async function waitFor(check: () => boolean, ms = 400): Promise<boolean> {
 
 async function runPhase(phase: "open" | "ruled", seed: number, steps: number): Promise<{ checks: number }> {
   const r = rng(seed);
-  const built = makeApp(phase === "ruled");
+  // Odd seeds list owner first, even seeds teammate first.
+  const built = makeApp(phase === "ruled", seed % 2 === 0);
   const query = makeQuery(built.app);
   const server = new TripleServer({ app: built.app, queries: defineRegistry({ [query.hash]: query }) });
   const model: Model = { issues: new Map(), teams: new Map(), members: new Map(), users: new Map(), admins: new Set() };
