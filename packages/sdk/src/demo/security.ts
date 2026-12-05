@@ -1184,6 +1184,24 @@ async function testDeferredFlush(): Promise<void> {
 }
 
 /**
+ * The schema hash must not depend on what compiled the SDK. A rule is hashed
+ * as text; one hashed by its own source read differently under tsx (spaces
+ * stripped) and Vite (spaces kept), so a tsx server froze every browser
+ * client as "outdated" on connect.
+ */
+async function testSchemaHashIgnoresCompiler(): Promise<void> {
+  const { modelRules } = await import("../sdk/shared/schema.ts");
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const Doc = AppSchema.from({ title: Schema.string() }).rules({ read: [{ where: {} }] });
+  const app = AppSchema.build({ doc: Doc });
+  const bySource = Object.entries(app.schema.entities).filter(([, entity]) => {
+    const rule = modelRules(entity);
+    return rule !== undefined && String(rule) === Function.prototype.toString.call(rule);
+  });
+  check("no rule is hashed by its compiled source", bySource.length === 0, bySource.map(([name]) => name).join(", "));
+}
+
+/**
  * The inspect hook sees a write go through: its commit, the run it woke, the
  * re-run, and what the watching connection was sent. The snapshot shows the
  * live run with its read set and who shares it, and the connection's watch.
@@ -2102,6 +2120,7 @@ export async function testSecurity(): Promise<void> {
   await testReuseStaleness();
   await testPerConnectionUpdates();
   await testDeferredFlush();
+  await testSchemaHashIgnoresCompiler();
   await testInspect();
   await testDisconnectReleases();
   await testHalfOpenSocketReleases();

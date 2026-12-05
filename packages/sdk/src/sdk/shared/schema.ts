@@ -816,6 +816,10 @@ function configureSchema(auth: AuthShape | undefined, rawWrites: boolean) {
     }
     authFields = { ...auth };
     const self: RuleFn = ({ auth: caller, row }) => ({ read: caller?._id === row._id });
+    // The schema hash reads a rule as text. This one is the SDK's own code,
+    // whose text depends on what compiled it: tsx strips the spaces, Vite
+    // keeps them, and a server and its browser clients disagreed on the hash.
+    Object.defineProperty(self, "toString", { value: () => "rules(self)" });
     Object.defineProperty(authFields, RULES, { value: self, enumerable: false });
     Object.defineProperty(authFields, FACTORY, { value: factory });
   }

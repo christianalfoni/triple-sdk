@@ -218,6 +218,10 @@ export class HttpTransport implements Transport {
  * stream messages the SSE binding carries, including a function update that
  * was encoded once on the server.
  */
+/** The next turn of the event loop: `setImmediate` in Node, which browsers lack. */
+const nextTurn: (run: () => void) => void =
+  typeof setImmediate === "function" ? (run) => setImmediate(run) : (run) => setTimeout(run, 0);
+
 export class WebSocketTransport implements Transport {
   #socket?: WebSocket;
   #opening?: Promise<WebSocket>;
@@ -325,7 +329,7 @@ export class WebSocketTransport implements Transport {
           // next turn so a writer is not stuck behind a local re-run of the
           // list it just changed.
           const stream = message as StreamMessage;
-          setImmediate(() => this.#onMessage?.(stream));
+          nextTurn(() => this.#onMessage?.(stream));
         }
       });
       socket.addEventListener("close", () => {
