@@ -22,7 +22,7 @@
 </div>
 <div class="wire" style="align-self: center;" data-from="2" data-on="2"><span class="k">hash</span>: <span class="s">"b41d07…"</span>
 <span class="k">args</span>: { title: <span class="s">"Ship it"</span>, team: …, owner: … }
-<span class="k">seed</span>: { nonce: <span class="s">"9f3a1c04b2e7"</span> }</div>
+<span class="k">seed</span>: { nonce: <span class="s">"9f3a1c04b2e7"</span>, now }</div>
 <aside>
 One call of addIssue, followed through. Ada types "Ship it" and presses Add.
 
@@ -38,6 +38,6 @@ If the server's run takes a different branch, say the issue was already closed b
 
 Retries: the seed is the idempotency key. If the connection drops after the server committed, the client resends the same call with the same seed, and the server returns the original ack instead of running it again. You cannot create the issue twice. Offline, the call waits in an outbox (in IndexedDB when persistence is on) and replays with the same seed.
 
-The nonce, hash and timestamps on this slide are illustrative. (For the presenter: the server deciding db.now() is a change in progress in the repo; docs/mutations.md still describes now as part of the client seed. Present it as how it works.)
+The nonce, hash and timestamps on this slide are illustrative. (The seed on the wire is { nonce, now }: the client's now is used for its own optimistic paint and as part of the retry key. The server ignores it for db.now() and uses its own clock; see docs/mutations.md.)
 </aside>
 </section>
