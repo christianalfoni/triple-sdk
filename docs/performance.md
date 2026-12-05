@@ -24,20 +24,16 @@ The tables under this section are the measurements. In-process rows are a functi
 
 These numbers are from `pnpm --filter triple-sdk fn:bench` in this tree, in one process. The transport is a function call, not a socket. They are a ceiling on CPU, not a prediction of production latency. The machine was otherwise idle and the runs are single-shot, so treat the milliseconds as order of magnitude.
 
-20 owners, 25 issues each. No policy. Main's live query selects `title` and `status`, so either write re-runs every subscriber. The function only reads `status`.
+20 owners, 25 issues each. No policy. The function only reads `status`.
 
 | subscribers | system | write | re-runs | ms / write |
 | --- | --- | ---: | ---: | ---: |
-| 100 | main | status | 100 | 4.57 |
-| 100 | main | title | 100 | 3.66 |
 | 100 | function | status | 1 | 0.53 |
 | 100 | function | title, status-only | 0 | 0.05 |
-| 1,000 | main | status | 1,000 | 67.34 |
-| 1,000 | main | title | 1,000 | 75.43 |
 | 1,000 | function | status | 1 | 0.47 |
 | 1,000 | function | title, status-only | 0 | 0.03 |
 
-The function number is shared server executions, not client renders. Main's number is client `rematerialize` calls. A title write re-runs every main query that selected `title`. The function did not read `title`, so it does not re-run.
+The number is shared server executions, not client renders. The function did not read `title`, so a title write does not re-run it.
 
 **Query runs take turns.** A run never waits on I/O (SQLite here is synchronous), so runs started together would finish as one block. Runs go one at a time, and before each one the server yields a full event-loop turn if it has been busy for more than 8 ms, so timers and sockets get in between. With 200 clients connecting, stalls over 50 ms went from two to six per run, up to 215 ms, to one in twelve runs.
 
@@ -90,7 +86,7 @@ The optimistic number is the local function plus the watch re-run, with the serv
 
 `bench/compare/triple.ts` is the shared issue tracker: 20 teams, 25 issues, N subscribers spread one team each, each watching that team's open-issue count through a membership query grant. One warmup write, then five measured writes. Time to first result is the herd: every subscriber's watch is ready before any write. Write latency is when that subscriber's watch shows the new count. The transport is an in-process function call. There is no socket and no Postgres. Each size below is its own process, so the heap is not leftover from the previous size.
 
-Joining a stream does not message the other streams. Presence notifies only the members of its room. A second subscriber of a query attaches to the execution that is already running, or to the one already in flight, and is handed the cached result. One status update is encoded once and reused. The commit ack returns before that push. Commits that land in the same turn share one frame per subscriber, at the latest version, still filtered to what that actor may read. The 100ms cap counts time inside `db` calls. Time spent waiting behind another query is not counted, so the cold herd is not failed by the cap. The default cap was not raised for these numbers. Write latency below is when the watched count changes, which is the shared execution and its subscribers, not the later push of the raw delta to every connection.
+Joining a stream does not message the other streams. Presence notifies only the members of its room. A second subscriber of a query attaches to the execution that is already running, or to the one already in flight, and is handed the cached result. One status update is encoded once and reused. The commit ack returns before that push. The 100ms cap counts time inside `db` calls. Time spent waiting behind another query is not counted, so the cold herd is not failed by the cap. The default cap was not raised for these numbers. Write latency below is when the watched count changes, which is the shared execution and its subscribers.
 
 | subscribers | TTFR p50 | TTFR p99 | write p50 | write p99 | re-runs / write | CPU ms / write | heap | RSS | samples |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -270,11 +266,10 @@ Before, each equality was its own read-set key, so `(issue/status, "open")` matc
 
 ## Access control on every path, and what it cost (December 2026)
 
-The roles used to be checked only by function queries and mutations. Raw transacts, declarative queries, the delta stream, catch-up and collaborative-text broadcasts went to every connection unfiltered. They are now all filtered by the same rules (`src/demo/security.ts`). The rows below are from this machine, in one process, median of several runs. They are not comparable with the GitHub runner tables above.
+The roles used to be checked only by function queries and mutations. Raw transacts and collaborative-text broadcasts went to every connection unfiltered. They are now filtered by the same rules (`src/demo/security.ts`). The rows below are from this machine, in one process, median of several runs. They are not comparable with the GitHub runner tables above.
 
 | Case | Before | After | Change |
 | --- | ---: | ---: | --- |
-| Title write, 1,000 stream subscribers, membership role | 0.27 ms, sent to all 1,000 | 0.78 ms, sent to the 50 members | Correct now. Filtering each subscriber separately took 11.2 ms; finding the changed row's role holders once, 4.9 ms; one filtered delta per access signature (here two: the 50 members, everyone else), 0.78 ms |
 | Commit of 20,000 triples with one watch | 2,102 ms | 56 ms | Affected runs found in one pass per written entity |
 | Title write, 1,000 subscribers, closure policy per caller | 4.3 ms | 5.4 ms | A reused row is checked again on every re-run, so a row turned into a draft leaves the result |
 | Title write, 1,000 subscribers, access class | 1.3 ms | 1.3–1.5 ms | Within run-to-run noise |
@@ -287,6 +282,10 @@ Work that is no longer done at all (`src/demo/efficiency.ts`):
 - An auth field no role reads (`email`) split two teammates into two executions. The sharing key now holds only the `$auth.<field>` flags roles use.
 - A run widened past `maxKeys` never painted locally again. The server now also sends the keys as read (up to 2,048), and the client records those as what it holds.
 
+## One kind of query
+
+Query functions are the only queries. There used to be a second kind, a query described as data, and for it the server pushed every committed row change to every connection, filtered per connection by the read rules, and replayed the log to a client that reconnected. In a simulator run of 1,000 clients that used only query functions, that push was about 70% of server CPU. It is gone. A write now re-runs the executions whose keys it touches, and only their subscribers hear about it. The writer's own ack still carries what it changed, filtered to what the writer may read.
+
 ## What this does not show
 
-No network on the in-process tables. No SQLite fsync on the mutation bench (the function bench's server is in-memory). No contended cell. The older `pnpm --filter triple-sdk bench` numbers for the declarative query path and the fan-out of a plain transact are a different harness; don't add them to these tables. The 1,000-subscriber time-to-first-result is the whole herd becoming ready, not one client connecting to a warm server. One client against a warm store is the 0.35–6.98 ms table higher up. The GitHub runner table is a separate measurement. Its in-process rows have no socket. Its WebSocket row and every container do.
+No network on the in-process tables. No SQLite fsync on the mutation bench (the function bench's server is in-memory). No contended cell. The 1,000-subscriber time-to-first-result is the whole herd becoming ready, not one client connecting to a warm server. One client against a warm store is the 0.35–6.98 ms table higher up. The GitHub runner table is a separate measurement. Its in-process rows have no socket. Its WebSocket row and every container do.

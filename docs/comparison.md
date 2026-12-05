@@ -28,7 +28,7 @@ Convex and Triplit are the two neighbors this harness actually runs. The design 
 
 ## Where triple-sdk is ahead of this set
 
-**The read set is the triples the function touched.** A function that reads `status` does not re-run when `title` changes. The bench in [Performance](performance.md) shows that as 0 re-runs against 1,000 subscribers, where the declarative query that selects both fields re-runs all 1,000. Convex invalidates a query when any field of a read document changes. Firestore and Meteor are document listeners. This is the difference the triple indexes buy.
+**The read set is the triples the function touched.** A function that reads `status` does not re-run when `title` changes. The bench in [Performance](performance.md) shows that as 0 re-runs against 1,000 subscribers. Convex invalidates a query when any field of a read document changes. Firestore and Meteor are document listeners. This is the difference the triple indexes buy.
 
 **Sharing is by role inputs, not by connection.** Members of the same teams share one execution. The same bench shows 1 re-run for a membership role and 50 for a closure over the same write. Zero and Convex also deduplicate, by different keys (Zero by the ZQL the server returned, Convex by the query plus its args). The part that is ours is that the key is the resolved role inputs, so a membership change moves one caller without re-running the others.
 

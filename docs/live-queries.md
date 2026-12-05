@@ -22,8 +22,16 @@ The new result is sent when its canonical JSON changed. The facts are sent when 
 
 The client keeps the same index over its local watches. A pending mutation notifies only the watches whose keys the delta touches. A title edit does not re-run a status count on the client either.
 
-## Declarative queries
+## What the stream carries
 
-`Query.from(Issue).where(...).select(...)` is still a live query. It syncs the triples the payload names and re-runs on the client when one of its predicates is in a delta. It does not go through the function registry, and it does not share an execution with a function that happens to read the same rows.
+A client sees other people's writes only through the functions it watches. The server does not push committed rows to connections. A write re-runs the executions whose keys it touches, and each one sends its update to its own subscribers.
 
-Use a function when the shape is easier as code. Use the builder when the query is a filter and a selection and you want that payload on the wire as data.
+The stream (`GET /api/subscribe`, or `{"op":"subscribe"}` on a WebSocket) carries:
+
+1. `hello` first: the server's epoch and schema generation.
+2. Function updates for this connection's watches.
+3. Collaborative-text updates, presence rosters, and ephemeral broadcasts.
+
+A write the client makes itself comes back in its ack, so the writer's cache moves without waiting for a watch.
+
+When the connection drops and comes back, each watch asks again with its cursor and gets the difference, or a reset when the cursor is too old. Nothing is replayed from the log.

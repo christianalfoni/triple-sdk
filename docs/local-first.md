@@ -50,7 +50,7 @@ await client.ready;
 const open = client.watch(openForMe);
 ```
 
-The in-memory store is what reads see. `persistence.load()` runs once, and `client.ready` resolves when that read is in memory, so a watch opened after it can paint from the saved rows before the server answers. The saved state is the confirmed triples, the outbox of unsent calls with their seeds, the sync cursors, the covered keys, the version, and the epoch.
+The in-memory store is what reads see. `persistence.load()` runs once, and `client.ready` resolves when that read is in memory, so a watch opened after it can paint from the saved rows before the server answers. The saved state is the confirmed triples, the outbox of unsent calls with their seeds, the sync cursors, the covered keys, and the epoch.
 
 Flushes are debounced. Each one is a single IndexedDB transaction: a put or delete per triple that changed, plus the outbox, cursors, and meta when those changed. A reload does not stringify the store.
 
