@@ -586,7 +586,7 @@ export class FunctionQueryHost {
     }
     // A settled execution already has its frame. Building the reply here skips
     // the extra promise `#ensure` would allocate around a value it already has.
-    const settled = this.#find(query, argsKeyValue, actor);
+    const settled = this.#find(query, argsKeyValue, actor, message.run);
     if (settled) {
       settled.actors.set(actor, (settled.actors.get(actor) ?? 0) + add);
       entry!.exec = settled;
@@ -1408,11 +1408,22 @@ export class FunctionQueryHost {
    * run that asked "who I am" is filed by whose it is: one lookup, where
    * answering every such run's questions was quadratic in the number of users.
    */
-  #find(query: AnyFunctionQuery, argsKeyValue: string, actor: Id): Exec | undefined {
+  /**
+   * `run`: the run a reconnecting client's cursor is from. When it still
+   * stands and the caller answers its questions as it was filed, it is
+   * theirs: one run's questions asked, not every shape's in the group. In
+   * the reconnect storm, every client asking again, finding a run asked
+   * hundreds of urgent lists' questions per watch.
+   */
+  #find(query: AnyFunctionQuery, argsKeyValue: string, actor: Id, run?: number): Exec | undefined {
     const group = this.#groups.get(groupKey(query.hash, argsKeyValue));
     if (!group) return undefined;
     const asker = this.#asker(actor);
     try {
+      if (run !== undefined) {
+        const named = this.#execs.get(`${query.hash}\u0000${argsKeyValue}\u0000${run}`);
+        if (named && named.filed && asker.answers(named.facts) === named.answers) return named;
+      }
       const own = group.mine.get(actor);
       if (own && asker.answers(own.facts) === own.answers) return own;
       for (const shape of group.shapes.values()) {
