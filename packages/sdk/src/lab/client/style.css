@@ -127,7 +127,6 @@ input { font: inherit; color: inherit; }
 /* activity */
 .feed { display: flex; flex-direction: column; gap: 10px; }
 .write { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
-.write.latest { border-color: color-mix(in srgb, var(--accent) 60%, transparent); }
 .write-main { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .op { font: 600 14px var(--mono); }
 .diff { display: flex; flex-wrap: wrap; gap: 6px 16px; font: 13px var(--mono); color: var(--dim); }
@@ -203,7 +202,6 @@ input { font: inherit; color: inherit; }
 .triples { border-collapse: collapse; font: 12.5px/1.6 var(--mono); }
 .triples th { text-align: left; color: var(--faint-d); font: 600 11px var(--display); text-transform: uppercase; letter-spacing: 0.08em; padding: 6px 10px; border-bottom: 1px solid var(--line); position: sticky; top: -22px; background: var(--bg); }
 .triples td { padding: 4px 10px; border-bottom: 1px solid #1A2130; color: #C9D2E1; }
-.triples tr.fresh td { background: rgba(240, 162, 75, 0.14); color: var(--text); }
 
 /* figures */
 .stats { display: flex; flex-wrap: wrap; gap: 6px; }

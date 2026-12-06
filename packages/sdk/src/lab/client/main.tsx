@@ -361,8 +361,6 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state]);
 
-  const latest = writes[0]?.[1].commit;
-  const fresh = new Set(latest ? latest.added.map((triple) => JSON.stringify(triple)) : []);
   const triples = useMemo(() => {
     const list = [...(state?.triples ?? [])].filter((triple) => !filter || JSON.stringify(triple).toLowerCase().includes(filter.toLowerCase()));
     const key = (triple: Triple) => (order === "eav" ? [triple[0], triple[1], show(triple[2])] : [triple[1], show(triple[2]), triple[0]]).join("\u0000");
@@ -409,10 +407,10 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
             </div>
             {shown.length === 0 ? <p className="quiet">Nothing yet. Rename, close or add an issue as one of the people.</p> : null}
             <div className="feed">
-              {shown.map(([version, entry], index) => {
+              {shown.map(([version, entry]) => {
                 const commit = entry.commit!;
                 return (
-                  <article className={`write ${index === 0 ? "latest" : ""}`} key={version}>
+                  <article className="write" key={version}>
                     <div className="write-main">
                       {isSystem(commit) ? <span className="pill">{commit.actor === "seed" || commit.actor === "reset" ? commit.actor : "server"}</span> : <Who actor={commit.actor} />}
                       <span className="op">{commit.mutation?.name ?? (commit.actor === "seed" ? "starting data" : commit.actor === "reset" ? "back to the seed" : "sign-in record")}</span>
@@ -586,7 +584,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
               <thead><tr>{order === "eav" ? <><th>Row</th><th>Field</th><th>Value</th></> : <><th>Field</th><th>Value</th><th>Row</th></>}</tr></thead>
               <tbody>
                 {triples.map((triple, index) => (
-                  <tr key={index} className={fresh.has(JSON.stringify(triple)) ? "fresh" : ""}>
+                  <tr key={index}>
                     {order === "eav"
                       ? <><td>{triple[0]}</td><td>{triple[1]}</td><td>{show(triple[2])}</td></>
                       : <><td>{triple[1]}</td><td>{show(triple[2])}</td><td>{triple[0]}</td></>}
