@@ -775,6 +775,7 @@ export class TripleClient {
         return send.call(this.#transport, message);
       },
       connected: () => this.syncStatus === "live",
+      connection: () => this.#transport.connection?.() ?? 0,
       unwatch: (message) => {
         const send = this.#transport.fnUnwatch;
         if (!send) return Promise.resolve();

@@ -2064,6 +2064,99 @@ async function testResumeBeforeOldClose(): Promise<void> {
 }
 
 /**
+ * An unwatch counts only on the connection that holds the watch. One that
+ * holds none (a tab whose socket's watches went with an earlier close)
+ * took away another tab's watch of the same query.
+ */
+async function testUnwatchFromAnotherConnection(): Promise<void> {
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ title: Fn.not("") })).map((row) => row.title));
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const seed = server.transaction();
+  seed.edit(Issue, "issue_1").title = "A";
+  server.commit(seed);
+  const request = { kind: "fn" as const, schema: app.schema.hash, hash: titles.hash, args: {}, watch: true };
+  let latest: unknown;
+  const tab = (message: StreamMessage) => {
+    const result = (message as { result?: unknown }).result;
+    if (message.kind === "fn" && result !== undefined) latest = result;
+  };
+  server.subscribe("user_a", tab);
+  await server.functions.watch(request, "user_a", tab as never);
+  const otherTab = (_message: StreamMessage) => {};
+  server.subscribe("user_a", otherTab);
+  server.functions.unwatch({ kind: "fnUnwatch", schema: app.schema.hash, hash: titles.hash, args: {} }, "user_a", otherTab as never);
+  const write = server.transaction();
+  write.edit(Issue, "issue_1").title = "B";
+  server.commit(write);
+  await server.functions.idle();
+  check("an unwatch from a connection that holds no such watch leaves another tab's alone", JSON.stringify(latest) === JSON.stringify(["B"]), JSON.stringify(latest));
+}
+
+/**
+ * A view closed while its re-watch after a reconnect was in flight sent two
+ * unwatches: one for the watch on the old socket (already gone with it) and
+ * one when the reply came. The second took away a newer view's watch of the
+ * same query, which then showed live and never updated. In the 1000-user
+ * simulator, a person's board and count after the reconnect storm.
+ */
+async function testCloseDuringRewatch(): Promise<void> {
+  const { listenTripleSockets } = await import("../sdk/server/ws.ts");
+  const { WebSocketTransport } = await import("../sdk/client/transport.ts");
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ title: Fn.not("") })).map((row) => row.title));
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const seed = server.transaction();
+  seed.edit(Issue, "issue_1").title = "A";
+  server.commit(seed);
+  const until = async (done: () => boolean, ms = 3000) => {
+    for (const end = Date.now() + ms; Date.now() < end && !done(); ) await new Promise((resolve) => setTimeout(resolve, 20));
+    return done();
+  };
+  const port = 40_000 + Math.floor(Math.random() * 10_000);
+  let listener = await listenTripleSockets(server, port);
+  const client = new TripleClient({ app, transport: new WebSocketTransport(`ws://127.0.0.1:${port}/api/ws?actor=user_a`) });
+  client.connect();
+  const first = client.watch(titles);
+  await until(() => first.status === "confirmed");
+  // The next watch the server takes, the re-watch after reconnecting, is
+  // counted at once and answered only when let go.
+  const watch = server.functions.watch.bind(server.functions);
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let held = false;
+  server.functions.watch = async (...args) => {
+    const reply = await watch(...args);
+    if (!held) {
+      held = true;
+      await released;
+    }
+    return reply;
+  };
+  await listener.close();
+  listener = await listenTripleSockets(server, port);
+  await until(() => held);
+  first.close();
+  const second = client.watch(titles);
+  await until(() => second.status === "confirmed");
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  server.functions.watch = watch;
+  const write = server.transaction();
+  write.edit(Issue, "issue_1").title = "B";
+  server.commit(write);
+  check("a view closed during its re-watch leaves a newer view's watch on the server", await until(() => JSON.stringify(second.data) === JSON.stringify(["B"])), JSON.stringify(second.data));
+  const watching = () => server.functions.inspectState().executions.reduce((sum, exec) => sum + (exec.actors["user_a"] ?? 0), 0);
+  check("…and its own is let go: one watch on the server", await until(() => watching() === 1), JSON.stringify(server.functions.inspectState().executions.map((exec) => exec.actors)));
+  client.disconnect();
+  await listener.close();
+}
+
+/**
  * A write to a row a run found but may not show does not re-run it: urgent
  * issues across every team woke every caller's run when any urgent issue
  * changed status, though most of them could not see it. What decides the
@@ -2938,6 +3031,8 @@ export async function testSecurity(): Promise<void> {
   await testNarrowedToOwner();
   await testRunKeptForReturn();
   await testResumeBeforeOldClose();
+  await testUnwatchFromAnotherConnection();
+  await testCloseDuringRewatch();
   await testHiddenRowsDoNotWake();
   await testServerOnlyResults();
   await testWebSocketReconnects();

@@ -469,12 +469,17 @@ export class FunctionQueryHost {
     const query = this.#registry.get(parsed.ast);
     if (!query) return;
     const subKey = `${query.hash}\u0000${argsKey(args)}`;
-    const watched = via ? this.#watching.get(via) : undefined;
-    if (watched?.has(subKey)) {
-      const left = watched.get(subKey)! - 1;
-      if (left > 0) watched.set(subKey, left);
-      else watched.delete(subKey);
-      this.inspect?.({ type: "unwatch", connection: this.#connectionId(via!), actor, hash: query.hash, argsKey: argsKey(args) });
+    if (via) {
+      // Only the connection that holds a watch can let go of it. A view closed
+      // while its socket was down sends its unwatch over the next socket; that
+      // watch went when the old socket closed, and counted here it took away
+      // a newer view's watch of the same query, which then got no updates.
+      const watched = this.#watching.get(via);
+      const held = watched?.get(subKey) ?? 0;
+      if (held === 0) return;
+      if (held > 1) watched!.set(subKey, held - 1);
+      else watched!.delete(subKey);
+      this.inspect?.({ type: "unwatch", connection: this.#connectionId(via), actor, hash: query.hash, argsKey: argsKey(args) });
     }
     this.#drop(actor, subKey, 1);
   }

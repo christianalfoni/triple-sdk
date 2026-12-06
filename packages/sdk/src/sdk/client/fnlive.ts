@@ -58,6 +58,8 @@ export type FnLiveHost = {
   connect(): void;
   /** Connected now: a request sent now goes out on a live connection. */
   connected(): boolean;
+  /** Which connection is open now (see `Transport.connection`). */
+  connection(): number;
   request(message: FnRequestMessage): Promise<FnResultMessage>;
   unwatch(message: FnUnwatchMessage): Promise<void>;
   applySync(live: FunctionLive<any>, patch: FnSyncPatch): void;
@@ -114,6 +116,8 @@ export class FunctionLive<Result> {
   #serverResult: Result | undefined;
   #listeners = new Set<(data: Result | undefined) => void>();
   #registered = false;
+  /** The connection the server holds this watch on. */
+  #registeredOn = -1;
   #closed = false;
   #settled = false;
   #generation = 0;
@@ -143,8 +147,14 @@ export class FunctionLive<Result> {
     if (this.#closed) return;
     this.#closed = true;
     this.#listeners.clear();
-    if (this.#registered) {
-      this.#registered = false;
+    // Only on the connection the watch was made on. That connection's close
+    // already let go of it otherwise, and sent over the next one, the unwatch
+    // took away another view's watch of the same query: in the 1000-user
+    // simulator a person's board stopped updating after a reconnect storm
+    // while it showed live.
+    const here = this.#registered && this.#registeredOn === this.#host.connection();
+    this.#registered = false;
+    if (here) {
       void this.#host.unwatch({
         kind: "fnUnwatch",
         schema: this.#host.schemaHash,
@@ -299,6 +309,12 @@ export class FunctionLive<Result> {
       since = this.#host.cursorFor(this.query.hash, argsKey(this.args));
     }
     this.awaitingConnection = false;
+    // A resume on the connection that holds the watch adds no watch on the
+    // server; any other request adds one. Each watch the server holds gets one
+    // unwatch: `close` sends the one for the watch already held, and a reply
+    // that arrives after `close` the one for the watch it added.
+    const resumed = this.#registered;
+    const resumedOn = this.#registeredOn;
     try {
       const response = await this.#host.request({
         kind: "fn",
@@ -311,8 +327,12 @@ export class FunctionLive<Result> {
         ...(this.#registered ? { resume: true } : {}),
         patches: true,
       });
+      // The reply came over the connection open now: a socket that closed
+      // after replying is followed by a new one only turns of the loop later.
+      const on = this.#host.connection();
       if (this.#closed) {
-        if (!this.#registered) {
+        const added = !(resumed && resumedOn === on);
+        if (added) {
           await this.#host.unwatch({
             kind: "fnUnwatch",
             schema: this.#host.schemaHash,
@@ -323,6 +343,7 @@ export class FunctionLive<Result> {
         return;
       }
       this.#registered = true;
+      this.#registeredOn = on;
       this.#argsKey = response.argsKey;
       // An update newer than this reply arrived while it was in flight: the
       // server re-ran between answering and the reply being handled here.

@@ -45,6 +45,13 @@ export interface Transport {
   /** §6.11 — run or watch a registered function. Optional so older transports still typecheck. */
   fn?(message: FnRequestMessage): Promise<FnResultMessage>;
   fnUnwatch?(message: FnUnwatchMessage): Promise<void>;
+  /**
+   * Which connection is open now: a number that changes each time a new one
+   * opens. The server lets go of a connection's watches when it closes, so a
+   * watch is unwatched only on the connection it was made on. Absent: one
+   * connection for good.
+   */
+  connection?(): number;
   /** Run a registered mutation. Optional so older transports still typecheck. */
   mutate?(message: MutateMessage): Promise<AckMessage | RejectMessage>;
   collab?(message: CollabMessage): Promise<CollabResultMessage | RejectMessage>;
@@ -225,8 +232,14 @@ export class WebSocketTransport implements Transport {
   #stopped = false;
   #attempt = 0;
   #retry?: ReturnType<typeof setTimeout>;
+  /** Counts the sockets opened: which one is open now. */
+  #connection = 0;
 
   constructor(private readonly url: string) {}
+
+  connection(): number {
+    return this.#connection;
+  }
 
   async transact(message: TransactMessage): Promise<AckMessage | RejectMessage> {
     return (await this.#rpc("transact", message)) as AckMessage | RejectMessage;
@@ -242,13 +255,12 @@ export class WebSocketTransport implements Transport {
     // Offline, the server released every watch when the socket closed. So
     // does a socket that fails: there is nothing to unwatch on, and no reason
     // to fail the caller.
+    // Only on a socket open now: a watch lives on the socket it was made on,
+    // and with none open the server has let go of them all. Waiting for the
+    // next socket sent it where it took away a newer watch of the same query.
     if (this.#stopped) return;
-    try {
-      const socket = await this.#open();
-      socket.send(JSON.stringify({ op: "unwatch", body: message }));
-    } catch {
-      // Released with the connection.
-    }
+    const socket = this.#socket;
+    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ op: "unwatch", body: message }));
   }
 
   mutate(message: MutateMessage): Promise<AckMessage | RejectMessage> {
@@ -352,6 +364,7 @@ export class WebSocketTransport implements Transport {
           return;
         }
         opened = true;
+        this.#connection++;
         this.#socket = socket;
         resolve(socket);
       });
