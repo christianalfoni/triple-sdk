@@ -124,7 +124,7 @@ function noteDirect(facts: CallerFacts, path: CompiledPath, label: string, subje
     question: `${label}: ${subject} is mine`,
     answer: yesNo(held),
     subject,
-    ask: (store, actor) => yesNo(actor !== "" && holdsForward(store, path, actor, subject)),
+    ask: (store, actor) => yesNo(actor !== "" && directHolds(store, path, actor, subject)),
   });
 }
 
@@ -176,7 +176,7 @@ function factAsk(key: string, entities: Record<string, EntityDef>): CallerFact["
     const id = parts[parts.length - 1]!;
     const path = pathFromKey(parts.slice(1, -1));
     if (kind === "a") return (store, actor) => yesNo(actor !== "" && cachedAnchors(store, path, actor).has(id));
-    return (store, actor) => yesNo(actor !== "" && holdsForward(store, path, actor, id));
+    return (store, actor) => yesNo(actor !== "" && directHolds(store, path, actor, id));
   }
   throw new Error(`Unknown caller fact "${data.key}".`);
 }
@@ -820,6 +820,7 @@ function holdsNoted(store: Readable, path: CompiledPath, authId: Id, subject: Id
 
 /** By underlying store: each caller's anchors per role path, with the reads that found them, and the predicates those read. */
 const anchorCache = new WeakMap<object, { generation: number; sets: Map<string, { ids: Set<string>; reads: Pattern[] }>; predicates: Set<string> }>();
+const ownedCache = new WeakMap<object, { generation: number; sets: Map<string, { ids: Set<string>; reads: Pattern[] }>; predicates: Set<string> }>();
 
 /**
  * Which contents a store holds right now. Storage has a log version; an
@@ -833,6 +834,33 @@ function generation(store: Readable): number {
 }
 
 function cachedAnchors(store: Readable, path: CompiledPath, authId: Id): Set<string> {
+  return cachedReverse(store, path, authId, "a");
+}
+
+/**
+ * The rows whose path (refs only, `owner.auth`) leads to the caller: the
+ * issues owned by users whose auth is them. "Is issue_X's owner me?" is a
+ * lookup in it. Asked one by one, a forward walk per row, finding a
+ * reconnecting caller's urgent list asked hundreds (19% of the main thread
+ * in the reconnect storm).
+ */
+function cachedOwned(store: Readable, path: CompiledPath, authId: Id): Set<string> {
+  return cachedReverse(store, path, authId, "o");
+}
+
+function ownedIds(store: Readable, path: CompiledPath, authId: Id): Set<string> {
+  let ids = new Set<string>();
+  for (const [subject] of store.match([undefined, path.authPredicate, { _id: authId }])) ids.add(subject);
+  for (let index = path.steps.length - 1; index >= 0 && ids.size > 0; index--) {
+    const step = path.steps[index]!;
+    const next = new Set<string>();
+    for (const id of ids) for (const [parent] of store.match([undefined, step.predicate, { _id: id }])) next.add(parent);
+    ids = next;
+  }
+  return ids;
+}
+
+function cachedReverse(store: Readable, path: CompiledPath, authId: Id, kind: "a" | "o"): Set<string> {
   // Kept per version of the underlying store, across runs and across writes
   // that do not touch what a membership walk reads: one write anywhere threw
   // every caller's team set away, and asking callers again after each write
@@ -842,8 +870,11 @@ function cachedAnchors(store: Readable, path: CompiledPath, authId: Id): Set<str
   const view = store as Readable & { base?: Readable; note?: (pattern: Pattern) => void };
   const base = view.base ?? store;
   const now = generation(base);
-  let cache = anchorCache.get(base);
-  if (!cache) anchorCache.set(base, (cache = { generation: now, sets: new Map(), predicates: new Set() }));
+  // Each kind its own cache: an owner change (a reassignment) must not throw
+  // every caller's team sets away, nor a membership change their rows.
+  const caches = kind === "a" ? anchorCache : ownedCache;
+  let cache = caches.get(base);
+  if (!cache) caches.set(base, (cache = { generation: now, sets: new Map(), predicates: new Set() }));
   else if (cache.generation !== now) {
     const written = writtenBetween(base, cache.generation, now);
     if (!written || written.some(([, predicate]) => cache!.predicates.has(predicate))) {
@@ -852,7 +883,7 @@ function cachedAnchors(store: Readable, path: CompiledPath, authId: Id): Set<str
     }
     cache.generation = now;
   }
-  const key = `${authId}\u0000${pathKey(path)}`;
+  const key = `${kind}\u0000${authId}\u0000${pathKey(path)}`;
   const hit = cache.sets.get(key);
   if (hit) {
     if (view.note) for (const pattern of hit.reads) view.note(pattern);
@@ -874,7 +905,7 @@ function cachedAnchors(store: Readable, path: CompiledPath, authId: Id): Set<str
       },
     },
   });
-  const ids = anchorIds(recorded, path, authId);
+  const ids = kind === "a" ? anchorIds(recorded, path, authId) : ownedIds(recorded, path, authId);
   if (cache.sets.size > 100_000) {
     cache.sets.clear();
     cache.predicates.clear();
@@ -910,6 +941,12 @@ function forwardToMany(store: Readable, path: CompiledPath, subject: Id, manyAt:
     if (ids.size === 0) return ids;
   }
   return ids;
+}
+
+/** Does this row's path (refs only) lead to the caller: from the caller's set when the path has no many-hop. */
+function directHolds(store: Readable, path: CompiledPath, authId: Id, subject: Id): boolean {
+  if (path.steps.some((step) => step.kind !== "ref")) return holdsForward(store, path, authId, subject);
+  return cachedOwned(store, path, authId).has(subject);
 }
 
 function holdsForward(store: Readable, path: CompiledPath, authId: Id, subject: Id): boolean {
