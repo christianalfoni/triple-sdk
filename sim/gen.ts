@@ -25,7 +25,22 @@ process.on("SIGTERM", () => process.exit(0));
 
 const CONDUCTOR = process.env.CONDUCTOR ?? "http://conductor:9000";
 const SERVER = process.env.SIM_SERVER ?? "ws://server:8080/api/ws";
-const POWER_SHARE = Number(process.env.SIM_POWER_SHARE ?? 0.1);
+// How active people are. A person acts on a tick (1.5-4 s apart, 0.7-2 s for
+// a power user) and writes on a tick with chance tick / interval, so these
+// are the mean seconds between one person's writes. The defaults are the
+// stress profile the simulator was built with: one person in ten writing
+// every 2 s, the rest about once a minute. `SIM_ACTIVITY=realistic` has no
+// power users and everyone writing about once a minute.
+const ACTIVITY = process.env.SIM_ACTIVITY ?? "stress";
+const REALISTIC = ACTIVITY === "realistic";
+const POWER_SHARE = Number(process.env.SIM_POWER_SHARE || (REALISTIC ? 0 : 0.1));
+const WRITE_EVERY_S = Number(process.env.SIM_WRITE_EVERY_S || (REALISTIC ? 60 : 68.75));
+const POWER_WRITE_EVERY_S = Number(process.env.SIM_POWER_WRITE_EVERY_S || 2.25);
+/** Mean seconds between a person's ticks. */
+const TICK_S = 2.75;
+const POWER_TICK_S = 1.35;
+/** A write on at most three ticks in four, so a tick still reads, switches and goes offline. */
+const writeChance = (tick: number, every: number) => Math.min(0.75, tick / every);
 // How many people run the SDK client; the rest are lightweight (sim/app/light.ts):
 // the same load on the server, without a store each. Only full clients
 // measure write-to-visible and are checked against the server.
@@ -224,7 +239,7 @@ async function act(person: Person): Promise<void> {
     person.offline = false;
     return;
   }
-  const chance = person.power ? 0.6 : 0.04;
+  const chance = person.power ? writeChance(POWER_TICK_S, POWER_WRITE_EVERY_S) : writeChance(TICK_S, WRITE_EVERY_S);
   if (writing && roll > 1 - chance) await write(person);
 }
 

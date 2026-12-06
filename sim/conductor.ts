@@ -52,6 +52,8 @@ type ServerReport = {
     commits: number;
     runs: number;
     delivered: number;
+    /** Updates sent that second, one per person per update. */
+    pushed?: number;
     bytes: number;
     sharing: { watches: number; runs: number; groups: number; twins: number; alike: number };
   }[];
@@ -125,6 +127,21 @@ const PHASES: [string, number, number][] = [
   ["after", TIMELINE.storm + 10, TIMELINE.quiesce],
 ];
 
+const activityWindows: [string, number, number][] = [
+  ["steady", TIMELINE.rampEnd, TIMELINE.churnStart],
+  ["all writing", TIMELINE.rampEnd, TIMELINE.quiesce],
+];
+
+/** Writes, updates pushed and re-runs per second over a window, from the server's seconds. */
+function activityIn(from: number, to: number): { writes: number; pushed: number; viewers: number; reruns: number } {
+  const secs = serverReport?.seconds.filter((second) => second.t >= from && second.t < to) ?? [];
+  const sum = (pick: (second: ServerReport["seconds"][number]) => number) => secs.reduce((total, second) => total + pick(second), 0);
+  const span = Math.max(1, secs.length);
+  const writes = sum((second) => second.commits);
+  const pushed = sum((second) => second.pushed ?? 0);
+  return { writes: writes / span, pushed: pushed / span, viewers: writes > 0 ? pushed / writes : 0, reruns: sum((second) => second.runs) / span };
+}
+
 function finish(problem?: string): void {
   const gens = [...genReports.values()];
   const server = serverReport;
@@ -135,6 +152,8 @@ function finish(problem?: string): void {
 
   lines.push(`# Simulation report`, "");
   lines.push(`${new Date().toISOString()} · ${CLIENTS} clients in ${GENS} generators · ${TEAMS} teams · ${ISSUES} issues · ${TIMELINE.end} s`, "");
+  const env = (name: string) => process.env[name] || "default";
+  lines.push(`Activity profile: ${process.env.SIM_ACTIVITY ?? "stress"} (write every ${env("SIM_WRITE_EVERY_S")} s, power users ${env("SIM_POWER_SHARE")} writing every ${env("SIM_POWER_WRITE_EVERY_S")} s).`, "");
   if (problem) lines.push(`**Incomplete: ${problem}.** Reports received: server ${server ? "yes" : "no"}, generators ${genReports.size}/${GENS}.`, "");
 
   // Verdicts.
@@ -164,6 +183,15 @@ function finish(problem?: string): void {
   const pass = !problem && verdicts.every((verdict) => verdict.pass);
   lines.push(`## ${pass ? "Pass" : "Fail"}`, "", "| check | value | limit | |", "| --- | --- | --- | --- |");
   for (const verdict of verdicts) lines.push(`| ${verdict.check} | ${verdict.value} | ${verdict.limit} | ${verdict.pass ? "ok" : "**fail**"} |`);
+  lines.push("");
+
+  // Activity: what the server sustained, in the units a product's load is
+  // known in, not people (how active people are is the product's to know).
+  lines.push("## Activity", "", "| window | writes/s | updates pushed/s | viewers per write | query re-runs/s |", "| --- | ---: | ---: | ---: | ---: |");
+  for (const [name, from, to] of activityWindows) {
+    const value = activityIn(from, to);
+    lines.push(`| ${name} (${from}–${to} s) | ${value.writes.toFixed(0)} | ${value.pushed.toFixed(0)} | ${value.viewers.toFixed(1)} | ${value.reruns.toFixed(0)} |`);
+  }
   lines.push("");
 
   // Latency.
@@ -285,7 +313,8 @@ function finish(problem?: string): void {
 
   mkdirSync(OUT, { recursive: true });
   writeFileSync(`${OUT}/report.md`, `${lines.join("\n")}\n`);
-  writeFileSync(`${OUT}/report.json`, JSON.stringify({ limits: LIMITS, verdicts, server, gens: Object.fromEntries(genReports) }));
+  const activity = Object.fromEntries(activityWindows.map(([name, from, to]) => [name, activityIn(from, to)]));
+  writeFileSync(`${OUT}/report.json`, JSON.stringify({ limits: LIMITS, verdicts, activity, pass, server, gens: Object.fromEntries(genReports) }));
   console.log(lines.slice(0, 40).join("\n"));
   console.log(`conductor: ${pass ? "PASS" : "FAIL"}; report in ${OUT}/report.md`);
   process.exit(pass ? 0 : 1);

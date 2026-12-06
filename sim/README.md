@@ -14,6 +14,32 @@ SIM_MINIFY=0 SIM_GEN_NODE_OPTIONS="--cpu-prof --cpu-prof-dir=/results" pnpm sim 
 
 Exits 0 when every check passes.
 
+## Activity, and how much of it one server sustains
+
+How many people a server holds depends on how active they are, which is the
+product's to know. So a run reports what the server sustained (writes per
+second, updates pushed per second, viewers per write) in its **Activity**
+section, and the people are set by how often they write:
+
+| setting | default | |
+| --- | --- | --- |
+| `SIM_ACTIVITY` | `stress` | `stress`: one person in ten is a power user writing every ~2 s, the rest every ~69 s (about 78% of writes are power users'). `realistic`: no power users, everyone every ~60 s. |
+| `SIM_WRITE_EVERY_S` | 68.75 / 60 | Mean seconds between one person's writes. A write takes at most three ticks in four, so about 3.7 s is the floor. |
+| `SIM_POWER_SHARE`, `SIM_POWER_WRITE_EVERY_S` | 0.1 / 0, 2.25 | Power users. |
+| `SIM_FULL_CLIENTS` | all | How many people run the SDK client; the rest are lightweight (`app/light.ts`): the same load on the server without a store each. Only full clients measure latency and are checked. |
+| `SIM_FN_WORKERS` | 0 | Query worker threads on the server (`fnWorkers`); give it `SIM_SERVER_CPUS` to match. |
+
+`sweep.sh` keeps the people fixed and has them write more often each run,
+until the checks fail; the table lands in `results/sweep.md`:
+
+```sh
+SIM_ACTIVITY=realistic SIM_CLIENTS=2000 SIM_TEAMS=100 SIM_ISSUES=40000 \
+  SIM_FULL_CLIENTS=200 SIM_FN_WORKERS=4 SIM_SERVER_CPUS=6 sh sim/sweep.sh 60 30 15 8 4
+```
+
+Scale `SIM_TEAMS` and `SIM_ISSUES` with `SIM_CLIENTS` (20 people and 400
+issues a team) to keep teams the size they are at 1000.
+
 ## The app, built like production
 
 `sim/app` is the product as an app developer would write it: `schema.ts`,

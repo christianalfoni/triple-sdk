@@ -104,6 +104,9 @@ const lastSent = new Map<string, number>();
 const newsByRun = new Map<string, number>();
 // Each person's recent connections, watches and moves: printed at the end
 // for anyone whose run moved past what they were sent.
+/** Updates sent, one per person per update: what a write fans out to. */
+let pushedTotal = 0;
+let lastPushed = 0;
 const history = new Map<string, string[]>();
 let historyFrom = Date.now();
 const remember = (actor: string, line: string) => {
@@ -145,6 +148,7 @@ server.functions.inspect = (event) => {
     console.log(`TRACE ${t()} ${event.type} ${JSON.stringify({ ...event, type: undefined, actor: undefined }).slice(0, 220)}`);
   }
   if (event.type === "deliver") {
+    pushedTotal++;
     const runKey = event.execution;
     if ((newsByRun.get(runKey) ?? -1) < event.version) newsByRun.set(runKey, event.version);
     const argsKey = event.execution.split("\u0000")[1] ?? "";
@@ -266,6 +270,7 @@ type Second = {
   commits: number;
   runs: number;
   delivered: number;
+  pushed: number;
   bytes: number;
   sharing: ReturnType<typeof server.functions.sharing>;
 };
@@ -287,6 +292,7 @@ const sampler = setInterval(() => {
     commits: server.storage.version - lastVersion,
     runs: stats.runs - lastStats.runs,
     delivered: stats.delivered - lastStats.delivered,
+    pushed: pushedTotal - lastPushed,
     bytes: stats.bytes - lastStats.bytes,
     // Walks every run: every 5 s, carried between.
     sharing: (lastSharing = seconds.length % 5 === 0 || !lastSharing ? timedSelf("sharing", () => server.functions.sharing()) : lastSharing),
@@ -294,6 +300,7 @@ const sampler = setInterval(() => {
   lag.reset();
   lastVersion = server.storage.version;
   lastStats = { ...stats };
+  lastPushed = pushedTotal;
 }, 1000);
 
 /** The simulator's own work on the server it measures, timed when it is long. */
