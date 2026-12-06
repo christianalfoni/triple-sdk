@@ -384,7 +384,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
         <span className="bar-stats">
           <span><b>v{state?.version ?? 0}</b></span>
           <span><b>{state?.connections.length ?? 0}</b> connections</span>
-          <span><b>{state?.executions.length ?? 0}</b> instances</span>
+          <span><b>{state?.executions.length ?? 0}</b> watchers</span>
         </span>
         {open ? (
           <nav className="tabs" onClick={(event) => event.stopPropagation()}>
@@ -476,13 +476,13 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                     </div>
                     <div className="card-people">{people.map((actor) => <Who key={actor} actor={actor} />)}</div>
                     <Stats items={[
-                      { label: query.runs.length === 1 ? "instance" : "instances", value: query.runs.length, help: "instances of the query the server keeps live: people the access rules answer alike share one" },
+                      { label: query.runs.length === 1 ? "watcher" : "watchers", value: query.runs.length, help: "watchers on the server: each keeps the query's result live for its subscribers, and people the access rules answer alike share one" },
                       { label: "subscribers", value: people.length, help: "people watching it" },
                     ]} />
                     {query.runs.map((run) => (
                       <details key={run.id} className="fold">
                         <summary>
-                          <span className="run-id">instance #{runNumber(run.id)}</span>
+                          <span className="run-id">watcher #{runNumber(run.id)}</span>
                           {Object.keys(run.actors).map((actor) => <Who key={actor} actor={actor} />)}
                         </summary>
                         <Stats items={[
@@ -491,7 +491,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                         ]} />
                         {run.asked.length > 0 ? (
                           <>
-                            <h5 title="what the access rules checked about the person: everyone sharing this instance got the same answers">Access checks</h5>
+                            <h5 title="what the access rules checked about the person: everyone sharing this watcher got the same answers">Access checks</h5>
                             <ul className="list">
                               {run.asked.map((fact) => <AccessCheck key={fact.question} question={fact.question} answer={fact.answer} />)}
                             </ul>
