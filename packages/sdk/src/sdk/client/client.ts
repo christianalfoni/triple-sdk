@@ -150,7 +150,7 @@ export class TripleClient {
    * server answers with only what changed since: it must hold these facts,
    * or they expire from under it and it shows nothing.
    */
-  #parked = new Map<string, { facts: Triple[]; timer: ReturnType<typeof setTimeout> }>();
+  #parked = new Map<string, { facts: Triple[]; run?: number; timer: ReturnType<typeof setTimeout> }>();
   /** Keys whose last watch closed, kept until the grace timer so a re-watch is still local. */
   #graceKeys = new Set<string>();
   #seenHello = false;
@@ -786,7 +786,7 @@ export class TripleClient {
         clearTimeout(parked.timer);
         this.#parked.delete(key);
         this.#holdFacts(parked.facts);
-        return parked.facts;
+        return { facts: parked.facts, ...(parked.run !== undefined ? { run: parked.run } : {}) };
       },
       rememberCursor: (hash, argsKey, cursor) => {
         this.#cursors.set(`${hash}\u0000${argsKey}`, cursor);
@@ -798,7 +798,7 @@ export class TripleClient {
         const fn = live as FunctionLive<any>;
         const keys = fn.syncedKeys;
         this.#releaseFacts(fn.facts, true);
-        this.#park(`${fn.query.hash}\u0000${argsKey(fn.args)}`, fn.facts);
+        this.#park(`${fn.query.hash}\u0000${argsKey(fn.args)}`, fn.facts, fn.run);
         fn.facts = [];
         fn.syncedKeys = [];
         this.#fnLives.delete(fn);
@@ -813,7 +813,7 @@ export class TripleClient {
    * with its cursor to take over. Unclaimed, they expire with the grace, and
    * so does the cursor: a later watch asks for the whole result.
    */
-  #park(key: string, facts: Triple[]): void {
+  #park(key: string, facts: Triple[], run?: number): void {
     const previous = this.#parked.get(key);
     if (previous) clearTimeout(previous.timer);
     if (!this.#cursors.has(key)) {
@@ -828,7 +828,7 @@ export class TripleClient {
       this.#persist();
     }, this.#fnGraceMs);
     timer.unref?.();
-    this.#parked.set(key, { facts, timer });
+    this.#parked.set(key, { facts, timer, ...(run !== undefined ? { run } : {}) });
   }
 
   #rebuildCovered(): void {

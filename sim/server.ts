@@ -7,7 +7,7 @@
 
 process.env.WRITE_TRACE = "1";
 
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { PerformanceObserver, monitorEventLoopDelay } from "node:perf_hooks";
 import { SqliteStorage } from "../packages/sdk/src/sdk/server/sqlite.ts";
 import { listenTripleSockets } from "../packages/sdk/src/sdk/server/ws.ts";
@@ -282,12 +282,21 @@ const sampler = setInterval(() => {
     delivered: stats.delivered - lastStats.delivered,
     bytes: stats.bytes - lastStats.bytes,
     // Walks every run: every 5 s, carried between.
-    sharing: (lastSharing = seconds.length % 5 === 0 || !lastSharing ? server.functions.sharing() : lastSharing),
+    sharing: (lastSharing = seconds.length % 5 === 0 || !lastSharing ? timedSelf("sharing", () => server.functions.sharing()) : lastSharing),
   });
   lag.reset();
   lastVersion = server.storage.version;
   lastStats = { ...stats };
 }, 1000);
+
+/** The simulator's own work on the server it measures, timed when it is long. */
+function timedSelf<T>(label: string, work: () => T): T {
+  const began = performance.now();
+  const out = work();
+  const took = performance.now() - began;
+  if (took > 50) console.log(`sim server: self-check ${label} took ${took.toFixed(0)} ms at ${((Date.now() - startAt) / 1000).toFixed(1)} s`);
+  return out;
+}
 
 // ---- audits: shared runs against a fresh run, while clients are active ----------------------
 
@@ -297,7 +306,10 @@ void (async () => {
   while (Date.now() < at(TIMELINE.check)) {
     // The audit recomputes runs from scratch on the server it is measuring:
     // kept to a few a second so it does not become the load.
+    const auditAt = performance.now();
     const report = await server.functions.audit(1);
+    const auditMs = performance.now() - auditAt;
+    if (auditMs > 50) console.log(`sim server: self-check audit(1) took ${auditMs.toFixed(0)} ms at ${((Date.now() - startAt) / 1000).toFixed(1)} s`);
     audit.checked += report.checked;
     audit.skipped += report.skipped;
     for (const mismatch of report.mismatches) if (audit.mismatches.length < 25) audit.mismatches.push(mismatch);
@@ -374,6 +386,21 @@ void (async () => {
   }
   finalAudit.strandedCount = stranded;
   console.log(`sim server: ${stranded} people on runs for views they do not watch`);
+  // Each team's open issues, for a client's differing count to be set against.
+  {
+    const open = new Map<string, string[]>();
+    const openIds = new Set(server.storage.match([undefined, "issue/status", "open"]).map((triple) => triple[0]));
+    for (const [id, , team] of server.storage.match([undefined, "issue/team", undefined])) {
+      if (!openIds.has(id)) continue;
+      const teamKey = (team as { _id: string })._id;
+      const list = open.get(teamKey) ?? [];
+      list.push(id);
+      open.set(teamKey, list);
+    }
+    try {
+      writeFileSync("/results/open-issues.json", JSON.stringify(Object.fromEntries(open)));
+    } catch {}
+  }
 })();
 
 // ---- the end ------------------------------------------------------------------------------------

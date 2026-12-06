@@ -129,6 +129,16 @@ export function startClient(options: { url: string; actor: string; onUpdate?: (v
     goOffline: () => client.disconnect(),
     goOnline: () => client.connect(),
 
+    /** For a differing count: the team's open issues this client's store holds. */
+    openIssuesHeld(team: string): string[] {
+      const triples = client.snapshot();
+      const open = new Set(triples.filter((triple) => triple[1] === "issue/status" && triple[2] === "open").map((triple) => triple[0]));
+      return triples
+        .filter((triple) => triple[1] === "issue/team" && (triple[2] as { _id?: string })?._id === team && open.has(triple[0]))
+        .map((triple) => triple[0])
+        .sort();
+    },
+
     /** What the server answers for a view right now, as a one-shot run. */
     ask: (view: View) => client.run(QUERIES[view.kind] as never, view.args as never) as Promise<unknown>,
   };

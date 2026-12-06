@@ -67,6 +67,14 @@ export type FnRequestMessage = {
    * Absent on the first sync. Too old for the server's retained window → reset.
    */
   since?: number;
+  /**
+   * The run whose triples `since` is a version of. Versions are the store's,
+   * shared by every run: a cursor from another run (the caller was moved, or
+   * the run they were on ended while they were offline) matched a version in
+   * this run's history, and the client applied a diff to triples that were
+   * never this run's. A cursor from another run gets everything.
+   */
+  run?: number;
   /** Re-sync an existing watch without counting another subscriber. */
   resume?: boolean;
   /** This connection applies `patch` updates. Without it, every changed result arrives whole. */

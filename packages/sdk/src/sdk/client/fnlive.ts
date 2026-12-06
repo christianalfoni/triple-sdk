@@ -69,7 +69,7 @@ export type FnLiveHost = {
   noteCovered(): void;
   cursorFor(hash: string, argsKey: string): number | undefined;
   /** The facts a closed watch on this query and args left, now held for this one; with them its cursor still holds. */
-  adoptParked(hash: string, argsKey: string): Triple[] | undefined;
+  adoptParked(hash: string, argsKey: string): { facts: Triple[]; run?: number } | undefined;
   rememberCursor(hash: string, argsKey: string, cursor: number): void;
   reindex(live: FunctionLive<any>, read: SealedReadSet | undefined): void;
   release(live: FunctionLive<any>): void;
@@ -162,6 +162,11 @@ export class FunctionLive<Result> {
   }
 
   /** Re-ask with the cursor. The server diffs, or resets if the cursor aged out. */
+  /** The server run its triples came from, once it has answered. */
+  get run(): number | undefined {
+    return this.#run;
+  }
+
   /** Its last request was cut off by the connection: ask again when it is back. */
   awaitingConnection = false;
 
@@ -277,12 +282,19 @@ export class FunctionLive<Result> {
       this.status = "provisional";
     }
     let since = this.cursor;
+    // Which run `since` is a version of, when known: the server answers a
+    // cursor from another run with everything.
+    let sinceRun = this.#run;
     if (since === undefined) {
       // A cursor left by a closed watch: take over its facts first, so a reply
       // of "nothing changed since" has them to stand on.
+      sinceRun = undefined;
       if (this.facts.length === 0) {
         const parked = this.#host.adoptParked(this.query.hash, argsKey(this.args));
-        if (parked) this.facts = parked;
+        if (parked) {
+          this.facts = parked.facts;
+          sinceRun = parked.run;
+        }
       }
       since = this.#host.cursorFor(this.query.hash, argsKey(this.args));
     }
@@ -295,6 +307,7 @@ export class FunctionLive<Result> {
         args: this.args as Record<string, unknown>,
         watch: true,
         ...(since !== undefined ? { since } : {}),
+        ...(since !== undefined && sinceRun !== undefined ? { run: sinceRun } : {}),
         ...(this.#registered ? { resume: true } : {}),
         patches: true,
       });

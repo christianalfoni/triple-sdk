@@ -419,7 +419,7 @@ export class FunctionQueryHost {
       this.inspect?.({ type: "watch", connection: this.#connectionId(via), actor, hash: query.hash, argsKey: argsKeyValue });
     }
     const live = sub?.exec && this.#execs.get(sub.exec.id) === sub.exec ? sub.exec : undefined;
-    if (resuming && live) return this.#account(this.#syncReply(live, message.since));
+    if (resuming && live) return this.#account(this.#syncReply(live, sinceFor(live, message)));
     let entry = sub;
     if (!resuming) {
       if (entry) entry.count++;
@@ -429,7 +429,7 @@ export class FunctionQueryHost {
     // Another tab of the same caller: the run they are already on.
     if (live) {
       live.actors.set(actor, (live.actors.get(actor) ?? 0) + add);
-      return this.#handoff(live, message.since);
+      return this.#handoff(live, sinceFor(live, message));
     }
     // A settled execution already has its frame. Building the reply here skips
     // the extra promise `#ensure` would allocate around a value it already has.
@@ -437,7 +437,7 @@ export class FunctionQueryHost {
     if (settled) {
       settled.actors.set(actor, (settled.actors.get(actor) ?? 0) + add);
       entry!.exec = settled;
-      return this.#handoff(settled, message.since);
+      return this.#handoff(settled, sinceFor(settled, message));
     }
     const exec = await this.#ensure(query, args, argsKeyValue, actor, add);
     if (this.#subs.get(actor)?.get(subKey) === entry) {
@@ -450,7 +450,7 @@ export class FunctionQueryHost {
       // Unwatched while the run was starting.
       this.#releaseFrom(exec, actor, add);
     }
-    return this.#handoff(exec, message.since);
+    return this.#handoff(exec, sinceFor(exec, message));
   }
 
   unwatch(message: FnUnwatchMessage, actor: Id, via?: Send): void {
@@ -1735,6 +1735,12 @@ function actorFrom(exec: Exec): Id {
 const FACT_HISTORY = 8;
 
 const NO_CHANGE = { added: [] as Triple[], removed: [] as Triple[] };
+
+/** The client's cursor, when it is one of this run's versions. */
+function sinceFor(exec: Exec, message: FnRequestMessage): number | undefined {
+  if (message.run !== undefined && message.run !== exec.seq) return undefined;
+  return message.since;
+}
 
 /** The same update without its read set: the receiver keeps the one it has. */
 function withoutCover(message: FnUpdateMessage): FnUpdateMessage {

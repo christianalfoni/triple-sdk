@@ -350,6 +350,10 @@ async function worker(): Promise<void> {
     try {
       const server = await settle(person.app.ask(view));
       if (stuck) stuck.server = clip(stable(server));
+      if (view.kind === "count" && stable(view.data) !== stable(server)) {
+        const team = (view.args.team as { _id: string })._id;
+        console.log(`gen: COUNT ${person.user} ${team} shows ${String(view.data)} server ${String(server)} status ${view.status} store ${JSON.stringify(person.app.openIssuesHeld(team))}`);
+      }
       check.compared++;
       const shown = stable(view.data);
       const truth = stable(server);

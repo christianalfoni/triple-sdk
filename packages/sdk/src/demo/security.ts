@@ -1793,6 +1793,60 @@ async function testMovedToAnOlderRun(): Promise<void> {
 }
 
 /**
+ * A cursor is a version of the store, which every run shares. A client whose
+ * triples came from one run asked another with its cursor (it was moved, or
+ * its run ended while it was offline): the version was in the other run's
+ * history, and it was sent a diff against triples it never had. A cursor
+ * says which run it is from, and one from another run gets everything.
+ */
+async function testCursorFromAnotherRun(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
+  type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
+  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
+  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) }).roles({ teammate: "team.members.user.auth" }).rules({ read: ["teammate"] });
+  const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ title: Fn.not("") }).select({ title: true })).map((row) => row.title).sort());
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const seed = server.transaction();
+  seed.edit(Team, "team_web").name = "Web";
+  seed.edit(Team, "team_ios").name = "iOS";
+  for (const [who, team] of [["ada", "team_web"], ["cal", "team_ios"]] as const) {
+    server.auth.upsert(who, { isAdmin: false });
+    seed.edit(User, `user_${who}`).name = who;
+    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+    seed.edit(Member, `member_${who}`).team = { _id: team };
+    seed.edit(Member, `member_${who}`).user = { _id: `user_${who}` };
+  }
+  seed.edit(Issue, "issue_web").title = "Web 0";
+  seed.edit(Issue, "issue_web").team = { _id: "team_web" };
+  seed.edit(Issue, "issue_ios").title = "iOS 0";
+  seed.edit(Issue, "issue_ios").team = { _id: "team_ios" };
+  server.commit(seed);
+  const ask = (actor: string, extra: Record<string, unknown> = {}) =>
+    server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true, ...extra } as never, actor);
+  const ada = await ask("$Auth_ada");
+  const cal = await ask("$Auth_cal");
+  check("two callers who see different rows are on two runs", ada.run !== cal.run, `${ada.run} ${cal.run}`);
+  // Both runs change at the same two versions.
+  const versions: number[] = [];
+  for (const step of [1, 2]) {
+    const tx = server.transaction();
+    tx.edit(Issue, "issue_web").title = `Web ${step}`;
+    tx.edit(Issue, "issue_ios").title = `iOS ${step}`;
+    server.commit(tx);
+    await server.functions.idle();
+    versions.push(server.storage.version);
+  }
+  const sameRun = await ask("$Auth_cal", { since: versions[0], run: cal.run });
+  check("a cursor from the caller's own run gets what changed since", sameRun.reset === false, JSON.stringify({ reset: sameRun.reset }));
+  const otherRun = await ask("$Auth_cal", { since: versions[0], run: ada.run });
+  check("a cursor from another run gets everything", otherRun.reset === true && JSON.stringify(otherRun.triples?.map((triple) => triple[2]).filter((value) => typeof value === "string" && value.startsWith("iOS"))) === JSON.stringify(["iOS 2"]), JSON.stringify({ reset: otherRun.reset, added: otherRun.added }));
+}
+
+/**
  * A caller unwatches while being moved to another run. The move awaited the
  * new run with the caller's watch still pointing at the run they had left:
  * the unwatch released that one (where they no longer were), and the new
@@ -2758,6 +2812,7 @@ export async function testSecurity(): Promise<void> {
   await testResultPatches();
   await testMovedToAnOlderRun();
   await testUnwatchedWhileMoving();
+  await testCursorFromAnotherRun();
   await testResumeBeforeOldClose();
   await testHiddenRowsDoNotWake();
   await testServerOnlyResults();
