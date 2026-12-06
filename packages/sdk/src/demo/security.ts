@@ -1232,6 +1232,8 @@ async function testSharingDecidedByRun(): Promise<void> {
   const server = new Server({
     app,
     queries: defineRegistry({ [teamTitles.hash]: teamTitles, [teamNotes.hash]: teamNotes, [openTitles.hash]: openTitles }),
+    // Runs are counted as callers leave: retired at once, not kept.
+    fnLingerMs: 0,
   });
   const people = [["ada", "web"], ["bea", "web"], ["cal", "ios"]] as const;
   for (const [who] of people) server.auth.upsert(who, { isAdmin: false });
@@ -1478,7 +1480,8 @@ async function testDisconnectReleases(): Promise<void> {
   const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
   const app = AppSchema.build({ issue: Issue });
   const titles = app.query(async (db) => (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => row.title));
-  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  // Closed tabs release their watches: retired at once here, not kept for a return.
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }), fnLingerMs: 0 });
   const write = (id: string) => {
     const tx = server.transaction();
     tx.edit(Issue, id).title = id;
@@ -1519,7 +1522,8 @@ async function testHalfOpenSocketReleases(): Promise<void> {
   const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string() });
   const app = AppSchema.build({ issue: Issue });
   const titles = app.query(async (db) => (await db.issues.where({ status: "open" }).select({ title: true })).map((row) => row.title));
-  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  // A closed connection releases its watches: retired at once here, not kept for a return.
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }), fnLingerMs: 0 });
   const write = (id: string) => {
     const tx = server.transaction();
     tx.edit(Issue, id).title = id;
@@ -1790,6 +1794,38 @@ async function testMovedToAnOlderRun(): Promise<void> {
   check("a caller moved onto an older run shows that run's result", await until(() => JSON.stringify(lives[1]!.data) === JSON.stringify([])), JSON.stringify(lives[1]!.data));
   check("…while the team still sees its issue", JSON.stringify(lives[0]!.data) === JSON.stringify(["Four"]));
   for (const client of clients) client.disconnect();
+}
+
+/**
+ * Everyone watching a run leaves (a dropped connection releases its
+ * watches) and comes back a moment later with their cursor. The run was
+ * retired at once and started over from scratch; it is kept for a while,
+ * re-running on writes, and answers with what changed since. Kept past the
+ * linger, it is retired.
+ */
+async function testRunKeptForReturn(): Promise<void> {
+  const AppSchema = Schema.configure({});
+  const Issue = AppSchema.from({ title: Schema.string() });
+  const app = AppSchema.build({ issue: Issue });
+  const titles = app.query(async (db) => (await db.issues.where({ title: Fn.not("") })).map((row) => row.title).sort());
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }), fnLingerMs: 300 });
+  const seed = server.transaction();
+  seed.edit(Issue, "issue_1").title = "A";
+  server.commit(seed);
+  const request = { kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true } as never;
+  const first = await server.functions.watch(request, "user_a");
+  server.functions.unwatch({ kind: "fnUnwatch", schema: app.schema.hash, hash: titles.hash, args: {} }, "user_a");
+  const runs = () => server.functions.inspectState().executions.length;
+  check("a run everyone left is kept for a while", runs() === 1, String(runs()));
+  const tx = server.transaction();
+  tx.edit(Issue, "issue_1").title = "B";
+  server.commit(tx);
+  await server.functions.idle();
+  const back = await server.functions.watch({ ...(request as object), since: first.version, run: first.run } as never, "user_a");
+  check("…and its caller, back with their cursor, gets what changed since", back.run === first.run && back.reset === false && JSON.stringify(back.result) === JSON.stringify(["B"]), JSON.stringify({ run: back.run, reset: back.reset, result: back.result }));
+  server.functions.unwatch({ kind: "fnUnwatch", schema: app.schema.hash, hash: titles.hash, args: {} }, "user_a");
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  check("…and retired once nobody came back", runs() === 0, String(runs()));
 }
 
 /**
@@ -2900,6 +2936,7 @@ export async function testSecurity(): Promise<void> {
   await testUnwatchedWhileMoving();
   await testCursorFromAnotherRun();
   await testNarrowedToOwner();
+  await testRunKeptForReturn();
   await testResumeBeforeOldClose();
   await testHiddenRowsDoNotWake();
   await testServerOnlyResults();

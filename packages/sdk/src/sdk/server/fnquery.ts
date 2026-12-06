@@ -91,6 +91,10 @@ type Sub = {
 };
 
 type Exec = {
+  /** The last caller to leave: a run kept after everyone left re-runs as them. */
+  lastActor?: Id;
+  /** Set while the run is kept after everyone left (`LINGER_MS`). */
+  lingering?: ReturnType<typeof setTimeout>;
   /** The read set the last update sent carried: an update with the same one leaves it out. */
   sentCover?: string;
   id: string;
@@ -191,13 +195,17 @@ export class FunctionQueryHost {
   readonly #fresh = new Set<Exec>();
   readonly #subs = new Map<Id, Map<string, Sub>>();
 
+  readonly #lingerMs: number;
+
   constructor(
     private readonly server: FnServer,
     registry?: QueryRegistry,
     limits?: Partial<FnLimits>,
+    lingerMs = LINGER_MS,
   ) {
     this.#registry = registry ?? emptyRegistry;
     this.#limits = { ...defaultFnLimits, ...limits };
+    this.#lingerMs = lingerMs;
   }
 
   resetStats(): void {
@@ -925,8 +933,10 @@ export class FunctionQueryHost {
 
   /** Put callers taken off a run onto runs whose answers are theirs, each sent its whole result. */
   async #rehome(from: Exec, movers: readonly { actor: Id; count: number }[], version: number): Promise<void> {
-    // The caller it ran as left while it ran, and everyone else answered differently.
-    if (from.actors.size === 0) this.#retire(from);
+    // Everyone on it answered differently and is moved off: it serves no one.
+    // A run everyone left on their own is kept for a while (`#linger`), and
+    // re-runs on writes meanwhile; this is not that.
+    if (from.actors.size === 0 && movers.length > 0) this.#retire(from);
     for (const { actor, count } of movers) {
       const sub = this.#subs.get(actor)?.get(`${from.query.hash}\u0000${from.argsKey}`);
       if (!sub) continue;
@@ -1235,11 +1245,38 @@ export class FunctionQueryHost {
       return;
     }
     exec.actors.delete(actor);
+    exec.lastActor = actor;
     this.#latest.delete(`${actor}\u0000${exec.id}`);
-    if (exec.actors.size === 0) this.#retire(exec);
+    if (exec.actors.size === 0) this.#linger(exec);
+  }
+
+  /**
+   * Keep a run everyone has left for a while (`fnLingerMs`, 5 s) before retiring it. A
+   * dropped connection releases its watches, and the client is back a moment
+   * later asking again with its cursor: kept, the run answers with what
+   * changed since. Retired at once, every run of every client a network blip
+   * touched was started again from scratch (1,800 at once in the simulator's
+   * storm). Kept, it re-runs on writes as the last caller to leave, so its
+   * answers are still theirs.
+   */
+  #linger(exec: Exec): void {
+    if (this.#lingerMs <= 0) {
+      this.#retire(exec);
+      return;
+    }
+    if (exec.lingering) clearTimeout(exec.lingering);
+    exec.lingering = setTimeout(() => {
+      exec.lingering = undefined;
+      if (exec.actors.size === 0) this.#retire(exec);
+    }, this.#lingerMs);
+    exec.lingering.unref?.();
   }
 
   #retire(exec: Exec): void {
+    if (exec.lingering) {
+      clearTimeout(exec.lingering);
+      exec.lingering = undefined;
+    }
     if (this.#execs.get(exec.id) !== exec) return;
     this.#unindex(exec);
     this.#unfile(exec);
@@ -1729,8 +1766,11 @@ function resetMessage(exec: Exec): FnUpdateMessage {
 
 /** The caller a run is re-run as. Everyone on it gives the same answers, so any of them. */
 function actorFrom(exec: Exec): Id {
-  return exec.actors.keys().next().value ?? "system";
+  return exec.actors.keys().next().value ?? exec.lastActor ?? "system";
 }
+
+/** How long a run everyone has left is kept, for them to come back to. */
+const LINGER_MS = 5_000;
 
 const FACT_HISTORY = 8;
 

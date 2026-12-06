@@ -85,6 +85,13 @@ export type TripleServerOptions<A extends AnyApp = AnyApp> = {
   /** Per-run caps for function queries. Defaults are in `defaultFnLimits`. */
   fnLimits?: Partial<FnLimits>;
   /**
+   * How long a function query's run is kept once everyone watching it has
+   * left (ms, default 5,000): a client that drops its connection and comes
+   * back gets what changed since, instead of the run starting over. 0
+   * retires it at once.
+   */
+  fnLingerMs?: number;
+  /**
    * Hear what the server does, for tools: commits, which runs a write woke,
    * re-runs, what each connection was sent. See `inspectState()` for a
    * snapshot. Off when omitted, at the cost of one check per hook.
@@ -156,7 +163,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
     this.auth = new ConnectionAuth<AuthOf<A>>(this);
-    this.functions = new FunctionQueryHost(this, options.queries, options.fnLimits);
+    this.functions = new FunctionQueryHost(this, options.queries, options.fnLimits, options.fnLingerMs);
     this.#inspect = options.inspect;
     this.functions.inspect = options.inspect;
     this.mutations = new MutationHost(this, options.mutations);

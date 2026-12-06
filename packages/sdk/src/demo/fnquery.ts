@@ -1061,6 +1061,8 @@ async function testAuth(): Promise<void> {
   const server = new TripleServer({
     app,
     queries: defineRegistry({ [titles.hash]: titles }),
+    // Re-runs are counted: a run kept after its caller left would be one more.
+    fnLingerMs: 0,
   });
   // The verified token is what writes auth. The client never does.
   server.auth.upsert("ada", { isAdmin: false });
