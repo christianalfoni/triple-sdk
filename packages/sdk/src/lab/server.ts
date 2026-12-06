@@ -103,6 +103,27 @@ for (const issue of ISSUES) {
 }
 server.commit(seed, "seed");
 
+// ---- reset: back to the seed, as one write ------------------------------------
+
+/** The store right after seeding: what a reset goes back to. */
+const seeded = server.storage.match([undefined, undefined, undefined]);
+const tripleId = (triple: readonly unknown[]) => JSON.stringify(triple);
+
+/**
+ * Everything written since the seed taken out and the seed put back, as one
+ * commit: the people's watches update as for any write, and their runs stay.
+ */
+function reset(): void {
+  recent.length = 0;
+  for (const response of listeners) response.write(`data: ${JSON.stringify({ type: "reset" })}\n\n`);
+  const now = server.storage.match([undefined, undefined, undefined]);
+  const seedIds = new Set(seeded.map(tripleId));
+  const nowIds = new Set(now.map(tripleId));
+  const delta = { added: seeded.filter((triple) => !nowIds.has(tripleId(triple))), removed: now.filter((triple) => !seedIds.has(tripleId(triple))) };
+  if (delta.added.length + delta.removed.length === 0) return;
+  server.commit({ build: () => ({ operations: [], delta }) } as never, "reset");
+}
+
 // ---- read-set keys, readable ------------------------------------------------
 
 function show(encoded: string): string {
@@ -219,6 +240,11 @@ createServer((request, response) => {
   if (request.url === "/inspect/state") {
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify(state()));
+    return;
+  }
+  if (request.url === "/inspect/reset" && request.method === "POST") {
+    reset();
+    response.writeHead(204).end();
     return;
   }
   if (request.url === "/inspect/schema") {

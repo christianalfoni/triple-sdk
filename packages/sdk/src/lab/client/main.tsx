@@ -271,7 +271,7 @@ function grouped(labels: string[]): string[] {
 
 /** The seed, and the server's own sign-in records: hidden unless asked for. */
 function isSystem(commit: Commit): boolean {
-  return commit.actor === "seed" || [...commit.added, ...commit.removed].every((triple) => triple[0].startsWith("$Auth"));
+  return commit.actor === "seed" || commit.actor === "reset" || [...commit.added, ...commit.removed].every((triple) => triple[0].startsWith("$Auth"));
 }
 
 function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
@@ -293,8 +293,12 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
     source.onopen = () => setLive(true);
     source.onerror = () => setLive(false);
     source.onmessage = (message) => {
-      const event = JSON.parse(message.data) as InspectEvent;
-      setEvents((list) => [...list.slice(-800), event]);
+      const event = JSON.parse(message.data) as InspectEvent | { type: "reset" };
+      if (event.type === "reset") {
+        setEvents([]);
+        return;
+      }
+      setEvents((list) => [...list.slice(-800), event as InspectEvent]);
       clearTimeout(refresh.current);
       refresh.current = setTimeout(load, 80);
     };
@@ -378,6 +382,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
         ) : (
           <span className="bar-hint">{last?.mutation ? <><Who actor={last.actor} /> {last.mutation.name}</> : null}</span>
         )}
+        <button className="reset" title="put the data back as it was seeded" onClick={(event) => { event.stopPropagation(); void fetch("/inspect/reset", { method: "POST" }); }}>Reset</button>
         <span className="chevron">{open ? <>Close ↓<kbd>esc</kbd></> : <>Open ↑<kbd>S</kbd></>}</span>
       </div>
 
@@ -397,8 +402,8 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                 return (
                   <article className={`write ${index === 0 ? "latest" : ""}`} key={version}>
                     <div className="write-main">
-                      {isSystem(commit) ? <span className="pill">{commit.actor === "seed" ? "seed" : "server"}</span> : <Who actor={commit.actor} />}
-                      <span className="op">{commit.mutation?.name ?? (commit.actor === "seed" ? "starting data" : "sign-in record")}</span>
+                      {isSystem(commit) ? <span className="pill">{commit.actor === "seed" || commit.actor === "reset" ? commit.actor : "server"}</span> : <Who actor={commit.actor} />}
+                      <span className="op">{commit.mutation?.name ?? (commit.actor === "seed" ? "starting data" : commit.actor === "reset" ? "back to the seed" : "sign-in record")}</span>
                       <span className="diff">
                         {commit.actor === "seed" ? <span className="quiet">{commit.added.length} triples</span> : changesOf(commit).map((change) => (
                           <span key={change.entity} className="row-change">
@@ -421,7 +426,8 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                           <Stats items={[
                             { label: "woke", value: `${entry.match.woke.length}/${entry.match.live}`, help: "runs this write woke, of all live runs: only those whose read set holds a field it changed" },
                             { label: "changed", value: changed, help: "re-runs whose result changed", tone: changed > 0 ? "good" : undefined },
-                            { label: "updates", value: entry.delivers.length, help: "updates sent, one per connection per run" },
+                            { label: "updates", value: entry.delivers.length, help: "updates sent: one per changed run, to each connection watching it" },
+                            { label: "people", value: recipients.size, help: "people who were sent updates" },
                             ...(entry.moves.length > 0 ? [{ label: "moved", value: entry.moves.length, help: "people moved off a shared run: an answer about them changed", tone: "warn" as const }] : []),
                             { label: "match", value: `${entry.match.ms.toFixed(2)} ms`, help: "time to find the runs this write woke" },
                           ]} />
