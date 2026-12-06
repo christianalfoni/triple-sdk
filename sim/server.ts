@@ -412,6 +412,11 @@ void (async () => {
     }
   }
   console.log(`sim server: ${missed} people a run sent news to without them`);
+  // Everyone's history, for a watch the server let go of while the client
+  // still shows it: neither missed nor stranded, it is in no run at all.
+  try {
+    writeFileSync("/results/history.json", JSON.stringify(Object.fromEntries(history)));
+  } catch {}
   try {
     writeFileSync(
       "/results/runs.json",

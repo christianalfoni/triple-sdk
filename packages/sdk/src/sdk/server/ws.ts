@@ -101,6 +101,8 @@ export function listenTripleSockets(
   const stats: SocketStats = { held: 0, replaced: 0, closed: 0 };
   /** Updates waiting for a slow socket to drain, newest per query. */
   const backlog = new WeakMap<Duplex, Map<string, { message: StreamMessage; encoded?: string }>>();
+  /** Sockets corked this turn, uncorked on the next tick. */
+  const corked = new WeakSet<Duplex>();
   const sockets = new Set<Duplex>();
   let sharedJson: string | undefined;
   let sharedFrame: Buffer | undefined;
@@ -244,6 +246,17 @@ export function listenTripleSockets(
   }
 
   function put(socket: Duplex, message: StreamMessage, encoded?: string): void {
+    // One system call per socket per turn: a write's updates for one client
+    // leave together. At 1500 simulated users, a call per message was 9% of
+    // the server's time.
+    if (!corked.has(socket)) {
+      corked.add(socket);
+      socket.cork();
+      process.nextTick(() => {
+        corked.delete(socket);
+        socket.uncork();
+      });
+    }
     if (encoded) {
       if (sharedJson !== encoded) {
         sharedJson = encoded;
