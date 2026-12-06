@@ -199,7 +199,11 @@ function UserPane({ person }: { person: Person }) {
 
 // ---- the server ----------------------------------------------------------------------------
 
-type State = InspectState & { names: Record<string, string> };
+type ReadKey = { field: string; where?: { field: string; value: string }; wakes: string };
+type State = Omit<InspectState, "executions"> & {
+  executions: (Omit<InspectState["executions"][number], "keys"> & { keys: ReadKey[] })[];
+  names: Record<string, string>;
+};
 type Schema = {
   models: {
     name: string;
@@ -267,9 +271,7 @@ function Stats({ items }: { items: { label: string; value: string | number; help
 function AccessCheck({ question, answer }: { question: string; answer: string }) {
   const role = /^[^.]+\.([^:]+): (.+) is mine$/.exec(question);
   const tone = answer === "yes" ? "yes" : answer === "no" ? "no" : "";
-  if (question === "who I am") {
-    return <li className="access"><span>reads who you are</span><b>{who(answer)}</b></li>;
-  }
+  if (question === "who I am") return null;
   if (!role) return <li className="access"><span>{question}</span><b className={tone}>{answer}</b></li>;
   return (
     <li className="access">
@@ -499,7 +501,14 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                           </>
                         ) : null}
                         <h5 title="what this result read: a write to any of these re-runs it">Read set</h5>
-                        <ul className="list">{run.keys.map((key) => <li key={key}><code>{key}</code></li>)}</ul>
+                        <ul className="list">{run.keys.filter((key, i, all) => all.findIndex((other) => other.field === key.field && other.where?.field === key.where?.field && other.where?.value === key.where?.value) === i).map((key, i) => (
+                          <li key={i} title={`re-runs on ${key.wakes}`}>
+                            <code className="readkey">
+                              <span className="k-field">{key.field}</span>
+                              {key.where ? <> <span className="k-word">where</span> <span className="k-field">{key.where.field}</span> <span className="k-word">=</span> <span className="k-value">{key.where.value}</span></> : <> <span className="k-word">on any row</span></>}
+                            </code>
+                          </li>
+                        ))}</ul>
                       </details>
                     ))}
                     {sourceOf(fn(query.hash)) ? (

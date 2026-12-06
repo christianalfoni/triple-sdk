@@ -246,3 +246,8 @@ input { font: inherit; color: inherit; }
 .access b.yes { color: var(--good); }
 .access b.no { color: var(--bad); }
 .definition { color: #C9D2E1; }
+
+/* a read-set key: field where field = value */
+.readkey .k-field { color: #9CC3FF; }
+.readkey .k-word { color: var(--faint-d); }
+.readkey .k-value { color: #B8E3A1; }

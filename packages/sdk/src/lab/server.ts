@@ -13,7 +13,7 @@ import { createServer, type ServerResponse } from "node:http";
 import { transformQueryModule } from "../sdk/fn/extract.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { listenTripleSockets } from "../sdk/server/ws.ts";
-import type { InspectEvent, InspectState } from "../sdk/server/inspect.ts";
+import type { InspectEvent } from "../sdk/server/inspect.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { defineRegistry } from "../sdk/shared/fnquery.ts";
 import { decodeValue } from "../sdk/shared/value.ts";
@@ -136,22 +136,29 @@ function show(encoded: string): string {
   }
 }
 
-/** `av\0issue/team\0…` → `issue/team = team_web`, and so on for every key kind. */
-function readable(key: string): string {
+/**
+ * One read-set key as a field and the rows it covers, plus the change that
+ * wakes the result: `ava\0issue/team\0team_web\0issue/status` is
+ * `issue/status where issue/team = team_web`, woken when the status of an
+ * issue on team_web changes. Every kind reads as `field where condition`.
+ */
+export type ReadKey = { field: string; where?: { field: string; value: string }; wakes: string };
+
+function readable(key: string): ReadKey {
   const [kind, a, b, c] = key.split("\u0000");
   switch (kind) {
     case "e":
-      return `${a} · every field`;
+      return { field: "every field", where: { field: "id", value: a! }, wakes: `any change to ${a}` };
     case "ea":
-      return `${a} · ${b}`;
+      return { field: b!, where: { field: "id", value: a! }, wakes: `a change to ${b} on ${a}` };
     case "av":
-      return `${a} = ${show(b!)}`;
+      return { field: a!, where: { field: a!, value: show(b!) }, wakes: `a row getting or losing ${a} = ${show(b!)}` };
     case "ma":
-      return `${a} · any row`;
+      return { field: a!, wakes: `a change to ${a} on any row` };
     case "ava":
-      return `${c} where ${a} = ${show(b!)}`;
+      return { field: c!, where: { field: a!, value: show(b!) }, wakes: `a change to ${c} on a row where ${a} = ${show(b!)}` };
     default:
-      return key;
+      return { field: key === "*" ? "every field" : key, wakes: key === "*" ? "any write" : key };
   }
 }
 
@@ -230,7 +237,7 @@ function schema() {
   return { models, functions };
 }
 
-function state(): InspectState & { names: Record<string, string> } {
+function state() {
   const snapshot = server.inspectState();
   return {
     ...snapshot,
