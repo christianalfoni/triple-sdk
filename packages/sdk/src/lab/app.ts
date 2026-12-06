@@ -19,8 +19,23 @@ type MemberFields = {
   team: FieldBuilder<"ref", false, false, TeamFields>;
   user: FieldBuilder<"ref", false, false, typeof User>;
 };
-export const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
-export const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+/** A team: its members may see it; only an admin may change it. */
+export const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") })
+  .roles({ member: ["members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
+  .rules({
+    read: ["member", "admin"],
+    create: ["admin"],
+    update: ["admin"],
+    delete: ["admin"],
+  });
+/** Someone on a team: their teammates may see it; an admin adds people, and anyone may leave. */
+export const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) })
+  .roles({ self: ["user.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
+  .rules({
+    read: ["teammate", "admin"],
+    create: ["admin"],
+    delete: ["self", "admin"],
+  });
 
 export const Issue = AppSchema.from({
   title: Schema.string(),
