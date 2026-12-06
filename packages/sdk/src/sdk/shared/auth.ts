@@ -1,7 +1,7 @@
 /**
  * The caller's auth row.
  *
- * `$Auth` is a normal entity. The server keeps each connection's row in memory
+ * `$auth` is a normal entity. The server keeps each connection's row in memory
  * so a rule can read `auth.isAdmin` without putting that read in the query's
  * read set. A commit that touches the row refreshes this copy and re-runs the
  * connection's queries.
@@ -10,7 +10,7 @@
 import { eachField, entityName, predicateOf, subjectEntityName, type EntityDef } from "./schema.ts";
 import type { Readable } from "./types.ts";
 
-export const AUTH_ENTITY = "$Auth";
+export const AUTH_ENTITY = "$auth";
 
 export type AuthSnap = { readonly _id: string; [field: string]: unknown } | null;
 
@@ -39,7 +39,7 @@ export function recallAuth(store: object, id: string): AuthSnap | undefined {
   return rows?.has(id) ? rows.get(id)! : undefined;
 }
 
-/** `ada` and `$Auth_ada` are the same subject. The prefix is what makes it an auth row. */
+/** `ada` and `$auth_ada` are the same subject. The prefix is what makes it an auth row. */
 export function authSubject(id: string): string {
   if (subjectEntityName(id) === AUTH_ENTITY) return id;
   return `${AUTH_ENTITY}_${id}`;

@@ -8,7 +8,7 @@ const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 const User = AppSchema.from({
   name: Schema.string(),
   email: Schema.string(),
-  auth: Schema.ref("$Auth"),
+  auth: Schema.ref("$auth"),
 });
 
 const Team = AppSchema.from({
@@ -88,8 +88,8 @@ A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each 
 
 | Form | What it allows | Shared execution |
 | --- | --- | --- |
-| `["owner.auth", "=", "$auth"]` | The path ends on a `$Auth` ref. It holds when that id is `auth._id` | Keyed by the caller, unless an auth boolean alone grants the read |
-| `["team.members.user.auth", "=", "$auth"]` | The path ends on `$Auth` through the member rows | Keyed by the team ids |
+| `["owner.auth", "=", "$auth"]` | The path ends on a `$auth` ref. It holds when that id is `auth._id` | Keyed by the caller, unless an auth boolean alone grants the read |
+| `["team.members.user.auth", "=", "$auth"]` | The path ends on `$auth` through the member rows | Keyed by the team ids |
 | `["$auth.isAdmin", "=", true]` | A boolean on the auth row. It holds when the field is true | Callers with the same auth fields share one run |
 | `["$auth.orgId", "=", "orgId"]`, `["$auth.level", ">=", "clearance"]` | An auth field compared with a row field, through refs if the path has them: `=`, `!=`, `>`, `>=`, `<`, `<=`. A list field holds when any item does. A ref compares by id, with `=` or `!=` | Callers with the same `orgId` (or `level`) share one run |
 | `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` | Every named role, and the row matches the where. The same operators as a query, including a nested ref | The key uses the roles. The where filters rows inside that shared run |
@@ -99,7 +99,7 @@ A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each 
 | `fields.notes.read` | Stricter than the row. Absent callers get `string \| undefined`, and the triple is not loaded | |
 | `fields.status.write` | That field's own write bit. A teammate can set status and cannot set title | |
 
-`.rules({ read: ["owner", "admin"] })` allows the verb when any listed entry holds. A string is one role. `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` allows when every named role holds and the row matches the where. The where uses the same operators as a query, including a nested ref and `Query.not`. The sharing key reads the role names. The where is applied to real rows, so a draft stays hidden from a teammate and visible to the owner, and those two do not share an execution. A path that stops before `$Auth`, or a non-boolean `auth` field, is a type error, and the server throws when it starts. No `.rules()` means the model is public. A create is judged on the row as it lands, with `create` (or `update` when omitted). An update is judged on the row as it is, so nobody can grant themselves the role the write needs. A delete uses `delete` when the rule lists it, and `update` otherwise. Each field you set uses its own write list when it has one. Every server path enforces the rules: function queries and their updates, mutations, raw transacts and their acks, collaborative text, and ephemeral broadcasts. Clients cannot write `$Auth`. The server writes it from the verified token with `server.auth.upsert(id, fields)`.
+`.rules({ read: ["owner", "admin"] })` allows the verb when any listed entry holds. A string is one role. `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` allows when every named role holds and the row matches the where. The where uses the same operators as a query, including a nested ref and `Query.not`. The sharing key reads the role names. The where is applied to real rows, so a draft stays hidden from a teammate and visible to the owner, and those two do not share an execution. A path that stops before `$auth`, or a non-boolean `auth` field, is a type error, and the server throws when it starts. No `.rules()` means the model is public. A create is judged on the row as it lands, with `create` (or `update` when omitted). An update is judged on the row as it is, so nobody can grant themselves the role the write needs. A delete uses `delete` when the rule lists it, and `update` otherwise. Each field you set uses its own write list when it has one. Every server path enforces the rules: function queries and their updates, mutations, raw transacts and their acks, collaborative text, and ephemeral broadcasts. Clients cannot write `$auth`. The server writes it from the verified token with `server.auth.upsert(id, fields)`.
 
 `select` names the fields. `true` is one triple. A nested object follows a ref or a `Schema.many`. Only those fields enter the read set, so a change to a field you did not select does not re-run the query. A field read rule applies inside the select. `_id` is on every row and every ref. The system assigns it, and a patch cannot set it. `where({ owner: { auth } })` compares the auth object by that id. A mutation stores a ref as `{ _id }` whether the caller passed a string or an object that has `_id`.
 
@@ -111,7 +111,7 @@ Convex is the use case: queries and mutations are functions, the run records wha
 
 Triplit is the approach: a typed schema, relations, and the database doing the work. Triplit's `Select` names attributes and `Include` follows a relationship. Our `select` nests both. `where` and `Schema.many` are index lookups. The same function runs on the client against rows already here, which is the optimistic half Triplit is built around.
 
-What neither gives you is the part in the example above. Convex checks auth in code, once per query, and a query that reads the caller is a run per subscriber. Triplit has collection permissions — a role from the token, and a filter such as `['authorId', '=', '$token.sub']` — and [says attribute-level access control is not supported yet](https://www.triplit.dev/docs/schemas/permissions). Roles here are typed paths that end on `$Auth`, compared with `auth._id` (`["team.members.user.auth", "=", "$auth"]`), or a boolean on that row (`["$auth.isAdmin", "=", true]`). Callers with the same auth fields and the same resolved paths share one execution. A field you did not select is not in the read set.
+What neither gives you is the part in the example above. Convex checks auth in code, once per query, and a query that reads the caller is a run per subscriber. Triplit has collection permissions — a role from the token, and a filter such as `['authorId', '=', '$token.sub']` — and [says attribute-level access control is not supported yet](https://www.triplit.dev/docs/schemas/permissions). Roles here are typed paths that end on `$auth`, compared with `auth._id` (`["team.members.user.auth", "=", "$auth"]`), or a boolean on that row (`["$auth.isAdmin", "=", true]`). Callers with the same auth fields and the same resolved paths share one execution. A field you did not select is not in the read set.
 
 ## Benchmark
 

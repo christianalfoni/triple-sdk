@@ -129,7 +129,7 @@ async function timed(fn: () => void | Promise<void>, writes: number): Promise<nu
 }
 
 const benchAuth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-const BenchUser = benchAuth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+const BenchUser = benchAuth.from({ name: Schema.string(), auth: Schema.ref("$auth") });
 type BenchTeamFields = {
   name: FieldBuilder<"string", false, false>;
   member: FieldBuilder<"ref", true, false, typeof BenchUser>;
@@ -199,9 +199,9 @@ function seedTeams(server: TripleServer, subscribers: number, issueModel: typeof
   for (let index = 0; index < subscribers; index++) {
     const team = index % OWNERS;
     const user = `user_${index}`;
-    tx.edit(accessApp.$Auth, `$Auth_${index}`).isAdmin = false;
+    tx.edit(accessApp.$auth, `$auth_${index}`).isAdmin = false;
     tx.edit(BenchUser, user).name = user;
-    tx.edit(BenchUser, user).auth = { _id: `$Auth_${index}` };
+    tx.edit(BenchUser, user).auth = { _id: `$auth_${index}` };
     const member = tx.edit(BenchMember, `member_${index}`);
     member.team = { _id: `team_${team}` };
     member.user = { _id: user };
@@ -221,7 +221,7 @@ async function watchTeams(server: TripleServer, subscribers: number, query: { ha
         args: { team: { _id: `team_${team}` } },
         watch: true,
       },
-      `$Auth_${index}`,
+      `$auth_${index}`,
     );
   }
 }

@@ -218,7 +218,7 @@ export type Entities = Record<string, EntityDef>;
 
 /**
  * Roles and rules live on the model. A role is either a field path that ends
- * on a `$Auth` ref (`"author.auth"`) or a boolean on the auth row
+ * on a `$auth` ref (`"author.auth"`) or a boolean on the auth row
  * (`"$auth.isAdmin"`). `.rules({ read: ["author"] })` allows a verb when any
  * listed entry holds. An entry is a role name, or `{ roles, where }` where
  * every named role holds and the row matches `where`. No `.rules()` means
@@ -271,8 +271,8 @@ type Depth = 0 | 1 | 2 | 3 | 4 | 5 | 6;
 type DecDepth = { 0: 0; 1: 0; 2: 1; 3: 2; 4: 3; 5: 4; 6: 5 };
 
 /**
- * A role path that ends on a `$Auth` ref. `"author"` is not a member when
- * `author` points at User; `"author.auth"` is, when `User.auth` is `$Auth`.
+ * A role path that ends on a `$auth` ref. `"author"` is not a member when
+ * `author` points at User; `"author.auth"` is, when `User.auth` is `$auth`.
  */
 export type AuthPath<E> = AuthStep<E, 6>;
 
@@ -280,7 +280,7 @@ type AuthStep<E, D extends Depth> = [D] extends [0]
   ? never
   : {
       [K in ModelKey<E>]: E[K] extends FieldBuilder<"ref", boolean, boolean, infer R>
-        ? R extends "$Auth"
+        ? R extends "$auth"
           ? K
           : R extends object
             ? `${K}.${AuthStep<R, DecDepth[D]>}`
@@ -366,7 +366,7 @@ export type RoleValue<E, A> = AuthMember<E> | AuthTrue<A> | AuthCompare<E, A>;
 export type RoleInput = readonly [string, CompareOp, string | boolean];
 
 /**
- * A role as the engine reads it: a path that ends on $Auth, `$auth.<flag>`,
+ * A role as the engine reads it: a path that ends on $auth, `$auth.<flag>`,
  * or a comparison. `.roles()` turns what was written into this.
  */
 export type RoleSpec = string | readonly [string, CompareOp, string];
@@ -557,9 +557,9 @@ export function pluralize(name: string): string {
   return `${name}s`;
 }
 
-/** `Issue` → `issues`, `issue` → `issues`. The name queries use on `db`. `$Auth` is `auths`. */
+/** `Issue` → `issues`, `issue` → `issues`. The name queries use on `db`. `$auth` is `auths`. */
 export function collectionName(name: string): string {
-  if (name === "$Auth") return "auths";
+  if (name === "$auth") return "auths";
   return pluralize(name.slice(0, 1).toLowerCase() + name.slice(1));
 }
 
@@ -676,7 +676,7 @@ export type RuleListInput = {
   fields?: Record<string, { read?: readonly RuleTermInput[]; write?: readonly RuleTermInput[] } | undefined>;
 };
 
-/** The list a compiled rule closes over. Absent on the built-in `$Auth` self-read. */
+/** The list a compiled rule closes over. Absent on the built-in `$auth` self-read. */
 export function ruleList(fn: RuleFn): RuleListInput | undefined {
   return (fn as { list?: RuleListInput }).list;
 }
@@ -797,7 +797,7 @@ function assertAuthField(name: string, builder: unknown): void {
   if (builder.field.multiple) throw new Error(`Auth field "${name}" cannot be a list.`);
 }
 
-/** `Schema.ref("User")` and `Schema.ref("$Auth")` resolve when the schema is defined. */
+/** `Schema.ref("User")` and `Schema.ref("$auth")` resolve when the schema is defined. */
 function resolveNamedRefs(entities: Entities): void {
   for (const entity of Object.values(entities)) {
     for (const [field, builder] of eachField(entity)) {
@@ -811,7 +811,7 @@ function resolveNamedRefs(entities: Entities): void {
 }
 
 function schemaRef<E extends EntityDef>(target: E | (() => E)): FieldBuilder<"ref", false, false, E>;
-function schemaRef(name: "$Auth"): FieldBuilder<"ref", false, false, "$Auth">;
+function schemaRef(name: "$auth"): FieldBuilder<"ref", false, false, "$auth">;
 function schemaRef(name: string): FieldBuilder<"ref", false, false, string>;
 function schemaRef(
   target: EntityDef | (() => EntityDef) | string,
@@ -879,7 +879,7 @@ function configureSchema(auth: AuthShape | undefined, rawWrites: boolean) {
         if (role === undefined) {
           const hint = typeof written === "string" ? ` A role is written out: ${JSON.stringify(written).startsWith('"$auth.') ? `[${JSON.stringify(written)}, "=", true]` : `[${JSON.stringify(written)}, "=", "$auth"]`}.` : "";
           throw new Error(
-            `Role "${name}" needs ["<path ending on $Auth>", "=", "$auth"], ["$auth.<boolean>", "=", true], or ["$auth.<field>", "=" | "!=" | ">" | ">=" | "<" | "<=", "<field path>"].${hint}`,
+            `Role "${name}" needs ["<path ending on $auth>", "=", "$auth"], ["$auth.<boolean>", "=", true], or ["$auth.<field>", "=" | "!=" | ">" | ">=" | "<" | "<=", "<field path>"].${hint}`,
           );
         }
         compiled[name] = role;
@@ -896,12 +896,12 @@ function configureSchema(auth: AuthShape | undefined, rawWrites: boolean) {
 
   const build = (entities: Entities) => {
     for (const [name, entity] of Object.entries(entities)) {
-      if (name === "$Auth") throw new Error('"$Auth" is reserved for the auth entity.');
+      if (name === "$auth") throw new Error('"$auth" is reserved for the auth entity.');
       if (modelFactory(entity) !== factory) {
         throw new Error(`"${name}" was not derived from this schema. Use schema.from().`);
       }
     }
-    const all: Entities = authFields ? { ...entities, $Auth: authFields } : { ...entities };
+    const all: Entities = authFields ? { ...entities, $auth: authFields } : { ...entities };
     resolveNamedRefs(all);
     const built = new BuiltSchema(all, rawWrites);
     const api = {
@@ -922,7 +922,7 @@ function configureSchema(auth: AuthShape | undefined, rawWrites: boolean) {
 function configure<const A extends AuthShape>(options: {
   auth: A;
   rawWrites?: boolean;
-}): ConfiguredSchema<A, { $Auth: A }, AuthFieldsOf<A>>;
+}): ConfiguredSchema<A, { $auth: A }, AuthFieldsOf<A>>;
 function configure(options?: {
   auth?: undefined;
   rawWrites?: boolean;
@@ -937,10 +937,10 @@ export const Schema = {
    * built from those models:
    *
    *   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } })
-   *   const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") })
+   *   const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") })
    *   const app = AppSchema.build({ User })
    *
-   * `auth` is optional. Without it there is no `$Auth` entity, and a role
+   * `auth` is optional. Without it there is no `$auth` entity, and a role
    * cannot name one.
    *
    * `rawWrites: true` lets clients write with raw operations

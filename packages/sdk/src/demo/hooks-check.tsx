@@ -39,7 +39,7 @@ const server = new TripleServer({
   queries: defineRegistry({ [mine.hash]: mine }),
 });
 const seed = new Transaction(server.schema, server.storage);
-seed.edit(app.$Auth, DEMO_AUTH).email = "christian@demo.test";
+seed.edit(app.$auth, DEMO_AUTH).email = "christian@demo.test";
 seed.edit(User, DEMO_USER).name = "Christian";
 seed.edit(User, DEMO_USER).auth = { _id: DEMO_AUTH };
 seed.edit(Todo, "todo_h1").text = "hook it up";

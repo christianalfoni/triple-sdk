@@ -260,7 +260,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
       return {
         kind: "reject",
         mutationId: message.mutationId,
-        reason: "Clients cannot write $Auth.",
+        reason: "Clients cannot write $auth.",
       };
     }
 

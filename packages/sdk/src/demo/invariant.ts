@@ -23,10 +23,10 @@ import type { Transport } from "../sdk/client/transport.ts";
 
 const AppSchema = Schema.configure();
 
-/** A demo user and the `$Auth` row it signs in as. The caller is `$Auth_<name>`. */
+/** A demo user and the `$auth` row it signs in as. The caller is `$auth_<name>`. */
 function seedUser(tx: Transaction, name: string, display: string): string {
-  const auth = `$Auth_${name}`;
-  tx.edit(demoApp.$Auth, auth).email = `${name}@demo.test`;
+  const auth = `$auth_${name}`;
+  tx.edit(demoApp.$auth, auth).email = `${name}@demo.test`;
   tx.edit(User, `user_${name}`).name = display;
   tx.edit(User, `user_${name}`).auth = { _id: auth };
   return auth;

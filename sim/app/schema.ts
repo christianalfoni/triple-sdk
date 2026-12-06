@@ -9,7 +9,7 @@ import { Schema, type FieldBuilder, type ManyBuilder } from "../../packages/sdk/
 
 const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 
-export const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+export const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") }).rules({ read: [{ where: {} }] });
 
 // Team and Member refer to each other, so each side is typed explicitly.
 type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };

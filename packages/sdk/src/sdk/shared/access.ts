@@ -1,11 +1,11 @@
 /**
  * Roles and rules.
  *
- * A role is an explicit path that ends on a `$Auth` ref (`"author.auth"`,
+ * A role is an explicit path that ends on a `$auth` ref (`"author.auth"`,
  * `"team.members.user.auth"`), compared with `auth._id`, or `"$auth.isAdmin"`
  * when that auth field is boolean. There is no search past the last segment.
  * Callers with the same auth fields and the same anchor ids share one
- * execution. A many-hop resolves backwards from $Auth through the indexes,
+ * execution. A many-hop resolves backwards from $auth through the indexes,
  * so the anchor is the caller's own rows (every team they belong to, at
  * whatever depth the path names). A direct path adds the caller id only when the auth booleans
  * alone do not grant the read. A `where` on a rule entry is not part of that
@@ -332,7 +332,7 @@ export function roleReadFilter(
  * remove the links themselves.
  *
  * A `where` that follows a ref (`{ owner: { name } }`) or a reverse relation
- * is walked the same way. A change to a caller's own `$Auth` flags is not a
+ * is walked the same way. A change to a caller's own `$auth` flags is not a
  * row's: the server resyncs that caller's stream instead.
  */
 export function visibilityRoots(
@@ -349,7 +349,7 @@ export function visibilityRoots(
     if (entity && modelRules(entity)) roots.add(subject);
   }
   for (const [name, entity] of Object.entries(entities)) {
-    if (name === "$Auth" || !modelRules(entity)) continue;
+    if (name === "$auth" || !modelRules(entity)) continue;
     for (const path of visibilityPaths(entity)) rootsAlong(path, triples, pre, post, roots);
   }
   return roots;
@@ -362,7 +362,7 @@ const dependencyPaths = new WeakMap<EntityDef, DependencyPath[]>();
 
 /**
  * Every path a row's visibility depends on beyond its own triples: each role
- * path down to its `$Auth` ref, and each `where` in a read list that follows
+ * path down to its `$auth` ref, and each `where` in a read list that follows
  * a ref or a reverse relation, down to the field it compares.
  */
 function visibilityPaths(entity: EntityDef): DependencyPath[] {
@@ -679,7 +679,7 @@ const decisionCache = new WeakMap<object, { generation: number; decisions: Map<s
  * state the write leaves: a clause's `after` part is judged there.
  */
 /**
- * The roles whose answer is the caller's own: a direct path to $Auth, like
+ * The roles whose answer is the caller's own: a direct path to $auth, like
  * `owner.auth`. The access key carries flags, compared auth fields and the
  * caller's memberships, never these.
  */
@@ -778,8 +778,8 @@ function rowOf(store: Readable, entity: EntityDef, subject: Id): { _id: string; 
 
 function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): boolean {
   const manyAt = path.steps.findIndex((step) => step.kind === "many");
-  // No many-hop: one forward walk from this row to $Auth. A many-hop is the
-  // caller's own rows, found by walking the path backwards from $Auth through
+  // No many-hop: one forward walk from this row to $auth. A many-hop is the
+  // caller's own rows, found by walking the path backwards from $auth through
   // the indexes. The row holds the role when its walk down to that hop lands
   // in the set. The set is per caller, so every row of the query reuses it.
   if (manyAt === -1) return holdsForward(store, path, authId, subject);
@@ -972,7 +972,7 @@ function holdsForward(store: Readable, path: CompiledPath, authId: Id, subject: 
 }
 
 /**
- * Walk the path backwards from $Auth to the first many-hop.
+ * Walk the path backwards from $auth to the first many-hop.
  *
  * `team.members.user.auth` is: users whose `auth` is the caller, members whose
  * `user` is one of those, then each member's team. The issue holds the role
@@ -1025,10 +1025,10 @@ function compileRole(root: EntityDef, spec: RoleSpec): CompiledRole {
 function compileCompare(root: EntityDef, spec: readonly [string, CompareOp, string]): CompiledCompare {
   const [left, op, right] = spec;
   const field = left.slice("$auth.".length);
-  const auth = entityModels(root)?.["$Auth"];
+  const auth = entityModels(root)?.["$auth"];
   const builder = auth?.[field];
   if (!(builder instanceof FieldBuilder) || typesOf(builder).some((type) => type === "ref" || type === "object" || type === "collab")) {
-    throw new Error(`Role ${JSON.stringify(spec)}: "${left}" is not a plain field on $Auth.`);
+    throw new Error(`Role ${JSON.stringify(spec)}: "${left}" is not a plain field on $auth.`);
   }
   const parts = right.split(".");
   let cursor: EntityDef = root;
@@ -1093,16 +1093,16 @@ function ordered(auth: unknown, op: CompareOp, held: Value): boolean {
 
 function compileFlag(root: EntityDef, path: string): CompiledRole {
   const field = path.slice("$auth.".length);
-  const auth = entityModels(root)?.["$Auth"];
+  const auth = entityModels(root)?.["$auth"];
   const builder = auth?.[field];
   const types = builder instanceof FieldBuilder ? typesOf(builder) : [];
   if (!/^\$auth\.[A-Za-z_][A-Za-z0-9_]*$/.test(path) || types.length !== 1 || types[0] !== "boolean") {
-    throw new Error(`Role "${path}" is not a boolean on $Auth.`);
+    throw new Error(`Role "${path}" is not a boolean on $auth.`);
   }
   return { kind: "flag", field };
 }
 
-/** The path is taken literally. The last segment must be a ref to `$Auth`. */
+/** The path is taken literally. The last segment must be a ref to `$auth`. */
 function compilePath(root: EntityDef, path: string): CompiledPath {
   const parts = path.split(".");
   let cursor: EntityDef = root;
@@ -1123,11 +1123,11 @@ function compilePath(root: EntityDef, path: string): CompiledPath {
     steps.push({ kind: "ref", predicate: predicateOf(cursor, part) });
     cursor = target;
   }
-  if (safeName(cursor) !== "$Auth") {
-    throw new Error(`Role path "${path}" must end on a $Auth ref.`);
+  if (safeName(cursor) !== "$auth") {
+    throw new Error(`Role path "${path}" must end on a $auth ref.`);
   }
   const last = steps.pop();
-  if (!last || last.kind !== "ref") throw new Error(`Role path "${path}" must end on a $Auth ref.`);
+  if (!last || last.kind !== "ref") throw new Error(`Role path "${path}" must end on a $auth ref.`);
   return { kind: "path", steps, authPredicate: last.predicate };
 }
 

@@ -16,7 +16,7 @@ const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
 const User = AppSchema.from({
   name: Schema.string(),
   email: Schema.string(),
-  auth: Schema.ref("$Auth"),
+  auth: Schema.ref("$auth"),
 });
 
 // Cycles need a type alias, the same constraint mutual refs already have.
@@ -161,7 +161,7 @@ type _noSchemaNot = Expect<Equal<"not" extends keyof typeof Schema ? true : fals
 // @ts-expect-error auth fields are primitives
 Schema.configure({ auth: { owner: Schema.ref(User) } });
 
-// @ts-expect-error path must end on $Auth
+// @ts-expect-error path must end on $auth
 AppSchema.from({ owner: Schema.ref(User) }).roles({ owner: ["owner", "=", "$auth"] });
 
 // @ts-expect-error bad path segment
@@ -171,7 +171,7 @@ AppSchema.from({ owner: Schema.ref(User) }).roles({ owner: ["ownerr.auth", "=", 
 AppSchema.from({ owner: Schema.ref(User) }).roles({ admin: ["$auth.nope", "=", true] });
 
 const labeled = Schema.configure({ auth: { isAdmin: Schema.boolean(), label: Schema.string() } });
-const LabeledUser = labeled.from({ auth: Schema.ref("$Auth") });
+const LabeledUser = labeled.from({ auth: Schema.ref("$auth") });
 labeled.from({ owner: Schema.ref(LabeledUser) }).roles({ admin: ["$auth.isAdmin", "=", true] });
 // @ts-expect-error label is not a boolean
 labeled.from({ owner: Schema.ref(LabeledUser) }).roles({ tag: ["$auth.label", "=", true] });
@@ -238,7 +238,7 @@ AppSchema
 app.query(async (db, { auth }) =>
   db.issues.where({
     owner: {
-      // @ts-expect-error $Auth has no name field, and a ref value is { _id }
+      // @ts-expect-error $auth has no name field, and a ref value is { _id }
       auth: { name: auth?._id },
     },
   }),

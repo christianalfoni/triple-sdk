@@ -20,7 +20,7 @@ const PEOPLE = [
 ] as const;
 type Person = (typeof PEOPLE)[number];
 
-const personOf = (actor: string) => PEOPLE.find((each) => `$Auth_${each.id}` === actor || `user_${each.id}` === actor || each.name === actor);
+const personOf = (actor: string) => PEOPLE.find((each) => `$auth_${each.id}` === actor || `user_${each.id}` === actor || each.name === actor);
 const who = (actor: string) => personOf(actor)?.name ?? (actor === "system" ? "server" : actor);
 
 // ---- a live query, as React state ---------------------------------------------
@@ -80,8 +80,8 @@ function Initial({ name }: { name: string | undefined }) {
 
 function UserPane({ person }: { person: Person }) {
   const client = useMemo(() => {
-    const transport = new WebSocketTransport(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws?actor=${encodeURIComponent(`$Auth_${person.id}`)}`);
-    const made = new TripleClient({ app, transport, auth: `$Auth_${person.id}` });
+    const transport = new WebSocketTransport(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws?actor=${encodeURIComponent(`$auth_${person.id}`)}`);
+    const made = new TripleClient({ app, transport, auth: `$auth_${person.id}` });
     made.connect();
     return made;
   }, [person.id]);
@@ -264,7 +264,7 @@ const runNumber = (id: string) => id.split("\u0000")[2] ?? "?";
 
 /** The seed, and the server's own sign-in records: hidden unless asked for. */
 function isSystem(commit: Commit): boolean {
-  return commit.actor === "seed" || commit.actor === "reset" || [...commit.added, ...commit.removed].every((triple) => triple[0].startsWith("$Auth"));
+  return commit.actor === "seed" || commit.actor === "reset" || [...commit.added, ...commit.removed].every((triple) => triple[0].startsWith("$auth"));
 }
 
 function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
@@ -480,7 +480,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                               {run.asked.map((fact) => (
                                 <li key={fact.question}>
                                   <span>{fact.question}</span>
-                                  <b className={fact.answer === "yes" ? "yes" : fact.answer === "no" ? "no" : ""}>{fact.answer.startsWith("$Auth_") ? who(fact.answer) : fact.answer}</b>
+                                  <b className={fact.answer === "yes" ? "yes" : fact.answer === "no" ? "no" : ""}>{fact.answer.startsWith("$auth_") ? who(fact.answer) : fact.answer}</b>
                                 </li>
                               ))}
                             </ul>
@@ -503,7 +503,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
         {tab === "schema" ? (
           <div className="pane-scroll">
             <div className="grid">
-              {(schema?.models ?? []).filter((model) => model.name !== "$Auth").map((model) => (
+              {(schema?.models ?? []).filter((model) => model.name !== "$auth").map((model) => (
                 <article className="card" key={model.name}>
                   <div className="card-head"><span className="model">{model.exported ?? model.name}</span></div>
                   <dl className="fields">
@@ -584,7 +584,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
               {(state?.connections ?? []).map((connection) => (
                 <article className="card" key={connection.id}>
                   <div className="card-head"><Who actor={connection.actor} /><span className="quiet">#{connection.id}</span></div>
-                  <div className="auth" title="the $Auth record this connection signed in as: what rules read about the caller">
+                  <div className="auth" title="the $auth record this connection signed in as: what rules read about the caller">
                     <code className="auth-id">{connection.actor}</code>
                     {(state?.triples ?? []).filter((triple) => triple[0] === connection.actor).map((triple) => (
                       <span key={triple[1]} className="auth-field"><span className="fname">{triple[1].slice(triple[1].indexOf("/") + 1)}</span> {show(triple[2])}</span>

@@ -8,7 +8,7 @@ import { Schema, type FieldBuilder, type ManyBuilder } from "../../sdk/shared/sc
 import { defineRegistry } from "../../sdk/shared/fnquery.ts";
 
 const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-export const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+export const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
 type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
 type MemberFields = {
   team: FieldBuilder<"ref", false, false, TeamFields>;

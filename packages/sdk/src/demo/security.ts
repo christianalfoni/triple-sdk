@@ -25,7 +25,7 @@ function check(label: string, ok: boolean, detail?: string): void {
 /** Issues readable and writable by members of the issue's team. */
 function teamApp() {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = {
     team: FieldBuilder<"ref", false, false, TeamFields>;
@@ -61,9 +61,9 @@ async function testRemovedTeammate(): Promise<void> {
   const { app, User, Team, Member, Issue } = teamApp();
   const server = new TripleServer({ app });
   const seed = server.transaction();
-  seed.edit(app.$Auth, "$Auth_bea").isAdmin = false;
+  seed.edit(app.$auth, "$auth_bea").isAdmin = false;
   seed.edit(User, "user_bea").name = "Bea";
-  seed.edit(User, "user_bea").auth = { _id: "$Auth_bea" };
+  seed.edit(User, "user_bea").auth = { _id: "$auth_bea" };
   seed.edit(Team, "team_1").name = "T";
   seed.edit(Member, "member_1").team = { _id: "team_1" };
   seed.edit(Member, "member_1").user = { _id: "user_bea" };
@@ -74,7 +74,7 @@ async function testRemovedTeammate(): Promise<void> {
   const write = (text: string) =>
     server.collab(
       { kind: "collab", schema: app.schema.hash, subject: "issue_1", field: "body", update: yUpdate(text) },
-      "$Auth_bea",
+      "$auth_bea",
     );
   check("a teammate can write collaborative text", write("a").kind === "collabResult");
 
@@ -83,7 +83,7 @@ async function testRemovedTeammate(): Promise<void> {
   server.commit(leave);
   const fresh = withDelta(server.storage, { added: [], removed: [] });
   const allowed = (store: typeof fresh) =>
-    rowWriteAllowed(store, store, Issue, "$Auth_bea", "issue_1", "update", ["body"]);
+    rowWriteAllowed(store, store, Issue, "$auth_bea", "issue_1", "update", ["body"]);
   check("a removed teammate loses the role on the server's own storage", !allowed(server.storage));
   check("…and on a fresh view of it", !allowed(fresh));
   const after = write("b");
@@ -104,7 +104,7 @@ async function testRemovedTeammate(): Promise<void> {
  */
 function issueApp() {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() }, rawWrites: true });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = {
     team: FieldBuilder<"ref", false, false, TeamFields>;
@@ -167,9 +167,9 @@ function issueApp() {
 
   const seed = server.transaction();
   for (const [name, admin] of [["ada", false], ["bea", false], ["cy", false], ["root", true]] as const) {
-    seed.edit(app.$Auth, `$Auth_${name}`).isAdmin = admin;
+    seed.edit(app.$auth, `$auth_${name}`).isAdmin = admin;
     seed.edit(User, `user_${name}`).name = name;
-    seed.edit(User, `user_${name}`).auth = { _id: `$Auth_${name}` };
+    seed.edit(User, `user_${name}`).auth = { _id: `$auth_${name}` };
   }
   seed.edit(Team, "team_1").name = "Platform";
   seed.edit(Member, "member_ada").team = { _id: "team_1" };
@@ -220,10 +220,10 @@ async function testRawTransact(): Promise<void> {
       },
       actor,
     );
-  check("a stranger's raw transact is refused", set("title", "pwned", "$Auth_cy", "r1").kind === "reject");
-  check("a teammate cannot retitle the issue", set("title", "mine", "$Auth_bea", "r2").kind === "reject");
-  check("a teammate can set its status, the field's own write list", set("status", "done", "$Auth_bea", "r3").kind === "ack");
-  check("the owner can retitle it", set("title", "Fix login timeout", "$Auth_ada", "r4").kind === "ack");
+  check("a stranger's raw transact is refused", set("title", "pwned", "$auth_cy", "r1").kind === "reject");
+  check("a teammate cannot retitle the issue", set("title", "mine", "$auth_bea", "r2").kind === "reject");
+  check("a teammate can set its status, the field's own write list", set("status", "done", "$auth_bea", "r3").kind === "ack");
+  check("the owner can retitle it", set("title", "Fix login timeout", "$auth_ada", "r4").kind === "ack");
 }
 
 type IssueRow = { _id: string; title: string; notes?: string };
@@ -233,12 +233,12 @@ async function testQueryReadRules(): Promise<void> {
   const { app, server, allIssues } = issueApp();
   const read = async (actor: string) =>
     (await server.functions.run({ kind: "fn", schema: app.schema.hash, hash: allIssues.hash, args: {} }, actor)).result as IssueRow[];
-  const stranger = await read("$Auth_cy");
+  const stranger = await read("$auth_cy");
   check("a stranger's query returns no issue", stranger.length === 0, JSON.stringify(stranger));
-  const teammate = await read("$Auth_bea");
+  const teammate = await read("$auth_bea");
   check("a teammate gets the title", teammate[0]?.title === "Fix login");
   check("…and not the owner-only notes", teammate[0]?.notes === undefined, JSON.stringify(teammate));
-  check("the owner gets the notes", (await read("$Auth_ada"))[0]?.notes === "the token expires early");
+  check("the owner gets the notes", (await read("$auth_ada"))[0]?.notes === "the token expires early");
 }
 
 /**
@@ -249,7 +249,7 @@ async function testQueryReadRules(): Promise<void> {
 async function testLiveReadRules(): Promise<void> {
   const { app, server, allIssues } = issueApp();
   const heard = new Map<string, unknown[]>();
-  for (const actor of ["$Auth_cy", "$Auth_bea", "$Auth_ada", "$Auth_root"]) {
+  for (const actor of ["$auth_cy", "$auth_bea", "$auth_ada", "$auth_root"]) {
     heard.set(actor, updatesFor(server, actor));
     await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: allIssues.hash, args: {}, watch: true }, actor);
   }
@@ -268,15 +268,15 @@ async function testLiveReadRules(): Promise<void> {
         { op: "set", subject: "issue_1", predicate: "issue/notes", value: "rotate the key" },
       ],
     },
-    "$Auth_ada",
+    "$auth_ada",
   );
   check("the owner's edit commits", edit.kind === "ack");
   await settle();
-  check("a stranger hears none of it", heard.get("$Auth_cy")!.length === 0, JSON.stringify(heard.get("$Auth_cy")));
-  check("a teammate hears the title", latest("$Auth_bea")[0]?.title === "Fix login timeout");
-  check("…and not the notes", latest("$Auth_bea")[0]?.notes === undefined, JSON.stringify(latest("$Auth_bea")));
-  check("on the same write, the owner hears the notes", latest("$Auth_ada")[0]?.notes === "rotate the key");
-  check("…and so does an admin, by flag", latest("$Auth_root")[0]?.notes === "rotate the key");
+  check("a stranger hears none of it", heard.get("$auth_cy")!.length === 0, JSON.stringify(heard.get("$auth_cy")));
+  check("a teammate hears the title", latest("$auth_bea")[0]?.title === "Fix login timeout");
+  check("…and not the notes", latest("$auth_bea")[0]?.notes === undefined, JSON.stringify(latest("$auth_bea")));
+  check("on the same write, the owner hears the notes", latest("$auth_ada")[0]?.notes === "rotate the key");
+  check("…and so does an admin, by flag", latest("$auth_root")[0]?.notes === "rotate the key");
 
   for (const title of ["Warm one", "Warm two"]) {
     const warm = server.transaction();
@@ -288,30 +288,30 @@ async function testLiveReadRules(): Promise<void> {
   leave.delete("member_bea");
   server.commit(leave);
   await settle();
-  check("leaving the team takes the issue out of the teammate's result", latest("$Auth_bea").length === 0, JSON.stringify(latest("$Auth_bea")));
+  check("leaving the team takes the issue out of the teammate's result", latest("$auth_bea").length === 0, JSON.stringify(latest("$auth_bea")));
   // Role holders found before Bea left must not answer for writes after it.
-  heard.get("$Auth_bea")!.length = 0;
+  heard.get("$auth_bea")!.length = 0;
   const later = server.transaction();
   later.edit(app.schema.entities.issue!, "issue_1").title = "After Bea left";
   server.commit(later);
   await settle();
-  check("a write after leaving does not reach the former teammate", heard.get("$Auth_bea")!.length === 0, JSON.stringify(heard.get("$Auth_bea")));
-  check("…while the owner hears it", latest("$Auth_ada")[0]?.title === "After Bea left");
+  check("a write after leaving does not reach the former teammate", heard.get("$auth_bea")!.length === 0, JSON.stringify(heard.get("$auth_bea")));
+  check("…while the owner hears it", latest("$auth_ada")[0]?.title === "After Bea left");
 }
 
 /** A write is judged on the row before it and after it; a create has its own rule. */
 async function testWriteStates(): Promise<void> {
   const { server, takeOver, setStatus, file, mutate } = issueApp();
-  const stolen = await mutate(takeOver.hash, { id: "issue_1", owner: "user_bea" }, "$Auth_bea", 1);
+  const stolen = await mutate(takeOver.hash, { id: "issue_1", owner: "user_bea" }, "$auth_bea", 1);
   check("a teammate cannot make themselves the owner", stolen.kind === "reject", JSON.stringify(stolen));
   const owner = server.storage.match(["issue_1", "issue/owner", undefined])[0]?.[2] as Ref | undefined;
   check("…and the owner is unchanged", owner?._id === "user_ada");
-  const given = await mutate(takeOver.hash, { id: "issue_1", owner: "user_bea" }, "$Auth_ada", 2);
+  const given = await mutate(takeOver.hash, { id: "issue_1", owner: "user_bea" }, "$auth_ada", 2);
   check("the owner can give the issue away", given.kind === "ack", JSON.stringify(given));
 
-  const filed = await mutate(file.hash, { owner: "user_cy", team: "team_1" }, "$Auth_cy", 3);
+  const filed = await mutate(file.hash, { owner: "user_cy", team: "team_1" }, "$auth_cy", 3);
   check("create uses its own rule: a non-admin cannot file as owner", filed.kind === "reject", JSON.stringify(filed));
-  const byAdmin = await mutate(file.hash, { owner: "user_cy", team: "team_1" }, "$Auth_root", 4);
+  const byAdmin = await mutate(file.hash, { owner: "user_cy", team: "team_1" }, "$auth_root", 4);
   check("an admin can file", byAdmin.kind === "ack", JSON.stringify(byAdmin));
 
   const { setStatus: _unused } = { setStatus };
@@ -321,7 +321,7 @@ async function testWriteStates(): Promise<void> {
 /** The mutation ack carries the rows it touched, filtered by the caller's field rules. */
 async function testAckFields(): Promise<void> {
   const { setStatus, mutate } = issueApp();
-  const ack = await mutate(setStatus.hash, { id: "issue_1", status: "done" }, "$Auth_bea", 1);
+  const ack = await mutate(setStatus.hash, { id: "issue_1", status: "done" }, "$auth_bea", 1);
   check("a teammate's status change is acked", ack.kind === "ack", JSON.stringify(ack));
   const subjects = (ack as { subjects?: Triple[] }).subjects ?? [];
   check("the ack carries the row", has(subjects, "issue/status"));
@@ -336,7 +336,7 @@ async function testAckFields(): Promise<void> {
  */
 async function testSharedRuns(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
   const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string(), notes: Schema.string(), owner: Schema.ref(User) })
     .roles({ owner: ["owner.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
     .rules({ read: ["owner", "admin"], update: ["owner"], fields: { notes: { read: ["owner"] } } });
@@ -350,9 +350,9 @@ async function testSharedRuns(): Promise<void> {
   });
   const seed = server.transaction();
   for (const name of ["x", "y"]) {
-    seed.edit(app.$Auth, `$Auth_${name}`).isAdmin = true;
+    seed.edit(app.$auth, `$auth_${name}`).isAdmin = true;
     seed.edit(User, `user_${name}`).name = name;
-    seed.edit(User, `user_${name}`).auth = { _id: `$Auth_${name}` };
+    seed.edit(User, `user_${name}`).auth = { _id: `$auth_${name}` };
   }
   const issue = seed.edit(Issue, "issue_1");
   issue.title = "Fix login";
@@ -363,9 +363,9 @@ async function testSharedRuns(): Promise<void> {
 
   const watch = (hash: string, actor: string) =>
     server.functions.watch({ kind: "fn", schema: app.schema.hash, hash, args: {}, watch: true }, actor);
-  const asX = await watch(open.hash, "$Auth_x");
+  const asX = await watch(open.hash, "$auth_x");
   check("the owner admin sees their notes", JSON.stringify(asX.result).includes("private note"));
-  const asY = await watch(open.hash, "$Auth_y");
+  const asY = await watch(open.hash, "$auth_y");
   check("another admin does not get them from a shared run", !JSON.stringify(asY.result).includes("private note"), JSON.stringify(asY.result));
 
   // Flag-only rules: both admins are one access class, so only the function
@@ -380,20 +380,20 @@ async function testSharedRuns(): Promise<void> {
     queries: defineRegistry({ [flagWho.hash]: flagWho, [flagArgs.hash]: flagArgs }),
   });
   const flagSeed = flagServer.transaction();
-  flagSeed.edit(flagApp.$Auth, "$Auth_x").isAdmin = true;
-  flagSeed.edit(flagApp.$Auth, "$Auth_y").isAdmin = true;
+  flagSeed.edit(flagApp.$auth, "$auth_x").isAdmin = true;
+  flagSeed.edit(flagApp.$auth, "$auth_y").isAdmin = true;
   flagServer.commit(flagSeed);
   const flagWatch = (hash: string, actor: string) =>
     flagServer.functions.watch({ kind: "fn", schema: flagApp.schema.hash, hash, args: {}, watch: true }, actor);
   void whoAmI;
   void viaArgs;
 
-  const meX = await flagWatch(flagWho.hash, "$Auth_x");
-  const meY = await flagWatch(flagWho.hash, "$Auth_y");
-  check("a query that reads c.auth is not shared across callers", meX.result === "$Auth_x" && meY.result === "$Auth_y", `${meX.result} / ${meY.result}`);
-  const argX = await flagWatch(flagArgs.hash, "$Auth_x");
-  const argY = await flagWatch(flagArgs.hash, "$Auth_y");
-  check("…nor one that reaches it without naming it", argX.result === "$Auth_x" && argY.result === "$Auth_y", `${argX.result} / ${argY.result}`);
+  const meX = await flagWatch(flagWho.hash, "$auth_x");
+  const meY = await flagWatch(flagWho.hash, "$auth_y");
+  check("a query that reads c.auth is not shared across callers", meX.result === "$auth_x" && meY.result === "$auth_y", `${meX.result} / ${meY.result}`);
+  const argX = await flagWatch(flagArgs.hash, "$auth_x");
+  const argY = await flagWatch(flagArgs.hash, "$auth_y");
+  check("…nor one that reaches it without naming it", argX.result === "$auth_x" && argY.result === "$auth_y", `${argX.result} / ${argY.result}`);
 }
 
 /** Which shapes count as reading the caller. Unsure means yes. */
@@ -426,10 +426,10 @@ async function testReadsCaller(): Promise<void> {
     args: {},
     store: new TripleServer({ app }).storage,
     schema: app.schema,
-    actor: "$Auth_x",
-    access: () => ({ actor: "$Auth_x", facts }),
+    actor: "$auth_x",
+    access: () => ({ actor: "$auth_x", facts }),
   });
-  check("a run that reads auth records who its caller is", facts.asked.get("me")?.answer === "$Auth_x", JSON.stringify([...facts.asked.keys()]));
+  check("a run that reads auth records who its caller is", facts.asked.get("me")?.answer === "$auth_x", JSON.stringify([...facts.asked.keys()]));
 }
 
 /**
@@ -447,8 +447,8 @@ async function testMutationOrder(): Promise<void> {
   const server = new TripleServer({ app, mutations: defineMutations({ [bump.hash]: bump }) });
   const seed = server.transaction();
   seed.edit(Counter, "counter_1").n = 0;
-  seed.edit(app.$Auth, "$Auth_a").isAdmin = false;
-  seed.edit(app.$Auth, "$Auth_b").isAdmin = false;
+  seed.edit(app.$auth, "$auth_a").isAdmin = false;
+  seed.edit(app.$auth, "$auth_b").isAdmin = false;
   server.commit(seed);
   let n = 0;
   const run = (actor: string) =>
@@ -456,7 +456,7 @@ async function testMutationOrder(): Promise<void> {
       { kind: "mutate", schema: app.schema.hash, hash: bump.hash, args: {}, seed: { now: ++n, nonce: `00000a${n}` }, mutationId: `c${n}` },
       actor,
     );
-  const acks = await Promise.all([run("$Auth_a"), run("$Auth_b"), run("$Auth_a"), run("$Auth_b")]);
+  const acks = await Promise.all([run("$auth_a"), run("$auth_b"), run("$auth_a"), run("$auth_b")]);
   check("four concurrent increments are acked", acks.every((ack) => ack.kind === "ack"), JSON.stringify(acks.map((a) => a.kind)));
   const value = server.storage.match(["counter_1", "counter/n", undefined])[0]?.[2];
   check("…and none is lost across callers", value === 4, String(value));
@@ -477,12 +477,12 @@ async function testCreateIds(): Promise<void> {
   });
   const server = new TripleServer({ app, mutations: defineMutations({ [add.hash]: add, [rename.hash]: rename }) });
   const seed = server.transaction();
-  seed.edit(app.$Auth, "$Auth_a").isAdmin = false;
+  seed.edit(app.$auth, "$auth_a").isAdmin = false;
   seed.edit(Note, "note_feedface0000_0").text = "someone else's";
   seed.edit(User, "user_1").name = "Ada";
   server.commit(seed);
   const run = (hash: string, args: Record<string, unknown>, nonce: string, id: string) =>
-    server.mutations.run({ kind: "mutate", schema: app.schema.hash, hash, args, seed: { now: 1, nonce }, mutationId: id }, "$Auth_a");
+    server.mutations.run({ kind: "mutate", schema: app.schema.hash, hash, args, seed: { now: 1, nonce }, mutationId: id }, "$auth_a");
 
   const collide = await run(add.hash, { text: "overwrite" }, "feedface0000", "k1");
   check("a create whose seed names an existing row is refused", collide.kind === "reject", JSON.stringify(collide));
@@ -504,7 +504,7 @@ async function testCacheOwner(): Promise<void> {
   const app = AppSchema.build({ note: AppSchema.from({ text: Schema.string() }) });
   const saved = {
     schema: app.schema.hash,
-    auth: "$Auth_ada",
+    auth: "$auth_ada",
     version: 3,
     triples: [["note_1", "note/text", "Ada's private note"]] as Triple[],
     outbox: [
@@ -518,11 +518,11 @@ async function testCacheOwner(): Promise<void> {
     covered: [],
   };
   const offline = {} as Transport;
-  const same = new TripleClient({ app, transport: offline, auth: "$Auth_ada", persistence: memoryPersistence(saved) });
+  const same = new TripleClient({ app, transport: offline, auth: "$auth_ada", persistence: memoryPersistence(saved) });
   await same.ready;
   check("the same caller gets their cache back", same.size > 0 && same.outboxCount === 1);
 
-  const other = new TripleClient({ app, transport: offline, auth: "$Auth_bea", persistence: memoryPersistence(saved) });
+  const other = new TripleClient({ app, transport: offline, auth: "$auth_bea", persistence: memoryPersistence(saved) });
   await other.ready;
   const rejected: string[] = [];
   other.onRejected((id) => rejected.push(id));
@@ -548,12 +548,12 @@ async function testCachedRows(): Promise<void> {
   server.commit(add);
 
   const frames: unknown[] = [];
-  server.functions.attach("$Auth_bea", (message: StreamMessage) => {
+  server.functions.attach("$auth_bea", (message: StreamMessage) => {
     if (message.kind === "fn") frames.push(message);
   });
   const first = await server.functions.watch(
     { kind: "fn", schema: app.schema.hash, hash: teamIssues.hash, args: { team: "team_1" }, watch: true },
-    "$Auth_bea",
+    "$auth_bea",
   );
   check("a teammate sees both open issues", JSON.stringify(first.result).includes("Slow query"));
   const draft = server.transaction();
@@ -573,12 +573,12 @@ async function testCachedRows(): Promise<void> {
 async function testPartialCacheWrite(): Promise<void> {
   const { app, server, setStatus } = issueApp();
   const transport: Transport = {
-    transact: async (message) => server.transact(message, "$Auth_bea"),
+    transact: async (message) => server.transact(message, "$auth_bea"),
     broadcast: async () => {},
-    mutate: async (message) => server.mutations.run(message, "$Auth_bea"),
+    mutate: async (message) => server.mutations.run(message, "$auth_bea"),
     stream: () => () => {},
   };
-  const client = new TripleClient({ app, transport, auth: "$Auth_bea" });
+  const client = new TripleClient({ app, transport, auth: "$auth_bea" });
   await client.ready;
   check("the client holds none of the rows", client.size === 0);
   let outcome: unknown;
@@ -609,15 +609,15 @@ async function testCarriedOutbox(): Promise<void> {
   });
   const server = new TripleServer({ app, mutations: defineMutations({ [edit.hash]: edit }) });
   const seed = server.transaction();
-  seed.edit(app.$Auth, "$Auth_a").isAdmin = false;
+  seed.edit(app.$auth, "$auth_a").isAdmin = false;
   seed.edit(Note, "note_1").text = "before";
   server.commit(seed);
   const transport: Transport = {
-    transact: async (message) => server.transact(message, "$Auth_a"),
+    transact: async (message) => server.transact(message, "$auth_a"),
     broadcast: async () => {},
     // Like the HTTP transport: a schema mismatch is a 409, thrown.
     mutate: async (message) => {
-      const result = await server.mutations.run(message, "$Auth_a");
+      const result = await server.mutations.run(message, "$auth_a");
       if (result.kind === "reject" && result.code === "schema_mismatch") throw new SchemaMismatchError();
       return result;
     },
@@ -625,7 +625,7 @@ async function testCarriedOutbox(): Promise<void> {
   };
   const saved = {
     schema: "00000000",
-    auth: "$Auth_a",
+    auth: "$auth_a",
     version: 1,
     triples: [] as Triple[],
     outbox: [
@@ -639,7 +639,7 @@ async function testCarriedOutbox(): Promise<void> {
     cursors: [],
     covered: [],
   };
-  const client = new TripleClient({ app, transport, auth: "$Auth_a", persistence: memoryPersistence(saved) });
+  const client = new TripleClient({ app, transport, auth: "$auth_a", persistence: memoryPersistence(saved) });
   await client.ready;
   client.connect();
   for (let i = 0; i < 50 && client.outboxCount > 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -664,13 +664,13 @@ async function testNestedWhereStream(): Promise<void> {
   const titles = app.query(async (db) => (await db.issues.where({ title: ["Fix login"] }).select({ title: true })).map((row) => row.title));
   const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
   const seed = server.transaction();
-  seed.edit(app.$Auth, "$Auth_bea").isAdmin = false;
+  seed.edit(app.$auth, "$auth_bea").isAdmin = false;
   seed.edit(User, "user_ada").name = "Ada";
   seed.edit(Issue, "issue_1").title = "Fix login";
   seed.edit(Issue, "issue_1").owner = { _id: "user_ada" };
   server.commit(seed);
-  const heard = updatesFor(server, "$Auth_bea");
-  const first = await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true }, "$Auth_bea");
+  const heard = updatesFor(server, "$auth_bea");
+  const first = await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true }, "$auth_bea");
   check("Bea sees Ada's issue", JSON.stringify(first.result) === JSON.stringify(["Fix login"]), JSON.stringify(first.result));
   const rename = server.transaction();
   rename.edit(User, "user_ada").name = "Ada Lovelace";
@@ -695,9 +695,9 @@ async function testFlagChange(): Promise<void> {
   const seed = server.transaction();
   seed.edit(Doc, "doc_1").title = "Board minutes";
   server.commit(seed);
-  const bea = updatesFor(server, "$Auth_bea");
-  const cy = updatesFor(server, "$Auth_cy");
-  for (const actor of ["$Auth_bea", "$Auth_cy"]) {
+  const bea = updatesFor(server, "$auth_bea");
+  const cy = updatesFor(server, "$auth_cy");
+  for (const actor of ["$auth_bea", "$auth_cy"]) {
     const first = await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true }, actor);
     check(`${actor} starts with no admin doc`, JSON.stringify(first.result) === JSON.stringify([]), JSON.stringify(first.result));
   }
@@ -716,7 +716,7 @@ async function testFlagChange(): Promise<void> {
  */
 async function testRawWritesOff(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
   const Issue = AppSchema.from({ status: Schema.oneOf("open", "done"), owner: Schema.ref(User) })
     .roles({ owner: ["owner.auth", "=", "$auth"] })
     .rules({ read: ["owner"], update: ["owner"] });
@@ -728,16 +728,16 @@ async function testRawWritesOff(): Promise<void> {
   });
   const server = new TripleServer({ app, mutations: defineMutations({ [reopen.hash]: reopen }) });
   const seed = server.transaction();
-  seed.edit(app.$Auth, "$Auth_ada").isAdmin = false;
+  seed.edit(app.$auth, "$auth_ada").isAdmin = false;
   seed.edit(User, "user_ada").name = "Ada";
-  seed.edit(User, "user_ada").auth = { _id: "$Auth_ada" };
+  seed.edit(User, "user_ada").auth = { _id: "$auth_ada" };
   seed.edit(Issue, "issue_1").status = "done";
   seed.edit(Issue, "issue_1").owner = { _id: "user_ada" };
   server.commit(seed);
 
   const viaMutation = await server.mutations.run(
     { kind: "mutate", schema: app.schema.hash, hash: reopen.hash, args: { id: "issue_1" }, seed: { now: 1, nonce: "0123456789ab" }, mutationId: "r1" },
-    "$Auth_ada",
+    "$auth_ada",
   );
   check("the mutation refuses to reopen a done issue", viaMutation.kind === "reject");
   const raw = server.transact(
@@ -747,13 +747,13 @@ async function testRawWritesOff(): Promise<void> {
       mutationId: "r2",
       operations: [{ op: "set", subject: "issue_1", predicate: "issue/status", value: "open" }],
     },
-    "$Auth_ada",
+    "$auth_ada",
   );
   check("a raw write cannot skip it: raw writes are off by default", raw.kind === "reject", JSON.stringify(raw));
   const status = server.storage.match(["issue_1", "issue/status", undefined])[0]?.[2];
   check("…and the issue stays done", status === "done", String(status));
 
-  const client = new TripleClient({ app, transport: {} as Transport, auth: "$Auth_ada" });
+  const client = new TripleClient({ app, transport: {} as Transport, auth: "$auth_ada" });
   let refused = false;
   try {
     await client.transact((tx) => (tx.edit(Issue, "issue_1").status = "open"));
@@ -810,12 +810,12 @@ async function testCompareRoles(): Promise<void> {
 
   const watch = (hash: string, actor: string) =>
     server.functions.watch({ kind: "fn", schema: app.schema.hash, hash, args: {}, watch: true }, actor);
-  check("same org: Ann sees Acme's issue only", JSON.stringify((await watch(issues.hash, "$Auth_ann")).result) === JSON.stringify(["Acme bug"]));
-  check("…and Gus sees Globex's only", JSON.stringify((await watch(issues.hash, "$Auth_gus")).result) === JSON.stringify(["Globex bug"]));
-  check("through a ref: Ann sees the doc of an Acme project", JSON.stringify((await watch(docs.hash, "$Auth_ann")).result) === JSON.stringify(["Plan"]));
-  check("…and Gus does not", JSON.stringify((await watch(docs.hash, "$Auth_gus")).result) === JSON.stringify([]));
-  check("in a list: Amy is invited", (await watch(invites.hash, "$Auth_amy")).result === 1);
-  check("…and Ann is not", (await watch(invites.hash, "$Auth_ann")).result === 0);
+  check("same org: Ann sees Acme's issue only", JSON.stringify((await watch(issues.hash, "$auth_ann")).result) === JSON.stringify(["Acme bug"]));
+  check("…and Gus sees Globex's only", JSON.stringify((await watch(issues.hash, "$auth_gus")).result) === JSON.stringify(["Globex bug"]));
+  check("through a ref: Ann sees the doc of an Acme project", JSON.stringify((await watch(docs.hash, "$auth_ann")).result) === JSON.stringify(["Plan"]));
+  check("…and Gus does not", JSON.stringify((await watch(docs.hash, "$auth_gus")).result) === JSON.stringify([]));
+  check("in a list: Amy is invited", (await watch(invites.hash, "$auth_amy")).result === 1);
+  check("…and Ann is not", (await watch(invites.hash, "$auth_ann")).result === 0);
 
   // Sharing: the access class is per app, so a second comparison role on
   // another model (Invite, on email) would split callers whose emails differ.
@@ -838,7 +838,7 @@ async function testCompareRoles(): Promise<void> {
     orgSeed.edit(Ticket, "ticket_1").title = "Acme ticket";
     orgSeed.edit(Ticket, "ticket_1").orgId = "acme";
     orgServer.commit(orgSeed);
-    for (const actor of ["$Auth_ann", "$Auth_amy"]) {
+    for (const actor of ["$auth_ann", "$auth_amy"]) {
       await orgServer.functions.watch({ kind: "fn", schema: orgApp.schema.hash, hash: tickets.hash, args: {}, watch: true }, actor);
     }
     orgServer.functions.resetStats();
@@ -851,7 +851,7 @@ async function testCompareRoles(): Promise<void> {
     // Live updates: one write, an acme and a globex watcher.
     orgServer.auth.upsert("gil", { orgId: "globex", email: "gil@globex.test" });
     const got = new Map<string, unknown[]>();
-    for (const actor of ["$Auth_ann", "$Auth_gil"]) {
+    for (const actor of ["$auth_ann", "$auth_gil"]) {
       got.set(actor, updatesFor(orgServer, actor));
       await orgServer.functions.watch({ kind: "fn", schema: orgApp.schema.hash, hash: ticketTitles.hash, args: {}, watch: true }, actor);
     }
@@ -860,8 +860,8 @@ async function testCompareRoles(): Promise<void> {
     orgServer.commit(write);
     await orgServer.functions.idle();
     await tick();
-    check("an acme row's update reaches acme", JSON.stringify(got.get("$Auth_ann")!.at(-1)) === JSON.stringify(["Acme ticket, third"]), JSON.stringify(got.get("$Auth_ann")));
-    check("…and not globex", got.get("$Auth_gil")!.length === 0, JSON.stringify(got.get("$Auth_gil")));
+    check("an acme row's update reaches acme", JSON.stringify(got.get("$auth_ann")!.at(-1)) === JSON.stringify(["Acme ticket, third"]), JSON.stringify(got.get("$auth_ann")));
+    check("…and not globex", got.get("$auth_gil")!.length === 0, JSON.stringify(got.get("$auth_gil")));
   }
 
   const run = (actor: string, id: string, n: number) =>
@@ -869,12 +869,12 @@ async function testCompareRoles(): Promise<void> {
       { kind: "mutate", schema: app.schema.hash, hash: rename.hash, args: { id, title: "renamed" }, seed: { now: n, nonce: `00000c${n}` }, mutationId: `c${n}` },
       actor,
     );
-  check("Gus cannot rename Acme's issue", (await run("$Auth_gus", "issue_a", 1)).kind === "reject");
-  check("Ann can", (await run("$Auth_ann", "issue_a", 2)).kind === "ack");
+  check("Gus cannot rename Acme's issue", (await run("$auth_gus", "issue_a", 1)).kind === "reject");
+  check("Ann can", (await run("$auth_ann", "issue_a", 2)).kind === "ack");
 
   // Gus moves to Acme: his auth row changes, and so does what he sees.
   const frames: unknown[] = [];
-  server.functions.attach("$Auth_gus", (message: StreamMessage) => {
+  server.functions.attach("$auth_gus", (message: StreamMessage) => {
     if (message.kind === "fn") frames.push((message as { result?: unknown }).result);
   });
   server.auth.upsert("gus", { orgId: "acme", email: "gus@globex.test" });
@@ -888,7 +888,7 @@ async function testCompareRoles(): Promise<void> {
 /** A role path through a `.multiple()` ref holds for every item, not only the first. */
 async function testMultipleRefRole(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
   const Team = AppSchema.from({ name: Schema.string(), member: Schema.ref(User).multiple() })
     .roles({ member: ["member.auth", "=", "$auth"] })
     .rules({ read: ["member"], update: ["member"] });
@@ -901,7 +901,7 @@ async function testMultipleRefRole(): Promise<void> {
   const seed = server.transaction();
   for (const who of ["a", "b", "c"]) {
     seed.edit(User, `user_${who}`).name = who;
-    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+    seed.edit(User, `user_${who}`).auth = { _id: `$auth_${who}` };
   }
   const team = seed.edit(Team, "team_1");
   team.name = "Platform";
@@ -910,9 +910,9 @@ async function testMultipleRefRole(): Promise<void> {
   server.commit(seed);
   const watch = async (actor: string) =>
     (await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: names.hash, args: {}, watch: true }, actor)).result;
-  check("multiple ref: the first member sees the team", (await watch("$Auth_a")) === 1);
-  check("…the second member does too", (await watch("$Auth_b")) === 1);
-  check("…and a non-member does not", (await watch("$Auth_c")) === 0);
+  check("multiple ref: the first member sees the team", (await watch("$auth_a")) === 1);
+  check("…the second member does too", (await watch("$auth_b")) === 1);
+  check("…and a non-member does not", (await watch("$auth_c")) === 0);
 }
 
 /**
@@ -1208,7 +1208,7 @@ async function testDeferredFlush(): Promise<void> {
 async function testSharingDecidedByRun(): Promise<void> {
   const { TripleServer: Server } = await import("../sdk/server/server.ts");
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") }).rules({ read: [{ where: {} }] });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
@@ -1242,7 +1242,7 @@ async function testSharingDecidedByRun(): Promise<void> {
   seed.edit(Team, "team_ios").name = "iOS";
   for (const [who, team] of people) {
     seed.edit(User, `user_${who}`).name = who;
-    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+    seed.edit(User, `user_${who}`).auth = { _id: `$auth_${who}` };
     seed.edit(Member, `member_${who}`).team = { _id: `team_${team}` };
     seed.edit(Member, `member_${who}`).user = { _id: `user_${who}` };
   }
@@ -1263,7 +1263,7 @@ async function testSharingDecidedByRun(): Promise<void> {
   const sent = new Map<string, string[]>();
   const sends = new Map<string, (message: StreamMessage) => void>();
   for (const [who] of people) {
-    const actor = `$Auth_${who}`;
+    const actor = `$auth_${who}`;
     sent.set(actor, []);
     const send = (message: StreamMessage) => sent.get(actor)!.push(JSON.stringify(message));
     sends.set(actor, send);
@@ -1278,19 +1278,19 @@ async function testSharingDecidedByRun(): Promise<void> {
 
   // Ada and Bea, both on Web, watching Web's titles at the same moment.
   const web = { team: "team_web" };
-  await Promise.all([watch(teamTitles.hash, "$Auth_ada", web), watch(teamTitles.hash, "$Auth_bea", web)]);
+  await Promise.all([watch(teamTitles.hash, "$auth_ada", web), watch(teamTitles.hash, "$auth_bea", web)]);
   check("teammates share a run the owner rule never decided", runsOf(teamTitles.hash, web).length === 1, String(runsOf(teamTitles.hash, web).length));
 
   // The same rows with the owner-only notes: each sees their own.
-  await watch(teamNotes.hash, "$Auth_ada", web);
-  await watch(teamNotes.hash, "$Auth_bea", web);
+  await watch(teamNotes.hash, "$auth_ada", web);
+  await watch(teamNotes.hash, "$auth_bea", web);
   check("…but a query that reads an owner-only field runs per caller", runsOf(teamNotes.hash, web).length === 2);
-  check("…and the owner sees the notes", resultFor(teamNotes.hash, "$Auth_ada", web) === JSON.stringify(["Dark mode:-", "Fix login:Safari"]), resultFor(teamNotes.hash, "$Auth_ada", web));
-  check("…where a teammate does not", resultFor(teamNotes.hash, "$Auth_bea", web) === JSON.stringify(["Dark mode:-", "Fix login:-"]), resultFor(teamNotes.hash, "$Auth_bea", web));
+  check("…and the owner sees the notes", resultFor(teamNotes.hash, "$auth_ada", web) === JSON.stringify(["Dark mode:-", "Fix login:Safari"]), resultFor(teamNotes.hash, "$auth_ada", web));
+  check("…where a teammate does not", resultFor(teamNotes.hash, "$auth_bea", web) === JSON.stringify(["Dark mode:-", "Fix login:-"]), resultFor(teamNotes.hash, "$auth_bea", web));
 
   // Every open issue: all on Web so far, so teammate decides every row.
-  await watch(openTitles.hash, "$Auth_ada");
-  await watch(openTitles.hash, "$Auth_bea");
+  await watch(openTitles.hash, "$auth_ada");
+  await watch(openTitles.hash, "$auth_bea");
   check("a query over every team shares while teammate decides every row", runsOf(openTitles.hash).length === 1);
 
   // Ada files an issue on iOS. Only her owner role lets her see it.
@@ -1298,12 +1298,12 @@ async function testSharingDecidedByRun(): Promise<void> {
   server.commit(issue("issue_50", "Secret launch", "ada", "ios"));
   await server.functions.idle();
   check("a row only its owner may see splits the shared run", runsOf(openTitles.hash).length === 2, String(runsOf(openTitles.hash).length));
-  check("…the owner sees it", resultFor(openTitles.hash, "$Auth_ada") === JSON.stringify(["Dark mode", "Fix login", "Secret launch"]), resultFor(openTitles.hash, "$Auth_ada"));
-  check("…the teammate does not", resultFor(openTitles.hash, "$Auth_bea") === JSON.stringify(["Dark mode", "Fix login"]), resultFor(openTitles.hash, "$Auth_bea"));
+  check("…the owner sees it", resultFor(openTitles.hash, "$auth_ada") === JSON.stringify(["Dark mode", "Fix login", "Secret launch"]), resultFor(openTitles.hash, "$auth_ada"));
+  check("…the teammate does not", resultFor(openTitles.hash, "$auth_bea") === JSON.stringify(["Dark mode", "Fix login"]), resultFor(openTitles.hash, "$auth_bea"));
   // Nothing of the row: its title, or any triple of it. (Its id does reach
   // her, in the read-set keys of her own run, which read the row to deny it.
   // That predates sharing by verdict and is a separate question.)
-  const leaked = sent.get("$Auth_bea")!.filter((message) => {
+  const leaked = sent.get("$auth_bea")!.filter((message) => {
     const parsed = JSON.parse(message) as { result?: unknown; triples?: Triple[]; added?: Triple[] };
     const rows = [...(parsed.triples ?? []), ...(parsed.added ?? [])];
     return JSON.stringify(parsed.result ?? null).includes("Secret") || rows.some((triple) => triple[0] === "issue_50");
@@ -1317,9 +1317,9 @@ async function testSharingDecidedByRun(): Promise<void> {
   server.commit(rename);
   await server.functions.idle();
   check("after a split, both runs follow writes",
-    resultFor(openTitles.hash, "$Auth_ada") === JSON.stringify(["Dark mode", "Fix sign-in", "Secret launch"]) &&
-      resultFor(openTitles.hash, "$Auth_bea") === JSON.stringify(["Dark mode", "Fix sign-in"]),
-    `${resultFor(openTitles.hash, "$Auth_ada")} / ${resultFor(openTitles.hash, "$Auth_bea")}`);
+    resultFor(openTitles.hash, "$auth_ada") === JSON.stringify(["Dark mode", "Fix sign-in", "Secret launch"]) &&
+      resultFor(openTitles.hash, "$auth_bea") === JSON.stringify(["Dark mode", "Fix sign-in"]),
+    `${resultFor(openTitles.hash, "$auth_ada")} / ${resultFor(openTitles.hash, "$auth_bea")}`);
 
   // Joining another team asks nothing new of a run about Web: Bea stays on it.
   const join = server.transaction();
@@ -1339,15 +1339,15 @@ async function testSharingDecidedByRun(): Promise<void> {
   server.commit(leave);
   await server.functions.idle();
   check("leaving a team moves only the caller who left", runsOf(teamTitles.hash, web).length === 2, String(runsOf(teamTitles.hash, web).length));
-  check("…who now sees only the issue she owns", resultFor(teamTitles.hash, "$Auth_bea", web) === JSON.stringify(["Dark mode"]), resultFor(teamTitles.hash, "$Auth_bea", web));
-  check("…while the team's run is unchanged", resultFor(teamTitles.hash, "$Auth_ada", web) === JSON.stringify(["Dark mode", "Fix sign-in"]), resultFor(teamTitles.hash, "$Auth_ada", web));
-  check("…and nothing was sent to Ada", sent.get("$Auth_ada")!.filter((message) => message.includes(teamTitles.hash)).length === 0, sent.get("$Auth_ada")!.join("\n").slice(0, 400));
+  check("…who now sees only the issue she owns", resultFor(teamTitles.hash, "$auth_bea", web) === JSON.stringify(["Dark mode"]), resultFor(teamTitles.hash, "$auth_bea", web));
+  check("…while the team's run is unchanged", resultFor(teamTitles.hash, "$auth_ada", web) === JSON.stringify(["Dark mode", "Fix sign-in"]), resultFor(teamTitles.hash, "$auth_ada", web));
+  check("…and nothing was sent to Ada", sent.get("$auth_ada")!.filter((message) => message.includes(teamTitles.hash)).length === 0, sent.get("$auth_ada")!.join("\n").slice(0, 400));
 
   // Cal, on iOS, watches Web's titles: he sees none. A Web issue is renamed
   // while he cannot see it, then he joins Web. His run must show the new
   // title, not one remembered from before he could see the row.
-  await watch(teamTitles.hash, "$Auth_cal", web);
-  check("an outsider sees none of a team's issues", resultFor(teamTitles.hash, "$Auth_cal", web) === JSON.stringify([]), resultFor(teamTitles.hash, "$Auth_cal", web));
+  await watch(teamTitles.hash, "$auth_cal", web);
+  check("an outsider sees none of a team's issues", resultFor(teamTitles.hash, "$auth_cal", web) === JSON.stringify([]), resultFor(teamTitles.hash, "$auth_cal", web));
   const hidden = server.transaction();
   hidden.edit(Issue, "issue_18").title = "Dark theme";
   server.commit(hidden);
@@ -1357,11 +1357,11 @@ async function testSharingDecidedByRun(): Promise<void> {
   joinWeb.edit(Member, "member_cal_web").user = { _id: "user_cal" };
   server.commit(joinWeb);
   await server.functions.idle();
-  check("joining a team shows its rows as they are now", resultFor(teamTitles.hash, "$Auth_cal", web) === JSON.stringify(["Dark theme", "Fix sign-in"]), resultFor(teamTitles.hash, "$Auth_cal", web));
-  check("…on the team's run, now that his answers match it", runsOf(teamTitles.hash, web).find((run) => run.actors["$Auth_cal"])?.actors["$Auth_ada"] === 1);
+  check("joining a team shows its rows as they are now", resultFor(teamTitles.hash, "$auth_cal", web) === JSON.stringify(["Dark theme", "Fix sign-in"]), resultFor(teamTitles.hash, "$auth_cal", web));
+  check("…on the team's run, now that his answers match it", runsOf(teamTitles.hash, web).find((run) => run.actors["$auth_cal"])?.actors["$auth_ada"] === 1);
 
   // Leaving releases every run, shared or split.
-  for (const [who] of people) server.functions.detach(`$Auth_${who}`, sends.get(`$Auth_${who}`)! as never);
+  for (const [who] of people) server.functions.detach(`$auth_${who}`, sends.get(`$auth_${who}`)! as never);
   check("leaving releases every run", server.inspectState().executions.length === 0, String(server.inspectState().executions.length));
 }
 
@@ -1739,7 +1739,7 @@ async function testResultPatches(): Promise<void> {
  */
 async function testMovedToAnOlderRun(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") }).rules({ read: [{ where: {} }] });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
@@ -1755,7 +1755,7 @@ async function testMovedToAnOlderRun(): Promise<void> {
   for (const [who, team] of [["ada", "team_web"], ["bea", "team_web"], ["cal", "team_ios"]] as const) {
     server.auth.upsert(who, { isAdmin: false });
     seed.edit(User, `user_${who}`).name = who;
-    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+    seed.edit(User, `user_${who}`).auth = { _id: `$auth_${who}` };
     seed.edit(Member, `member_${who}`).team = { _id: team };
     seed.edit(Member, `member_${who}`).user = { _id: `user_${who}` };
   }
@@ -1773,7 +1773,7 @@ async function testMovedToAnOlderRun(): Promise<void> {
     for (const end = Date.now() + 3000; Date.now() < end && !done(); ) await new Promise((resolve) => setTimeout(resolve, 10));
     return done();
   };
-  const clients = ["ada", "bea", "cal"].map((who) => new TripleClient({ app, transport: inProcess(`$Auth_${who}`), auth: `$Auth_${who}` }));
+  const clients = ["ada", "bea", "cal"].map((who) => new TripleClient({ app, transport: inProcess(`$auth_${who}`), auth: `$auth_${who}` }));
   const lives = clients.map((client) => {
     client.connect();
     return client.watch(titles, { team: "team_web" });
@@ -1836,7 +1836,7 @@ async function testRunKeptForReturn(): Promise<void> {
  */
 async function testNarrowedToOwner(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") }).rules({ read: [{ where: {} }] });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
@@ -1855,7 +1855,7 @@ async function testNarrowedToOwner(): Promise<void> {
   for (const [who, team] of [["ada", "team_web"], ["cal", "team_ios"]] as const) {
     server.auth.upsert(who, { isAdmin: false });
     seed.edit(User, `user_${who}`).name = who;
-    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+    seed.edit(User, `user_${who}`).auth = { _id: `$auth_${who}` };
     seed.edit(Member, `member_${who}`).team = { _id: team };
     seed.edit(Member, `member_${who}`).user = { _id: `user_${who}` };
   }
@@ -1879,7 +1879,7 @@ async function testNarrowedToOwner(): Promise<void> {
     return done();
   };
   const [ada, cal] = ["ada", "cal"].map((who) => {
-    const client = new TripleClient({ app, transport: inProcess(`$Auth_${who}`), auth: `$Auth_${who}` });
+    const client = new TripleClient({ app, transport: inProcess(`$auth_${who}`), auth: `$auth_${who}` });
     client.connect();
     return client;
   }) as [TripleClient, TripleClient];
@@ -1912,7 +1912,7 @@ async function testNarrowedToOwner(): Promise<void> {
  */
 async function testCursorFromAnotherRun(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") }).rules({ read: [{ where: {} }] });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
@@ -1927,7 +1927,7 @@ async function testCursorFromAnotherRun(): Promise<void> {
   for (const [who, team] of [["ada", "team_web"], ["cal", "team_ios"]] as const) {
     server.auth.upsert(who, { isAdmin: false });
     seed.edit(User, `user_${who}`).name = who;
-    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+    seed.edit(User, `user_${who}`).auth = { _id: `$auth_${who}` };
     seed.edit(Member, `member_${who}`).team = { _id: team };
     seed.edit(Member, `member_${who}`).user = { _id: `user_${who}` };
   }
@@ -1938,8 +1938,8 @@ async function testCursorFromAnotherRun(): Promise<void> {
   server.commit(seed);
   const ask = (actor: string, extra: Record<string, unknown> = {}) =>
     server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {}, watch: true, ...extra } as never, actor);
-  const ada = await ask("$Auth_ada");
-  const cal = await ask("$Auth_cal");
+  const ada = await ask("$auth_ada");
+  const cal = await ask("$auth_cal");
   check("two callers who see different rows are on two runs", ada.run !== cal.run, `${ada.run} ${cal.run}`);
   // Both runs change at the same two versions.
   const versions: number[] = [];
@@ -1951,9 +1951,9 @@ async function testCursorFromAnotherRun(): Promise<void> {
     await server.functions.idle();
     versions.push(server.storage.version);
   }
-  const sameRun = await ask("$Auth_cal", { since: versions[0], run: cal.run });
+  const sameRun = await ask("$auth_cal", { since: versions[0], run: cal.run });
   check("a cursor from the caller's own run gets what changed since", sameRun.reset === false, JSON.stringify({ reset: sameRun.reset }));
-  const otherRun = await ask("$Auth_cal", { since: versions[0], run: ada.run });
+  const otherRun = await ask("$auth_cal", { since: versions[0], run: ada.run });
   check("a cursor from another run gets everything", otherRun.reset === true && JSON.stringify(otherRun.triples?.map((triple) => triple[2]).filter((value) => typeof value === "string" && value.startsWith("iOS"))) === JSON.stringify(["iOS 2"]), JSON.stringify({ reset: otherRun.reset, added: otherRun.added }));
 }
 
@@ -1965,7 +1965,7 @@ async function testCursorFromAnotherRun(): Promise<void> {
  */
 async function testUnwatchedWhileMoving(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") }).rules({ read: [{ where: {} }] });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
@@ -1984,7 +1984,7 @@ async function testUnwatchedWhileMoving(): Promise<void> {
   for (const who of ["ada", "bea"]) {
     server.auth.upsert(who, { isAdmin: false });
     seed.edit(User, `user_${who}`).name = who;
-    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+    seed.edit(User, `user_${who}`).auth = { _id: `$auth_${who}` };
     seed.edit(Member, `member_${who}`).team = { _id: "team_web" };
     seed.edit(Member, `member_${who}`).user = { _id: `user_${who}` };
   }
@@ -2002,7 +2002,7 @@ async function testUnwatchedWhileMoving(): Promise<void> {
     for (const end = Date.now() + 3000; Date.now() < end && !done(); ) await new Promise((resolve) => setTimeout(resolve, 10));
     return done();
   };
-  const clients = ["ada", "bea"].map((who) => new TripleClient({ app, transport: inProcess(`$Auth_${who}`), auth: `$Auth_${who}` }));
+  const clients = ["ada", "bea"].map((who) => new TripleClient({ app, transport: inProcess(`$auth_${who}`), auth: `$auth_${who}` }));
   const lives = clients.map((client) => {
     client.connect();
     return client.watch(titles, { team: "team_web" });
@@ -2022,7 +2022,7 @@ async function testUnwatchedWhileMoving(): Promise<void> {
   open();
   await server.functions.idle();
   await new Promise((resolve) => setTimeout(resolve, 50));
-  const carrying = server.functions.inspectState().executions.filter((run) => Object.keys(run.actors).includes("$Auth_bea"));
+  const carrying = server.functions.inspectState().executions.filter((run) => Object.keys(run.actors).includes("$auth_bea"));
   check("a caller who unwatched while being moved is on no run", carrying.length === 0, JSON.stringify(carrying.map((run) => run.actors)));
   check("…and the team's run still serves the rest", JSON.stringify(lives[0]!.data) === JSON.stringify(["One"]), JSON.stringify(lives[0]!.data));
   for (const client of clients) client.disconnect();
@@ -2172,9 +2172,9 @@ async function testUnseenWrites(): Promise<void> {
   for (const team of ["team_1", "team_2", "team_7"]) seed.edit(Team, team).name = team;
   const people: [string, string[]][] = [["a", ["team_1"]], ["b", ["team_2"]], ["c", ["team_1", "team_7"]]];
   for (const [who, teams] of people) {
-    seed.edit(app.$Auth, `$Auth_${who}`).isAdmin = false;
+    seed.edit(app.$auth, `$auth_${who}`).isAdmin = false;
     seed.edit(User, `user_${who}`).name = who;
-    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` } as never;
+    seed.edit(User, `user_${who}`).auth = { _id: `$auth_${who}` } as never;
     for (const team of teams) {
       const member = seed.edit(Member, `member_${who}_${team}`);
       member.team = { _id: team } as never;
@@ -2189,7 +2189,7 @@ async function testUnseenWrites(): Promise<void> {
   const shown = new Map<string, unknown>();
   const request = { kind: "fn" as const, schema: app.schema.hash, hash: urgentIds.hash, args: {}, watch: true };
   for (const [who] of people) {
-    const actor = `$Auth_${who}`;
+    const actor = `$auth_${who}`;
     const send = (message: StreamMessage) => {
       const result = (message as { result?: unknown }).result;
       if (message.kind === "fn" && result !== undefined) shown.set(who, result);
@@ -2199,7 +2199,7 @@ async function testUnseenWrites(): Promise<void> {
   }
   const ids = (who: string) => JSON.stringify(shown.get(who));
   check("unseen: each person sees their teams' urgent issues", ids("a") === '["issue_1"]' && ids("b") === '["issue_2"]' && ids("c") === '["issue_1"]', `${ids("a")} ${ids("b")} ${ids("c")}`);
-  const runOf = (who: string) => server.functions.inspectState().executions.find((exec) => `$Auth_${who}` in exec.actors)?.id;
+  const runOf = (who: string) => server.functions.inspectState().executions.find((exec) => `$auth_${who}` in exec.actors)?.id;
   check("…a and c share a run: no team_7 issue has been asked about yet", runOf("a") === runOf("c"));
 
   const write = async (edit: (tx: ReturnType<typeof server.transaction>) => void) => {
@@ -2243,7 +2243,7 @@ async function testUnseenWrites(): Promise<void> {
  */
 async function testHiddenRowsDoNotWake(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") }).rules({ read: [{ where: {} }] });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
@@ -2259,7 +2259,7 @@ async function testHiddenRowsDoNotWake(): Promise<void> {
   seed.edit(Team, "team_web").name = "Web";
   seed.edit(Team, "team_ios").name = "iOS";
   seed.edit(User, "user_ada").name = "Ada";
-  seed.edit(User, "user_ada").auth = { _id: "$Auth_ada" };
+  seed.edit(User, "user_ada").auth = { _id: "$auth_ada" };
   seed.edit(Member, "member_ada").team = { _id: "team_web" };
   seed.edit(Member, "member_ada").user = { _id: "user_ada" };
   for (const [id, team] of [["issue_1", "team_web"], ["issue_2", "team_ios"]] as const) {
@@ -2274,8 +2274,8 @@ async function testHiddenRowsDoNotWake(): Promise<void> {
     const result = (message as { result?: unknown }).result;
     if (message.kind === "fn" && result !== undefined) last = result;
   };
-  server.subscribe("$Auth_ada", send);
-  last = (await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: urgent.hash, args: {}, watch: true }, "$Auth_ada", send)).result;
+  server.subscribe("$auth_ada", send);
+  last = (await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: urgent.hash, args: {}, watch: true }, "$auth_ada", send)).result;
   check("a run shows only the urgent issues its caller may see", JSON.stringify(last) === JSON.stringify(["issue_1"]), JSON.stringify(last));
   const write = async (edit: (tx: ReturnType<typeof server.transaction>) => void) => {
     server.functions.resetStats();
@@ -2546,7 +2546,7 @@ async function testScopedRange(): Promise<void> {
     issue.updatedAt = (i % 10) * 10;
   }
   server.commit(seed);
-  const first = await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: recent.hash, args: {}, watch: true }, "$Auth_ada");
+  const first = await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash: recent.hash, args: {}, watch: true }, "$auth_ada");
   check("range + equality: the team's recent issues", JSON.stringify(first.result) === JSON.stringify(["Issue 5", "Issue 6", "Issue 7", "Issue 8", "Issue 9"]), JSON.stringify(first.result));
   const reruns = async (id: string, value: number) => {
     server.functions.resetStats();
@@ -2593,7 +2593,7 @@ async function testOrderLimit(): Promise<void> {
   seed.edit(Issue, "issue_other").status = "open";
   seed.edit(Issue, "issue_other").updatedAt = 1000;
   server.commit(seed);
-  const watch = (hash: string) => server.functions.watch({ kind: "fn", schema: app.schema.hash, hash, args: {}, watch: true }, "$Auth_ada");
+  const watch = (hash: string) => server.functions.watch({ kind: "fn", schema: app.schema.hash, hash, args: {}, watch: true }, "$auth_ada");
   const top = await watch(latest.hash);
   check("orderBy desc + limit: the three most recent of the team", JSON.stringify(top.result) === JSON.stringify(["Issue 9", "Issue 8", "Issue 7"]), JSON.stringify(top.result));
   const shippedRows = new Set((top.triples ?? []).filter((triple) => triple[1] === "issue/title").map((triple) => triple[0]));
@@ -2604,7 +2604,7 @@ async function testOrderLimit(): Promise<void> {
   check("limit without orderBy takes the first ids", JSON.stringify((await watch(firstTwo.hash)).result) === JSON.stringify(["issue_0", "issue_1"]));
 
   const frames: unknown[] = [];
-  server.functions.attach("$Auth_ada", (message: StreamMessage) => {
+  server.functions.attach("$auth_ada", (message: StreamMessage) => {
     if (message.kind === "fn" && (message as { hash?: string }).hash?.startsWith(latest.hash)) frames.push((message as { result?: unknown }).result);
   });
   const bump = server.transaction();
@@ -2629,7 +2629,7 @@ async function testOrderLimit(): Promise<void> {
  */
 async function testPerQuerySharing(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { level: Schema.number() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
   // Teams have no rules: anyone may read them, and a team query has nothing per caller.
   const Team = AppSchema.from({ name: Schema.string(), member: Schema.ref(User).multiple() });
   // Docs are per person: each has its own owner.
@@ -2656,7 +2656,7 @@ async function testPerQuerySharing(): Promise<void> {
   const seed = server.transaction();
   for (const who of ["ada", "bea"]) {
     seed.edit(User, `user_${who}`).name = who;
-    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+    seed.edit(User, `user_${who}`).auth = { _id: `$auth_${who}` };
   }
   const team = seed.edit(Team, "team_1");
   team.name = "Platform";
@@ -2674,13 +2674,13 @@ async function testPerQuerySharing(): Promise<void> {
   server.commit(seed);
   const watch = async (hash: string, actor: string) =>
     (await server.functions.watch({ kind: "fn", schema: app.schema.hash, hash, args: {}, watch: true }, actor)).result;
-  for (const actor of ["$Auth_ada", "$Auth_bea"]) {
+  for (const actor of ["$auth_ada", "$auth_bea"]) {
     await watch(teamNames.hash, actor);
     await watch(docTitles.hash, actor);
     await watch(viaHelper.hash, actor);
   }
-  check("a function where hides the draft", JSON.stringify(await watch(postTitles.hash, "$Auth_ada")) === JSON.stringify(["Hello"]));
-  await watch(postTitles.hash, "$Auth_bea");
+  check("a function where hides the draft", JSON.stringify(await watch(postTitles.hash, "$auth_ada")) === JSON.stringify(["Hello"]));
+  await watch(postTitles.hash, "$auth_bea");
 
   const reruns = async (write: (tx: ReturnType<typeof server.transaction>) => void): Promise<number> => {
     server.functions.resetStats();
@@ -2768,10 +2768,10 @@ async function testRuleCallbacks(): Promise<void> {
 
   const watch = (hash: string, actor: string) =>
     server.functions.watch({ kind: "fn", schema: app.schema.hash, hash, args: {}, watch: true }, actor);
-  check(">= role: level 1 sees the public doc only", JSON.stringify((await watch(titles.hash, "$Auth_low")).result) === JSON.stringify(["Public"]));
-  check("…level 5 sees both", JSON.stringify((await watch(titles.hash, "$Auth_high")).result) === JSON.stringify(["Public", "Secret"]));
-  await watch(titles.hash, "$Auth_high2");
-  check("a function where that throws does not hold", (await watch(brokenCount.hash, "$Auth_low")).result === 0);
+  check(">= role: level 1 sees the public doc only", JSON.stringify((await watch(titles.hash, "$auth_low")).result) === JSON.stringify(["Public"]));
+  check("…level 5 sees both", JSON.stringify((await watch(titles.hash, "$auth_high")).result) === JSON.stringify(["Public", "Secret"]));
+  await watch(titles.hash, "$auth_high2");
+  check("a function where that throws does not hold", (await watch(brokenCount.hash, "$auth_low")).result === 0);
 
   // The key is the level: the two level-5 callers share, level 1 has its own run.
   server.functions.resetStats();
@@ -2783,8 +2783,8 @@ async function testRuleCallbacks(): Promise<void> {
 
   // Live updates: a write to the secret doc reaches level 5, not level 1.
   const got = new Map<string, unknown[]>([
-    ["$Auth_low", updatesFor(server, "$Auth_low")],
-    ["$Auth_high", updatesFor(server, "$Auth_high")],
+    ["$auth_low", updatesFor(server, "$auth_low")],
+    ["$auth_high", updatesFor(server, "$auth_high")],
   ]);
   // Opening the stream hands over the retitle's update, held until now.
   await tick();
@@ -2794,21 +2794,21 @@ async function testRuleCallbacks(): Promise<void> {
   server.commit(secret);
   await server.functions.idle();
   await tick();
-  check("the secret doc's update reaches level 5", JSON.stringify(got.get("$Auth_high")!.at(-1)) === JSON.stringify(["Public, again", "Secret, revised"]), JSON.stringify(got.get("$Auth_high")));
-  check("…and not level 1", got.get("$Auth_low")!.length === 0, JSON.stringify(got.get("$Auth_low")));
+  check("the secret doc's update reaches level 5", JSON.stringify(got.get("$auth_high")!.at(-1)) === JSON.stringify(["Public, again", "Secret, revised"]), JSON.stringify(got.get("$auth_high")));
+  check("…and not level 1", got.get("$auth_low")!.length === 0, JSON.stringify(got.get("$auth_low")));
 
   const run = (actor: string, args: { id: string; title: string }, n: number) =>
     server.mutations.run(
       { kind: "mutate", schema: app.schema.hash, hash: edit.hash, args, seed: { now: n, nonce: `0000cb${n}` }, mutationId: `cb${n}` },
       actor,
     );
-  check("level 1 cannot edit the secret doc", (await run("$Auth_low", { id: "doc_secret", title: "mine" }, 1)).kind === "reject");
-  check("level 5 can", (await run("$Auth_high", { id: "doc_secret", title: "ours" }, 2)).kind === "ack");
-  check("…but not to a blank title: the role and the function where are one clause", (await run("$Auth_high", { id: "doc_secret", title: "   " }, 6)).kind === "reject");
+  check("level 1 cannot edit the secret doc", (await run("$auth_low", { id: "doc_secret", title: "mine" }, 1)).kind === "reject");
+  check("level 5 can", (await run("$auth_high", { id: "doc_secret", title: "ours" }, 2)).kind === "ack");
+  check("…but not to a blank title: the role and the function where are one clause", (await run("$auth_high", { id: "doc_secret", title: "   " }, 6)).kind === "reject");
   const note = (title: string, n: number) =>
     server.mutations.run(
       { kind: "mutate", schema: app.schema.hash, hash: editNote.hash, args: { id: "note_1", title }, seed: { now: n, nonce: `0000ce${n}` }, mutationId: `ce${n}` },
-      "$Auth_low",
+      "$auth_low",
     );
   const blank = await note("  ", 4);
   check("a function where under after sees the row as it lands: a blank title is refused", blank.kind === "reject" && JSON.stringify(blank).includes("access"), JSON.stringify(blank));
@@ -2816,7 +2816,7 @@ async function testRuleCallbacks(): Promise<void> {
 
   // Raising the level, an auth field the role compares, shows the secret doc.
   const frames: unknown[] = [];
-  server.functions.attach("$Auth_low", (message: StreamMessage) => {
+  server.functions.attach("$auth_low", (message: StreamMessage) => {
     if (message.kind === "fn") frames.push((message as { result?: unknown }).result);
   });
   server.auth.upsert("low", { isAdmin: false, level: 5 });
@@ -2845,7 +2845,7 @@ async function testRuleCallbacks(): Promise<void> {
     }
     opServer.commit(opSeed);
     const holds = (name: keyof typeof models, row: "3" | "9") =>
-      accessAllows(opServer.storage, models[name], "$Auth_ann", `${name}_${row}`);
+      accessAllows(opServer.storage, models[name], "$auth_ann", `${name}_${row}`);
     check("3 > 3 does not hold", !holds("above", "3"));
     check("3 <= 3 holds", holds("atMost", "3"));
     check("3 < 9 holds", holds("under", "9"));
@@ -2888,7 +2888,7 @@ async function testRuleCallbacks(): Promise<void> {
     ticketSeed.edit(Ticket, "ticket_1").title = "One";
     ticketSeed.edit(Ticket, "ticket_1").orgId = "acme";
     writeServer.commit(ticketSeed);
-    for (const actor of ["$Auth_ann", "$Auth_amy"]) {
+    for (const actor of ["$auth_ann", "$auth_amy"]) {
       await writeServer.functions.watch({ kind: "fn", schema: writeApp.schema.hash, hash: count.hash, args: {}, watch: true }, actor);
     }
     writeServer.functions.resetStats();
@@ -2920,7 +2920,7 @@ async function testRuleCallbacks(): Promise<void> {
  */
 async function testAfterConditions(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = {
     team: FieldBuilder<"ref", false, false, TeamFields>;
@@ -2953,7 +2953,7 @@ async function testAfterConditions(): Promise<void> {
   server.auth.upsert("ada", { isAdmin: false });
   const seed = server.transaction();
   seed.edit(User, "user_ada").name = "Ada";
-  seed.edit(User, "user_ada").auth = { _id: "$Auth_ada" };
+  seed.edit(User, "user_ada").auth = { _id: "$auth_ada" };
   for (const team of ["team_1", "team_2", "team_3"]) seed.edit(Team, team).name = team;
   for (const team of ["team_1", "team_3"]) {
     seed.edit(Member, `member_${team}`).team = { _id: team };
@@ -2969,7 +2969,7 @@ async function testAfterConditions(): Promise<void> {
   const run = (hash: string, args: Record<string, unknown>) =>
     server.mutations.run(
       { kind: "mutate", schema: app.schema.hash, hash, args, seed: { now: ++n, nonce: `0000af${n}` }, mutationId: `a${n}` },
-      "$Auth_ada",
+      "$auth_ada",
     );
   check("after: the owner cannot move her issue to a team she is not in", (await run(move.hash, { team: "team_2" })).kind === "reject");
   check("…and can move it to one she is in", (await run(move.hash, { team: "team_3" })).kind === "ack");
@@ -2992,7 +2992,7 @@ async function testAfterConditions(): Promise<void> {
  */
 async function testMutationWhere(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
   const Issue = AppSchema.from({ title: Schema.string(), status: Schema.oneOf("open", "done"), owner: Schema.ref(User) })
     .roles({ owner: ["owner.auth", "=", "$auth"] })
     .rules({ read: ["owner"], update: ["owner"], create: ["owner"] });
@@ -3017,7 +3017,7 @@ async function testMutationWhere(): Promise<void> {
   const seed = server.transaction();
   for (const name of ["ada", "bea"]) {
     seed.edit(User, `user_${name}`).name = name;
-    seed.edit(User, `user_${name}`).auth = { _id: `$Auth_${name}` };
+    seed.edit(User, `user_${name}`).auth = { _id: `$auth_${name}` };
   }
   for (const n of [1, 2, 3]) {
     seed.edit(Issue, `issue_b${n}`).title = `Bea's ${n}`;
@@ -3026,7 +3026,7 @@ async function testMutationWhere(): Promise<void> {
   }
   server.commit(seed);
   let n = 0;
-  const run = (hash: string, args: Record<string, unknown>, actor = "$Auth_ada") =>
+  const run = (hash: string, args: Record<string, unknown>, actor = "$auth_ada") =>
     server.mutations.run(
       { kind: "mutate", schema: app.schema.hash, hash, args, seed: { now: ++n, nonce: `00000d${n.toString(16).padStart(2, "0")}` }, mutationId: `w${n}` },
       actor,
@@ -3035,7 +3035,7 @@ async function testMutationWhere(): Promise<void> {
   check("a mutation counts the caller's open issues", (result(await run(open.hash, { owner: "user_ada", title: "A" })) as { before: number }).before === 0);
   await run(open.hash, { owner: "user_ada", title: "B" });
   check("…and refuses the third", (await run(open.hash, { owner: "user_ada", title: "C" })).kind === "reject");
-  check("where sees the run's own earlier writes", result(await run(openTwo.hash, { owner: "user_bea" }, "$Auth_bea")) === 4);
+  check("where sees the run's own earlier writes", result(await run(openTwo.hash, { owner: "user_bea" }, "$auth_bea")) === 4);
   check("…and not rows the caller may not read", result(await run(countAll.hash, {})) === 2, String(result(await run(countAll.hash, {}))));
 }
 
@@ -3060,8 +3060,8 @@ async function testCompareRef(): Promise<void> {
   server.commit(seed);
   const read = (actor: string) =>
     server.functions.run({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: { team: "team_web" } }, actor);
-  check("a ref compares by id: team_web's caller sees its issue", JSON.stringify((await read("$Auth_web")).result) === JSON.stringify(["Fix login"]));
-  check("…and team_ops's does not", JSON.stringify((await read("$Auth_ops")).result) === JSON.stringify([]));
+  check("a ref compares by id: team_web's caller sees its issue", JSON.stringify((await read("$auth_web")).result) === JSON.stringify(["Fix login"]));
+  check("…and team_ops's does not", JSON.stringify((await read("$auth_ops")).result) === JSON.stringify([]));
 }
 
 export async function testSecurity(): Promise<void> {

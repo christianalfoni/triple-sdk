@@ -83,7 +83,7 @@ seed.edit(lab.Team, "team_web").name = "Web";
 seed.edit(lab.Team, "team_ios").name = "iOS";
 for (const person of PEOPLE) {
   seed.edit(lab.User, `user_${person.id}`).name = person.name;
-  seed.edit(lab.User, `user_${person.id}`).auth = { _id: `$Auth_${person.id}` };
+  seed.edit(lab.User, `user_${person.id}`).auth = { _id: `$auth_${person.id}` };
   seed.edit(lab.Member, `member_${person.id}`).team = { _id: `team_${person.team}` };
   seed.edit(lab.Member, `member_${person.id}`).user = { _id: `user_${person.id}` };
 }

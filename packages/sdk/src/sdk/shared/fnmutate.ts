@@ -113,7 +113,7 @@ type MutModels<Es> = {
     ? never
     : number extends K
       ? never
-      : K extends "$Auth"
+      : K extends "$auth"
         ? never
         : Collection<K & string>]: Es[K] extends EntityDef ? MutModel<Es[K]> : never;
 };
@@ -316,7 +316,7 @@ export async function executeMutation(options: {
   };
 
   for (const [name, entity] of Object.entries(options.schema.entities)) {
-    if (name === "$Auth") continue;
+    if (name === "$auth") continue;
     const model = collectionName(name);
     // `db.issues.update(userId, …)` would write a user. Each model only takes its own ids.
     const own = (id: RefInput): RefInput => {
@@ -365,7 +365,7 @@ export async function executeMutation(options: {
   }
   const built = tx.build();
   if ([...built.delta.added, ...built.delta.removed].some((triple) => isAuthSubject(triple[0]) || isAuthPredicate(triple[1]))) {
-    throw new MutationRejected("access", "Clients cannot write $Auth.");
+    throw new MutationRejected("access", "Clients cannot write $auth.");
   }
   if (options.actor) {
     // The same check the server makes, so a write the server would refuse

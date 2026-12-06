@@ -49,7 +49,7 @@ const TITLES = ["Login", "Search", "Billing", "Export", "Import", "Zebra", "Ａl
  */
 function makeApp(ruled: boolean, teammateFirst = false) {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() }, rawWrites: true });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
   // Team and Member refer to each other, so each side is typed explicitly.
   type TeamFields = {
     name: FieldBuilder<"string", false, false>;
@@ -330,8 +330,8 @@ function seedData(r: R, built: Built, server: TripleServer, model: Model, issues
     model.teams.set(id, { name: names[i]!, org: orgs[i]! });
   });
   USER_IDS.forEach((id, i) => {
-    const auth = `$Auth_${i + 1}`;
-    tx.edit(built.app.$Auth, auth).isAdmin = i === 5;
+    const auth = `$auth_${i + 1}`;
+    tx.edit(built.app.$auth, auth).isAdmin = i === 5;
     if (i === 5) model.admins.add(auth);
     tx.edit(built.User, id).name = id;
     tx.edit(built.User, id).auth = { _id: auth };
@@ -488,7 +488,7 @@ async function runPhase(phase: "open" | "ruled", seed: number, steps: number): P
   const model: Model = { issues: new Map(), teams: new Map(), members: new Map(), users: new Map(), admins: new Set() };
   seedData(r, built, server, model, 40);
 
-  const callers = phase === "open" ? ["$Auth_1"] : ["$Auth_1", "$Auth_2", "$Auth_3", "$Auth_6"];
+  const callers = phase === "open" ? ["$auth_1"] : ["$auth_1", "$auth_2", "$auth_3", "$auth_6"];
   const userOf = (auth: string) => [...model.users.entries()].find(([, u]) => u.auth === auth)?.[0];
   const visibleFor = (auth: string) => (_id: string, row: IssueRow) => {
     if (phase === "open") return true;

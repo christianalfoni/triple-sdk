@@ -41,7 +41,7 @@ const open: string[] = [];
   };
   for (let team = 0; team < TEAMS; team++) tx.edit(Team, teamId(team)).name = `Team ${team}`;
   for (let user = 0; user < CLIENTS; user++) {
-    tx.edit(app.$Auth, authId(user)).isAdmin = false;
+    tx.edit(app.$auth, authId(user)).isAdmin = false;
     tx.edit(User, userId(user)).name = `User ${user}`;
     tx.edit(User, userId(user)).auth = { _id: authId(user) } as never;
     for (const team of membershipsOf(user)) {

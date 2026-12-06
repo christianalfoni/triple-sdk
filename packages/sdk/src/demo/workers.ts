@@ -32,9 +32,9 @@ try {
   for (const team of ["team_1", "team_2", "team_7"]) seed.edit(Team, team).name = team;
   const people: [string, string[]][] = [["a", ["team_1"]], ["b", ["team_2"]], ["c", ["team_1", "team_7"]]];
   for (const [who, teams] of people) {
-    seed.edit(app.$Auth, `$Auth_${who}`).isAdmin = false;
+    seed.edit(app.$auth, `$auth_${who}`).isAdmin = false;
     seed.edit(User, `user_${who}`).name = who;
-    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` } as never;
+    seed.edit(User, `user_${who}`).auth = { _id: `$auth_${who}` } as never;
     for (const team of teams) {
       const member = seed.edit(Member, `member_${who}_${team}`);
       member.team = { _id: team } as never;
@@ -52,7 +52,7 @@ try {
   const shown = new Map<string, unknown>();
   const request = { kind: "fn" as const, schema: app.schema.hash, hash: urgentTitles.hash, args: {}, watch: true };
   for (const [who] of people) {
-    const actor = `$Auth_${who}`;
+    const actor = `$auth_${who}`;
     const send = (message: StreamMessage) => {
       const result = (message as { result?: unknown }).result;
       if (message.kind === "fn" && result !== undefined) shown.set(who, result);
@@ -113,7 +113,7 @@ try {
 
   // The same question asked on this thread, as a one-off, for each person.
   for (const [who] of people) {
-    const fresh = await server.functions.run({ kind: "fn", schema: app.schema.hash, hash: urgentTitles.hash, args: {} }, `$Auth_${who}`);
+    const fresh = await server.functions.run({ kind: "fn", schema: app.schema.hash, hash: urgentTitles.hash, args: {} }, `$auth_${who}`);
     check(`${who}'s watch matches a fresh run`, JSON.stringify(fresh.result) === of(who), `${JSON.stringify(fresh.result)} vs ${of(who)}`);
   }
   console.log("workers: all checks passed");

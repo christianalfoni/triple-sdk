@@ -77,7 +77,7 @@ export function membershipsOf(user: number): number[] {
 }
 
 export const userId = (user: number) => `user_${user}`;
-export const authId = (user: number) => `$Auth_u${user}`;
+export const authId = (user: number) => `$auth_u${user}`;
 export const teamId = (team: number) => `team_${team}`;
 export const issueId = (issue: number) => `issue_${issue}`;
 export const memberId = (user: number, team: number) => `member_${user}_${team}`;

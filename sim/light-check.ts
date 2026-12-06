@@ -15,9 +15,9 @@ const server = createAppServer(new MemoryStorage());
 const tx = server.transaction();
 tx.edit(Team, "team_0").name = "Team 0";
 for (const user of [0, 1]) {
-  tx.edit(app.$Auth, `$Auth_u${user}`).isAdmin = false;
+  tx.edit(app.$auth, `$auth_u${user}`).isAdmin = false;
   tx.edit(User, `user_${user}`).name = `User ${user}`;
-  tx.edit(User, `user_${user}`).auth = { _id: `$Auth_u${user}` } as never;
+  tx.edit(User, `user_${user}`).auth = { _id: `$auth_u${user}` } as never;
   const member = tx.edit(Member, `member_${user}_0`);
   member.team = { _id: "team_0" } as never;
   member.user = { _id: `user_${user}` } as never;
@@ -43,8 +43,8 @@ const check = (label: string, ok: boolean, detail = "") => {
   console.log(`${ok ? "  ok  " : "  FAIL"} ${label}${ok ? "" : ` ${detail}`}`);
   if (!ok) failed++;
 };
-const a = startLightClient({ url, actor: "$Auth_u0" });
-const b = startLightClient({ url, actor: "$Auth_u1" });
+const a = startLightClient({ url, actor: "$auth_u0" });
+const b = startLightClient({ url, actor: "$auth_u1" });
 a.openBoard("team_0");
 b.openBoard("team_0");
 b.openMine();
@@ -55,13 +55,13 @@ check("another person's board takes the patch", await until(() => b.board().some
 const actors = () => server.functions.inspectState().executions.filter((exec) => exec.hash === teamIssues.hash).flatMap((exec) => Object.keys(exec.actors));
 check("both on the board's run", actors().length === 2, JSON.stringify(actors()));
 a.goOffline();
-check("offline lets go on the server", await until(() => !actors().includes("$Auth_u0")), JSON.stringify(actors()));
+check("offline lets go on the server", await until(() => !actors().includes("$auth_u0")), JSON.stringify(actors()));
 const write = b.rename("issue_3", "While away");
 await write;
 a.goOnline();
 check("back online, the board catches up", await until(() => a.board().some((row) => row.title === "While away")), JSON.stringify(a.board()));
 a.openBoard("team_0");
-check("reopening the same board keeps one watch", await until(() => actors().filter((actor) => actor === "$Auth_u0").length === 1), JSON.stringify(server.functions.inspectState().executions.map((exec) => exec.actors)));
+check("reopening the same board keeps one watch", await until(() => actors().filter((actor) => actor === "$auth_u0").length === 1), JSON.stringify(server.functions.inspectState().executions.map((exec) => exec.actors)));
 b.goOffline();
 a.goOffline();
 await listener.close();

@@ -127,7 +127,7 @@ const remember = (actor: string, line: string) => {
     return reply;
   };
 }
-// SIM_TRACE_ACTOR=$Auth_u292: log what happens to one person's watches.
+// SIM_TRACE_ACTOR=$auth_u292: log what happens to one person's watches.
 const TRACE = process.env.SIM_TRACE_ACTOR;
 let traceStart = 0;
 const t = () => (traceStart ? ((Date.now() - traceStart) / 1000).toFixed(2) : "-");
@@ -182,7 +182,7 @@ const members = teamMembers();
   };
   for (let team = 0; team < TEAMS; team++) tx.edit(Team, teamId(team)).name = `Team ${team}`;
   for (let user = 0; user < CLIENTS; user++) {
-    tx.edit(app.$Auth, authId(user)).isAdmin = false;
+    tx.edit(app.$auth, authId(user)).isAdmin = false;
     tx.edit(User, userId(user)).name = `User ${user}`;
     tx.edit(User, userId(user)).auth = { _id: authId(user) } as never;
     for (const team of membershipsOf(user)) {

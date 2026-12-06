@@ -6,8 +6,8 @@ export function seed(server: TripleServer): void {
 
   // The callers. In production the server writes these from a verified token
   // with `server.auth.upsert`; the seed writes them in the same transaction.
-  tx.edit(app.$Auth, DEMO_AUTH).email = "christian@demo.test";
-  tx.edit(app.$Auth, OTHER_AUTH).email = "ada@demo.test";
+  tx.edit(app.$auth, DEMO_AUTH).email = "christian@demo.test";
+  tx.edit(app.$auth, OTHER_AUTH).email = "ada@demo.test";
 
   tx.edit(User, DEMO_USER).name = "Christian";
   tx.edit(User, DEMO_USER).auth = { _id: DEMO_AUTH };

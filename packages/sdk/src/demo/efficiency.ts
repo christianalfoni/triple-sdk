@@ -23,7 +23,7 @@ function check(label: string, ok: boolean, detail?: string): void {
  */
 function teamApp() {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean(), email: Schema.string().optional() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = {
     team: FieldBuilder<"ref", false, false, TeamFields>;
@@ -47,10 +47,10 @@ function teamApp() {
   const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
   const seed = server.transaction();
   for (const name of ["ada", "bea", "cy"]) {
-    seed.edit(app.$Auth, `$Auth_${name}`).isAdmin = false;
-    seed.edit(app.$Auth, `$Auth_${name}`).email = `${name}@example.com`;
+    seed.edit(app.$auth, `$auth_${name}`).isAdmin = false;
+    seed.edit(app.$auth, `$auth_${name}`).email = `${name}@example.com`;
     seed.edit(User, `user_${name}`).name = name;
-    seed.edit(User, `user_${name}`).auth = { _id: `$Auth_${name}` };
+    seed.edit(User, `user_${name}`).auth = { _id: `$auth_${name}` };
     seed.edit(Member, `member_${name}`).team = { _id: "team_1" };
     seed.edit(Member, `member_${name}`).user = { _id: `user_${name}` };
   }
@@ -75,7 +75,7 @@ function teamApp() {
  */
 async function testWriteOnlyRoles(): Promise<void> {
   const { server, Issue, watch } = teamApp();
-  await watch("$Auth_bea");
+  await watch("$auth_bea");
   server.functions.resetStats();
   const tx = server.transaction();
   tx.edit(Issue, "issue_1").owner = { _id: "user_cy" };
@@ -91,8 +91,8 @@ async function testWriteOnlyRoles(): Promise<void> {
  */
 async function testUnusedAuthFields(): Promise<void> {
   const { server, Issue, watch } = teamApp();
-  await watch("$Auth_bea");
-  await watch("$Auth_cy");
+  await watch("$auth_bea");
+  await watch("$auth_cy");
   server.functions.resetStats();
   const tx = server.transaction();
   tx.edit(Issue, "issue_1").title = "Fix login timeout";

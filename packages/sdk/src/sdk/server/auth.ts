@@ -30,7 +30,7 @@ export class ConnectionAuth<Auth = AnyAuthRow> {
     const row = tx.edit(entity, subject) as unknown as Record<string, unknown>;
     for (const [field, value] of Object.entries(fields as Record<string, unknown>)) {
       if (!(entity[field] instanceof FieldBuilder)) {
-        throw new Error(`$Auth has no field "${field}".`);
+        throw new Error(`$auth has no field "${field}".`);
       }
       row[field] = value;
     }

@@ -1,6 +1,6 @@
 // SHAPE ONLY — imported by client AND server. The rules live here too, as
 // data: `.roles()` names who a caller can be for a row (a path that reaches
-// their `$Auth` row: `["owner.auth", "=", "$auth"]`), `.rules()` lists which roles may do what. Clients never
+// their `$auth` row: `["owner.auth", "=", "$auth"]`), `.rules()` lists which roles may do what. Clients never
 // evaluate them; the server applies them inside every scan and write.
 //
 // Why entities: an entity is just its fields — the NAME is the key in
@@ -13,7 +13,7 @@
 
 import { Schema, type FieldBuilder, type ManyBuilder } from "../../sdk/shared/schema.ts";
 
-// The caller is a `$Auth` row (`$Auth_christian`); each User points at one.
+// The caller is a `$auth` row (`$auth_christian`); each User points at one.
 // The demo writes with client.transact (raw operations), so it opts in.
 const AppSchema = Schema.configure({ auth: { email: Schema.string() }, rawWrites: true });
 
@@ -21,7 +21,7 @@ const AppSchema = Schema.configure({ auth: { email: Schema.string() }, rawWrites
 // `{ where: {} }` is a clause with no roles that every row matches: anyone.
 export const User = AppSchema.from({
   name: Schema.string(),
-  auth: Schema.ref("$Auth"),
+  auth: Schema.ref("$auth"),
 })
   .roles({ self: ["auth", "=", "$auth"] })
   .rules({ read: [{ where: {} }], update: ["self"] });
@@ -86,9 +86,9 @@ export const schema = app.schema;
 // User ids, as stored in data (`todo.owner`, `member.user`).
 export const DEMO_USER = "user_christian";
 export const OTHER_USER = "user_ada";
-// The callers: the `$Auth` rows those users point at. The server and clients act as these.
-export const DEMO_AUTH = "$Auth_christian";
-export const OTHER_AUTH = "$Auth_ada";
+// The callers: the `$auth` rows those users point at. The server and clients act as these.
+export const DEMO_AUTH = "$auth_christian";
+export const OTHER_AUTH = "$auth_ada";
 export const DEMO_TEAM = "team_platform";
 
 /** One membership row per (team, user), so adding the same member twice is one row. */

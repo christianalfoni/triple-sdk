@@ -26,7 +26,7 @@ import { DEMO_TEAM, DEMO_USER, OTHER_USER, app, Member, memberId, Team, Todo } f
 
 const api = process.env.SMOKE_API ?? "http://localhost:3000/api";
 const connect = () =>
-  new TripleClient({ app, transport: new HttpTransport(api), auth: "$Auth_christian" });
+  new TripleClient({ app, transport: new HttpTransport(api), auth: "$auth_christian" });
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 80));
 

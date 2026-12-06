@@ -16,7 +16,7 @@ export const WRITE_EVERY_MS = 500;
 export const RUNS = 3;
 
 const auth = Schema.configure({ auth: { isAdmin: Schema.boolean(), teamId: Schema.string().optional() } });
-const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+const User = auth.from({ name: Schema.string(), auth: Schema.ref("$auth") });
 // Team and Member refer to each other, so each side is typed explicitly.
 type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
 type MemberFields = {
@@ -51,7 +51,7 @@ export const IssueClaim = auth.from({
   .rules({ read: ["onTeam"], update: ["onTeam"] });
 export const app = auth.build({ user: User, team: Team, member: Member, issue: Issue });
 export const claimApp = auth.build({ user: User, team: Team, member: Member, issue: IssueClaim });
-export const Auth = app.$Auth;
+export const Auth = app.$auth;
 export const TeamModel = Team;
 export const UserModel = User;
 export const schema = app.schema;

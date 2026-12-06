@@ -1226,7 +1226,7 @@ new TripleServer({ app })
 ```
 
 Rules live on the model, next to its fields. A role is data the engine reads,
-always written as a comparison: a path that ends on `$Auth`
+always written as a comparison: a path that ends on `$auth`
 (`["owner.auth", "=", "$auth"]`), a boolean on the auth row
 (`["$auth.isAdmin", "=", true]`), or an auth field with a row field
 (`["$auth.orgId", "=", "orgId"]`). A verb list is role names and `{ roles, where, after }`
