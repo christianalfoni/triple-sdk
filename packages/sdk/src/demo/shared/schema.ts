@@ -1,6 +1,6 @@
 // SHAPE ONLY — imported by client AND server. The rules live here too, as
-// data: `.roles()` names who a caller can be for a row (a path that ends on
-// their `$Auth` row), `.rules()` lists which roles may do what. Clients never
+// data: `.roles()` names who a caller can be for a row (a path that reaches
+// their `$Auth` row: `["owner.auth", "=", "$auth"]`), `.rules()` lists which roles may do what. Clients never
 // evaluate them; the server applies them inside every scan and write.
 //
 // Why entities: an entity is just its fields — the NAME is the key in
@@ -23,7 +23,7 @@ export const User = AppSchema.from({
   name: Schema.string(),
   auth: Schema.ref("$Auth"),
 })
-  .roles({ self: "auth" })
+  .roles({ self: ["auth", "=", "$auth"] })
   .rules({ read: [{ where: {} }], update: ["self"] });
 
 // Team ↔ Member is a cycle, so each side gets a type alias: TypeScript cannot
@@ -43,7 +43,7 @@ export const Team: TeamFields = AppSchema.from({
   name: Schema.string(),
   members: Schema.many((): MemberFields => Member, "team"), // reverse relation: Member where team = this
 })
-  .roles({ member: "members.user.auth" })
+  .roles({ member: ["members.user.auth", "=", "$auth"] })
   .rules({ read: ["member"], update: ["member"], create: [], delete: [] });
 
 // One row per (team, user). Members see each other, and a member may remove a
@@ -55,7 +55,7 @@ export const Member: MemberFields = AppSchema.from({
   team: Schema.ref((): TeamFields => Team),
   user: Schema.ref(User),
 })
-  .roles({ teammate: "team.members.user.auth" })
+  .roles({ teammate: ["team.members.user.auth", "=", "$auth"] })
   .rules({ read: ["teammate"], create: [], update: [], delete: ["teammate"] });
 
 export const Todo = AppSchema.from({
@@ -70,7 +70,7 @@ export const Todo = AppSchema.from({
 })
   // Read: yours, or your team's. Write: yours. A create is judged on the row as
   // it lands, so it must name you as owner.
-  .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
+  .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"] })
   .rules({
     read: ["owner", "teammate"],
     update: ["owner"],

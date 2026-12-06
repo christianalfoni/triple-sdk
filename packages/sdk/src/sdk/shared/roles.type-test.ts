@@ -62,7 +62,7 @@ const Issue: IssueFields = AppSchema.from({
   team: Schema.ref((): TeamFields => Team),
   comments: Schema.many((): CommentFields => Comment, "issue"),
 })
-  .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
   .rules({
     read: ["owner", "teammate", "admin", { roles: ["owner", "teammate"], where: { status: Query.not("draft") } }],
     update: ["owner", "admin"],
@@ -77,7 +77,7 @@ const Comment: CommentFields = AppSchema.from({
   author: Schema.ref(User),
   issue: Schema.ref((): IssueFields => Issue),
 })
-  .roles({ author: "author.auth", reader: "issue.team.members.user.auth" })
+  .roles({ author: ["author.auth", "=", "$auth"], reader: ["issue.team.members.user.auth", "=", "$auth"] })
   .rules({ read: ["author", "reader"], update: ["author"] });
 
 const app = AppSchema.build({ User, Team, Member, Issue, Comment });
@@ -162,23 +162,23 @@ type _noSchemaNot = Expect<Equal<"not" extends keyof typeof Schema ? true : fals
 Schema.configure({ auth: { owner: Schema.ref(User) } });
 
 // @ts-expect-error path must end on $Auth
-AppSchema.from({ owner: Schema.ref(User) }).roles({ owner: "owner" });
+AppSchema.from({ owner: Schema.ref(User) }).roles({ owner: ["owner", "=", "$auth"] });
 
 // @ts-expect-error bad path segment
-AppSchema.from({ owner: Schema.ref(User) }).roles({ owner: "ownerr.auth" });
+AppSchema.from({ owner: Schema.ref(User) }).roles({ owner: ["ownerr.auth", "=", "$auth"] });
 
 // @ts-expect-error unknown auth field
-AppSchema.from({ owner: Schema.ref(User) }).roles({ admin: "$auth.nope" });
+AppSchema.from({ owner: Schema.ref(User) }).roles({ admin: ["$auth.nope", "=", true] });
 
 const labeled = Schema.configure({ auth: { isAdmin: Schema.boolean(), label: Schema.string() } });
 const LabeledUser = labeled.from({ auth: Schema.ref("$Auth") });
-labeled.from({ owner: Schema.ref(LabeledUser) }).roles({ admin: "$auth.isAdmin" });
+labeled.from({ owner: Schema.ref(LabeledUser) }).roles({ admin: ["$auth.isAdmin", "=", true] });
 // @ts-expect-error label is not a boolean
-labeled.from({ owner: Schema.ref(LabeledUser) }).roles({ tag: "$auth.label" });
+labeled.from({ owner: Schema.ref(LabeledUser) }).roles({ tag: ["$auth.label", "=", true] });
 
 const listed = AppSchema
   .from({ title: Schema.string(), notes: Schema.string(), owner: Schema.ref(User) })
-  .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
+  .roles({ owner: ["owner.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
   .rules({
     read: ["owner", "admin"],
     update: ["owner"],
@@ -197,7 +197,7 @@ const conditioned = AppSchema
     notes: Schema.string(),
     owner: Schema.ref(User),
   })
-  .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
+  .roles({ owner: ["owner.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
   .rules({
     read: [{ roles: ["admin"], where: { status: Query.not("draft"), owner: { name: "Ada" } } }],
     fields: { notes: { read: [{ roles: ["owner"], where: { status: Query.not("draft") } }] } },
@@ -210,7 +210,7 @@ type _conditionedTitle = Expect<Equal<ConditionedRow["title"], string>>;
 
 AppSchema
   .from({ title: Schema.string(), status: Schema.string(), owner: Schema.ref(User) })
-  .roles({ owner: "owner.auth" })
+  .roles({ owner: ["owner.auth", "=", "$auth"] })
   .rules({
     read: [
       {
@@ -225,13 +225,13 @@ AppSchema
 
 AppSchema
   .from({ title: Schema.string(), owner: Schema.ref(User) })
-  .roles({ owner: "owner.auth" })
+  .roles({ owner: ["owner.auth", "=", "$auth"] })
   // @ts-expect-error a function is not a rule list
   .rules((role: { readonly owner: boolean }) => ({ read: role.owner }));
 
 AppSchema
   .from({ title: Schema.string(), owner: Schema.ref(User) })
-  .roles({ owner: "owner.auth" })
+  .roles({ owner: ["owner.auth", "=", "$auth"] })
   // @ts-expect-error unknown role
   .rules({ read: ["nope"] });
 

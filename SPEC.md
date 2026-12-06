@@ -1211,9 +1211,9 @@ const Todo = AppSchema.from({
   team: Schema.ref(Team).optional(),
 })
   .roles({
-    owner: "owner.auth",
-    teammate: "team.members.user.auth",
-    admin: "$auth.isAdmin",
+    owner: ["owner.auth", "=", "$auth"],
+    teammate: ["team.members.user.auth", "=", "$auth"],
+    admin: ["$auth.isAdmin", "=", true],
     cleared: ["$auth.level", ">=", "clearance"],
   })
   .rules({
@@ -1225,9 +1225,11 @@ const Todo = AppSchema.from({
 new TripleServer({ app })
 ```
 
-Rules live on the model, next to its fields. A role is data the engine reads:
-a path that ends on `$Auth`, a boolean on the auth row, or a comparison of an
-auth field with a row field. A verb list is role names and `{ roles, where, after }`
+Rules live on the model, next to its fields. A role is data the engine reads,
+always written as a comparison: a path that ends on `$Auth`
+(`["owner.auth", "=", "$auth"]`), a boolean on the auth row
+(`["$auth.isAdmin", "=", true]`), or an auth field with a row field
+(`["$auth.orgId", "=", "orgId"]`). A verb list is role names and `{ roles, where, after }`
 clauses. Any entry allows; an omitted verb denies; no `.rules()`
 is public. Server and client take the same `app`. The client's checks only
 decide what it paints before the server answers.

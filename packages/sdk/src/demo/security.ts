@@ -40,7 +40,7 @@ function teamApp() {
     user: Schema.ref(User),
   });
   const Issue = AppSchema.from({ title: Schema.string(), body: Schema.collabText(), team: Schema.ref(Team) })
-    .roles({ teammate: "team.members.user.auth" })
+    .roles({ teammate: ["team.members.user.auth", "=", "$auth"] })
     .rules({ read: ["teammate"], update: ["teammate"] });
   const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
   return { app, User, Team, Member, Issue };
@@ -125,7 +125,7 @@ function issueApp() {
     owner: Schema.ref(User),
     team: Schema.ref(Team),
   })
-    .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+    .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
     .rules({
       read: ["owner", "admin", { roles: ["teammate"], where: { status: Fn.not("draft") } }],
       create: ["admin"],
@@ -338,7 +338,7 @@ async function testSharedRuns(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string(), notes: Schema.string(), owner: Schema.ref(User) })
-    .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
+    .roles({ owner: ["owner.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
     .rules({ read: ["owner", "admin"], update: ["owner"], fields: { notes: { read: ["owner"] } } });
   const app = AppSchema.build({ user: User, issue: Issue });
   const open = app.query(async (db) => db.issues.where({ status: "open" }).select({ title: true, notes: true }));
@@ -371,7 +371,7 @@ async function testSharedRuns(): Promise<void> {
   // Flag-only rules: both admins are one access class, so only the function
   // itself can say it reads the caller.
   const Flags = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const Doc = Flags.from({ title: Schema.string() }).roles({ admin: "$auth.isAdmin" }).rules({ read: ["admin"], update: ["admin"] });
+  const Doc = Flags.from({ title: Schema.string() }).roles({ admin: ["$auth.isAdmin", "=", true] }).rules({ read: ["admin"], update: ["admin"] });
   const flagApp = Flags.build({ doc: Doc });
   const flagWho = flagApp.query(async (_db, c) => c.auth?._id ?? null);
   const flagArgs = flagApp.query(async (_db, ...rest) => (rest[0] as { auth: { _id: string } | null }).auth?._id ?? null);
@@ -686,7 +686,7 @@ async function testNestedWhereStream(): Promise<void> {
  */
 async function testFlagChange(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-  const Doc = AppSchema.from({ title: Schema.string() }).roles({ admin: "$auth.isAdmin" }).rules({ read: ["admin"], update: ["admin"] });
+  const Doc = AppSchema.from({ title: Schema.string() }).roles({ admin: ["$auth.isAdmin", "=", true] }).rules({ read: ["admin"], update: ["admin"] });
   const app = AppSchema.build({ doc: Doc });
   const titles = app.query(async (db) => (await db.docs.where({ title: "Board minutes" }).select({ title: true })).map((row) => row.title));
   const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
@@ -718,7 +718,7 @@ async function testRawWritesOff(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   const Issue = AppSchema.from({ status: Schema.oneOf("open", "done"), owner: Schema.ref(User) })
-    .roles({ owner: "owner.auth" })
+    .roles({ owner: ["owner.auth", "=", "$auth"] })
     .rules({ read: ["owner"], update: ["owner"] });
   const app = AppSchema.build({ user: User, issue: Issue });
   const reopen = app.mutation(async (db, _ctx, args: { id: string }) => {
@@ -890,7 +890,7 @@ async function testMultipleRefRole(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   const Team = AppSchema.from({ name: Schema.string(), member: Schema.ref(User).multiple() })
-    .roles({ member: "member.auth" })
+    .roles({ member: ["member.auth", "=", "$auth"] })
     .rules({ read: ["member"], update: ["member"] });
   const app = AppSchema.build({ user: User, team: Team });
   const names = app.query(async (db) => (await db.teams.where({ name: "Platform" })).length);
@@ -1220,7 +1220,7 @@ async function testSharingDecidedByRun(): Promise<void> {
     owner: Schema.ref(User),
     team: Schema.ref(Team),
   })
-    .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
+    .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"] })
     .rules({ read: ["owner", "teammate"], fields: { notes: { read: ["owner"] } } });
   const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
   const teamTitles = app.query(async (db, _ctx, { team }: { team: string }) =>
@@ -1744,7 +1744,7 @@ async function testMovedToAnOlderRun(): Promise<void> {
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
   const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
-  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) }).roles({ teammate: "team.members.user.auth" }).rules({ read: ["teammate"] });
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) }).roles({ teammate: ["team.members.user.auth", "=", "$auth"] }).rules({ read: ["teammate"] });
   const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
   const titles = app.query(async (db, _ctx, { team }: { team: string }) =>
     (await db.issues.where({ team: { _id: team } as never }).select({ title: true })).map((row) => row.title).sort());
@@ -1842,7 +1842,7 @@ async function testNarrowedToOwner(): Promise<void> {
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
   const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
   const Issue = AppSchema.from({ title: Schema.string(), priority: Schema.number(), team: Schema.ref(Team), owner: Schema.ref(User) })
-    .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
+    .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"] })
     .rules({ read: ["owner", "teammate"] });
   const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
   const board = app.query(async (db, _ctx, { team }: { team: string }) =>
@@ -1917,7 +1917,7 @@ async function testCursorFromAnotherRun(): Promise<void> {
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
   const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
-  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) }).roles({ teammate: "team.members.user.auth" }).rules({ read: ["teammate"] });
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) }).roles({ teammate: ["team.members.user.auth", "=", "$auth"] }).rules({ read: ["teammate"] });
   const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
   const titles = app.query(async (db) => (await db.issues.where({ title: Fn.not("") }).select({ title: true })).map((row) => row.title).sort());
   const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
@@ -1970,7 +1970,7 @@ async function testUnwatchedWhileMoving(): Promise<void> {
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
   const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
-  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) }).roles({ teammate: "team.members.user.auth" }).rules({ read: ["teammate"] });
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) }).roles({ teammate: ["team.members.user.auth", "=", "$auth"] }).rules({ read: ["teammate"] });
   const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
   // Held while `gate` is set: the run a move awaits is still starting.
   let gate: Promise<void> | undefined;
@@ -2249,7 +2249,7 @@ async function testHiddenRowsDoNotWake(): Promise<void> {
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
   const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
   const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string(), priority: Schema.number(), team: Schema.ref(Team) })
-    .roles({ teammate: "team.members.user.auth" })
+    .roles({ teammate: ["team.members.user.auth", "=", "$auth"] })
     .rules({ read: ["teammate"] });
   const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
   const urgent = app.query(async (db) => (await db.issues.where({ priority: 4, status: "open" }).select({ title: true })).map((row) => row.title).sort());
@@ -2634,7 +2634,7 @@ async function testPerQuerySharing(): Promise<void> {
   const Team = AppSchema.from({ name: Schema.string(), member: Schema.ref(User).multiple() });
   // Docs are per person: each has its own owner.
   const Doc = AppSchema.from({ title: Schema.string(), clearance: Schema.number(), owner: Schema.ref(User) })
-    .roles({ owner: "owner.auth" })
+    .roles({ owner: ["owner.auth", "=", "$auth"] })
     .rules({ read: ["owner"] });
   const Post = AppSchema.from({ title: Schema.string(), status: Schema.string() }).rules({
     read: [{ where: (row) => row.status !== "draft" }],
@@ -2718,7 +2718,7 @@ async function testPerQuerySharing(): Promise<void> {
 async function testRuleCallbacks(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean(), level: Schema.number() } });
   const Doc = AppSchema.from({ title: Schema.string(), clearance: Schema.number(), status: Schema.string() })
-    .roles({ admin: "$auth.isAdmin", cleared: ["$auth.level", ">=", "clearance"] })
+    .roles({ admin: ["$auth.isAdmin", "=", true], cleared: ["$auth.level", ">=", "clearance"] })
     .rules({
       read: ["admin", { roles: ["cleared"], where: { status: Fn.not("draft") } }],
       // Cleared before and after, and the title never blank: one clause, all must hold.
@@ -2929,7 +2929,7 @@ async function testAfterConditions(): Promise<void> {
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
   const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
   const Issue = AppSchema.from({ title: Schema.string(), status: Schema.oneOf("open", "done"), owner: Schema.ref(User), team: Schema.ref(Team) })
-    .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
+    .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"] })
     .rules({
       read: ["owner", "teammate"],
       update: [{ roles: ["owner"], after: { roles: ["teammate"] } }],
@@ -2994,7 +2994,7 @@ async function testMutationWhere(): Promise<void> {
   const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
   const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   const Issue = AppSchema.from({ title: Schema.string(), status: Schema.oneOf("open", "done"), owner: Schema.ref(User) })
-    .roles({ owner: "owner.auth" })
+    .roles({ owner: ["owner.auth", "=", "$auth"] })
     .rules({ read: ["owner"], update: ["owner"], create: ["owner"] });
   const app = AppSchema.build({ user: User, issue: Issue });
   const open = app.mutation(async (db, _ctx, args: { owner: string; title: string }) => {

@@ -36,7 +36,7 @@ export const Issue = auth.from({
   status: Schema.string(),
   team: Schema.ref(Team),
 })
-  .roles({ member: "team.members.user.auth" })
+  .roles({ member: ["team.members.user.auth", "=", "$auth"] })
   .rules({ read: ["member"], update: ["member"] });
 /**
  * The claim model is Triplit's rule, `team = $session.team`: the team comes

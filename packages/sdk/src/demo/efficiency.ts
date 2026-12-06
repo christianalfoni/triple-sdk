@@ -38,7 +38,7 @@ function teamApp() {
     user: Schema.ref(User),
   });
   const Issue = AppSchema.from({ title: Schema.string(), owner: Schema.ref(User), team: Schema.ref(Team) })
-    .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
+    .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"] })
     .rules({ read: ["teammate"], update: ["owner"] });
   const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
   const titles = app.query(async (db, _ctx, args: { team: Ref<typeof Team> }) =>

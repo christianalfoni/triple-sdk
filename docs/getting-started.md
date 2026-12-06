@@ -22,13 +22,13 @@ const Issue = AppSchema.from({
   owner: Schema.ref(User),
   closedAt: Schema.number().optional(),
 })
-  .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
+  .roles({ owner: ["owner.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
   .rules({ read: ["owner", "admin"], update: ["owner", "admin"] });
 
 export const app = AppSchema.build({ User, Issue });
 ```
 
-`.roles()` names a path that ends on a `$Auth` ref, or a boolean on the auth row. `"owner.auth"` holds when that id is `auth._id`. `"$auth.isAdmin"` holds when the boolean is true. `.rules({ read: ["owner", { roles: ["teammate"], where: { status: Query.not("draft") } }] })` allows the verb when any entry holds. A string is one role. A `{ roles, where }` entry requires every named role and a row that matches the where. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
+`.roles()` names each role as a comparison. `["owner.auth", "=", "$auth"]` walks a path that ends on a `$Auth` ref, and holds when that id is `auth._id`. `["$auth.isAdmin", "=", true]` holds when that boolean on the auth row is true. `.rules({ read: ["owner", { roles: ["teammate"], where: { status: Query.not("draft") } }] })` allows the verb when any entry holds. A string is one role. A `{ roles, where }` entry requires every named role and a row that matches the where. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
 
 ## A query
 

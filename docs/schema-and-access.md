@@ -31,7 +31,7 @@ const Issue = AppSchema.from({
   owner: Schema.ref(User),
   team: Schema.ref(Team),
 })
-  .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
   .rules({
     read: ["owner", "admin", { roles: ["teammate"], where: { status: Query.not("draft") } }],
     update: ["owner", "admin"],
@@ -44,9 +44,9 @@ const Issue = AppSchema.from({
 const app = AppSchema.build({ User, Issue });
 ```
 
-`auth` takes primitives only: string, number, boolean, `oneOf`. A ref there is a type error and a runtime error. It creates the `$Auth` entity. Every row has `_id`, assigned by the system and not writable. `auth` in a query is that row, or null when the connection has no caller. `auth._id` is the caller. The `$` prefix is only the role string `"$auth.isAdmin"`. A User is ordinary app data whose `auth` ref points at `$Auth`.
+`auth` takes primitives only: string, number, boolean, `oneOf`. A ref there is a type error and a runtime error. It creates the `$Auth` entity. Every row has `_id`, assigned by the system and not writable. `auth` in a query is that row, or null when the connection has no caller. `auth._id` is the caller. The `$` prefix appears only in roles: `"$auth"` is the caller's auth row, `"$auth.isAdmin"` one of its fields. A User is ordinary app data whose `auth` ref points at `$Auth`.
 
-A role is a path of field names that ends on a `$Auth` ref, `"$auth.<field>"` for a boolean on the auth row, or a comparison `["$auth.<field>", "=", "<field path>"]`: it holds when that auth field equals the row's field. The path may follow refs (`["$auth.orgId", "=", "project.orgId"]`), and a list field holds when any item equals (`["$auth.email", "=", "invited"]`). Callers with the same value of the compared auth field share one execution, as with flags. The compared auth fields join the sharing key for the whole app, so a comparison on a field that differs per person (an email) makes runs per person wherever it applies. `"owner.auth"` walks the user and then `auth`, and holds when that id is `auth._id`. `"team.members.user.auth"` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, then the user, then `auth`. `"$auth.isAdmin"` holds when that boolean is true. A path that stops earlier, such as `"owner"`, is a type error. So is an unknown field or a field that is not boolean. The server throws the same errors when it starts. The path is not extended past its last segment.
+Every role is written as a comparison, in one of three forms: `["<path>", "=", "$auth"]`, a path of field names that ends on a `$Auth` ref; `["$auth.<field>", "=", true]`, a boolean on the auth row; or `["$auth.<field>", "=", "<field path>"]`, which holds when that auth field equals the row's field. There is no shorthand: a plain string is an error that names the form to write. The path may follow refs (`["$auth.orgId", "=", "project.orgId"]`), and a list field holds when any item equals (`["$auth.email", "=", "invited"]`). Callers with the same value of the compared auth field share one execution, as with flags. The compared auth fields join the sharing key for the whole app, so a comparison on a field that differs per person (an email) makes runs per person wherever it applies. `["owner.auth", "=", "$auth"]` walks the user and then `auth`, and holds when that id is `auth._id`. `["team.members.user.auth", "=", "$auth"]` walks the ref, then the reverse relation `Schema.many(() => Member, "team")`, then the user, then `auth`. `["$auth.isAdmin", "=", true]` holds when that boolean is true. A path that stops earlier, such as `["owner", "=", "$auth"]`, is a type error. So is an unknown field or a field that is not boolean. The server throws the same errors when it starts. The path is not extended past its last segment.
 
 `.rules({ read: ["owner", "admin"], update: ["owner"] })` allows a verb when any listed entry holds. An entry is a role name, or `{ roles: ["teammate"], where: { status: Query.not("draft") } }`. The `roles` inside one entry all have to hold (`{ roles: ["owner", "teammate"] }` is both), and the `where` uses the same operators as a query, including `Query.not` and a nested ref (`where: { owner: { name: "Ada" } }`). An omitted verb denies. `update` covers create and delete when those are omitted. A field read list that does not match hides the triple and types the value as `T | undefined`. A field with no read list stays visible once the row is readable. A field write list falls back to `update` when it is omitted. Field read and write lists take the same entries, so a teammate can read `notes` on an open row and not on a draft. A field with a read rule is typed `T | undefined` even when the schema field is required. `optional()` is a different fact: the writer may omit the value. The sharing key is the roles. A where filters the rows inside the shared run, and the engine does not try it against an empty row.
 
@@ -85,7 +85,7 @@ Everything that depends on who is asking is a role, because the engine can read 
 
 ```ts
 const Doc = AppSchema.from({ title: Schema.string(), clearance: Schema.number(), status: Schema.string() })
-  .roles({ admin: "$auth.isAdmin", cleared: ["$auth.level", ">=", "clearance"] })
+  .roles({ admin: ["$auth.isAdmin", "=", true], cleared: ["$auth.level", ">=", "clearance"] })
   .rules({
     read: ["admin", "cleared"],
     update: [{ roles: ["cleared"], after: { roles: ["cleared"] } }],

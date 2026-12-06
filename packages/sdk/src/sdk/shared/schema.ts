@@ -225,6 +225,7 @@ export type Entities = Record<string, EntityDef>;
  * the model is public.
  */
 const ROLES = Symbol("roles");
+const ROLE_SOURCE = Symbol("role source");
 const RULES = Symbol("rules");
 const FACTORY = Symbol("authFactory");
 
@@ -348,9 +349,26 @@ export type CompareOp = "=" | "!=" | ">" | ">=" | "<" | "<=";
 
 export const COMPARE_OPS: readonly CompareOp[] = ["=", "!=", ">", ">=", "<", "<="];
 
-export type RoleValue<E, A> = AuthPath<E> | AuthFlag<A> | AuthCompare<E, A>;
+/**
+ * A role that holds when a path from the row reaches the caller's own auth
+ * row: `["owner.auth", "=", "$auth"]`, or through a list,
+ * `["team.members.user.auth", "=", "$auth"]`.
+ */
+export type AuthMember<E> = readonly [AuthPath<E>, "=", "$auth"];
 
-/** What `.roles()` takes at runtime: a path string, or a comparison. */
+/** A role that holds when a boolean on the caller's auth row is true: `["$auth.isAdmin", "=", true]`. */
+export type AuthTrue<A> = readonly [AuthFlag<A>, "=", true];
+
+/** Every role is written out as a comparison: what it compares, how, and with what. */
+export type RoleValue<E, A> = AuthMember<E> | AuthTrue<A> | AuthCompare<E, A>;
+
+/** A role as `.roles()` takes it at runtime. */
+export type RoleInput = readonly [string, CompareOp, string | boolean];
+
+/**
+ * A role as the engine reads it: a path that ends on $Auth, `$auth.<flag>`,
+ * or a comparison. `.roles()` turns what was written into this.
+ */
 export type RoleSpec = string | readonly [string, CompareOp, string];
 
 type RoleNames<R> = keyof R & string;
@@ -449,6 +467,11 @@ export type AuthModel<F extends EntityDef, A> = F & {
   roles<const R extends Record<string, RoleValue<F, A>>>(spec: R): Ruled<F, R>;
   rules<const Spec extends RuleList<Record<string, never>, F>>(spec: Spec): F & ListMarks<Spec>;
 };
+
+/** The roles as they were written in `.roles()`, for showing them. */
+export function modelRoleSource(entity: EntityDef): Readonly<Record<string, RoleInput>> | undefined {
+  return (entity as { [ROLE_SOURCE]?: Readonly<Record<string, RoleInput>> })[ROLE_SOURCE];
+}
 
 export function modelRoles(entity: EntityDef): Readonly<Record<string, RoleSpec>> | undefined {
   return (entity as { [ROLES]?: Readonly<Record<string, RoleSpec>> })[ROLES];
@@ -662,16 +685,21 @@ const FIELD_PATH = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
 const AUTH_FIELD = /^\$auth\.[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**
- * A field path (`author.auth`), one boolean on the auth row (`$auth.isAdmin`),
- * or a comparison of an auth field with a row field (`["$auth.orgId", "=", "orgId"]`).
+ * A written role as the engine reads it, or undefined when it is none of the
+ * three: `["owner.auth", "=", "$auth"]` is the path `owner.auth`;
+ * `["$auth.isAdmin", "=", true]` the flag `$auth.isAdmin`;
+ * `["$auth.orgId", "=", "orgId"]` stays a comparison.
  */
-function isRoleValue(spec: unknown): spec is RoleSpec {
-  if (Array.isArray(spec)) {
-    return spec.length === 3 && typeof spec[0] === "string" && AUTH_FIELD.test(spec[0]) && COMPARE_OPS.includes(spec[1] as CompareOp) && typeof spec[2] === "string" && FIELD_PATH.test(spec[2]);
+function roleSpecOf(spec: unknown): RoleSpec | undefined {
+  if (!Array.isArray(spec) || spec.length !== 3) return undefined;
+  const [left, op, right] = spec as [unknown, unknown, unknown];
+  if (typeof left !== "string") return undefined;
+  if (right === "$auth") return op === "=" && FIELD_PATH.test(left) ? left : undefined;
+  if (right === true) return op === "=" && AUTH_FIELD.test(left) ? left : undefined;
+  if (AUTH_FIELD.test(left) && COMPARE_OPS.includes(op as CompareOp) && typeof right === "string" && FIELD_PATH.test(right)) {
+    return [left, op as CompareOp, right];
   }
-  if (typeof spec !== "string") return false;
-  if (spec.startsWith("$auth.")) return AUTH_FIELD.test(spec);
-  return FIELD_PATH.test(spec);
+  return undefined;
 }
 
 function assertRuleList(spec: RuleListInput, known: Readonly<Record<string, unknown>>): void {
@@ -844,16 +872,21 @@ function configureSchema(auth: AuthShape | undefined, rawWrites: boolean) {
       Object.defineProperty(modelFields, "rules", { enumerable: false, configurable: true, value: rules });
     };
     attachRules({});
-    const roles = (spec: Record<string, RoleSpec>) => {
-      for (const [name, path] of Object.entries(spec)) {
-        if (!isRoleValue(path)) {
+    const roles = (spec: Record<string, RoleInput>) => {
+      const compiled: Record<string, RoleSpec> = {};
+      for (const [name, written] of Object.entries(spec)) {
+        const role = roleSpecOf(written);
+        if (role === undefined) {
+          const hint = typeof written === "string" ? ` A role is written out: ${JSON.stringify(written).startsWith('"$auth.') ? `[${JSON.stringify(written)}, "=", true]` : `[${JSON.stringify(written)}, "=", "$auth"]`}.` : "";
           throw new Error(
-            `Role "${name}" needs a path ending on $Auth, "$auth.<boolean>", or ["$auth.<field>", "=" | "!=" | ">" | ">=" | "<" | "<=", "<field path>"].`,
+            `Role "${name}" needs ["<path ending on $Auth>", "=", "$auth"], ["$auth.<boolean>", "=", true], or ["$auth.<field>", "=" | "!=" | ">" | ">=" | "<" | "<=", "<field path>"].${hint}`,
           );
         }
+        compiled[name] = role;
       }
-      Object.defineProperty(modelFields, ROLES, { value: spec, enumerable: false, configurable: true });
-      attachRules(spec);
+      Object.defineProperty(modelFields, ROLES, { value: compiled, enumerable: false, configurable: true });
+      Object.defineProperty(modelFields, ROLE_SOURCE, { value: spec, enumerable: false, configurable: true });
+      attachRules(compiled);
       return modelFields;
     };
     Object.defineProperty(modelFields, "roles", { enumerable: false, configurable: true, value: roles });

@@ -189,9 +189,6 @@ input { font: inherit; color: inherit; }
 .fields dd { margin: 0; color: #9CC3FF; }
 .role { display: flex; align-items: center; gap: 12px; font: 12.5px var(--mono); }
 .role-name { width: 76px; flex: none; color: var(--accent); font-weight: 600; }
-.path { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; color: var(--dim); }
-.path .arrow { margin: 0 5px; color: var(--faint-d); }
-.you { margin-left: 8px; color: var(--good); font-weight: 600; }
 .rules { display: flex; flex-direction: column; gap: 6px; }
 .rule { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .verb { width: 76px; flex: none; font: 600 12.5px var(--mono); color: var(--text); }
@@ -237,3 +234,8 @@ input { font: inherit; color: inherit; }
 .auth { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; font: 12.5px var(--mono); }
 .auth-id { color: var(--text); }
 .auth-field { color: #9CC3FF; }
+
+/* a role as written */
+.definition { font: 12.5px var(--mono); color: var(--dim); }
+.definition .auth-part { color: #9CC3FF; }
+.definition .op { color: var(--text); }

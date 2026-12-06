@@ -74,7 +74,7 @@ function makeApp(ruled: boolean, teammateFirst = false) {
   };
   const Issue = ruled
     ? AppSchema.from(fields)
-        .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+        .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
         .rules({
           read: teammateFirst
             ? [{ roles: ["teammate"], where: { status: Query.not("draft") } }, "owner", "admin"]

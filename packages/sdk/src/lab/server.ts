@@ -16,7 +16,7 @@ import type { InspectEvent, InspectState } from "../sdk/server/inspect.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { defineRegistry } from "../sdk/shared/fnquery.ts";
 import { decodeValue } from "../sdk/shared/value.ts";
-import { FieldBuilder, entityName, isMany, manyTarget, modelRoles, modelRules, refTarget, ruleList, type EntityDef, type RuleTermInput } from "../sdk/shared/schema.ts";
+import { FieldBuilder, entityName, isMany, manyTarget, modelRoleSource, modelRules, refTarget, ruleList, type EntityDef, type RuleTermInput } from "../sdk/shared/schema.ts";
 import * as lab from "./app.ts";
 
 const SOCKETS = 3001;
@@ -196,7 +196,8 @@ function schema() {
       const type = target ? `ref ${entityName(target)}` : spec.values ? spec.values.map((value) => JSON.stringify(value)).join(" | ") : spec.type;
       return [{ name: field, type: `${type}${spec.multiple ? "[]" : ""}`, optional: spec.optional === true }];
     });
-    const roles = Object.entries(modelRoles(entity) ?? {}).map(([role, path]) => ({ name: role, path: typeof path === "string" ? path : path.join(" ") }));
+    // As written in `.roles()`: `["owner.auth", "=", "$auth"]`.
+    const roles = Object.entries(modelRoleSource(entity) ?? {}).map(([role, written]) => ({ name: role, definition: written.map((part) => JSON.stringify(part)) }));
     const fn = modelRules(entity);
     const list = fn ? ruleList(fn) : undefined;
     const verbs = (["read", "create", "update", "delete"] as const).flatMap((verb) => (list?.[verb] ? [{ verb, terms: list[verb]!.map(term) }] : []));

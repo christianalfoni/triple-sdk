@@ -17,7 +17,7 @@ type MemberFields = {
 export const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
 export const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
 export const Issue = AppSchema.from({ title: Schema.string(), urgent: Schema.boolean(), team: Schema.ref(Team), owner: Schema.ref(User).optional() })
-  .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
+  .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"] })
   .rules({ read: ["owner", "teammate"], update: ["owner", "teammate"] });
 export const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
 

@@ -205,7 +205,7 @@ type Schema = {
     name: string;
     exported?: string;
     fields: { name: string; type: string; optional: boolean }[];
-    roles: { name: string; path: string }[];
+    roles: { name: string; definition: string[] }[];
     rules?: { verbs?: { verb: string; terms: string[] }[]; fields?: { field: string; read?: string[]; write?: string[] }[]; callback?: boolean };
     source?: string;
   }[];
@@ -520,12 +520,9 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                       {model.roles.map((role) => (
                         <div key={role.name} className="role">
                           <span className="role-name">{role.name}</span>
-                          <span className="path">
-                            {[model.name, ...role.path.split(".")].map((step, i) => (
-                              <span key={i}>{i > 0 ? <span className="arrow">→</span> : null}{step}</span>
-                            ))}
-                            <span className="you">= you</span>
-                          </span>
+                          <code className="definition">[{role.definition.map((part, i) => (
+                            <span key={i}>{i > 0 ? ", " : null}<span className={part.startsWith('"$auth') ? "auth-part" : i === 1 ? "op" : ""}>{part}</span></span>
+                          ))}]</code>
                         </div>
                       ))}
                     </>
@@ -536,9 +533,9 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                       {(model.rules.verbs ?? []).map((verb) => (
                         <div key={verb.verb} className="rule"><span className="verb">{verb.verb}</span>{verb.terms.map((term, i) => <span key={i} className="role-pill">{term}</span>)}</div>
                       ))}
-                      {(model.rules.fields ?? []).map((field) => (
-                        <div key={field.field} className="rule"><span className="verb">{field.field}</span>{(field.read ?? []).map((term, i) => <span key={i} className="role-pill">{term}</span>)}<span className="quiet">may read</span></div>
-                      ))}
+                      {(model.rules.fields ?? []).flatMap((field) => (["read", "write"] as const).flatMap((verb) => field[verb] ? [
+                        <div key={`${field.field}.${verb}`} className="rule"><span className="verb">{field.field}.{verb}</span>{field[verb]!.map((term, i) => <span key={i} className="role-pill">{term}</span>)}</div>,
+                      ] : []))}
                     </div>
                   )}
                   <details className="fold"><summary>Source</summary><pre className="code">{model.source}</pre></details>

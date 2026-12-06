@@ -16,11 +16,11 @@ const Team = AppSchema.from({
   members: Schema.many(() => Member, "team"), // reverse relation: Member where team = this
   issues: Schema.many(() => Issue, "team"),
 })
-  .roles({ member: "members.user.auth", admin: "$auth.isAdmin" })
+  .roles({ member: ["members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
   .rules({ read: ["member", "admin"], update: ["admin"] });
 
 const Member = AppSchema.from({ team: Schema.ref(Team), user: Schema.ref(User) })
-  .roles({ self: "user.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .roles({ self: ["user.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
   .rules({ read: ["self", "teammate", "admin"], update: ["admin"] });
 
 const Issue = AppSchema.from({
@@ -31,7 +31,7 @@ const Issue = AppSchema.from({
   team: Schema.ref(Team),
   comments: Schema.many(() => Comment, "issue"),
 })
-  .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+  .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
   .rules({
     read: ["owner", "admin", { roles: ["teammate"], where: { status: Query.not("draft") } }],
     update: ["owner", "admin"],
@@ -42,7 +42,7 @@ const Issue = AppSchema.from({
   });
 
 const Comment = AppSchema.from({ body: Schema.string(), author: Schema.ref(User), issue: Schema.ref(Issue) })
-  .roles({ author: "author.auth", reader: "issue.team.members.user.auth" })
+  .roles({ author: ["author.auth", "=", "$auth"], reader: ["issue.team.members.user.auth", "=", "$auth"] })
   .rules({ read: ["author", "reader"], update: ["author"] });
 
 export const app = AppSchema.build({ User, Team, Member, Issue, Comment });
@@ -88,9 +88,9 @@ A cycle (`Team` ↔ `Member`, `Issue` ↔ `Comment`) needs a type alias on each 
 
 | Form | What it allows | Shared execution |
 | --- | --- | --- |
-| `"owner.auth"` | The path ends on a `$Auth` ref. It holds when that id is `auth._id` | Keyed by the caller, unless an auth boolean alone grants the read |
-| `"team.members.user.auth"` | The path ends on `$Auth` through the member rows | Keyed by the team ids |
-| `"$auth.isAdmin"` | A boolean on the auth row. It holds when the field is true | Callers with the same auth fields share one run |
+| `["owner.auth", "=", "$auth"]` | The path ends on a `$Auth` ref. It holds when that id is `auth._id` | Keyed by the caller, unless an auth boolean alone grants the read |
+| `["team.members.user.auth", "=", "$auth"]` | The path ends on `$Auth` through the member rows | Keyed by the team ids |
+| `["$auth.isAdmin", "=", true]` | A boolean on the auth row. It holds when the field is true | Callers with the same auth fields share one run |
 | `["$auth.orgId", "=", "orgId"]`, `["$auth.level", ">=", "clearance"]` | An auth field compared with a row field, through refs if the path has them: `=`, `!=`, `>`, `>=`, `<`, `<=`. A list field holds when any item does. A ref compares by id, with `=` or `!=` | Callers with the same `orgId` (or `level`) share one run |
 | `{ roles: ["owner", "teammate"], where: { status: Query.not("draft") } }` | Every named role, and the row matches the where. The same operators as a query, including a nested ref | The key uses the roles. The where filters rows inside that shared run |
 | `{ roles: ["cleared"], where: (row) => row.status !== "draft" }` | A clause's `where` as a function of the row, for what the object shape cannot say. Under `after` it gets the row as it lands. It is not given the caller: that is a role. A throw does not hold | Yes: everyone gets the same answer |
@@ -111,7 +111,7 @@ Convex is the use case: queries and mutations are functions, the run records wha
 
 Triplit is the approach: a typed schema, relations, and the database doing the work. Triplit's `Select` names attributes and `Include` follows a relationship. Our `select` nests both. `where` and `Schema.many` are index lookups. The same function runs on the client against rows already here, which is the optimistic half Triplit is built around.
 
-What neither gives you is the part in the example above. Convex checks auth in code, once per query, and a query that reads the caller is a run per subscriber. Triplit has collection permissions — a role from the token, and a filter such as `['authorId', '=', '$token.sub']` — and [says attribute-level access control is not supported yet](https://www.triplit.dev/docs/schemas/permissions). Roles here are typed paths that end on `$Auth` (`"team.members.user.auth"`), compared with `auth._id`, or a boolean on that row (`"$auth.isAdmin"`). Callers with the same auth fields and the same resolved paths share one execution. A field you did not select is not in the read set.
+What neither gives you is the part in the example above. Convex checks auth in code, once per query, and a query that reads the caller is a run per subscriber. Triplit has collection permissions — a role from the token, and a filter such as `['authorId', '=', '$token.sub']` — and [says attribute-level access control is not supported yet](https://www.triplit.dev/docs/schemas/permissions). Roles here are typed paths that end on `$Auth`, compared with `auth._id` (`["team.members.user.auth", "=", "$auth"]`), or a boolean on that row (`["$auth.isAdmin", "=", true]`). Callers with the same auth fields and the same resolved paths share one execution. A field you did not select is not in the read set.
 
 ## Benchmark
 

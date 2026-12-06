@@ -19,7 +19,7 @@ const IssueM = auth.from({
   assignee: Schema.ref(UserM).optional(),
   closedAt: Schema.number().optional(),
 })
-  .roles({ owner: "owner.auth", assignee: "assignee.auth" })
+  .roles({ owner: ["owner.auth", "=", "$auth"], assignee: ["assignee.auth", "=", "$auth"] })
   .rules({ read: ["owner", "assignee"], update: ["owner"] });
 const app = auth.build({ user: UserM, issue: IssueM });
 const schema = app.schema;

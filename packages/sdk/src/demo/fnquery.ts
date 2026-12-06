@@ -87,7 +87,7 @@ const GuardedIssue = Guarded.from({
   owner: Schema.ref(GuardedUser),
   updatedAt: Schema.number(),
 })
-  .roles({ owner: "owner.auth" })
+  .roles({ owner: ["owner.auth", "=", "$auth"] })
   .rules({ read: ["owner"], update: ["owner"] });
 const guardedApp = Guarded.build({ user: GuardedUser, issue: GuardedIssue });
 
@@ -756,7 +756,7 @@ async function testAccessClass(): Promise<void> {
     status: Schema.string(),
     team: Schema.ref(ATeam),
   })
-    .roles({ member: "team.members.user.auth" })
+    .roles({ member: ["team.members.user.auth", "=", "$auth"] })
     .rules({ read: ["member"], update: ["member"] });
   const accessApp = auth.build({ user: AUser, team: ATeam, member: AMember, issue: AIssue });
   const accessSchema = accessApp.schema;
@@ -934,7 +934,7 @@ async function testFieldRules(): Promise<void> {
     owner: Schema.ref(Owner),
     team: Schema.ref(Team),
   })
-    .roles({ owner: "owner.auth", teammate: "team.members.user.auth", admin: "$auth.isAdmin" })
+    .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
     .rules({
       read: ["owner", "teammate", "admin"],
       update: ["owner", "admin"],
@@ -1051,7 +1051,7 @@ async function testAuth(): Promise<void> {
     author: Schema.ref(User),
     meta: Schema.object({ x: Schema.number(), y: Schema.number() }),
   })
-    .roles({ author: "author.auth", admin: "$auth.isAdmin" })
+    .roles({ author: ["author.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
     .rules({ read: ["author", "admin"], update: ["author", "admin"] });
   const app = auth.build({ User, Note });
   const titles = app.query(async (db) => {
@@ -1106,7 +1106,7 @@ async function testAuth(): Promise<void> {
   check("an auth field cannot be a ref", refField);
 
   const Orphan = auth.from({ name: Schema.string() });
-  const Bad = auth.from({ owner: Schema.ref(Orphan) }).roles({ member: "owner" } as never);
+  const Bad = auth.from({ owner: Schema.ref(Orphan) }).roles({ member: ["owner", "=", "$auth"] } as never);
   const badApp = auth.build({ Orphan, Bad });
   let badPath = false;
   try {
@@ -1116,7 +1116,7 @@ async function testAuth(): Promise<void> {
   }
   check("a role path that does not end on $Auth is rejected", badPath);
 
-  const Linked = auth.from({ author: Schema.ref(User) }).roles({ author: "author" } as never);
+  const Linked = auth.from({ author: Schema.ref(User) }).roles({ author: ["author", "=", "$auth"] } as never);
   const linkedApp = auth.build({ User, Linked });
   let stopped = false;
   try {
@@ -1126,7 +1126,7 @@ async function testAuth(): Promise<void> {
   }
   check("a path that stops before $Auth is not completed", stopped);
 
-  const Missing = auth.from({ name: Schema.string() }).roles({ admin: "$auth.nope" } as never);
+  const Missing = auth.from({ name: Schema.string() }).roles({ admin: ["$auth.nope", "=", true] } as never);
   const missingApp = auth.build({ Missing });
   let missingFlag = false;
   try {
@@ -1137,7 +1137,7 @@ async function testAuth(): Promise<void> {
   check("an unknown auth field is rejected", missingFlag);
 
   const labeled = Schema.configure({ auth: { label: Schema.string() } });
-  const Tagged = labeled.from({ name: Schema.string() }).roles({ tag: "$auth.label" } as never);
+  const Tagged = labeled.from({ name: Schema.string() }).roles({ tag: ["$auth.label", "=", true] } as never);
   const taggedApp = labeled.build({ Tagged });
   let stringFlag = false;
   try {
@@ -1148,7 +1148,7 @@ async function testAuth(): Promise<void> {
   check("a non-boolean auth field is rejected", stringFlag);
 
   const Draft = auth.from({ status: Schema.string(), author: Schema.ref(User) })
-    .roles({ author: "author.auth", admin: "$auth.isAdmin" })
+    .roles({ author: ["author.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
     .rules({ read: [{ roles: ["author", "admin"] }] });
   const draftApp = auth.build({ User, Draft });
   const draftTitles = draftApp.query(async (db) => {
@@ -1282,7 +1282,7 @@ async function testRowCondition(): Promise<void> {
       owner: Schema.ref(User),
       team: Schema.ref(Team),
     })
-    .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
+    .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"] })
     .rules({
       read: ["owner", "teammate"],
       fields: {
@@ -1405,7 +1405,7 @@ async function testRowCondition(): Promise<void> {
       owner: Schema.ref(CardUser),
       team: Schema.ref(CardTeam),
     })
-    .roles({ teammate: "team.members.user.auth" })
+    .roles({ teammate: ["team.members.user.auth", "=", "$auth"] })
     .rules({
       read: [{ roles: ["teammate"], where: { status: Query.not("draft"), owner: { name: "Ada" } } }],
     });
@@ -1502,11 +1502,11 @@ async function testRowCondition(): Promise<void> {
   const Person = finger.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
   const Plain = finger
     .from({ status: Schema.string(), owner: Schema.ref(Person) })
-    .roles({ owner: "owner.auth" })
+    .roles({ owner: ["owner.auth", "=", "$auth"] })
     .rules({ read: ["owner"] });
   const Filtered = finger
     .from({ status: Schema.string(), owner: Schema.ref(Person) })
-    .roles({ owner: "owner.auth" })
+    .roles({ owner: ["owner.auth", "=", "$auth"] })
     .rules({ read: [{ roles: ["owner"], where: { status: Query.not("draft") } }] });
   check(
     "a where is part of the schema fingerprint",
@@ -1725,7 +1725,7 @@ async function testLargeMembership(): Promise<void> {
     status: Schema.string(),
     team: Schema.ref(Team),
   })
-    .roles({ member: "team.members.user.auth" })
+    .roles({ member: ["team.members.user.auth", "=", "$auth"] })
     .rules({ read: ["member"], update: ["member"] });
   const accessApp = auth.build({ user: User, team: Team, member: Member, issue: Issue });
   const openCount = accessApp.query(async (db, _ctx, args: { team: { _id: string } }) => {
@@ -1816,21 +1816,21 @@ async function testRolePaths(): Promise<void> {
     status: Schema.string(),
     team: Schema.ref(Team),
   })
-    .roles({ member: "team.members.user.auth" })
+    .roles({ member: ["team.members.user.auth", "=", "$auth"] })
     .rules({ read: ["member"] });
   const Note = auth.from({
     title: Schema.string(),
     status: Schema.string(),
     project: Schema.ref(Project),
   })
-    .roles({ member: "project.team.members.user.auth" })
+    .roles({ member: ["project.team.members.user.auth", "=", "$auth"] })
     .rules({ read: ["member"] });
   const Doc = auth.from({
     title: Schema.string(),
     status: Schema.string(),
     org: Schema.ref(Org),
   })
-    .roles({ member: "org.teams.members.user.auth" })
+    .roles({ member: ["org.teams.members.user.auth", "=", "$auth"] })
     .rules({ read: ["member"] });
   const rolesApp = auth.build({
     user: User,

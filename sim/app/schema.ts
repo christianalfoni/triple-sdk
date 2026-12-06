@@ -28,7 +28,7 @@ export const Issue = AppSchema.from({
   owner: Schema.ref(User),
   team: Schema.ref(Team),
 })
-  .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
+  .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"] })
   .rules({
     read: ["owner", "teammate"],
     update: ["owner", "teammate"],
