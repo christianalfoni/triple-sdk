@@ -80,7 +80,8 @@ type Person = {
   team: number;
   power: boolean;
   /** Titles already on screen, per view, so only arrivals are timed. */
-  seen: Map<View, Set<string>>;
+  /** Per view on screen: each row's title as last shown. */
+  shown: WeakMap<View, Map<string, string>>;
   seq: number;
   random: () => number;
   offline: boolean;
@@ -94,29 +95,35 @@ const people: Person[] = [];
 let writing = true;
 let hot = false;
 
-function titlesOf(view: View): string[] {
+/** The rows a view shows, as (id, title). */
+function rowsOf(view: View): [string, string][] {
   const data = view.data;
   if (data === undefined || data === null || view.kind === "count") return [];
-  if (view.kind === "detail") return [(data as { title: string }).title];
-  return (data as { title: string }[]).map((row) => row.title);
+  if (view.kind === "detail") return [[String(view.args.id), (data as { title: string }).title]];
+  return (data as { _id: string; title: string }[]).map((row) => [row._id, row.title]);
 }
 
-/** A view changed on someone's screen: time every stamped title that just arrived. */
+/**
+ * A view changed on someone's screen: time each rename it shows. Only a row
+ * already on screen whose title changed counts. A row that comes into the
+ * list (another row left the top 50, an issue was reassigned to me) shows a
+ * title written whenever it was: timed, its age read as a delay of tens of
+ * seconds that no write had.
+ */
 function onUpdate(person: Person, view: View): void {
-  let seen = person.seen.get(view);
-  const first = seen === undefined;
-  if (!seen) person.seen.set(view, (seen = new Set()));
-  for (const title of titlesOf(view)) {
-    if (seen.has(title)) continue;
-    seen.add(title);
-    // The first answer is what was already there, not something arriving.
-    if (first) continue;
+  const before = person.shown.get(view);
+  const now = new Map(rowsOf(view));
+  person.shown.set(view, now);
+  // The first answer is what was already there, not something arriving.
+  if (!before) return;
+  for (const [id, title] of now) {
+    const was = before.get(id);
+    if (was === undefined || was === title) continue;
     const stamped = readStamp(title);
     // A write made while this client was away arrives as catch-up when it
     // reconnects: the storm's recovery measures that, not write-to-visible.
     if (stamped && !stamped.writer.startsWith(person.tag) && stamped.at >= person.onlineSince) sample(visible[view.kind], Date.now() - stamped.at);
   }
-  if (seen.size > 5000) seen.clear();
 }
 
 /** A write that has not settled in 15 s counts as failed, so one stuck write cannot hang the run. */
@@ -236,7 +243,7 @@ await Promise.all(
       teams,
       team: teams[0]!,
       power: random() < POWER_SHARE,
-      seen: new Map(),
+      shown: new WeakMap(),
       seq: 0,
       random,
       offline: false,
@@ -320,7 +327,7 @@ const check = {
   mismatchCount: 0,
   mismatches: [] as Mismatch[],
   notConfirmed: 0,
-  stuck: [] as { user: number; kind: ViewKind; status: string; sync: string; queued: number; error: string }[],
+  stuck: [] as { user: number; kind: ViewKind; args: Record<string, unknown>; status: string; sync: string; queued: number; error: string; cursor: number | undefined; updates: number; shown: string; server?: string }[],
   errors: 0,
 };
 const stable = (value: unknown): string =>
@@ -332,14 +339,17 @@ const queue = people.flatMap((person) => person.app.views().map((view) => ({ per
 async function worker(): Promise<void> {
   for (let next = queue.pop(); next; next = queue.pop()) {
     const { person, view } = next;
+    let stuck: (typeof check.stuck)[number] | undefined;
     if (view.status !== "confirmed") {
       check.notConfirmed++;
       if (check.stuck.length < 20) {
-        check.stuck.push({ user: person.user, kind: view.kind, status: view.status, sync: person.app.syncStatus, queued: person.app.queued, error: view.error ?? "" });
+        stuck = { user: person.user, kind: view.kind, args: view.args, status: view.status, sync: person.app.syncStatus, queued: person.app.queued, error: view.error ?? "", cursor: view.cursor, updates: view.updates, shown: clip(stable(view.data)) };
+        check.stuck.push(stuck);
       }
     }
     try {
       const server = await settle(person.app.ask(view));
+      if (stuck) stuck.server = clip(stable(server));
       check.compared++;
       const shown = stable(view.data);
       const truth = stable(server);

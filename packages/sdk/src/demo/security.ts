@@ -1793,6 +1793,77 @@ async function testMovedToAnOlderRun(): Promise<void> {
 }
 
 /**
+ * A caller unwatches while being moved to another run. The move awaited the
+ * new run with the caller's watch still pointing at the run they had left:
+ * the unwatch released that one (where they no longer were), and the new
+ * run kept them for good, re-running for nobody.
+ */
+async function testUnwatchedWhileMoving(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
+  type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
+  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
+  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) }).roles({ teammate: "team.members.user.auth" }).rules({ read: ["teammate"] });
+  const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
+  // Held while `gate` is set: the run a move awaits is still starting.
+  let gate: Promise<void> | undefined;
+  const titles = app.query(async (db, _ctx, { team }: { team: string }) => {
+    if (gate) await gate;
+    return (await db.issues.where({ team: { _id: team } as never }).select({ title: true })).map((row) => row.title).sort();
+  });
+  const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const seed = server.transaction();
+  seed.edit(Team, "team_web").name = "Web";
+  for (const who of ["ada", "bea"]) {
+    server.auth.upsert(who, { isAdmin: false });
+    seed.edit(User, `user_${who}`).name = who;
+    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+    seed.edit(Member, `member_${who}`).team = { _id: "team_web" };
+    seed.edit(Member, `member_${who}`).user = { _id: `user_${who}` };
+  }
+  seed.edit(Issue, "issue_1").title = "One";
+  seed.edit(Issue, "issue_1").team = { _id: "team_web" };
+  server.commit(seed);
+  const inProcess = (actor: string): Transport => ({
+    transact: async (message) => server.transact(message, actor),
+    broadcast: async () => {},
+    fn: async (message) => (message.watch ? server.functions.watch(message, actor) : server.functions.run(message, actor)),
+    fnUnwatch: async (message) => server.functions.unwatch(message, actor),
+    stream: (onMessage) => server.subscribe(actor, onMessage),
+  });
+  const until = async (done: () => boolean) => {
+    for (const end = Date.now() + 3000; Date.now() < end && !done(); ) await new Promise((resolve) => setTimeout(resolve, 10));
+    return done();
+  };
+  const clients = ["ada", "bea"].map((who) => new TripleClient({ app, transport: inProcess(`$Auth_${who}`), auth: `$Auth_${who}` }));
+  const lives = clients.map((client) => {
+    client.connect();
+    return client.watch(titles, { team: "team_web" });
+  });
+  await until(() => lives.every((live) => live.status === "confirmed"));
+  // Bea leaves the team: her answers change, and she is moved to a run of
+  // her own, which waits at the gate. She closes the view meanwhile.
+  let open!: () => void;
+  gate = new Promise((resolve) => (open = resolve));
+  const leave = server.transaction();
+  leave.delete("member_bea");
+  server.commit(leave);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  lives[1]!.close();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  gate = undefined;
+  open();
+  await server.functions.idle();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const carrying = server.functions.inspectState().executions.filter((run) => Object.keys(run.actors).includes("$Auth_bea"));
+  check("a caller who unwatched while being moved is on no run", carrying.length === 0, JSON.stringify(carrying.map((run) => run.actors)));
+  check("…and the team's run still serves the rest", JSON.stringify(lives[0]!.data) === JSON.stringify(["One"]), JSON.stringify(lives[0]!.data));
+  for (const client of clients) client.disconnect();
+}
+
+/**
  * A client that reconnects resumes its watches on the new connection, and
  * the old connection's close can reach the server after that. The resume
  * did not count the new connection's watch, so the close took the count to
@@ -2053,6 +2124,7 @@ async function testWebSocketReconnects(): Promise<void> {
   check("a watch cut off before its first reply is not an error", cutOff.status !== "error", `${cutOff.status} ${cutOff.error?.message}`);
   listener3 = await listenTripleSockets(server, port3);
   check("…and asks again once reconnected", await until(() => cutOff.status === "confirmed" && JSON.stringify(cutOff.data) === JSON.stringify(["D"]), 5000), `${cutOff.status} ${cutOff.error?.message} ${JSON.stringify(cutOff.data)} sync=${cut.syncStatus}`);
+
   cut.disconnect();
   await listener3.close();
 }
@@ -2685,6 +2757,7 @@ export async function testSecurity(): Promise<void> {
   await testSlowConsumer();
   await testResultPatches();
   await testMovedToAnOlderRun();
+  await testUnwatchedWhileMoving();
   await testResumeBeforeOldClose();
   await testHiddenRowsDoNotWake();
   await testServerOnlyResults();

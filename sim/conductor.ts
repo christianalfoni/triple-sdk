@@ -55,6 +55,7 @@ type ServerReport = {
     bytes: number;
     sharing: { watches: number; runs: number; groups: number; twins: number; alike: number };
   }[];
+  finalAudit?: { orphanCount: number; strandedCount: number };
   audit: { checked: number; skipped: number; mismatches: { execution: string; hash: string; args: unknown; actor: string; problem: string; shared: string; fresh: string }[] };
 };
 type GenReport = {
@@ -141,6 +142,9 @@ function finish(problem?: string): void {
   const checkMismatches = gens.reduce((sum, report) => sum + report.check.mismatchCount, 0);
   const compared = gens.reduce((sum, report) => sum + report.check.compared, 0);
   verdicts.push({ check: "clients show the server's answer (final check)", value: `${checkMismatches} of ${compared}`, limit: "0", pass: checkMismatches === 0 && compared > 0 && gens.length === GENS });
+  const orphans = server?.finalAudit?.orphanCount ?? NaN;
+  const stranded = server?.finalAudit?.strandedCount ?? NaN;
+  verdicts.push({ check: "every watch on a run, every run's people watching it", value: `${orphans} watches without a run, ${stranded} people on runs they do not watch`, limit: "0", pass: orphans === 0 && stranded === 0 });
   // From the start on: the seed and start-up are not the run.
   const longestStall = Math.max(0, ...(server?.stalls.filter((stall) => startAt === undefined || stall.at >= startAt).map((stall) => stall.ms) ?? []), ...(server?.seconds.filter((second) => second.t >= 0).map((second) => second.lagMax) ?? []));
   verdicts.push({ check: "longest server stall", value: ms(longestStall), limit: `< ${LIMITS.stallMs} ms`, pass: server !== undefined && longestStall < LIMITS.stallMs });

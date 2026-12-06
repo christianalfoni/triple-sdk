@@ -39,6 +39,9 @@ export type FnSyncPatch = {
   exact?: string[];
 };
 
+/** How soon a watch whose request a dropped connection cut off asks again, when already reconnected. */
+const RETRY_MS = 50;
+
 export type FnLiveHost = {
   schema: BuiltSchema;
   schemaHash: string;
@@ -53,6 +56,8 @@ export type FnLiveHost = {
   /** A pending optimistic delta touches this read set. */
   pendingOverlaps(read: SealedReadSet): boolean;
   connect(): void;
+  /** Connected now: a request sent now goes out on a live connection. */
+  connected(): boolean;
   request(message: FnRequestMessage): Promise<FnResultMessage>;
   unwatch(message: FnUnwatchMessage): Promise<void>;
   applySync(live: FunctionLive<any>, patch: FnSyncPatch): void;
@@ -352,6 +357,14 @@ export class FunctionLive<Result> {
         // Not an answer: the client asks again when it reconnects. What it
         // shows meanwhile (a local run, or an earlier result) stays.
         this.awaitingConnection = true;
+        // The old connection's close can come after the new one is up and
+        // its greeting handled, which asked every waiting watch again; this
+        // one was not waiting yet, and would have stayed provisional.
+        if (this.#host.connected()) {
+          setTimeout(() => {
+            if (!this.#closed && this.awaitingConnection && this.#host.connected()) void this.#load();
+          }, RETRY_MS);
+        }
         this.#settle();
         return;
       }
@@ -372,7 +385,13 @@ export class FunctionLive<Result> {
     const pending = this.#host.pendingCount() > 0;
     const matchesServer = this.#serverJson !== undefined && out.resultJson === this.#serverJson;
     if (!covered) {
-      if (reason === "server" && this.#serverResult !== undefined) {
+      // Nothing of this client's own is pending: the store holds only what
+      // the server sent, and the server's result for this watch is the
+      // answer, sent again when it changes. A local run it does not cover
+      // (a rule asked whose an issue is, which the server asks of its
+      // callers rather than keeping as a key) made the watch provisional,
+      // and with nothing changed on the server, nothing confirmed it again.
+      if (this.#serverResult !== undefined && (reason === "server" || this.#host.pendingCount() === 0)) {
         this.status = "confirmed";
         this.error = undefined;
         this.#assign(this.#serverResult as Result, true);

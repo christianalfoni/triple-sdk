@@ -720,6 +720,8 @@ export class FunctionQueryHost {
   async #move(actor: Id, sub: Sub, from: Exec, version: number, fresh: boolean): Promise<void> {
     const count = from.actors.get(actor) ?? sub.count;
     this.#releaseFrom(from, actor, count);
+    // On no run while it moves: an unwatch meanwhile is owed to the new one.
+    sub.exec = undefined;
     const existed = this.#find(sub.query, sub.argsKey, actor) !== undefined;
     let to: Exec;
     try {
@@ -732,9 +734,42 @@ export class FunctionQueryHost {
       throw error;
     }
     if (fresh && !existed) this.#fresh.add(to);
-    sub.exec = to;
-    this.inspect?.({ type: "move", version, hash: from.hash, actor, from: from.id, to: to.id });
-    this.#deliver(actor, to, resetMessage(to));
+    const on = this.#arrive(actor, sub, to, count);
+    if (!on) return;
+    this.inspect?.({ type: "move", version, hash: from.hash, actor, from: from.id, to: on.id });
+    this.#deliver(actor, on, resetMessage(on));
+  }
+
+  /**
+   * A caller's watch reached `to`, the run it moved to, which counts them
+   * `count` times. The move awaited the run, and the caller kept going
+   * meanwhile:
+   *  - unwatched it altogether: `to` lets go of them;
+   *  - unwatched some of it: what they let go of was owed, since they were
+   *    on no run, and `to` takes it off;
+   *  - watched it again and was put on a run that way: their count goes
+   *    there instead.
+   * The move set the watch on no run for its duration. Without that, an
+   * unwatch released the run they had already left, and the new run kept a
+   * caller nobody watched for, re-running for good.
+   * Returns the run they are on, or undefined.
+   */
+  #arrive(actor: Id, sub: Sub, to: Exec, count: number): Exec | undefined {
+    if (this.#subs.get(actor)?.get(`${sub.query.hash}\u0000${sub.argsKey}`) !== sub) {
+      this.#releaseFrom(to, actor, count);
+      return undefined;
+    }
+    if (sub.exec && sub.exec !== to) {
+      this.#releaseFrom(to, actor, count);
+      sub.exec.actors.set(actor, (sub.exec.actors.get(actor) ?? 0) + count);
+    } else {
+      sub.exec = to;
+    }
+    if (sub.owed) {
+      this.#releaseFrom(sub.exec, actor, Math.min(sub.owed, count));
+      sub.owed = 0;
+    }
+    return sub.exec;
   }
 
   /**
@@ -895,11 +930,14 @@ export class FunctionQueryHost {
     for (const { actor, count } of movers) {
       const sub = this.#subs.get(actor)?.get(`${from.query.hash}\u0000${from.argsKey}`);
       if (!sub) continue;
+      // `#refile` took them off `from`: on no run while it moves.
+      sub.exec = undefined;
       try {
         const to = await this.#ensure(from.query, from.args, from.argsKey, actor, count);
-        sub.exec = to;
-        this.inspect?.({ type: "move", version, hash: from.hash, actor, from: from.id, to: to.id });
-        this.#deliver(actor, to, resetMessage(to));
+        const on = this.#arrive(actor, sub, to, count);
+        if (!on) continue;
+        this.inspect?.({ type: "move", version, hash: from.hash, actor, from: from.id, to: on.id });
+        this.#deliver(actor, on, resetMessage(on));
       } catch (error) {
         sub.exec = undefined;
         this.#replace(actor, sub, version);
@@ -915,11 +953,13 @@ export class FunctionQueryHost {
     const timer = setTimeout(() => {
       this.unhold();
       if (this.#subs.get(actor)?.get(`${sub.query.hash}\u0000${sub.argsKey}`) !== sub || sub.exec) return;
-      this.#ensure(sub.query, sub.args, sub.argsKey, actor, sub.count).then(
+      const count = sub.count;
+      this.#ensure(sub.query, sub.args, sub.argsKey, actor, count).then(
         (to) => {
-          sub.exec = to;
-          this.inspect?.({ type: "move", version, hash: to.hash, actor, from: "", to: to.id });
-          this.#deliver(actor, to, resetMessage(to));
+          const on = this.#arrive(actor, sub, to, count);
+          if (!on) return;
+          this.inspect?.({ type: "move", version, hash: to.hash, actor, from: "", to: on.id });
+          this.#deliver(actor, on, resetMessage(on));
         },
         (error: unknown) => {
           this.#failed(undefined, error);

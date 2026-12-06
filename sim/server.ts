@@ -98,6 +98,28 @@ const countsOf = (hash: string): QueryCounts => {
 };
 /** The last version delivered to each person, per query and args: to tell "never sent" from "not applied". */
 const lastSent = new Map<string, number>();
+// Each person's recent connections, watches and moves: printed at the end
+// for anyone whose run moved past what they were sent.
+const history = new Map<string, string[]>();
+let historyFrom = Date.now();
+const remember = (actor: string, line: string) => {
+  let list = history.get(actor);
+  if (!list) history.set(actor, (list = []));
+  list.push(`${((Date.now() - historyFrom) / 1000).toFixed(2)} ${line}`);
+  if (list.length > 600) list.shift();
+};
+{
+  // A watch's reply counts as sent, as an update does.
+  const watch = server.functions.watch.bind(server.functions);
+  server.functions.watch = async (message, actor, via) => {
+    const reply = await watch(message, actor, via);
+    const name = names.get(message.hash.split("@")[0]!) ?? message.hash.slice(0, 8);
+    const key = `${actor}\u0000${name}\u0000${reply.argsKey}`;
+    if ((lastSent.get(key) ?? -1) < reply.version) lastSent.set(key, reply.version);
+    remember(actor, `watch ${name} ${reply.argsKey} resume=${message.resume === true} since=${message.since} -> run ${reply.run} v${reply.version}`);
+    return reply;
+  };
+}
 // SIM_TRACE_ACTOR=$Auth_u292: log what happens to one person's watches.
 const TRACE = process.env.SIM_TRACE_ACTOR;
 let traceStart = 0;
@@ -111,6 +133,9 @@ if (TRACE) {
   };
 }
 server.functions.inspect = (event) => {
+  if (event.type === "connect" || event.type === "disconnect") remember(event.actor, `${event.type} ${event.connection}`);
+  if (event.type === "watch" || event.type === "unwatch") remember(event.actor, `${event.type} on ${event.connection} ${names.get(event.hash) ?? event.hash.slice(0, 8)} ${event.argsKey}`);
+  if (event.type === "move") remember(event.actor, `move ${names.get(event.hash) ?? event.hash.slice(0, 8)} ${event.from} -> ${event.to} at v${event.version}`);
   if (TRACE && "actor" in event && event.actor === TRACE && event.type !== "commit") {
     console.log(`TRACE ${t()} ${event.type} ${JSON.stringify({ ...event, type: undefined, actor: undefined }).slice(0, 220)}`);
   }
@@ -187,6 +212,7 @@ console.log(`sim server: ${CLIENTS} users, ${TEAMS} teams, ${ISSUES} issues, see
 await postJson(`${CONDUCTOR}/ready`, { role: "server" });
 const plan = await waitUntil(() => getJson<{ startAt?: number }>(`${CONDUCTOR}/plan`), (value) => typeof value.startAt === "number");
 const startAt = plan.startAt!;
+historyFrom = startAt;
 traceStart = startAt;
 const at = (seconds: number) => startAt + seconds * 1000;
 const sleepUntil = (time: number) => new Promise((resolve) => setTimeout(resolve, Math.max(0, time - Date.now())));
@@ -289,6 +315,8 @@ const finalAudit = {
   orphanCount: 0,
   orphans: [] as string[],
   runVersion: {} as Record<string, number>,
+  strandedCount: 0,
+  stranded: [] as string[],
 };
 void (async () => {
   await sleepUntil(at(TIMELINE.quiesce) + 5000);
@@ -325,6 +353,27 @@ void (async () => {
     }
   }
   console.log(`sim server: ${orphans} watches with no run carrying their person`);
+  // The other way round: a run counting a person for a view no connection of
+  // theirs holds. It re-runs for nobody, for good (a move that an unwatch
+  // overtook left one behind).
+  let stranded = 0;
+  for (const run of state.executions) {
+    const name = names.get(run.hash) ?? run.hash;
+    const args = argsKeyOf(run.args);
+    for (const actor of Object.keys(run.actors)) {
+      const held = state.connections.some((connection) => connection.actor === actor && (connection.watching[`${run.hash}\u0000${args}`] ?? 0) > 0);
+      if (held) continue;
+      stranded++;
+      if (finalAudit.stranded.length < 10) finalAudit.stranded.push(`${actor} ${name} ${args}`);
+      if (stranded > 2) continue;
+      console.log(`sim server: STRANDED ${actor} ${name} ${args} on run ${JSON.stringify(run.actors[actor])}`);
+      for (const line of history.get(actor) ?? []) {
+        if ((line.includes(name) && line.includes(args)) || line.includes("connect") || line.includes("move")) console.log(`sim server:   ${line}`);
+      }
+    }
+  }
+  finalAudit.strandedCount = stranded;
+  console.log(`sim server: ${stranded} people on runs for views they do not watch`);
 })();
 
 // ---- the end ------------------------------------------------------------------------------------

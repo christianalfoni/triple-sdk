@@ -762,6 +762,7 @@ export class TripleClient {
         if (!send) return Promise.reject(new Error("This transport cannot run function queries."));
         return send.call(this.#transport, message);
       },
+      connected: () => this.syncStatus === "live",
       unwatch: (message) => {
         const send = this.#transport.fnUnwatch;
         if (!send) return Promise.resolve();
