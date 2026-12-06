@@ -95,6 +95,17 @@ try {
   });
   check("b joins team_1 and sees its issues", of("b") === '["issue_1:Renamed","issue_2:issue_2","issue_3:issue_3"]', of("b"));
 
+  // A caller's teams are cached across writes that do not touch memberships
+  // (`cachedAnchors`): one that does must still take them away.
+  await write((tx) => {
+    tx.delete("member_b_team_1");
+  });
+  check("b leaves team_1 and no longer sees its issues", of("b") === '["issue_2:issue_2"]', of("b"));
+  await write((tx) => {
+    tx.edit(Issue, "issue_3").title = "After b left";
+  });
+  check("…nor a later write to one of them", of("b") === '["issue_2:issue_2"]' && of("a") === '["issue_1:Renamed","issue_3:After b left"]', `${of("a")} ${of("b")}`);
+
   // Every run's recorded answers, against its questions asked again here:
   // a fact made on a worker comes back as data and is rebuilt on this thread.
   const audit = await server.functions.audit(1000);

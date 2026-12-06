@@ -142,18 +142,21 @@ export function callerFactData(fact: CallerFact): CallerFactData {
  * the key (`pathKey`), so it is rebuilt from it.
  */
 export function callerFactFrom(data: CallerFactData, entities: Record<string, EntityDef>): CallerFact {
-  // One question per key, whatever its answer: built once, then shared.
-  let asks = factAsks.get(entities);
-  if (!asks) factAsks.set(entities, (asks = new Map()));
-  let ask = asks.get(data.key);
-  if (!ask) {
-    if (asks.size > 200_000) asks.clear();
-    asks.set(data.key, (ask = factAsk(data.key, entities)));
-  }
-  return { key: data.key, question: data.question, answer: data.answer, ...(data.subject !== undefined ? { subject: data.subject } : {}), ask };
+  // A fact is its key and its answer: built once, then the same object for
+  // every reply that brings it. Every reply built each of its facts again.
+  let facts = factObjects.get(entities);
+  if (!facts) factObjects.set(entities, (facts = new Map()));
+  const id = `${data.key}\u0001${data.answer}`;
+  const known = facts.get(id);
+  if (known && known.question === data.question && known.subject === data.subject) return known;
+  if (facts.size > 200_000) facts.clear();
+  const ask = known?.ask ?? factAsk(data.key, entities);
+  const fact: CallerFact = { key: data.key, question: data.question, answer: data.answer, ...(data.subject !== undefined ? { subject: data.subject } : {}), ask };
+  facts.set(id, fact);
+  return fact;
 }
 
-const factAsks = new WeakMap<object, Map<string, CallerFact["ask"]>>();
+const factObjects = new WeakMap<object, Map<string, CallerFact>>();
 
 function factAsk(key: string, entities: Record<string, EntityDef>): CallerFact["ask"] {
   const data = { key };
@@ -816,7 +819,8 @@ function holdsNoted(store: Readable, path: CompiledPath, authId: Id, subject: Id
 }
 
 /** Per store: the generation the cached team sets were read at, and the sets. */
-const anchorCache = new WeakMap<object, { generation: number; sets: Map<string, Set<string>> }>();
+/** By underlying store: each caller's anchors per role path, with the reads that found them, and the predicates those read. */
+const anchorCache = new WeakMap<object, { generation: number; sets: Map<string, { ids: Set<string>; reads: Pattern[] }>; predicates: Set<string> }>();
 
 /**
  * Which contents a store holds right now. Storage has a log version; an
@@ -830,15 +834,55 @@ function generation(store: Readable): number {
 }
 
 function cachedAnchors(store: Readable, path: CompiledPath, authId: Id): Set<string> {
-  const now = generation(store);
-  let cache = anchorCache.get(store);
-  // A write moved the store on: every cached set may be wrong, so start over.
-  if (!cache || cache.generation !== now) anchorCache.set(store, (cache = { generation: now, sets: new Map() }));
+  // Kept per version of the underlying store, across runs and across writes
+  // that do not touch what a membership walk reads: one write anywhere threw
+  // every caller's team set away, and asking callers again after each write
+  // walked their memberships again (8% of the main thread at 2000 people).
+  // A hit through a recording view notes the reads it stands for, so the run
+  // still wakes when a membership changes.
+  const view = store as Readable & { base?: Readable; note?: (pattern: Pattern) => void };
+  const base = view.base ?? store;
+  const now = generation(base);
+  let cache = anchorCache.get(base);
+  if (!cache) anchorCache.set(base, (cache = { generation: now, sets: new Map(), predicates: new Set() }));
+  else if (cache.generation !== now) {
+    const written = writtenBetween(base, cache.generation, now);
+    if (!written || written.some(([, predicate]) => cache!.predicates.has(predicate))) {
+      cache.sets.clear();
+      cache.predicates.clear();
+    }
+    cache.generation = now;
+  }
   const key = `${authId}\u0000${pathKey(path)}`;
   const hit = cache.sets.get(key);
-  if (hit) return hit;
-  const ids = anchorIds(store, path, authId);
-  cache.sets.set(key, ids);
+  if (hit) {
+    if (view.note) for (const pattern of hit.reads) view.note(pattern);
+    return hit.ids;
+  }
+  const reads: Pattern[] = [];
+  const recorded: Readable & { base: Readable; note: (pattern: Pattern) => void } = Object.create(store, {
+    base: { value: base },
+    note: {
+      value: (pattern: Pattern) => {
+        reads.push(pattern);
+        view.note?.(pattern);
+      },
+    },
+    match: {
+      value: (pattern: Pattern) => {
+        reads.push(pattern);
+        return store.match(pattern);
+      },
+    },
+  });
+  const ids = anchorIds(recorded, path, authId);
+  if (cache.sets.size > 100_000) {
+    cache.sets.clear();
+    cache.predicates.clear();
+  }
+  cache.sets.set(key, { ids, reads });
+  cache.predicates.add(path.authPredicate);
+  for (const step of path.steps) cache.predicates.add(step.predicate);
   return ids;
 }
 
