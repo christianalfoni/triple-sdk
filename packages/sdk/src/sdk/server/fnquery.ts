@@ -1125,8 +1125,10 @@ export class FunctionQueryHost {
     let shown = shownSubjects.get(exec.triples);
     if (!shown) shownSubjects.set(exec.triples, (shown = new Set(exec.triples.map((triple) => triple[0]))));
     const actor = actorFrom(exec);
-    const facts = new CallerFacts();
-    for (const fact of exec.facts) facts.add(fact);
+    // The run's questions are known; only new ones are recorded. Copying
+    // every run's questions (hundreds, on an urgent list) for each of a
+    // thousand runs was a 300 ms block of the main thread.
+    const facts = new OverlayFacts(factKeysOf(exec.facts));
     const capture = new ReadCapture("unseen", this.#limits, performance.now());
     const access = this.#access(capture, actor, facts);
     for (const [entity, attributes] of written) {
@@ -1145,7 +1147,13 @@ export class FunctionQueryHost {
       }
     }
     const read = capture.seal(this.server.built, false);
-    const movers = this.#refile(exec, facts, actor);
+    let movers: { actor: Id; count: number }[] = [];
+    if (facts.asked.size > 0) {
+      const all = new CallerFacts();
+      for (const fact of exec.facts) all.add(fact);
+      for (const fact of facts.asked.values()) all.add(fact);
+      movers = this.#refile(exec, all, actor);
+    }
     const keys = new Set(exec.pointKeys);
     for (const key of read.keys) keys.add(key);
     this.#reindexKeys(exec, keys);
@@ -1173,6 +1181,17 @@ export class FunctionQueryHost {
     const shape = shapeOf(asked);
     const answers = answersOf(asked);
     if (shape === exec.shape && answers === exec.answers) return [];
+    // Questions only added after the run's own, with its own answered as
+    // before: its members gave those answers already (that is why they are
+    // on it), so only the new ones are asked. Asking every member every
+    // question of an urgent list, hundreds, for each of 780 lists, was most
+    // of what a new urgent issue cost.
+    const before = exec.facts;
+    const appended =
+      before.length < asked.length && answers.startsWith(exec.answers) && before.every((fact, index) => asked[index]!.key === fact.key)
+        ? asked.slice(before.length)
+        : undefined;
+    const appendedAnswers = appended ? answersOf(appended) : undefined;
     this.#unfile(exec);
     exec.facts = asked;
     exec.shape = shape;
@@ -1183,7 +1202,10 @@ export class FunctionQueryHost {
       // The caller it ran as gives these answers by construction; asking
       // records what their answers read, so a write that changes one of the
       // new ones finds them.
-      if (this.#answers(asked, member) !== answers && member !== ranAs) movers.push({ actor: member, count });
+      // Asked even of the caller it ran as: asking is what records what the
+      // answers read, so a later membership change finds them again.
+      const differs = appended ? this.#answers(appended, member) !== appendedAnswers : this.#answers(asked, member) !== answers;
+      if (differs && member !== ranAs) movers.push({ actor: member, count });
     }
     for (const { actor } of movers) {
       exec.actors.delete(actor);
@@ -2114,10 +2136,34 @@ function resetMessage(exec: Exec): FnUpdateMessage {
   };
 }
 
-/** The caller a run is re-run as. Everyone on it gives the same answers, so any of them. */
+/** A run's question keys, by its facts array (replaced, not changed, when a run is refiled). */
+const factKeySets = new WeakMap<readonly CallerFact[], ReadonlySet<string>>();
+
+function factKeysOf(facts: readonly CallerFact[]): ReadonlySet<string> {
+  let keys = factKeySets.get(facts);
+  if (!keys) factKeySets.set(facts, (keys = new Set(facts.map((fact) => fact.key))));
+  return keys;
+}
+
+/** Questions asked on top of ones already known: `asked` holds only the new. */
+class OverlayFacts extends CallerFacts {
+  readonly #known: ReadonlySet<string>;
+  constructor(known: ReadonlySet<string>) {
+    super();
+    this.#known = known;
+  }
+  override has(key: string): boolean {
+    return this.#known.has(key) || super.has(key);
+  }
+  override add(fact: CallerFact): void {
+    if (!this.#known.has(fact.key)) super.add(fact);
+  }
+}
+
 /** The rows a run has sent triples of: each one shown to its callers. */
 const shownSubjects = new WeakMap<Triple[], Set<string>>();
 
+/** The caller a run is re-run as. Everyone on it gives the same answers, so any of them. */
 function actorFrom(exec: Exec): Id {
   return exec.actors.keys().next().value ?? exec.lastActor ?? "system";
 }

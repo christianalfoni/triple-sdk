@@ -818,7 +818,6 @@ function holdsNoted(store: Readable, path: CompiledPath, authId: Id, subject: Id
   return false;
 }
 
-/** Per store: the generation the cached team sets were read at, and the sets. */
 /** By underlying store: each caller's anchors per role path, with the reads that found them, and the predicates those read. */
 const anchorCache = new WeakMap<object, { generation: number; sets: Map<string, { ids: Set<string>; reads: Pattern[] }>; predicates: Set<string> }>();
 
