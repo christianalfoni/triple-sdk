@@ -72,18 +72,43 @@ const NUMBER_BITS = new DataView(new ArrayBuffer(8));
  * `ORDER BY object` rank numbers correctly with no JS in the loop.
  */
 function encodeNumber(value: number): string {
+  // Two 32-bit halves, not a BigInt: this runs for every number a key or a
+  // sorted read is built from.
   NUMBER_BITS.setFloat64(0, value);
-  let bits = NUMBER_BITS.getBigUint64(0);
-  bits = bits & 0x8000000000000000n ? ~bits & 0xffffffffffffffffn : bits | 0x8000000000000000n;
-  return bits.toString(16).padStart(16, "0");
+  let high = NUMBER_BITS.getUint32(0);
+  let low = NUMBER_BITS.getUint32(4);
+  if (high & 0x80000000) {
+    high = ~high >>> 0;
+    low = ~low >>> 0;
+  } else {
+    high = (high | 0x80000000) >>> 0;
+  }
+  return high.toString(16).padStart(8, "0") + low.toString(16).padStart(8, "0");
+}
+
+/** 16 lowercase hex digits: the sortable form, not the legacy plain one. */
+function isSortableHex(body: string): boolean {
+  if (body.length !== 16) return false;
+  for (let index = 0; index < 16; index++) {
+    const code = body.charCodeAt(index);
+    if (!((code >= 48 && code <= 57) || (code >= 97 && code <= 102))) return false;
+  }
+  return true;
 }
 
 function decodeNumber(body: string): number {
   // Legacy plain form ("n:42") from files written before the sortable encoding.
-  if (body.length !== 16 || !/^[0-9a-f]{16}$/.test(body)) return Number(body);
-  let bits = BigInt("0x" + body);
-  bits = bits & 0x8000000000000000n ? bits & 0x7fffffffffffffffn : ~bits & 0xffffffffffffffffn;
-  NUMBER_BITS.setBigUint64(0, bits);
+  if (!isSortableHex(body)) return Number(body);
+  let high = parseInt(body.slice(0, 8), 16);
+  let low = parseInt(body.slice(8), 16);
+  if (high & 0x80000000) {
+    high = (high & 0x7fffffff) >>> 0;
+  } else {
+    high = ~high >>> 0;
+    low = ~low >>> 0;
+  }
+  NUMBER_BITS.setUint32(0, high);
+  NUMBER_BITS.setUint32(4, low);
   return NUMBER_BITS.getFloat64(0);
 }
 
