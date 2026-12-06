@@ -348,7 +348,8 @@ const stable = (value: unknown): string =>
   JSON.stringify(value, (_key, item) =>
     item && typeof item === "object" && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item,
   );
-const clip = (text: string) => (text.length > 500 ? `${text.slice(0, 500)}…` : text);
+// A view with no data (an error) has nothing to show: JSON of undefined is undefined.
+const clip = (text: string | undefined) => (text === undefined ? "(none)" : text.length > 500 ? `${text.slice(0, 500)}…` : text);
 const queue = people.flatMap((person) => person.app.views().map((view) => ({ person, view })));
 async function worker(): Promise<void> {
   for (let next = queue.pop(); next; next = queue.pop()) {

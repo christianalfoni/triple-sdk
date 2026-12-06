@@ -310,7 +310,20 @@ export type WriteChange = {
  * One triple write, grouped by (entity, attribute). A replace whose removed
  * values and added values are the same multiset is dropped — old == new.
  */
-export function writeChanges(delta: Delta): WriteChange[] {
+/**
+ * A write's changes, field by field. One write wakes thousands of runs at
+ * 3000 simulated people, and each worked out the same changes again: kept
+ * per write. Read only; callers iterate it.
+ */
+export function writeChanges(delta: Delta): readonly WriteChange[] {
+  let changes = writeChangeCache.get(delta);
+  if (!changes) writeChangeCache.set(delta, (changes = computeWriteChanges(delta)));
+  return changes;
+}
+
+const writeChangeCache = new WeakMap<Delta, readonly WriteChange[]>();
+
+function computeWriteChanges(delta: Delta): WriteChange[] {
   const grouped = new Map<string, { entity: string; attribute: string; removed: string[]; added: string[] }>();
   const slot = (entity: string, attribute: string) => {
     const id = `${entity}\u0000${attribute}`;
@@ -1048,6 +1061,11 @@ const fullScans = new Set<string>();
 
 /** Rows the prefetch loaded for some fields only, and which predicates those were. */
 const PARTIAL = new WeakMap<Map<string, Triple[]>, Set<string>>();
+/**
+ * The rows one find prefetched together: a field first read on one of them
+ * loads for all of them in one batch, as the prefetch would have.
+ */
+const BATCH = new WeakMap<Map<string, Triple[]>, { ids: string[]; rows: Map<string, Map<string, Triple[]>>; loaded: Set<string> }>();
 
 /** A find with no equality reads every row of the model. Say so, once. */
 function warnFullScan(entity: EntityDef): void {
@@ -1508,7 +1526,15 @@ class QueryDb {
     const idList = [...(ids ?? [])].sort();
     // The fields the where matched on prove each row exists, so they load
     // even when the selection does not name them.
-    const wanted = fields ? [...new Set([...fields, ...positive.map(([field]) => field)])] : undefined;
+    // No selection: only what the where tests, which proves each row is
+    // there; any other field loads for every row of the find when first read
+    // (`#complete`). Counting a big team's open issues loaded every field of
+    // each, over the read budget. With nothing plain to test, everything.
+    const wanted = fields
+      ? [...new Set([...fields, ...positive.map(([field]) => field)])]
+      : positive.length > 0
+        ? [...new Set(positive.map(([field]) => field))]
+        : undefined;
     // An ordered or limited find loads its rows after the cut, not here.
     const prefetched = deferLoad ? undefined : this.#prefetch(entity, idList, wanted);
     if (this.cache && equalities.length > 0) {
@@ -1967,8 +1993,14 @@ class QueryDb {
       }
     }
     // A row loaded for some fields only remembers which, so a read of any
-    // other loads it then (see `#complete`).
-    if (loaded) for (const row of grouped.values()) PARTIAL.set(row, new Set(loaded));
+    // other loads it then, for every row of this find (see `#complete`).
+    if (loaded) {
+      const batch = { ids, rows: grouped, loaded: new Set(loaded) };
+      for (const row of grouped.values()) {
+        PARTIAL.set(row, new Set(loaded));
+        BATCH.set(row, batch);
+      }
+    }
     return grouped;
   }
 
@@ -2050,6 +2082,28 @@ class QueryDb {
   #complete(subject: string, grouped: Map<string, Triple[]>, predicate: string): void {
     const loaded = PARTIAL.get(grouped);
     if (!loaded || loaded.has(predicate)) return;
+    const batch = BATCH.get(grouped);
+    if (batch && !batch.loaded.has(predicate) && this.base.matchSubjects) {
+      batch.loaded.add(predicate);
+      const triples = this.base.matchSubjects(batch.ids, predicate);
+      this.log.charge(triples.length);
+      const allow = this.access.allow;
+      const found = new Map<string, Triple[]>();
+      for (const triple of triples) {
+        if (allow && !allow(triple)) continue;
+        const list = found.get(triple[0]);
+        if (list) list.push(triple);
+        else found.set(triple[0], [triple]);
+      }
+      for (const [id, row] of batch.rows) {
+        const marks = PARTIAL.get(row);
+        if (!marks || marks.has(predicate)) continue;
+        marks.add(predicate);
+        const kept = found.get(id);
+        if (kept) row.set(predicate, kept);
+      }
+      return;
+    }
     loaded.add(predicate);
     const triples = this.base.match([subject, predicate, undefined]);
     this.log.charge(triples.length);

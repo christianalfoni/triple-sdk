@@ -8,6 +8,7 @@
  */
 
 import { mkdirSync, rmSync } from "node:fs";
+import { performance as eventLoop } from "node:perf_hooks";
 import { tmpdir } from "node:os";
 import { SqliteStorage } from "../packages/sdk/src/sdk/server/sqlite.ts";
 import { MemoryStorage } from "../packages/sdk/src/sdk/shared/storage.ts";
@@ -302,7 +303,7 @@ for (const action of actions) {
   reruns.clear();
   reads.clear();
   const cpu = process.cpuUsage();
-  const elu = performance.eventLoopUtilization();
+  const elu = eventLoop.eventLoopUtilization();
   const wallFrom = performance.now();
   for (let n = 0; n < WRITES; n++) {
     await action.run(n);
@@ -314,7 +315,7 @@ for (const action of actions) {
   // thread spent; process CPU also counts the garbage collector's threads.
   const mainMs = (performance.now() - wallFrom - commitWall) / WRITES;
   // The main thread's busy time, whatever the workers do: what limits it.
-  const busyMs = (performance.eventLoopUtilization(elu).active - commitWall) / WRITES;
+  const busyMs = (eventLoop.eventLoopUtilization(elu).active - commitWall) / WRITES;
   const ms = ((used.user + used.system) / 1000 - commitCpu) / WRITES;
   perUserSecondMs += ms * action.perUserSecond;
   if (reads.size > 0) console.log(`  reads per ${action.name}: ${[...reads].sort((x, y) => y[1].rows - x[1].rows).slice(0, 8).map(([shape, entry]) => `${shape} ${(entry.calls / WRITES).toFixed(1)}x/${(entry.rows / WRITES).toFixed(0)} rows`).join("; ")}`);

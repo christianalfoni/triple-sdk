@@ -1448,14 +1448,43 @@ export class FunctionQueryHost {
       }
       const own = group.mine.get(actor);
       if (own && asker.answers(own.facts) === own.answers) return own;
-      for (const shape of group.shapes.values()) {
+      // A run is shared to save work, not for correctness: asking a caller
+      // every shape's questions, a thousand urgent lists' at 3000 people,
+      // held the main thread for seconds when many callers needed a run at
+      // once. The shapes that matched lately go first, then a bounded number
+      // more; past that the caller gets a run of their own.
+      const recent = (group.recent ??= []);
+      const tried = new Set<string>();
+      for (const key of recent) {
+        const shape = group.shapes.get(key);
+        if (!shape) continue;
+        tried.add(key);
         const exec = shape.runs.get(asker.answers(shape.facts));
-        if (exec) return exec;
+        if (exec) return this.#matched(group, key, exec);
+      }
+      let budget = FIND_SHAPES;
+      for (const [key, shape] of group.shapes) {
+        if (tried.has(key)) continue;
+        if (budget-- <= 0) break;
+        const exec = shape.runs.get(asker.answers(shape.facts));
+        if (exec) return this.#matched(group, key, exec);
       }
       return undefined;
     } finally {
       asker.done();
     }
+  }
+
+  /** A shape that just matched a caller goes to the front of the group's recent ones. */
+  #matched(group: RunGroup, key: string, exec: Exec): Exec {
+    const recent = group.recent!;
+    const at = recent.indexOf(key);
+    if (at !== 0) {
+      if (at > 0) recent.splice(at, 1);
+      recent.unshift(key);
+      if (recent.length > RECENT_SHAPES) recent.pop();
+    }
+    return exec;
   }
 
   #file(exec: Exec): void {
@@ -2017,6 +2046,8 @@ export class FunctionQueryHost {
 type RunGroup = {
   /** By the questions asked, then the answers. */
   shapes: Map<string, { facts: CallerFact[]; runs: Map<string, Exec> }>;
+  /** Shapes that matched a caller lately, latest first: tried before the rest. */
+  recent?: string[];
   /** Runs that asked "who I am", by whose they are. */
   mine: Map<Id, Exec>;
 };
@@ -2167,6 +2198,11 @@ const shownSubjects = new WeakMap<Triple[], Set<string>>();
 function actorFrom(exec: Exec): Id {
   return exec.actors.keys().next().value ?? exec.lastActor ?? "system";
 }
+
+/** Shapes of a group tried, past its recent ones, before a caller gets a run of their own. */
+const FIND_SHAPES = 64;
+/** Shapes that matched lately, tried first. */
+const RECENT_SHAPES = 32;
 
 /** How long a run everyone has left is kept, for them to come back to. */
 const LINGER_MS = 5_000;
