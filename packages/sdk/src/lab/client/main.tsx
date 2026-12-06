@@ -262,13 +262,6 @@ function Stats({ items }: { items: { label: string; value: string | number; help
 /** The run's number, from its id (`hash\0args\0number`). */
 const runNumber = (id: string) => id.split("\u0000")[2] ?? "?";
 
-/** Repeated labels once each, with how many: one per open tab of the same person. */
-function grouped(labels: string[]): string[] {
-  const counts = new Map<string, number>();
-  for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
-  return [...counts].map(([label, count]) => (count > 1 ? `${label} ×${count}` : label));
-}
-
 /** The seed, and the server's own sign-in records: hidden unless asked for. */
 function isSystem(commit: Commit): boolean {
   return commit.actor === "seed" || commit.actor === "reset" || [...commit.added, ...commit.removed].every((triple) => triple[0].startsWith("$Auth"));
@@ -396,9 +389,6 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
             <div className="feed">
               {shown.map(([version, entry], index) => {
                 const commit = entry.commit!;
-                const recipients = new Map<string, Deliver[]>();
-                for (const deliver of entry.delivers) recipients.set(deliver.actor, [...(recipients.get(deliver.actor) ?? []), deliver]);
-                const changed = entry.reruns.filter((rerun) => rerun.changed).length;
                 return (
                   <article className={`write ${index === 0 ? "latest" : ""}`} key={version}>
                     <div className="write-main">
@@ -421,44 +411,30 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                       <span className="version">v{version}</span>
                     </div>
                     {entry.match ? (
-                      <details className="effect">
-                        <summary>
-                          <Stats items={[
-                            { label: "woke", value: `${entry.match.woke.length}/${entry.match.live}`, help: "runs this write woke, of all live runs: only those whose read set holds a field it changed" },
-                            { label: "changed", value: changed, help: "re-runs whose result changed", tone: changed > 0 ? "good" : undefined },
-                            { label: "updates", value: entry.delivers.length, help: "updates sent: one per changed run, to each connection watching it" },
-                            { label: "people", value: recipients.size, help: "people who were sent updates" },
-                            ...(entry.moves.length > 0 ? [{ label: "moved", value: entry.moves.length, help: "people moved off a shared run: an answer about them changed", tone: "warn" as const }] : []),
-                            { label: "match", value: `${entry.match.ms.toFixed(2)} ms`, help: "time to find the runs this write woke" },
-                          ]} />
-                          <span className="sent-to">{[...recipients.keys()].map((actor) => <Who key={actor} actor={actor} />)}</span>
-                        </summary>
-                        <div className="effect-body">
-                          {entry.reruns.map((rerun, i) => (
-                            <div key={i} className="line">
-                              <span className={`mark ${rerun.changed ? "yes" : ""}`} />
-                              <code>{runName(rerun.execution, rerun.hash)}</code>
-                              <span className={`tag ${rerun.changed ? "good" : ""}`}>{rerun.changed ? "changed" : "same"}</span>
-                              <span className="quiet">{rerun.ms.toFixed(1)} ms</span>
-                            </div>
-                          ))}
+                      <div className="effect">
+                        <Stats items={[{ label: entry.reruns.length === 1 ? "query run" : "query runs", value: entry.reruns.length, help: `query runs this write caused: the runs whose read set holds what it changed, ${entry.match.woke.length} of the ${entry.match.live} live (found in ${entry.match.ms.toFixed(2)} ms)` }]} />
+                        <div className="runs">
+                          {entry.reruns.length === 0 ? <span className="quiet">none: no one is watching what it changed</span> : null}
+                          {entry.reruns.map((rerun, i) => {
+                            const sentTo = [...new Set(entry.delivers.filter((deliver) => deliver.execution === rerun.execution).map((deliver) => deliver.actor))];
+                            const people = sentTo.length > 0 ? sentTo : Object.keys(execs.get(rerun.execution)?.actors ?? {});
+                            return (
+                              <div key={i} className="run-row">
+                                <code>{runName(rerun.execution, rerun.hash)}</code>
+                                <span className="run-people">{people.map((actor) => <Who key={actor} actor={actor} />)}</span>
+                                {rerun.changed ? null : <span className="tag" title="it re-ran and its result was the same: nothing was sent">same result</span>}
+                              </div>
+                            );
+                          })}
                           {entry.moves.map((move, i) => (
-                            <div key={`m${i}`} className="line">
-                              <span className="mark move" />
-                              <Who actor={move.actor} />
-                              <span className="tag warn">moved</span>
-                              <span className="quiet">{fn(move.hash)}</span>
-                            </div>
-                          ))}
-                          {[...recipients].map(([actor, delivers]) => (
-                            <div key={`s${actor}`} className="line">
-                              <span className="mark sent" />
-                              <Who actor={actor} />
-                              <span className="quiet">{grouped(delivers.map((deliver) => `${fn(deliver.hash)} ${deliver.kind}, ${deliver.bytes} B`)).join(" · ")}</span>
+                            <div key={`m${i}`} className="run-row">
+                              <code>{fn(move.hash)}</code>
+                              <span className="run-people"><Who actor={move.actor} /></span>
+                              <span className="tag warn" title="moved off a shared run: an answer about them changed">moved</span>
                             </div>
                           ))}
                         </div>
-                      </details>
+                      </div>
                     ) : null}
                   </article>
                 );

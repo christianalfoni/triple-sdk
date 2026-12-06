@@ -227,3 +227,9 @@ input { font: inherit; color: inherit; }
 .reset { margin-left: auto; background: transparent; border: 1px solid var(--line); color: var(--dim); border-radius: 999px; padding: 3px 12px; font-size: 12.5px; }
 .reset:hover { color: var(--text); border-color: var(--bad); }
 .reset + .chevron { margin-left: 0; }
+
+.effect { display: flex; align-items: flex-start; gap: 16px; }
+.runs { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
+.run-row { display: flex; align-items: center; gap: 14px; }
+.run-row code { font: 13px var(--mono); color: var(--text); }
+.run-people { display: inline-flex; gap: 12px; }
