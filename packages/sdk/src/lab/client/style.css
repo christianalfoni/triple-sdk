@@ -233,3 +233,7 @@ input { font: inherit; color: inherit; }
 .run-row { display: flex; align-items: center; gap: 14px; }
 .run-row code { font: 13px var(--mono); color: var(--text); }
 .run-people { display: inline-flex; gap: 12px; }
+
+.auth { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; font: 12.5px var(--mono); }
+.auth-id { color: var(--text); }
+.auth-field { color: #9CC3FF; }

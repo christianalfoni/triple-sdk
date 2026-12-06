@@ -587,9 +587,14 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
               {(state?.connections ?? []).map((connection) => (
                 <article className="card" key={connection.id}>
                   <div className="card-head"><Who actor={connection.actor} /><span className="quiet">#{connection.id}</span></div>
+                  <div className="auth" title="the $Auth record this connection signed in as: what rules read about the caller">
+                    <code className="auth-id">{connection.actor}</code>
+                    {(state?.triples ?? []).filter((triple) => triple[0] === connection.actor).map((triple) => (
+                      <span key={triple[1]} className="auth-field"><span className="fname">{triple[1].slice(triple[1].indexOf("/") + 1)}</span> {show(triple[2])}</span>
+                    ))}
+                  </div>
                   <Stats items={[
                     { label: "watches", value: Object.values(connection.watching).reduce((sum, count) => sum + count, 0), help: "queries this connection watches" },
-                    { label: "updates as", value: connection.patches ? "patches" : "whole", help: "how it is sent changes: the rows that changed, or whole results" },
                   ]} />
                   <div className="keys">
                     {Object.entries(connection.watching).map(([key, count]) => {
