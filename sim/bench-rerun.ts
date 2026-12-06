@@ -96,6 +96,22 @@ for (let user = 0; user < CLIENTS; user++) {
 await server.functions.idle();
 const state = server.functions.inspectState();
 console.log(`${CLIENTS} people, ${state.executions.length} runs`);
+{
+  const byName = new Map<string, { runs: number; widened: number; keys: number; ranges: number }>();
+  const nameOf = new Map<string, string>([[teamIssues.hash, "teamIssues"], [teamCount.hash, "teamCount"], [myIssues.hash, "myIssues"], [urgent.hash, "urgent"], [issueDetail.hash, "issueDetail"]]);
+  for (const exec of state.executions) {
+    const name = nameOf.get(exec.hash) ?? exec.hash;
+    const entry = byName.get(name) ?? { runs: 0, widened: 0, keys: 0, ranges: 0 };
+    entry.runs++;
+    if (exec.widened && (exec.widened as unknown as unknown[]).length !== 0) entry.widened++;
+    entry.keys += exec.keys.length;
+    entry.ranges += exec.ranges.length;
+    byName.set(name, entry);
+  }
+  for (const [name, entry] of byName) console.log(`  ${name}: ${entry.runs} runs, ${entry.widened} widened, ${(entry.keys / entry.runs).toFixed(0)} keys and ${(entry.ranges / entry.runs).toFixed(1)} ranges each`);
+  const sample = state.executions.find((exec) => exec.hash === urgent.hash);
+  if (sample) console.log(`  an urgent run: widened ${JSON.stringify(sample.widened)}; keys ${JSON.stringify(sample.keys.slice(0, 12))}`);
+}
 
 // ---- actions, each timed on its own: server CPU for the work it starts ----
 // Commits are timed apart: their WAL flush waits on the disk, and the
@@ -108,13 +124,14 @@ for (let user = 0; user < CLIENTS; user++) watchedTeam.set(user, membershipsOf(u
 const unwatch = (hash: string, args: Record<string, unknown>, user: number) =>
   server.functions.unwatch({ kind: "fnUnwatch", schema, hash, args }, authId(user), undefined);
 
+const createSplit = new Map<boolean, { creates: number; urgent: number }>();
 type Action = { name: string; perUserSecond: number; run: (n: number) => Promise<void> };
 // How often a simulated person does each (1000-user run: 5938 writes, 1805
 // team switches, 5771 issues opened by 1000 people in about 105 s).
 const actions: Action[] = [
   {
     name: "rename",
-    perUserSecond: (5938 * 0.6) / 1000 / 105,
+    perUserSecond: (5938 * 0.5) / 1000 / 105,
     run: async (n) => {
       const tx = server.transaction();
       tx.edit(Issue, onBoards[Math.floor(random() * onBoards.length)]!).title = `Renamed ${n}`;
@@ -123,10 +140,63 @@ const actions: Action[] = [
   },
   {
     name: "status change",
-    perUserSecond: (5938 * 0.4) / 1000 / 105,
+    perUserSecond: (5938 * 0.25) / 1000 / 105,
     run: async (n) => {
       const tx = server.transaction();
       tx.edit(Issue, onBoards[Math.floor(random() * onBoards.length)]!).status = n % 2 ? "blocked" : "open";
+      commitTimed(tx);
+    },
+  },
+  {
+    name: "create",
+    perUserSecond: (5938 * 0.1) / 1000 / 105,
+    run: async (n) => {
+      const team = teamOf.get(onBoards[Math.floor(random() * onBoards.length)]!)!;
+      const people = members[team]!;
+      const tx = server.transaction();
+      const row = tx.edit(Issue, `issue_new_${n}`);
+      row.title = `New ${n}`;
+      row.status = "open";
+      const priority = random() < 0.02 ? 4 : Math.floor(random() * 4);
+      row.priority = priority;
+      row.team = { _id: teamId(team) } as never;
+      row.owner = { _id: userId(people[Math.floor(random() * people.length)]!) } as never;
+      const before = reruns.get("urgent")?.n ?? 0;
+      commitTimed(tx);
+      await server.functions.idle();
+      const woke = (reruns.get("urgent")?.n ?? 0) - before;
+      const split = createSplit.get(priority === 4) ?? { creates: 0, urgent: 0 };
+      split.creates++;
+      split.urgent += woke;
+      createSplit.set(priority === 4, split);
+    },
+  },
+  {
+    name: "reassign",
+    perUserSecond: (5938 * 0.15) / 1000 / 105,
+    run: async () => {
+      const id = onBoards[Math.floor(random() * onBoards.length)]!;
+      const people = members[teamOf.get(id)!]!;
+      const tx = server.transaction();
+      tx.edit(Issue, id).owner = { _id: userId(people[Math.floor(random() * people.length)]!) } as never;
+      commitTimed(tx);
+    },
+  },
+  {
+    name: "membership",
+    // The simulator's churn: about one join or leave a second, whatever the size.
+    perUserSecond: 1 / 1000,
+    run: async () => {
+      const user = Math.floor(random() * CLIENTS);
+      const teams = membershipsOf(user);
+      const team = Math.floor(random() * TEAMS);
+      const tx = server.transaction();
+      if (teams.includes(team)) tx.delete(memberId(user, team));
+      else {
+        const member = tx.edit(Member, memberId(user, team));
+        member.team = { _id: teamId(team) } as never;
+        member.user = { _id: userId(user) } as never;
+      }
       commitTimed(tx);
     },
   },
@@ -159,9 +229,12 @@ const actions: Action[] = [
   },
 ];
 let commitCpu = 0;
+let commitWall = 0;
 const commitTimed = (tx: ReturnType<typeof server.transaction>) => {
   const before = process.cpuUsage();
+  const began = performance.now();
   server.commit(tx);
+  commitWall += performance.now() - began;
   const used = process.cpuUsage(before);
   commitCpu += (used.user + used.system) / 1000;
 };
@@ -175,24 +248,66 @@ server.functions.inspect = (event) => {
   entry.ms += event.ms;
   reruns.set(name, entry);
 };
+// READS=1: tally the storage reads each action makes, by shape.
+const reads = new Map<string, { calls: number; rows: number }>();
+if (process.env.READS) {
+  const storage = server.storage as unknown as Record<string, (...args: unknown[]) => unknown>;
+  for (const method of ["match", "matchSubjects", "count", "matchValueIn", "topSubjects", "matchRange"]) {
+    const original = storage[method];
+    if (typeof original !== "function") continue;
+    storage[method] = function (this: unknown, ...args: unknown[]) {
+      const out = original.apply(this, args);
+      const shape = method === "match" ? `match ${(args[0] as unknown[]).map((part) => (part === undefined ? "_" : "x")).join("")} ${(args[0] as unknown[])[1] ?? ""}` : `${method} ${String(args[1] ?? args[0]).slice(0, 30)}`;
+      const entry = reads.get(shape) ?? { calls: 0, rows: 0 };
+      entry.calls++;
+      entry.rows += Array.isArray(out) ? out.length : 0;
+      reads.set(shape, entry);
+      return out;
+    };
+  }
+}
 let perUserSecondMs = 0;
+// ALLOC=path: an allocation profile of the actions, objects collected since
+// included (they are what the garbage collector spends its time on).
+const { Session } = await import("node:inspector/promises");
+const session = process.env.ALLOC ? new Session() : undefined;
+if (session) {
+  session.connect();
+  await session.post("HeapProfiler.enable");
+  await session.post("HeapProfiler.startSampling", { samplingInterval: 4096, includeObjectsCollectedByMajorGC: true, includeObjectsCollectedByMinorGC: true } as never);
+}
 const only = process.env.ACTIONS?.split(",");
 for (const action of actions) {
   if (only && !only.includes(action.name)) continue;
   delivered = 0;
   bytes = 0;
   commitCpu = 0;
+  commitWall = 0;
   reruns.clear();
+  reads.clear();
   const cpu = process.cpuUsage();
+  const wallFrom = performance.now();
   for (let n = 0; n < WRITES; n++) {
     await action.run(n);
     await server.functions.idle();
   }
   const used = process.cpuUsage(cpu);
+  // The main thread's time: wall clock without the commits (their WAL flush
+  // waits on the disk). On a quiet machine this is what the one JavaScript
+  // thread spent; process CPU also counts the garbage collector's threads.
+  const mainMs = (performance.now() - wallFrom - commitWall) / WRITES;
   const ms = ((used.user + used.system) / 1000 - commitCpu) / WRITES;
   perUserSecondMs += ms * action.perUserSecond;
+  if (reads.size > 0) console.log(`  reads per ${action.name}: ${[...reads].sort((x, y) => y[1].rows - x[1].rows).slice(0, 8).map(([shape, entry]) => `${shape} ${(entry.calls / WRITES).toFixed(1)}x/${(entry.rows / WRITES).toFixed(0)} rows`).join("; ")}`);
   if (reruns.size > 0) console.log(`  re-runs per ${action.name}: ${[...reruns].map(([name, entry]) => `${name} ${(entry.n / WRITES).toFixed(2)} (${(entry.ms / entry.n).toFixed(2)} ms)`).join(", ")}`);
-  console.log(`${action.name.padEnd(14)} ${ms.toFixed(3)} ms cpu each (commit ${(commitCpu / WRITES).toFixed(3)} ms apart), ${(delivered / WRITES).toFixed(1)} updates each, ${action.perUserSecond.toFixed(4)}/person/s`);
+  console.log(`${action.name.padEnd(14)} ${mainMs.toFixed(3)} ms main thread, ${ms.toFixed(3)} ms cpu each (commit ${(commitCpu / WRITES).toFixed(3)} ms apart), ${(delivered / WRITES).toFixed(1)} updates each, ${action.perUserSecond.toFixed(4)}/person/s`);
 }
+for (const [urgentRow, split] of createSplit) console.log(`  creates ${urgentRow ? "with" : "without"} priority 4: ${split.creates}, ${(split.urgent / split.creates).toFixed(2)} urgent re-runs each`);
 console.log(`server cpu per person: ${(perUserSecondMs * 1000).toFixed(1)} µs per second -> one core at 70% carries ${Math.round(700 / perUserSecondMs)} people (commits not counted)`);
 
+if (session) {
+  const { profile } = (await session.post("HeapProfiler.stopSampling")) as { profile: unknown };
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(process.env.ALLOC!, JSON.stringify(profile));
+  console.log(`allocation profile: ${process.env.ALLOC}`);
+}

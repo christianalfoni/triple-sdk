@@ -2157,6 +2157,85 @@ async function testCloseDuringRewatch(): Promise<void> {
 }
 
 /**
+ * A write that only touches rows a run's caller may not see does not re-run
+ * it. A new urgent issue on one team woke every person's urgent list, one
+ * run per set of teams, each to find the row hidden: 398 re-runs for one
+ * write at 1000 simulated people. What the re-run would have learned is
+ * still learned: a caller who can see the row is moved off a shared run and
+ * shown it, and a row that later becomes visible wakes the run.
+ */
+async function testUnseenWrites(): Promise<void> {
+  const { app, User, Team, Member, Issue } = teamApp();
+  const urgentIds = app.query(async (db) => (await db.issues.where({ title: "Urgent" })).map((row) => row._id).sort());
+  const server = new TripleServer({ app, queries: defineRegistry({ [urgentIds.hash]: urgentIds }), fnLingerMs: 0 });
+  const seed = server.transaction();
+  for (const team of ["team_1", "team_2", "team_7"]) seed.edit(Team, team).name = team;
+  const people: [string, string[]][] = [["a", ["team_1"]], ["b", ["team_2"]], ["c", ["team_1", "team_7"]]];
+  for (const [who, teams] of people) {
+    seed.edit(app.$Auth, `$Auth_${who}`).isAdmin = false;
+    seed.edit(User, `user_${who}`).name = who;
+    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` } as never;
+    for (const team of teams) {
+      const member = seed.edit(Member, `member_${who}_${team}`);
+      member.team = { _id: team } as never;
+      member.user = { _id: `user_${who}` } as never;
+    }
+  }
+  for (const [id, team] of [["issue_1", "team_1"], ["issue_2", "team_2"]] as const) {
+    seed.edit(Issue, id).title = "Urgent";
+    seed.edit(Issue, id).team = { _id: team } as never;
+  }
+  server.commit(seed);
+  const shown = new Map<string, unknown>();
+  const request = { kind: "fn" as const, schema: app.schema.hash, hash: urgentIds.hash, args: {}, watch: true };
+  for (const [who] of people) {
+    const actor = `$Auth_${who}`;
+    const send = (message: StreamMessage) => {
+      const result = (message as { result?: unknown }).result;
+      if (message.kind === "fn" && result !== undefined) shown.set(who, result);
+    };
+    server.subscribe(actor, send);
+    shown.set(who, (await server.functions.watch(request, actor, send as never)).result);
+  }
+  const ids = (who: string) => JSON.stringify(shown.get(who));
+  check("unseen: each person sees their teams' urgent issues", ids("a") === '["issue_1"]' && ids("b") === '["issue_2"]' && ids("c") === '["issue_1"]', `${ids("a")} ${ids("b")} ${ids("c")}`);
+  const runOf = (who: string) => server.functions.inspectState().executions.find((exec) => `$Auth_${who}` in exec.actors)?.id;
+  check("…a and c share a run: no team_7 issue has been asked about yet", runOf("a") === runOf("c"));
+
+  const write = async (edit: (tx: ReturnType<typeof server.transaction>) => void) => {
+    const tx = server.transaction();
+    edit(tx);
+    server.commit(tx);
+    await server.functions.idle();
+  };
+  const unseenBefore = server.functions.stats.unseen;
+  const runsBefore = server.functions.stats.runs;
+  await write((tx) => {
+    tx.edit(Issue, "issue_3").title = "Urgent";
+    tx.edit(Issue, "issue_3").team = { _id: "team_7" } as never;
+  });
+  check("a new urgent issue on team_7 does not re-run the runs that may not see it", server.functions.stats.unseen - unseenBefore === 2, `unseen ${server.functions.stats.unseen - unseenBefore}, runs ${server.functions.stats.runs - runsBefore}`);
+  check("…c, on team_7, is moved off the shared run and shown it", ids("c") === '["issue_1","issue_3"]' && runOf("a") !== runOf("c"), `${ids("c")}`);
+  check("…a and b are not", ids("a") === '["issue_1"]' && ids("b") === '["issue_2"]', `${ids("a")} ${ids("b")}`);
+
+  await write((tx) => {
+    tx.edit(Issue, "issue_3").team = { _id: "team_1" } as never;
+  });
+  check("the hidden issue moved to a's team wakes a's run and shows", ids("a") === '["issue_1","issue_3"]', ids("a"));
+
+  await write((tx) => {
+    tx.edit(Issue, "issue_4").title = "Urgent";
+    tx.edit(Issue, "issue_4").team = { _id: "team_2" } as never;
+  });
+  check("a new urgent issue on a team already asked about: b sees it, a does not", ids("b") === '["issue_2","issue_4"]' && ids("a") === '["issue_1","issue_3"]', `${ids("a")} ${ids("b")}`);
+
+  await write((tx) => {
+    tx.edit(Issue, "issue_1").title = "Calm";
+  });
+  check("an issue a sees leaving the find still leaves a's list", ids("a") === '["issue_3"]', ids("a"));
+}
+
+/**
  * A write to a row a run found but may not show does not re-run it: urgent
  * issues across every team woke every caller's run when any urgent issue
  * changed status, though most of them could not see it. What decides the
@@ -2620,7 +2699,9 @@ async function testPerQuerySharing(): Promise<void> {
   server.functions.resetStats();
   server.commit(docTx);
   await server.functions.idle();
-  check("…while the docs query, which reaches the owner rule, runs per caller", server.functions.stats.runs === 2, `${server.functions.stats.runs} re-runs`);
+  // Ada's re-runs; Bea's, which may not see Ada's doc before or after, is
+  // not re-run but is still her own run (`testUnseenWrites`).
+  check("…while the docs query, which reaches the owner rule, runs per caller", server.functions.stats.runs === 1 && server.functions.stats.unseen === 1, `${server.functions.stats.runs} re-runs, ${server.functions.stats.unseen} unseen`);
   server.functions.resetStats();
   const postTx = server.transaction();
   postTx.edit(Post, "post_1").status = "featured";
@@ -3033,6 +3114,7 @@ export async function testSecurity(): Promise<void> {
   await testResumeBeforeOldClose();
   await testUnwatchFromAnotherConnection();
   await testCloseDuringRewatch();
+  await testUnseenWrites();
   await testHiddenRowsDoNotWake();
   await testServerOnlyResults();
   await testWebSocketReconnects();

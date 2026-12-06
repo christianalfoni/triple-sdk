@@ -655,7 +655,7 @@ function decide(
   // triples never enter a query's read set, where a write to them would re-run
   // a query whose answer they cannot change.
   const roles = modelRoles(entity) ?? {};
-  const role = lazyRecord(Object.keys(roles), (name) => {
+  const role = lazyRecord(roles, () => Object.keys(roles), (name) => {
     const compiled = compileRole(entity, roles[name]!);
     if (compiled.kind === "flag") {
       if (facts) noteField(facts, entities, auth, compiled.field);
@@ -671,7 +671,7 @@ function decide(
       : holds(store, compiled, auth._id, subject);
   });
   const afterRole = after
-    ? lazyRecord(Object.keys(roles), (name) => {
+    ? lazyRecord(roles, () => Object.keys(roles), (name) => {
         const compiled = compileRole(entity, roles[name]!);
         if (compiled.kind === "flag") return auth?.[compiled.field] === true;
         if (compiled.kind === "compare") return compareHolds(after, compiled, auth, subject);
@@ -1099,57 +1099,112 @@ function decideList(
   subject: Id,
   after?: AfterState,
 ): RuleDecision {
-  const allow = (terms: readonly RuleTermInput[]) =>
-    sharedFirst(entity, terms).some((term) => termAllows(store, entity, subject, term, role, after));
+  // One context for every verb and field: their getters decide from it.
   // Each verb is decided when it is read, once: a read check never decides
   // `update`, so it never resolves the roles only `update` names.
-  const verbs = (bits: Record<string, readonly RuleTermInput[] | undefined>) =>
-    lazyRecord(
-      Object.keys(bits).filter((verb) => bits[verb] !== undefined),
-      (verb) => allow(bits[verb]!),
-    );
-  const decision = verbs({ read: list.read, create: list.create, update: list.update, delete: list.delete }) as RuleDecision;
-  if (list.fields) {
+  const shape = listShape(list);
+  const context: DecideContext = { store, entity, subject, role, after };
+  const decision = new shape.verbs(context) as unknown as RuleDecision;
+  if (shape.fields.length > 0) {
     const fields: NonNullable<RuleDecision["fields"]> = {};
-    for (const [field, bits] of Object.entries(list.fields)) {
-      fields[field] = verbs({ read: bits?.read, write: bits?.write });
-    }
+    for (const [field, Bits] of shape.fields) fields[field] = new Bits(context) as never;
     Object.defineProperty(decision, "fields", { value: fields, enumerable: true });
   }
   return decision;
 }
 
+type DecideContext = {
+  store: Readable;
+  entity: EntityDef;
+  subject: Id;
+  role: Readonly<Record<string, boolean>>;
+  after: AfterState | undefined;
+};
+type DecisionClass = new (context: DecideContext) => object;
+
+/**
+ * A rule list's decision classes, built once per list: one for its verbs,
+ * one per field rule. Each decision was a handful of closures, key lists and
+ * maps per row, made again for every row of every re-run.
+ */
+const listShapes = new WeakMap<RuleListInput, { verbs: DecisionClass; fields: [string, DecisionClass][] }>();
+
+function listShape(list: RuleListInput): { verbs: DecisionClass; fields: [string, DecisionClass][] } {
+  let shape = listShapes.get(list);
+  if (shape) return shape;
+  shape = {
+    verbs: decisionClass({ read: list.read, create: list.create, update: list.update, delete: list.delete }),
+    fields: Object.entries(list.fields ?? {}).map(([field, bits]) => [field, decisionClass({ read: bits?.read, write: bits?.write })]),
+  };
+  listShapes.set(list, shape);
+  return shape;
+}
+
+const UNSET: unique symbol = Symbol("unset");
+
+/** A class whose getters are the verbs with terms, each decided on first read and kept. */
+function decisionClass(bits: Record<string, readonly RuleTermInput[] | undefined>): DecisionClass {
+  const verbs = Object.keys(bits).filter((verb) => bits[verb] !== undefined);
+  class Decision {
+    readonly values: unknown[];
+    constructor(readonly context: DecideContext) {
+      this.values = verbs.map(() => UNSET);
+    }
+  }
+  verbs.forEach((verb, index) => {
+    const terms = bits[verb]!;
+    Object.defineProperty(Decision.prototype, verb, {
+      enumerable: true,
+      get(this: Decision) {
+        let value = this.values[index];
+        if (value === UNSET) {
+          const { store, entity, subject, role, after } = this.context;
+          value = sharedFirst(entity, terms).some((term) => termAllows(store, entity, subject, term, role, after));
+          this.values[index] = value;
+        }
+        return value;
+      },
+    });
+  });
+  return Decision;
+}
+
 /**
  * An object whose keys are known up front and whose values are computed on
  * first read, then kept. A key outside the list reads as undefined. One class
- * per key list carries the getters, so each object is one small allocation.
+ * per key list carries the getters, kept by `owner` (an object that stands
+ * for the list, like a model's roles) so the list is not rebuilt per call.
  */
-function lazyRecord<T>(keys: readonly string[], compute: (key: string) => T): Record<string, T> {
-  const signature = keys.join("\u0000");
-  let Lazy = lazyClasses.get(signature) as (new (compute: (key: string) => unknown) => Record<string, T>) | undefined;
+function lazyRecord<T>(owner: object, keys: () => readonly string[], compute: (key: string) => T): Record<string, T> {
+  let Lazy = lazyClasses.get(owner) as (new (compute: (key: string) => unknown) => Record<string, T>) | undefined;
   if (!Lazy) {
+    const names = keys();
     class Record_ {
-      readonly memo = new Map<string, unknown>();
-      constructor(readonly compute: (key: string) => unknown) {}
+      readonly values: unknown[];
+      constructor(readonly compute: (key: string) => unknown) {
+        this.values = names.map(() => UNSET);
+      }
     }
-    for (const key of keys) {
+    names.forEach((key, index) => {
       Object.defineProperty(Record_.prototype, key, {
         enumerable: true,
         get(this: Record_) {
-          if (this.memo.has(key)) return this.memo.get(key);
-          const value = this.compute(key);
-          this.memo.set(key, value);
+          let value = this.values[index];
+          if (value === UNSET) {
+            value = this.compute(key);
+            this.values[index] = value;
+          }
           return value;
         },
       });
-    }
+    });
     Lazy = Record_ as unknown as new (compute: (key: string) => unknown) => Record<string, T>;
-    lazyClasses.set(signature, Lazy as never);
+    lazyClasses.set(owner, Lazy as never);
   }
   return new Lazy(compute);
 }
 
-const lazyClasses = new Map<string, new (compute: (key: string) => unknown) => object>();
+const lazyClasses = new WeakMap<object, new (compute: (key: string) => unknown) => object>();
 
 function termAllows(
   store: Readable,

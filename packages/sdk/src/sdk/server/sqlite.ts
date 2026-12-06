@@ -62,6 +62,7 @@ parentPort.on("message", () => {
 /** Entries kept of each cache before starting over. */
 const FIELD_CACHE = 500_000;
 const COUNT_CACHE = 10_000;
+const ROW_CACHE = 100_000;
 
 export class SqliteStorage implements StorageAdapter {
   readonly #db: DatabaseSync;
@@ -259,8 +260,11 @@ export class SqliteStorage implements StorageAdapter {
   readonly #fields = new Map<string, Triple[]>();
   /** By predicate and encoded value, then by cap. */
   readonly #counts = new Map<string, Map<number, number>>();
+  /** Every triple of a subject: `match([s, _, _])`, a whole row, by subject. */
+  readonly #rows = new Map<Id, Triple[]>();
 
   #forget(triple: Triple): void {
+    this.#rows.delete(triple[0]);
     this.#fields.delete(`${triple[0]}\u0000${triple[1]}`);
     this.#counts.delete(`${triple[1]}\u0000${encodeValue(triple[2])}`);
   }
@@ -283,6 +287,19 @@ export class SqliteStorage implements StorageAdapter {
       if (o === undefined) return triples.slice();
       const encoded = encodeValue(o);
       return triples.filter((triple) => encodeValue(triple[2]) === encoded);
+    }
+    // A whole row: loading a row a query shows, or a rule reads, asked SQLite
+    // dozens of times per write. Cached like a field, dropped when written.
+    if (s !== undefined && p === undefined && o === undefined) {
+      let row = this.#rows.get(s);
+      if (!row) {
+        row = (this.#stmt.s!.all(s) as { subject: string; predicate: string; object: string }[]).map(
+          (r): Triple => [r.subject, r.predicate, decodeValue(r.object)],
+        );
+        if (this.#rows.size >= ROW_CACHE) this.#rows.clear();
+        this.#rows.set(s, row);
+      }
+      return row.slice();
     }
     const eo = o === undefined ? undefined : encodeValue(o);
     const rows = (

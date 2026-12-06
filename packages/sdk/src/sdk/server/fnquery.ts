@@ -131,6 +131,12 @@ type Exec = {
    * writes reflects every one, and the others' re-runs can be skipped.
    */
   pending?: Map<string, Set<string>>;
+  /**
+   * Writes `#unseen` decided needed no re-run. The next re-run takes them with
+   * its own: a cached find list is patched only with the writes it is given,
+   * and without these it never learned of a row that came in hidden.
+   */
+  carried?: Map<string, Set<string>>;
   version: number;
   /**
    * Recent versions, oldest first, each with what changed since the one
@@ -168,6 +174,8 @@ export class FunctionQueryHost {
     skipped: 0,
     /** Re-runs not about a write: an auth change, a caller's changed answers, a retry. */
     forced: 0,
+    /** Re-runs not needed: every row the write touched is one their caller may not see. */
+    unseen: 0,
   };
   readonly #limits: FnLimits;
   readonly #registry: QueryRegistry;
@@ -216,6 +224,7 @@ export class FunctionQueryHost {
     this.stats.failed = 0;
     this.stats.skipped = 0;
     this.stats.forced = 0;
+    this.stats.unseen = 0;
   }
 
   /** Resolves when every re-run scheduled by the writes so far has finished. */
@@ -571,6 +580,13 @@ export class FunctionQueryHost {
     for (const exec of execs) {
       const started = performance.now();
       try {
+        const unseen = this.#unseen(exec, delta, version);
+        if (unseen) {
+          this.stats.unseen++;
+          tracePhase("unseen", performance.now() - started);
+          await this.#rehome(exec, unseen.movers, version);
+          continue;
+        }
         await this.#rerun(exec, version, delta);
       } catch (error) {
         this.#failed(exec, error);
@@ -817,6 +833,14 @@ export class FunctionQueryHost {
       () => {
         const written = exec.pending ?? new Map<string, Set<string>>();
         exec.pending = undefined;
+        if (exec.carried) {
+          for (const [entity, predicates] of exec.carried) {
+            let into = written.get(entity);
+            if (!into) written.set(entity, (into = new Set()));
+            for (const predicate of predicates) into.add(predicate);
+          }
+          exec.carried = undefined;
+        }
         return written;
       },
       // Nothing waiting, and already read past this write: another re-run took it.
@@ -841,8 +865,11 @@ export class FunctionQueryHost {
     // this result.
     const movers = this.#refile(exec, out.facts, actor);
     const diffedAt = profiling ? performance.now() : 0;
-    this.#unindex(exec);
-    exec.pointKeys = [...out.read.keys];
+    // Only the keys that changed: a rename reads the same keys again, and
+    // taking every key out of the index and putting it back was most of
+    // what keeping the index cost.
+    this.#reindexKeys(exec, out.read.keys);
+    this.#unindexRanges(exec);
     exec.ranges = out.read.ranges;
     exec.widened = out.read.widened;
     if (out.read.exact) exec.exact = out.read.exact;
@@ -868,7 +895,7 @@ export class FunctionQueryHost {
       exec.history.push({ version, added: diff.added, removed: diff.removed });
       if (exec.history.length > FACT_HISTORY) exec.history.shift();
     }
-    this.#index(exec);
+    this.#indexRanges(exec);
     this.inspect?.({ type: "rerun", version, execution: exec.id, hash: exec.hash, ms: performance.now() - rerunAt, changed: resultChanged });
     // Server-only: the triples are not the client's, only a new result is news.
     const news = exec.serverOnly || wasServerOnly ? resultChanged || exec.serverOnly !== wasServerOnly : resultChanged || factsChanged;
@@ -905,6 +932,77 @@ export class FunctionQueryHost {
     if (cover !== undefined) exec.sentCover = cover;
     this.#deliverAll(exec, message, undefined, sameCover);
     await this.#rehome(exec, movers, version);
+  }
+
+  /**
+   * A write whose every row the run's caller may not see, before or after,
+   * cannot change what the run shows them: their view of the data is the
+   * same. A new urgent issue on team_7 woke every person's urgent list, one
+   * run per set of teams, and each walked all its rows again to find it
+   * hidden: 398 re-runs for one write at 1000 people.
+   *
+   * Instead, what a re-run would have learned about these rows is recorded:
+   * the questions their visibility asked about the caller ("is team_7
+   * mine?"), so callers who answer differently are moved to a run of their
+   * own as after a re-run; the fields it read, as keys, so a write that makes
+   * a row visible wakes the run; and the rows as hidden. Returns undefined,
+   * and changes nothing, when a re-run is needed; otherwise the callers to
+   * move.
+   */
+  #unseen(exec: Exec, delta: Delta, version: number): { movers: { actor: Id; count: number }[] } | undefined {
+    // Only a run that already decides rows one by one; one with a re-run
+    // queued or already past this write is left to `#rerun`.
+    if (!exec.hidden || exec.pending !== undefined || exec.version >= version) return undefined;
+    // Past this many carried rows a re-run takes them all and starts over.
+    if (exec.carried && exec.carried.size > 500) return undefined;
+    if (this.#execs.get(exec.id) !== exec) return undefined;
+    const changes = writeChanges(delta);
+    if (changes.length === 0) return undefined;
+    const written = new Map<string, Set<string>>();
+    for (const change of changes) {
+      let attributes = written.get(change.entity);
+      if (!attributes) written.set(change.entity, (attributes = new Set()));
+      attributes.add(change.attribute);
+    }
+    let shown = shownSubjects.get(exec.triples);
+    if (!shown) shownSubjects.set(exec.triples, (shown = new Set(exec.triples.map((triple) => triple[0]))));
+    const actor = actorFrom(exec);
+    const facts = new CallerFacts();
+    for (const fact of exec.facts) facts.add(fact);
+    const capture = new ReadCapture("unseen", this.#limits, performance.now());
+    const access = this.#access(capture, actor, facts);
+    for (const [entity, attributes] of written) {
+      if (shown.has(entity)) return undefined;
+      if (access.canSee(entity)) return undefined;
+      // Not visible now. Not visible before either: the row is new, or the
+      // write changed nothing its visibility read.
+      const before = this.server.storage.match([entity, undefined, undefined]).length;
+      const added = delta.added.filter((triple) => triple[0] === entity).length;
+      const removed = delta.removed.some((triple) => triple[0] === entity);
+      const isNew = !removed && added === before;
+      if (!isNew) {
+        // The whole row read, or a field the write changed.
+        if (capture.points.has(keyE(entity))) return undefined;
+        for (const attribute of attributes) if (capture.points.has(keyEA(entity, attribute))) return undefined;
+      }
+    }
+    const read = capture.seal(this.server.built, false);
+    const movers = this.#refile(exec, facts, actor);
+    const keys = new Set(exec.pointKeys);
+    for (const key of read.keys) keys.add(key);
+    this.#reindexKeys(exec, keys);
+    const hidden = new Set(exec.hidden);
+    for (const entity of written.keys()) hidden.add(entity);
+    exec.hidden = hidden;
+    const carried = (exec.carried ??= new Map());
+    for (const [entity, attributes] of written) {
+      let into = carried.get(entity);
+      if (!into) carried.set(entity, (into = new Set()));
+      for (const attribute of attributes) into.add(attribute);
+    }
+    exec.version = version;
+    exec.snapshot = undefined;
+    return { movers };
   }
 
   /**
@@ -1093,6 +1191,41 @@ export class FunctionQueryHost {
       let list = this.#ranges.get(range.predicate);
       if (!list) this.#ranges.set(range.predicate, (list = []));
       list.push({ exec, range });
+    }
+  }
+
+  /** Point keys from `exec.pointKeys` to `next`: out the ones gone, in the new ones. */
+  #reindexKeys(exec: Exec, next: ReadonlySet<string>): void {
+    for (const key of exec.pointKeys) {
+      if (next.has(key)) continue;
+      const set = this.#byKey.get(key);
+      if (!set) continue;
+      set.delete(exec);
+      if (set.size === 0) this.#byKey.delete(key);
+    }
+    for (const key of next) {
+      let set = this.#byKey.get(key);
+      if (!set) this.#byKey.set(key, (set = new Set()));
+      set.add(exec);
+    }
+    exec.pointKeys = [...next];
+  }
+
+  #indexRanges(exec: Exec): void {
+    for (const range of exec.ranges) {
+      let list = this.#ranges.get(range.predicate);
+      if (!list) this.#ranges.set(range.predicate, (list = []));
+      list.push({ exec, range });
+    }
+  }
+
+  #unindexRanges(exec: Exec): void {
+    for (const range of exec.ranges) {
+      const list = this.#ranges.get(range.predicate);
+      if (!list) continue;
+      const next = list.filter((entry) => entry.exec !== exec);
+      if (next.length === 0) this.#ranges.delete(range.predicate);
+      else this.#ranges.set(range.predicate, next);
     }
   }
 
@@ -1770,6 +1903,9 @@ function resetMessage(exec: Exec): FnUpdateMessage {
 }
 
 /** The caller a run is re-run as. Everyone on it gives the same answers, so any of them. */
+/** The rows a run has sent triples of: each one shown to its callers. */
+const shownSubjects = new WeakMap<Triple[], Set<string>>();
+
 function actorFrom(exec: Exec): Id {
   return exec.actors.keys().next().value ?? exec.lastActor ?? "system";
 }
