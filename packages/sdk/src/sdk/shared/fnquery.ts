@@ -1311,16 +1311,27 @@ class QueryDb {
     }
     if (order.field) {
       const values = read(predicateOf(entity, order.field));
-      const keys = new Map(kept.map((id) => [id, values.has(id) ? encodeValue(values.get(id)!) : undefined]));
       const sign = order.direction === "desc" ? -1 : 1;
+      // Two numbers, or two strings, order as their encodings do: compared
+      // as they are, not encoded again for every row of every re-run. The
+      // encoding's own order is kept exactly: -0 before 0, NaN where it
+      // sorts, strings by code point (`compareEncoded`), not UTF-16 unit.
+      const compareValues = (left: Value, right: Value): number => {
+        if (typeof left === "number" && typeof right === "number" && !Number.isNaN(left) && !Number.isNaN(right) && !(left === 0 && right === 0)) {
+          return left < right ? -1 : left > right ? 1 : 0;
+        }
+        if (typeof left === "string" && typeof right === "string") return compareEncoded(left, right);
+        return compareEncoded(encodeValue(left), encodeValue(right));
+      };
       kept = [...kept].sort((a, b) => {
-        const left = keys.get(a);
-        const right = keys.get(b);
+        const left = values.get(a);
+        const right = values.get(b);
         if (left === undefined || right === undefined) {
           if (left !== right) return left === undefined ? 1 : -1;
           return a < b ? -1 : a > b ? 1 : 0;
         }
-        if (left !== right) return compareEncoded(left, right) * sign;
+        const compared = compareValues(left, right);
+        if (compared !== 0) return compared * sign;
         return a < b ? -1 : a > b ? 1 : 0;
       });
     }

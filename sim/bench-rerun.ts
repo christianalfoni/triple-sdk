@@ -75,6 +75,8 @@ const open: string[] = [];
 
 // ---- watches: each person's teams' boards and counts, their own issues, urgent, one issue ----
 let delivered = 0;
+const fieldBytes = new Map<string, number>();
+let sampled = false;
 let bytes = 0;
 const schema = app.schema.hash;
 const request = (hash: string, args: Record<string, unknown>) => ({ kind: "fn" as const, schema, hash, args, watch: true, patches: true });
@@ -83,7 +85,20 @@ for (let user = 0; user < CLIENTS; user++) {
   const actor = authId(user);
   const send = (message: unknown) => {
     delivered++;
-    bytes += JSON.stringify(message).length;
+    const text = JSON.stringify(message);
+    bytes += text.length;
+    // SAMPLE=1: what each board update carries, field by field.
+    const update = message as { kind?: string; hash?: string };
+    if (process.env.SAMPLE && update.kind === "fn" && update.hash === teamIssues.hash) {
+      for (const [field, value] of Object.entries(message as Record<string, unknown>)) {
+        fieldBytes.set(field, (fieldBytes.get(field) ?? 0) + JSON.stringify(value ?? null).length);
+      }
+      fieldBytes.set("(messages)", (fieldBytes.get("(messages)") ?? 0) + 1);
+      if (!sampled && text.length > 1000) {
+        sampled = true;
+        console.log(`  a board update of ${text.length} bytes: ${text.slice(0, 900)}`);
+      }
+    }
   };
   server.subscribe(actor, send as never);
   const team = membershipsOf(user)[0]!;
@@ -311,3 +326,4 @@ if (session) {
   writeFileSync(process.env.ALLOC!, JSON.stringify(profile));
   console.log(`allocation profile: ${process.env.ALLOC}`);
 }
+if (process.env.SAMPLE) console.log(`board update bytes by field: ${JSON.stringify(Object.fromEntries(fieldBytes))}`);
