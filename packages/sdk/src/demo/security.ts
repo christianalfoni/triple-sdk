@@ -1793,6 +1793,81 @@ async function testMovedToAnOlderRun(): Promise<void> {
 }
 
 /**
+ * A caller who is not on a team looks at its issues. "teammate" is false for
+ * every row, so the rule narrows to "owner": they see exactly the issues
+ * they own, decided by one field per row rather than the rule per row, and
+ * an issue that becomes theirs (or stops being) shows up (or goes).
+ */
+async function testNarrowedToOwner(): Promise<void> {
+  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$Auth") }).rules({ read: [{ where: {} }] });
+  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
+  type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
+  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
+  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  const Issue = AppSchema.from({ title: Schema.string(), priority: Schema.number(), team: Schema.ref(Team), owner: Schema.ref(User) })
+    .roles({ owner: "owner.auth", teammate: "team.members.user.auth" })
+    .rules({ read: ["owner", "teammate"] });
+  const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
+  const board = app.query(async (db, _ctx, { team }: { team: string }) =>
+    (await db.issues.where({ team: { _id: team } as never }).orderBy("priority", "desc").limit(3).select({ title: true })).map((row) => row.title));
+  const count = app.query(async (db, _ctx, { team }: { team: string }) => (await db.issues.where({ team: { _id: team } as never })).length);
+  const server = new TripleServer({ app, queries: defineRegistry({ [board.hash]: board, [count.hash]: count }) });
+  const seed = server.transaction();
+  seed.edit(Team, "team_web").name = "Web";
+  seed.edit(Team, "team_ios").name = "iOS";
+  for (const [who, team] of [["ada", "team_web"], ["cal", "team_ios"]] as const) {
+    server.auth.upsert(who, { isAdmin: false });
+    seed.edit(User, `user_${who}`).name = who;
+    seed.edit(User, `user_${who}`).auth = { _id: `$Auth_${who}` };
+    seed.edit(Member, `member_${who}`).team = { _id: team };
+    seed.edit(Member, `member_${who}`).user = { _id: `user_${who}` };
+  }
+  for (let index = 1; index <= 6; index++) {
+    const row = seed.edit(Issue, `issue_${index}`);
+    row.title = `Issue ${index}`;
+    row.priority = index;
+    row.team = { _id: "team_web" };
+    row.owner = { _id: index === 2 ? "user_cal" : "user_ada" };
+  }
+  server.commit(seed);
+  const inProcess = (actor: string): Transport => ({
+    transact: async (message) => server.transact(message, actor),
+    broadcast: async () => {},
+    fn: async (message) => (message.watch ? server.functions.watch(message, actor) : server.functions.run(message, actor)),
+    fnUnwatch: async (message) => server.functions.unwatch(message, actor),
+    stream: (onMessage) => server.subscribe(actor, onMessage),
+  });
+  const until = async (done: () => boolean) => {
+    for (const end = Date.now() + 3000; Date.now() < end && !done(); ) await new Promise((resolve) => setTimeout(resolve, 10));
+    return done();
+  };
+  const [ada, cal] = ["ada", "cal"].map((who) => {
+    const client = new TripleClient({ app, transport: inProcess(`$Auth_${who}`), auth: `$Auth_${who}` });
+    client.connect();
+    return client;
+  }) as [TripleClient, TripleClient];
+  const adaBoard = ada.watch(board, { team: "team_web" });
+  const calBoard = cal.watch(board, { team: "team_web" });
+  const calCount = cal.watch(count, { team: "team_web" });
+  const shows = (live: { data: unknown }, expected: unknown) => JSON.stringify(live.data) === JSON.stringify(expected);
+  await until(() => shows(adaBoard, ["Issue 6", "Issue 5", "Issue 4"]) && shows(calBoard, ["Issue 2"]) && shows(calCount, 1));
+  check("a member sees the team's top issues", shows(adaBoard, ["Issue 6", "Issue 5", "Issue 4"]), JSON.stringify(adaBoard.data));
+  check("someone not on the team sees only the issues they own", shows(calBoard, ["Issue 2"]) && shows(calCount, 1), `${JSON.stringify(calBoard.data)} ${JSON.stringify(calCount.data)}`);
+  const give = server.transaction();
+  give.edit(Issue, "issue_5").owner = { _id: "user_cal" };
+  server.commit(give);
+  check("…an issue that becomes theirs shows up", await until(() => shows(calBoard, ["Issue 5", "Issue 2"]) && shows(calCount, 2)), `${JSON.stringify(calBoard.data)} ${JSON.stringify(calCount.data)}`);
+  const take = server.transaction();
+  take.edit(Issue, "issue_2").owner = { _id: "user_ada" };
+  server.commit(take);
+  check("…and one that stops being theirs goes", await until(() => shows(calBoard, ["Issue 5"]) && shows(calCount, 1)), `${JSON.stringify(calBoard.data)} ${JSON.stringify(calCount.data)}`);
+  check("…while the member's board is the whole team's", shows(adaBoard, ["Issue 6", "Issue 5", "Issue 4"]), JSON.stringify(adaBoard.data));
+  ada.disconnect();
+  cal.disconnect();
+}
+
+/**
  * A cursor is a version of the store, which every run shares. A client whose
  * triples came from one run asked another with its cursor (it was moved, or
  * its run ended while it was offline): the version was in the other run's
@@ -2119,6 +2194,7 @@ async function testWebSocketReconnects(): Promise<void> {
   check("…but arrives after reconnecting", await until(() => serverTitle() === "C"), String(serverTitle()));
   check("…and the watch shows it", await until(() => JSON.stringify(live.data) === JSON.stringify(["C"])), JSON.stringify(live.data));
 
+
   const connections = () => server.functions.inspectState().connections.length;
   check("connected once", await until(() => connections() === 1), String(connections()));
   client.disconnect();
@@ -2133,6 +2209,16 @@ async function testWebSocketReconnects(): Promise<void> {
   later.edit(Issue, "issue_1").title = "D";
   server.commit(later);
   check("a connection the server dropped comes back by itself", await until(() => JSON.stringify(live.data) === JSON.stringify(["D"]), 5000), JSON.stringify(live.data));
+
+  // The server goes away again, and a write is made meanwhile: it goes to the
+  // outbox, whose first try fails. That failed try scheduled no retry (the
+  // drain was still running), and nothing sent the write once the connection
+  // came back by itself: it waited for the person's next write.
+  await listener.close();
+  await client.mutate(rename, { title: "E" });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  listener = await listenTripleSockets(server, port);
+  check("a write queued while the server was away is sent once the connection is back", await until(() => serverTitle() === "E", 5000), String(serverTitle()));
   client.disconnect();
   await listener.close();
 
@@ -2149,7 +2235,7 @@ async function testWebSocketReconnects(): Promise<void> {
   first.close();
   const again = quick.watch(titles);
   await new Promise((resolve) => setTimeout(resolve, 200));
-  check("a watch reopened at once still shows its rows after the grace period", JSON.stringify(again.data) === JSON.stringify(["D"]) && again.status === "confirmed", `${again.status} ${JSON.stringify(again.data)}`);
+  check("a watch reopened at once still shows its rows after the grace period", JSON.stringify(again.data) === JSON.stringify(["E"]) && again.status === "confirmed", `${again.status} ${JSON.stringify(again.data)}`);
   quick.disconnect();
   await listener2.close();
 
@@ -2177,7 +2263,7 @@ async function testWebSocketReconnects(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 300));
   check("a watch cut off before its first reply is not an error", cutOff.status !== "error", `${cutOff.status} ${cutOff.error?.message}`);
   listener3 = await listenTripleSockets(server, port3);
-  check("…and asks again once reconnected", await until(() => cutOff.status === "confirmed" && JSON.stringify(cutOff.data) === JSON.stringify(["D"]), 5000), `${cutOff.status} ${cutOff.error?.message} ${JSON.stringify(cutOff.data)} sync=${cut.syncStatus}`);
+  check("…and asks again once reconnected", await until(() => cutOff.status === "confirmed" && JSON.stringify(cutOff.data) === JSON.stringify(["E"]), 5000), `${cutOff.status} ${cutOff.error?.message} ${JSON.stringify(cutOff.data)} sync=${cut.syncStatus}`);
 
   cut.disconnect();
   await listener3.close();
@@ -2813,6 +2899,7 @@ export async function testSecurity(): Promise<void> {
   await testMovedToAnOlderRun();
   await testUnwatchedWhileMoving();
   await testCursorFromAnotherRun();
+  await testNarrowedToOwner();
   await testResumeBeforeOldClose();
   await testHiddenRowsDoNotWake();
   await testServerOnlyResults();

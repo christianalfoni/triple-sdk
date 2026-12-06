@@ -133,6 +133,7 @@ if (TRACE) {
   };
 }
 server.functions.inspect = (event) => {
+  if (event.type === "fail") console.log(`sim server: re-run failed ${names.get(event.hash) ?? event.hash.slice(0, 8)} at ${((Date.now() - historyFrom) / 1000).toFixed(1)} s: ${event.message.slice(0, 200)}`);
   if (event.type === "connect" || event.type === "disconnect") remember(event.actor, `${event.type} ${event.connection}`);
   if (event.type === "watch" || event.type === "unwatch") remember(event.actor, `${event.type} on ${event.connection} ${names.get(event.hash) ?? event.hash.slice(0, 8)} ${event.argsKey}`);
   if (event.type === "move") remember(event.actor, `move ${names.get(event.hash) ?? event.hash.slice(0, 8)} ${event.from} -> ${event.to} at v${event.version}`);

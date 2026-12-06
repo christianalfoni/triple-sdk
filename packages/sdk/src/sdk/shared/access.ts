@@ -481,6 +481,81 @@ export function uniformAccess(
 }
 
 /**
+ * When the rule cannot be answered for every row of an equality find at once,
+ * it can often be narrowed to one field. `where({ team })` under
+ * `["owner", "teammate"]`, for a caller who is not on that team: "teammate"
+ * is false for every row (one question, "is team_7 mine?"), and what is left,
+ * `owner.auth`, holds for exactly the rows whose `owner` is one of the
+ * caller's users. Asked row by row, a non-member's board of a 2,000-row team
+ * evaluated the rule 2,000 times per re-run to fill a page of 50 it never
+ * filled. Narrowed, it reads one field of each row.
+ *
+ * Returns the field's predicate and the ids it must point at, or undefined
+ * when the rule does not narrow that way: a term with a `where` or an
+ * `after`, a role that may hold for some rows and not others other than one
+ * direct role one hop from the row, or two such fields. The caller's run
+ * asks "who am I" (`noteMe`): its rows depend on the caller, so it is shared
+ * with no one else.
+ */
+export function narrowAccess(
+  store: Readable,
+  entity: EntityDef,
+  actor: Id,
+  equalities: readonly { predicate: string; encoded: string }[],
+  facts?: CallerFacts,
+): { predicate: string; targets: Set<string>; authPredicate: string; authId: Id } | undefined {
+  const fn = modelRules(entity);
+  if (!fn) return undefined;
+  const list = ruleList(fn);
+  if (!list?.read) return undefined;
+  const entities = entityModels(entity) ?? {};
+  const auth = callerAuth(store, entities, actor);
+  if (!auth?._id) return undefined;
+  const roles = modelRoles(entity) ?? {};
+  // False for every row of this find, for certain; otherwise undefined.
+  const falseForAll = (name: string): boolean => {
+    const path = roles[name];
+    if (path === undefined) return false;
+    const compiled = compileRole(entity, path);
+    if (compiled.kind === "flag") {
+      if (facts) noteField(facts, entities, auth, compiled.field);
+      return auth[compiled.field] !== true;
+    }
+    if (compiled.kind !== "path") return false;
+    const manyAt = compiled.steps.findIndex((step) => step.kind === "many");
+    const first = compiled.steps[0];
+    if (manyAt !== 1 || !first || first.kind !== "ref") return false;
+    const equality = equalities.find((entry) => entry.predicate === first.predicate);
+    if (!equality || !equality.encoded.startsWith("r:")) return false;
+    const anchor = equality.encoded.slice(2);
+    const held = cachedAnchors(store, compiled, auth._id as Id).has(anchor);
+    if (facts) noteAnchor(facts, compiled, `${entityName(entity)}.${name}`, anchor, held);
+    return !held;
+  };
+  let narrowed: { predicate: string; authPredicate: string } | undefined;
+  for (const term of list.read) {
+    if (typeof term === "object" && (term.where || term.after)) return undefined;
+    const names = typeof term === "string" ? [term] : (term.roles ?? []);
+    if (names.length === 0) return undefined;
+    if (names.some(falseForAll)) continue;
+    if (names.length !== 1) return undefined;
+    const path = roles[names[0]!];
+    if (path === undefined) return undefined;
+    const compiled = compileRole(entity, path);
+    if (compiled.kind !== "path" || compiled.steps.length !== 1 || compiled.steps[0]!.kind !== "ref") return undefined;
+    const field = { predicate: compiled.steps[0]!.predicate, authPredicate: compiled.authPredicate };
+    if (narrowed && (narrowed.predicate !== field.predicate || narrowed.authPredicate !== field.authPredicate)) return undefined;
+    narrowed = field;
+  }
+  if (!narrowed) return undefined;
+  if (facts) noteMe(facts, actor);
+  // The rows the field may point at: whoever's `auth` is the caller.
+  const targets = new Set<string>();
+  for (const [id] of store.match([undefined, narrowed.authPredicate, { _id: auth._id as Id }])) targets.add(id);
+  return { predicate: narrowed.predicate, targets, authPredicate: narrowed.authPredicate, authId: auth._id as Id };
+}
+
+/**
  * The auth fields a rule can read: the `"$auth.<field>"` roles. `.rules()`
  * only takes role lists, so nothing else reaches the auth row. A field no role
  * names (an email, a display name) cannot change what a caller may see.
@@ -960,7 +1035,7 @@ function point(store: Readable, subject: Id, predicate: string): Value | undefin
   return store.match([subject, predicate, undefined])[0]?.[2];
 }
 
-function refId(value: Value | undefined): string | undefined {
+export function refId(value: Value | undefined): string | undefined {
   if (typeof value === "string") return value;
   if (value !== undefined && isRef(value)) return value._id;
   return undefined;

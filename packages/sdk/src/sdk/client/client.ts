@@ -509,6 +509,18 @@ export class TripleClient {
   #setSync(status: TripleClient["syncStatus"]): void {
     if (this.syncStatus === status) return;
     this.syncStatus = status;
+    // Connected again: send what queued up now. The drain's backoff grew
+    // while the connection was down, and a write made after reconnecting
+    // queued behind it, waiting out seconds of a backoff meant for a
+    // connection that is back.
+    if (status === "live" && this.#outbox.length > 0) {
+      if (this.#drainTimer) {
+        clearTimeout(this.#drainTimer);
+        this.#drainTimer = undefined;
+      }
+      this.#drainAttempt = 0;
+      void this.#drain();
+    }
     for (const listener of this.#syncListeners) listener(status);
   }
 
@@ -1197,6 +1209,7 @@ export class TripleClient {
   async #drain(): Promise<void> {
     if (this.#draining || this.#outdated) return;
     this.#draining = true;
+    let retry = false;
     try {
       while (this.#outbox.length > 0) {
         const entry = this.#outbox[0]!;
@@ -1220,7 +1233,10 @@ export class TripleClient {
           if (!response) throw new Error("This transport cannot run function mutations.");
         } catch (cause) {
           if (cause instanceof SchemaMismatchError) this.#outdate();
-          else this.#scheduleDrain();
+          // Scheduled once the drain has finished: scheduled here, it found
+          // the drain still running and did nothing, and the outbox waited
+          // for the next write or a `connect()` to be sent at all.
+          else retry = true;
           return;
         }
         this.#outbox.shift();
@@ -1242,6 +1258,7 @@ export class TripleClient {
       this.#drainAttempt = 0;
     } finally {
       this.#draining = false;
+      if (retry) this.#scheduleDrain();
     }
   }
 

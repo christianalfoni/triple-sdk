@@ -44,7 +44,7 @@ import {
   type FieldType,
   type ReadGuarded,
 } from "./schema.ts";
-import { fieldReadable, noteMe, uniformAccess, type CallerFacts } from "./access.ts";
+import { fieldReadable, narrowAccess, noteMe, refId, uniformAccess, type CallerFacts } from "./access.ts";
 import { callerAuth } from "./auth.ts";
 import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
 import type { EntityResult, ValueOfField } from "./result.ts";
@@ -1332,6 +1332,8 @@ class QueryDb {
     const uniform = this.#uniformGrant(entity, equalities, kept);
     if (uniform === false) return [];
     if (uniform === true || !this.access.canSee) return kept.slice(0, order.limit);
+    const granted = this.#narrowGrant(entity, equalities, keyEqualities, kept);
+    if (granted) return kept.filter((id) => granted.has(id)).slice(0, order.limit);
     const cut: string[] = [];
     for (const id of kept) {
       if (cut.length >= order.limit) break;
@@ -1831,26 +1833,34 @@ class QueryDb {
     // A nested ref resolved to its row (`owner: { auth }` → user_7) is an
     // equality for this too.
     const known = new Set(equalities.map((equality) => `${equality.predicate}\u0000${equality.encoded}`));
-    const uniform = this.#uniformGrant(
-      entity,
-      [...equalities, ...keyEqualities.filter((equality) => !known.has(`${equality.predicate}\u0000${equality.encoded}`))],
-      idList,
-    );
+    const allEqualities = [...equalities, ...keyEqualities.filter((equality) => !known.has(`${equality.predicate}\u0000${equality.encoded}`))];
+    const uniform = this.#uniformGrant(entity, allEqualities, idList);
     if (uniform === false) return [];
+    // Not one answer for every row, but one field that decides each.
+    const granted = uniform === undefined ? this.#narrowGrant(entity, allEqualities, keyEqualities, idList) : undefined;
     // A row field read is scoped by the keys: `title` on the rows of team_7.
     for (const id of idList) this.log.scoped.set(id, keyEqualities);
     let hidden = false;
     for (const id of idList) {
+      // Narrowed: a row whose field is not the caller's is not in the find,
+      // as if a where left it out. Not hidden: a hidden row's writes do not
+      // wake the run, and the field that decides is read here, so a row
+      // that becomes the caller's must.
+      if (granted && !granted.has(id)) continue;
       const grouped = fromCache ? this.cache?.rows.get(id) : prefetched?.get(id);
       // A team-scoped find has one grant answer for every row. Otherwise each
       // row is asked — a cached one too: the write that caused this re-run may
       // have changed what the rule reads (an issue turned into a draft) without
       // touching the fields that found it.
-      const row = grouped
-        ? uniform === true
+      const row = granted
+        ? grouped
           ? this.#proxy(entity, id, grouped)
-          : this.#fromGrouped(entity, id, grouped)
-        : this.#get(entity, id, false);
+          : this.#get(entity, id, false)
+        : grouped
+          ? uniform === true
+            ? this.#proxy(entity, id, grouped)
+            : this.#fromGrouped(entity, id, grouped)
+          : this.#get(entity, id, false);
       if (!row) {
         hidden = true;
         this.hiddenRows.add(id);
@@ -1880,6 +1890,36 @@ class QueryDb {
    * and undefined when each row still has to be asked. A team membership
    * policy with `find({ team })` is one answer, not one per row.
    */
+  /**
+   * The rows of an equality find this caller may see, decided by one field
+   * when the rule narrows to it (`narrowAccess`): the ids whose field points
+   * at one of the caller's users. Undefined when it does not narrow, or off
+   * the server. The field's reads are recorded as the find's, scoped like
+   * its other fields: a row coming to be the caller's wakes the run.
+   */
+  #narrowGrant<E extends EntityDef>(
+    entity: E,
+    equalities: { predicate: string; encoded: string }[],
+    keyEqualities: { predicate: string; encoded: string }[],
+    ids: string[],
+  ): Set<string> | undefined {
+    const actor = this.access.actor;
+    if (!this.access.canSee || !actor || ids.length === 0 || equalities.length === 0) return undefined;
+    const narrow = narrowAccess(this.base, entity, actor, equalities, this.access.facts);
+    if (!narrow) return undefined;
+    this.log.noteEquality(narrow.authPredicate, encodeValue({ _id: narrow.authId }));
+    if (keyEqualities.length === 0) this.log.noteAttribute(narrow.predicate);
+    else for (const equality of keyEqualities) this.log.noteScoped(equality.predicate, equality.encoded, narrow.predicate);
+    const triples = this.base.matchSubjects ? this.base.matchSubjects(ids, narrow.predicate) : ids.flatMap((id) => this.base.match([id, narrow.predicate, undefined]));
+    this.log.charge(triples.length);
+    const granted = new Set<string>();
+    for (const [id, , value] of triples) {
+      const target = refId(value);
+      if (target !== undefined && narrow.targets.has(target)) granted.add(id);
+    }
+    return granted;
+  }
+
   #uniformGrant<E extends EntityDef>(
     entity: E,
     equalities: { predicate: string; encoded: string }[],
