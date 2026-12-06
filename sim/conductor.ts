@@ -60,6 +60,7 @@ type ServerReport = {
 };
 type GenReport = {
   clients: number;
+  light?: number;
   power: number;
   watches: number;
   visible: Record<string, Series>;
@@ -258,7 +259,7 @@ function finish(problem?: string): void {
   // Clients.
   lines.push("## Clients", "");
   const total = (key: string) => gens.reduce((sum, report) => sum + (report.counts[key] ?? 0), 0);
-  lines.push(`${gens.reduce((sum, report) => sum + report.clients, 0)} clients (${gens.reduce((sum, report) => sum + report.power, 0)} power users), ${gens.reduce((sum, report) => sum + report.watches, 0)} watches at the end. ${total("mutations")} mutations, ${total("mutationErrors")} failed. ${total("switches")} team switches, ${total("details")} issues opened, ${total("offline")} trips offline, ${total("connects")} connects.`);
+  lines.push(`${gens.reduce((sum, report) => sum + report.clients, 0)} clients (${gens.reduce((sum, report) => sum + (report.light ?? 0), 0)} of them lightweight, ${gens.reduce((sum, report) => sum + report.power, 0)} power users), ${gens.reduce((sum, report) => sum + report.watches, 0)} watches at the end. ${total("mutations")} mutations, ${total("mutationErrors")} failed. ${total("switches")} team switches, ${total("details")} issues opened, ${total("offline")} trips offline, ${total("connects")} connects.`);
   const errors = new Map<string, number>();
   for (const report of gens) for (const [message, count] of Object.entries(report.mutationErrors)) errors.set(message, (errors.get(message) ?? 0) + count);
   for (const [message, count] of errors) lines.push(`- ${count}× ${message}`);

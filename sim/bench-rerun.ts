@@ -105,18 +105,6 @@ const onBoards = open.filter((id) => board(teamOf.get(id)!).has(id));
 const watchedTeam = new Map<number, number>();
 const detailOf = new Map<number, string>();
 for (let user = 0; user < CLIENTS; user++) watchedTeam.set(user, membershipsOf(user)[0]!);
-const sendOf = new Map<number, (message: unknown) => void>();
-const sendFor = (user: number) => {
-  let send = sendOf.get(user);
-  if (!send) {
-    send = (message: unknown) => {
-      delivered++;
-      bytes += JSON.stringify(message).length;
-    };
-    sendOf.set(user, send);
-  }
-  return send;
-};
 const unwatch = (hash: string, args: Record<string, unknown>, user: number) =>
   server.functions.unwatch({ kind: "fnUnwatch", schema, hash, args }, authId(user), undefined);
 

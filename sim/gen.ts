@@ -12,6 +12,7 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import type { ClientApp, View, ViewKind, startClient as StartClient } from "./app/client.ts";
 import { CLIENTS, HOT_TEAM, TIMELINE, WORDS, authId, membershipsOf, readStamp, rng, stamp, teamId, teamMembers, userId } from "./model.ts";
 import { getJson, postJson, waitUntil } from "./net.ts";
+import { lightStats, startLightClient } from "./app/light.ts";
 import { argsKey } from "../packages/sdk/src/sdk/shared/fnquery.ts";
 
 const QUERY_NAMES: Record<ViewKind, string> = { board: "teamIssues", count: "teamCount", mine: "myIssues", detail: "issueDetail", urgent: "urgent" };
@@ -25,6 +26,13 @@ process.on("SIGTERM", () => process.exit(0));
 const CONDUCTOR = process.env.CONDUCTOR ?? "http://conductor:9000";
 const SERVER = process.env.SIM_SERVER ?? "ws://server:8080/api/ws";
 const POWER_SHARE = Number(process.env.SIM_POWER_SHARE ?? 0.1);
+// How many people run the SDK client; the rest are lightweight (sim/app/light.ts):
+// the same load on the server, without a store each. Only full clients
+// measure write-to-visible and are checked against the server.
+const FULL = Math.min(CLIENTS, process.env.SIM_FULL_CLIENTS ? Number(process.env.SIM_FULL_CLIENTS) : CLIENTS);
+const FULL_EVERY = CLIENTS / Math.max(1, FULL);
+/** The first user of each stretch of FULL_EVERY users. */
+const isFull = (user: number) => FULL > 0 && Math.floor(user / FULL_EVERY) !== Math.floor((user - 1) / FULL_EVERY);
 
 /** A rejection nobody handled is an SDK bug: count it and keep the run going. */
 const unhandled = new Map<string, number>();
@@ -249,7 +257,9 @@ await Promise.all(
       offline: false,
       onlineSince: Date.now(),
     };
-    person.app = startClient({ url: SERVER, actor: authId(user), onUpdate: (view) => onUpdate(person, view) });
+    person.app = isFull(user)
+      ? startClient({ url: SERVER, actor: authId(user), onUpdate: (view) => onUpdate(person, view) })
+      : startLightClient({ url: SERVER, actor: authId(user) });
     people.push(person);
     openBoard(person, person.team);
     person.app.openMine();
@@ -300,6 +310,7 @@ void (async () => {
 await sleep(at(TIMELINE.quiesce) - Date.now());
 writing = false;
 say("quiet");
+if (lightStats.acks + lightStats.rejects + lightStats.errors + lightStats.results > 0) say(`light: ${JSON.stringify(lightStats)}`);
 await sleep(at(TIMELINE.check) - Date.now());
 await Promise.all(loops);
 
@@ -393,6 +404,7 @@ await postJson(`${CONDUCTOR}/result`, {
   index: gen,
   report: {
     clients: people.length,
+    light: people.filter((person) => (person.app as unknown as { light?: boolean }).light).length,
     power: people.filter((person) => person.power).length,
     watches: allViews().length,
     visible,
