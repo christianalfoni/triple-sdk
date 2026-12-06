@@ -284,7 +284,10 @@ void (async () => {
   );
   const deadline = dropped + 15_000;
   while (Date.now() < deadline) {
-    const pending = people.filter((person) => !person.offline && person.app.views().some((view) => view.status !== "confirmed")).length;
+    // A person whose own writes are pending shows them "local" until each is
+    // confirmed: that is their writes, not the reconnect. Someone writing all
+    // through the recovery never had every view confirmed at one instant.
+    const pending = people.filter((person) => !person.offline && person.app.pending === 0 && person.app.views().some((view) => view.status !== "confirmed")).length;
     if (pending === 0) {
       stormRecoveryMs = Date.now() - dropped;
       return;
@@ -352,7 +355,7 @@ async function worker(): Promise<void> {
       if (stuck) stuck.server = clip(stable(server));
       if (view.kind === "count" && stable(view.data) !== stable(server)) {
         const team = (view.args.team as { _id: string })._id;
-        console.log(`gen: COUNT ${person.user} ${team} shows ${String(view.data)} server ${String(server)} status ${view.status} store ${JSON.stringify(person.app.openIssuesHeld(team))}`);
+        console.log(`gen: COUNT ${person.user} ${team} shows ${String(view.data)} server ${String(server)} status ${view.status} run ${view.run} cursor ${view.cursor} updated ${view.updates}x store ${JSON.stringify(person.app.openIssuesHeld(team))}`);
       }
       check.compared++;
       const shown = stable(view.data);

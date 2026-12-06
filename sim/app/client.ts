@@ -24,9 +24,11 @@ export type View = {
   /** When it last changed (ms since epoch), and how many times. */
   readonly updatedAt: number;
   readonly updates: number;
+  /** The server run its result came from. */
+  readonly run: number | undefined;
 };
 
-type Live = { data?: unknown; status: string; error?: Error; cursor?: number; subscribe(listener: () => void): () => void; close(): void };
+type Live = { run?: number; data?: unknown; status: string; error?: Error; cursor?: number; subscribe(listener: () => void): () => void; close(): void };
 type Query = typeof teamIssues | typeof teamCount | typeof myIssues | typeof issueDetail | typeof urgent;
 
 const QUERIES: Record<ViewKind, Query> = { board: teamIssues, count: teamCount, mine: myIssues, detail: issueDetail, urgent };
@@ -53,6 +55,9 @@ export function startClient(options: { url: string; actor: string; onUpdate?: (v
       },
       get updates() {
         return updates;
+      },
+      get run() {
+        return live.run;
       },
       kind,
       args,
@@ -95,6 +100,10 @@ export function startClient(options: { url: string; actor: string; onUpdate?: (v
     },
     get queued() {
       return client.outboxCount;
+    },
+    /** Writes made here and not yet confirmed or rejected. */
+    get pending() {
+      return client.pendingCount;
     },
     views: () => [...views.values()].map((entry) => entry.view),
 

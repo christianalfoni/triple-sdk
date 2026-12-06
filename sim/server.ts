@@ -98,6 +98,8 @@ const countsOf = (hash: string): QueryCounts => {
 };
 /** The last version delivered to each person, per query and args: to tell "never sent" from "not applied". */
 const lastSent = new Map<string, number>();
+/** The newest version each run delivered to anyone. */
+const newsByRun = new Map<string, number>();
 // Each person's recent connections, watches and moves: printed at the end
 // for anyone whose run moved past what they were sent.
 const history = new Map<string, string[]>();
@@ -141,6 +143,8 @@ server.functions.inspect = (event) => {
     console.log(`TRACE ${t()} ${event.type} ${JSON.stringify({ ...event, type: undefined, actor: undefined }).slice(0, 220)}`);
   }
   if (event.type === "deliver") {
+    const runKey = event.execution;
+    if ((newsByRun.get(runKey) ?? -1) < event.version) newsByRun.set(runKey, event.version);
     const argsKey = event.execution.split("\u0000")[1] ?? "";
     const key = `${event.actor}\u0000${names.get(event.hash) ?? event.hash}\u0000${argsKey}`;
     if ((lastSent.get(key) ?? -1) < event.version) lastSent.set(key, event.version);
@@ -386,6 +390,44 @@ void (async () => {
     }
   }
   finalAudit.strandedCount = stranded;
+  // Missed: a run delivered something newer than this person was last sent.
+  let missed = 0;
+  for (const run of state.executions) {
+    const news = newsByRun.get(run.id);
+    if (news === undefined) continue;
+    const name = names.get(run.hash) ?? run.hash;
+    const args = argsKeyOf(run.args);
+    for (const actor of Object.keys(run.actors)) {
+      const sent = lastSent.get(`${actor}\u0000${name}\u0000${args}`) ?? -1;
+      if (sent >= news) continue;
+      missed++;
+      if (missed > 2) continue;
+      console.log(`sim server: MISSED ${actor} ${name} ${args}: run ${run.id.slice(-8)} delivered v${news}, they were last sent v${sent}`);
+      for (const connection of state.connections) {
+        if (connection.actor === actor) console.log(`sim server:   now: connection ${connection.id} holds ${JSON.stringify(connection.watching[`${run.hash}\u0000${args}`] ?? 0)}`);
+      }
+      for (const line of history.get(actor) ?? []) {
+        if ((line.includes(name) && line.includes(args)) || line.includes("connect") || line.includes("move")) console.log(`sim server:   ${line}`);
+      }
+    }
+  }
+  console.log(`sim server: ${missed} people a run sent news to without them`);
+  try {
+    writeFileSync(
+      "/results/runs.json",
+      JSON.stringify(
+        state.executions.map((run) => ({
+          id: run.id,
+          name: names.get(run.hash) ?? run.hash,
+          args: argsKeyOf(run.args),
+          version: run.version,
+          news: newsByRun.get(run.id),
+          actors: run.actors,
+          result: JSON.stringify(run.result).slice(0, 80),
+        })),
+      ),
+    );
+  } catch {}
   console.log(`sim server: ${stranded} people on runs for views they do not watch`);
   // Each team's open issues, for a client's differing count to be set against.
   {
