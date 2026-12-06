@@ -1178,7 +1178,10 @@ export class TripleClient {
     const ids = new Set<string>(ack.touched ?? []);
     for (const triple of ack.subjects ?? []) ids.add(triple[0]);
     if (ids.size > 0) {
-      const removed = this.#confirmed.snapshot().filter((triple) => ids.has(triple[0]));
+      // The touched rows' triples, by subject: a copy of the whole store,
+      // filtered, cost every triple the client holds on every write's ack.
+      const removed: Triple[] = [];
+      for (const id of ids) for (const triple of this.#confirmed.match([id, undefined, undefined])) removed.push(triple);
       this.#applyConfirmed({ added: ack.subjects ?? [], removed });
       this.#notify({
         added: [...(pending?.delta.added ?? []), ...(ack.subjects ?? [])],
