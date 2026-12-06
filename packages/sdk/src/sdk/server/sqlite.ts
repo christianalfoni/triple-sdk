@@ -30,6 +30,7 @@
  */
 
 import { journalWrite } from "../shared/journal.ts";
+import { forgetAuth, isAuthSubject } from "../shared/auth.ts";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { closeSync, fdatasync, fdatasyncSync, openSync } from "node:fs";
 import { Worker } from "node:worker_threads";
@@ -71,10 +72,18 @@ export class SqliteStorage implements StorageAdapter {
 
   readonly #stmt: Record<string, StatementSync>;
 
-  constructor(path: string) {
-    this.#db = new DatabaseSync(path);
+  /**
+   * `reader`: a second connection to a file another storage writes, for a
+   * worker thread that runs queries. It writes nothing; `beginRead` opens a
+   * snapshot and catches its caches up from the log first.
+   */
+  readonly reader: boolean;
+
+  constructor(path: string, options?: { reader?: boolean }) {
+    this.reader = options?.reader === true;
+    this.#db = this.reader ? new DatabaseSync(path, { readOnly: true }) : new DatabaseSync(path);
     this.#path = path === ":memory:" || path === "" ? undefined : path;
-    this.#db.exec(`
+    if (!this.reader) this.#db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       CREATE TABLE IF NOT EXISTS triples (
@@ -91,8 +100,8 @@ export class SqliteStorage implements StorageAdapter {
       );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
-    // A database in memory has no WAL to checkpoint.
-    if (path !== ":memory:" && path !== "") {
+    // A database in memory has no WAL to checkpoint; a reader leaves it to the writer.
+    if (!this.reader && path !== ":memory:" && path !== "") {
       // SQLite's own checkpoint stays as a backstop, at 10,000 pages (about
       // 40 MB) instead of 1,000, for a burst the worker has not caught up on.
       // A WAL grown by a burst is cut back to 4 MB once it is reused.
@@ -182,9 +191,60 @@ export class SqliteStorage implements StorageAdapter {
     // The epoch is part of the DATA's identity, so it lives with the data (§7.3).
     const stored = this.#meta("epoch");
     this.epoch = stored !== undefined ? Number(stored) : Date.now();
-    if (stored === undefined) {
+    if (stored === undefined && !this.reader) {
       this.#stmt.metaSet!.run("epoch", String(this.epoch));
       this.#syncNow();
+    }
+  }
+
+  /** The database file, for a reader on another thread; undefined in memory. */
+  get path(): string | undefined {
+    return this.#path;
+  }
+
+  /** The last version a reader's caches were caught up to. */
+  #seen: number | undefined;
+
+  /**
+   * A reader opens one snapshot for a whole run: everything it reads is as of
+   * one version, which it reports as `version`. The log since the last
+   * snapshot says which cached rows, fields and counts are now stale.
+   */
+  beginRead(): void {
+    if (!this.reader) throw new Error("beginRead is for a reader.");
+    this.#db.exec("BEGIN");
+    // The first read fixes the snapshot.
+    const row = this.#stmt.maxVersion!.get() as { v: number | null };
+    const version = row.v ?? this.#floor;
+    this.#catchUp(version);
+    this.#version = version;
+  }
+
+  endRead(): void {
+    this.#db.exec("COMMIT");
+    this.#version = undefined;
+  }
+
+  #catchUp(version: number): void {
+    const seen = this.#seen;
+    this.#seen = version;
+    // Nothing cached yet, or nothing new.
+    if (seen === undefined || version <= seen) return;
+    const rows = this.#stmt.logSince!.all(seen) as { version: number; delta: string }[];
+    // Compacted past what this reader saw: start over.
+    if (rows.length === 0 || rows[0]!.version !== seen + 1) {
+      this.#fields.clear();
+      this.#rows.clear();
+      this.#counts.clear();
+    }
+    for (const entry of rows) {
+      if (entry.version > version) break;
+      const delta = JSON.parse(entry.delta) as Delta;
+      for (const triple of [...delta.added, ...delta.removed]) {
+        this.#forget(triple);
+        if (isAuthSubject(triple[0])) forgetAuth(this, triple[0]);
+      }
+      journalWrite(this, entry.version, delta);
     }
   }
 

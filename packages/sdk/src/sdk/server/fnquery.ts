@@ -18,9 +18,11 @@
 
 import type { InspectEvent, InspectState } from "./inspect.ts";
 import type { Guard } from "./guard.ts";
-import { CallerFacts, accessAllows, type CallerFact } from "../shared/access.ts";
+import { CallerFacts, accessAllows, callerFactFrom, type CallerFact } from "../shared/access.ts";
+import { Worker } from "node:worker_threads";
+import type { WorkerRequest, WorkerResult } from "./fnworker.ts";
 import { isAuthPredicate, isAuthSubject } from "../shared/auth.ts";
-import { subjectEntityName, type BuiltSchema } from "../shared/schema.ts";
+import { subjectEntityName, type BuiltSchema, type EntityDef } from "../shared/schema.ts";
 import type { StorageAdapter } from "../shared/storage.ts";
 import { SchemaMismatchError } from "../shared/protocol.ts";
 import type { FnRequestMessage, FnResultMessage, FnUnwatchMessage, FnUpdateMessage } from "../shared/protocol.ts";
@@ -46,6 +48,7 @@ import {
   keyEA,
   keyMA,
   type FindCache,
+  type FnErrorCode,
   ReadCapture,
   recordingReadable,
   writeChanges,
@@ -176,6 +179,8 @@ export class FunctionQueryHost {
     forced: 0,
     /** Re-runs not needed: every row the write touched is one their caller may not see. */
     unseen: 0,
+    /** Runs executed on a worker thread (`fnWorkers`). */
+    onWorkers: 0,
   };
   readonly #limits: FnLimits;
   readonly #registry: QueryRegistry;
@@ -210,10 +215,121 @@ export class FunctionQueryHost {
     registry?: QueryRegistry,
     limits?: Partial<FnLimits>,
     lingerMs = LINGER_MS,
+    workers?: FnWorkerOptions,
   ) {
     this.#registry = registry ?? emptyRegistry;
     this.#limits = { ...defaultFnLimits, ...limits };
     this.#lingerMs = lingerMs;
+    if (workers && workers.count > 0) this.#workerOptions = workers;
+  }
+
+  readonly #workerOptions: FnWorkerOptions | undefined;
+  #pool: WorkerPool | undefined | null;
+
+  /**
+   * Worker threads, started on the first run: only for a database file,
+   * which a worker opens again. Null when there are none to start.
+   */
+  #workers(): WorkerPool | null {
+    if (this.#pool !== undefined) return this.#pool;
+    const options = this.#workerOptions;
+    const path = (this.server.storage as { path?: string }).path;
+    if (!options || !path) return (this.#pool = null);
+    const pool: WorkerPool = {
+      workers: [],
+      calls: new Map(),
+      next: 0,
+      handles: new WeakMap(),
+      handle: 0,
+      dropped: new FinalizationRegistry((handle: number) => {
+        pool.workers[handle % pool.workers.length]?.postMessage({ kind: "drop", cache: handle } satisfies WorkerRequest);
+      }),
+    };
+    for (let index = 0; index < options.count; index++) {
+      const worker = startWorker({ path, module: String(options.module), limits: this.#limits });
+      worker.on("message", (result: WorkerResult) => {
+        const call = pool.calls.get(result.id);
+        pool.calls.delete(result.id);
+        // Kept alive only while it owes an answer.
+        if (pool.calls.size === 0) for (const each of pool.workers) each.unref();
+        call?.resolve(result);
+      });
+      worker.on("error", (error) => {
+        // A worker that fails ends the pool: what it held is answered as a
+        // failure, and later runs go back to this thread.
+        for (const call of pool.calls.values()) call.reject(error);
+        pool.calls.clear();
+        this.#pool = null;
+        this.#failed(undefined, error);
+      });
+      worker.unref();
+      pool.workers.push(worker);
+    }
+    return (this.#pool = pool);
+  }
+
+  /**
+   * Run on a worker. Each run's find cache stays on one worker, named by a
+   * number; a run without one gets a number used once. Durability as on this
+   * thread: nothing starts before the commits now flushing are on disk, and,
+   * since a worker reads the file as it is when it starts, nothing it read is
+   * used before the commits made since are on disk too.
+   */
+  async #executeOn(
+    pool: WorkerPool,
+    query: AnyFunctionQuery,
+    args: Record<string, unknown>,
+    actor: Id,
+    cache: FindCache | undefined,
+    written: ReadonlyMap<string, ReadonlySet<string>> | (() => ReadonlyMap<string, ReadonlySet<string>>) | undefined,
+    skip: (() => boolean) | undefined,
+  ): Promise<RunOutcome | null> {
+    while (this.#barrier) await this.#barrier;
+    if (skip?.()) return null;
+    const now = typeof written === "function" ? written() : written;
+    let handle = cache ? pool.handles.get(cache) : undefined;
+    if (handle === undefined) {
+      handle = ++pool.handle;
+      if (cache) {
+        pool.handles.set(cache, handle);
+        pool.dropped.register(cache, handle);
+      }
+    }
+    const worker = pool.workers[handle % pool.workers.length]!;
+    const id = ++pool.next;
+    this.stats.onWorkers++;
+    const began = performance.now();
+    const reply = await new Promise<WorkerResult>((resolve, reject) => {
+      if (pool.calls.size === 0) for (const each of pool.workers) each.ref();
+      pool.calls.set(id, { resolve, reject });
+      worker.postMessage({
+        kind: "run",
+        id,
+        hash: query.hash,
+        args,
+        actor,
+        cache: handle,
+        ...(now ? { written: [...now].map(([entity, predicates]): [string, string[]] => [entity, [...predicates]]) } : {}),
+      } satisfies WorkerRequest);
+    });
+    if (!cache) worker.postMessage({ kind: "drop", cache: handle } satisfies WorkerRequest);
+    tracePhase("run", performance.now() - began);
+    while (this.#barrier) await this.#barrier;
+    if (reply.error) throw new FnQueryError((reply.error.code as FnErrorCode | undefined) ?? "failed", reply.error.message);
+    const out = reply.out!;
+    const facts = new CallerFacts();
+    const entities = this.server.built.entities as unknown as Record<string, EntityDef>;
+    for (const data of out.facts) facts.add(callerFactFrom(data, entities));
+    return {
+      result: out.result,
+      resultJson: out.resultJson,
+      ...(out.elements ? { elements: out.elements } : {}),
+      triples: out.triples,
+      read: { keys: new Set(out.read.keys), ranges: out.read.ranges, widened: out.read.widened, ...(out.read.exact ? { exact: out.read.exact } : {}) },
+      ...(out.hidden ? { hidden: new Set(out.hidden) } : {}),
+      facts,
+      version: out.version,
+    };
   }
 
   resetStats(): void {
@@ -225,6 +341,7 @@ export class FunctionQueryHost {
     this.stats.skipped = 0;
     this.stats.forced = 0;
     this.stats.unseen = 0;
+    this.stats.onWorkers = 0;
   }
 
   /** Resolves when every re-run scheduled by the writes so far has finished. */
@@ -577,6 +694,26 @@ export class FunctionQueryHost {
     // query once for the whole burst. Yielding per query made each subscriber
     // wait out the queries ahead of it.
     this.server.flushPending?.();
+    // With workers, every affected run goes out at once: they run side by
+    // side, one per worker at a time.
+    if (this.#workers()) {
+      await Promise.all(execs.map(async (exec) => {
+        const started = performance.now();
+        try {
+          const unseen = this.#unseen(exec, delta, version);
+          if (unseen) {
+            this.stats.unseen++;
+            await this.#rehome(exec, unseen.movers, version);
+            return;
+          }
+          await this.#rerun(exec, version, delta);
+        } catch (error) {
+          this.#failed(exec, error);
+        }
+        tracePhase("rerun", performance.now() - started);
+      }));
+      return;
+    }
     for (const exec of execs) {
       const started = performance.now();
       try {
@@ -1574,6 +1711,8 @@ export class FunctionQueryHost {
     written?: ReadonlyMap<string, ReadonlySet<string>> | (() => ReadonlyMap<string, ReadonlySet<string>>),
     skip?: () => boolean,
   ): Promise<RunOutcome | null> {
+    const pool = this.#workers();
+    if (pool) return this.#executeOn(pool, query, args, actor, cache, written, skip);
     let out: ExecutedQuery | null = null;
     // Every change taken so far: an attempt that is tried again keeps them.
     let taken: Map<string, Set<string>> | undefined;
@@ -1868,6 +2007,39 @@ function serverOnlyFrame(exec: Exec): FnUpdateMessage {
 
 /** What a run's execution returned, what it asked about its caller, and the store version it read. */
 type RunOutcome = ExecutedQuery & { facts: CallerFacts; version: number };
+
+/**
+ * A query worker thread. Run from TypeScript source through tsx, the worker
+ * registers tsx before loading anything: a loader on this thread does not
+ * reach a worker, and Node's own type stripping does not take this source.
+ */
+function startWorker(workerData: { path: string; module: string; limits: FnLimits }): Worker {
+  const source = import.meta.url.endsWith(".ts");
+  const entry = new URL(source ? "./fnworker.ts" : "./fnworker.js", import.meta.url).href;
+  let tsx: string | undefined;
+  if (source) {
+    try {
+      tsx = import.meta.resolve("tsx/esm/api");
+    } catch {
+      tsx = undefined;
+    }
+  }
+  if (!tsx) return new Worker(new URL(entry), { workerData });
+  const boot = `import(${JSON.stringify(tsx)}).then(({ register }) => { register(); return import(${JSON.stringify(entry)}); });`;
+  return new Worker(boot, { eval: true, workerData });
+}
+
+/** Worker threads that run queries: a module exporting `app` and `queries`, and how many. */
+export type FnWorkerOptions = { count: number; module: string | URL };
+
+type WorkerPool = {
+  workers: Worker[];
+  calls: Map<number, { resolve: (result: WorkerResult) => void; reject: (error: unknown) => void }>;
+  next: number;
+  handles: WeakMap<FindCache, number>;
+  handle: number;
+  dropped: FinalizationRegistry<number>;
+};
 
 function groupKey(hash: string, argsKeyValue: string): string {
   return `${hash}\u0000${argsKeyValue}`;

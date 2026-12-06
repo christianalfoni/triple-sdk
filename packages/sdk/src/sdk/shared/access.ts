@@ -128,6 +128,59 @@ function noteDirect(facts: CallerFacts, path: CompiledPath, label: string, subje
   });
 }
 
+/** A caller fact without its `ask`: what crosses to and from a worker thread. */
+export type CallerFactData = { key: string; question: string; answer: string; subject?: Id };
+
+export function callerFactData(fact: CallerFact): CallerFactData {
+  return { key: fact.key, question: fact.question, answer: fact.answer, ...(fact.subject !== undefined ? { subject: fact.subject } : {}) };
+}
+
+/**
+ * A fact made on another thread, with its `ask` again. Every kind is named by
+ * its key: `f` an auth field, `a` an anchor on a role path, `d` a row's direct
+ * path, `s` an auth row, `me` the caller. A role path is written out whole in
+ * the key (`pathKey`), so it is rebuilt from it.
+ */
+export function callerFactFrom(data: CallerFactData, entities: Record<string, EntityDef>): CallerFact {
+  const parts = data.key.split("\u0000");
+  const kind = parts[0];
+  const base = { key: data.key, question: data.question, answer: data.answer, ...(data.subject !== undefined ? { subject: data.subject } : {}) };
+  if (kind === "me") return { ...base, ask: (_store, other) => other };
+  if (kind === "s") {
+    const subject = parts.slice(1).join("\u0000");
+    return { ...base, ask: (_store, other) => yesNo(subject === other) };
+  }
+  if (kind === "f") {
+    const field = parts.slice(1).join("\u0000");
+    return { ...base, ask: (store, actor) => JSON.stringify(callerAuth(store, entities, actor)?.[field] ?? null) };
+  }
+  if (kind === "a" || kind === "d") {
+    // [kind, authPredicate, ...steps, id]
+    const id = parts[parts.length - 1]!;
+    const path = pathFromKey(parts.slice(1, -1));
+    if (kind === "a") return { ...base, ask: (store, actor) => yesNo(actor !== "" && cachedAnchors(store, path, actor).has(id)) };
+    return { ...base, ask: (store, actor) => yesNo(actor !== "" && holdsForward(store, path, actor, id)) };
+  }
+  throw new Error(`Unknown caller fact "${data.key}".`);
+}
+
+/** The inverse of `pathKey`, from its parts: the auth predicate, then each step. */
+function pathFromKey(parts: string[]): CompiledPath {
+  const [authPredicate, ...steps] = parts;
+  const path: CompiledPath = {
+    kind: "path",
+    authPredicate: authPredicate!,
+    // A path with no steps left (the rest after a first hop, `owner.auth`
+    // from the owner) is written as the auth predicate and an empty part.
+    steps: steps.filter((step) => step !== "").map((step) => {
+      const colon = step.indexOf(":");
+      return { kind: step.slice(0, colon) as "ref" | "many", predicate: step.slice(colon + 1) };
+    }),
+  };
+  pathKeys.set(path, parts.join("\u0000"));
+  return path;
+}
+
 /** Who the caller is. Asked by a rule written as a callback, or by a query that reads `auth`. */
 export function noteMe(facts: CallerFacts, actor: Id): void {
   facts.add({ key: "me", question: "who I am", answer: actor, ask: (_store, other) => other });

@@ -29,6 +29,11 @@ export function rememberAuth(store: object, id: string, snap: AuthSnap): void {
   rows.set(id, snap);
 }
 
+/** Drop what is remembered of one auth row: it was written, and is read again when next asked. */
+export function forgetAuth(store: object, id: string): void {
+  memory.get(aliases.get(store) ?? store)?.delete(id);
+}
+
 export function recallAuth(store: object, id: string): AuthSnap | undefined {
   const rows = memory.get(aliases.get(store) ?? store);
   return rows?.has(id) ? rows.get(id)! : undefined;

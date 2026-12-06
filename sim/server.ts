@@ -83,7 +83,9 @@ mkdirSync(DB.slice(0, DB.lastIndexOf("/")) || ".", { recursive: true });
 for (const suffix of ["", "-wal", "-shm"]) rmSync(`${DB}${suffix}`, { force: true });
 const storage = new SqliteStorage(DB);
 // The app's server as deployed: the schema and the generated registry.
-const server = createAppServer(storage);
+// SIM_FN_WORKERS: run queries on that many worker threads besides the main one.
+const FN_WORKERS = Number(process.env.SIM_FN_WORKERS ?? 0);
+const server = createAppServer(storage, FN_WORKERS);
 
 // Per query: how many runs writes woke, how many re-runs, and their time.
 // Through the inspect hook, as a tool would, set after construction.

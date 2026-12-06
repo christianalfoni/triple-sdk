@@ -42,7 +42,7 @@ import { profileAdd, profileOn } from "../shared/profile.ts";
 import { tracePhase } from "./writetrace.ts";
 import type { MutationRegistry } from "../shared/fnmutate.ts";
 import { MutationHost } from "./fnmutate.ts";
-import { FunctionQueryHost } from "./fnquery.ts";
+import { FunctionQueryHost, type FnWorkerOptions } from "./fnquery.ts";
 import type { InspectEvent, InspectState } from "./inspect.ts";
 import type { QueryRegistry, FnLimits } from "../shared/fnquery.ts";
 
@@ -91,6 +91,13 @@ export type TripleServerOptions<A extends AnyApp = AnyApp> = {
    * retires it at once.
    */
   fnLingerMs?: number;
+  /**
+   * Run function queries on worker threads, so the server uses more than one
+   * core. Needs a database file (`SqliteStorage`), which each worker opens to
+   * read, and a module exporting the app (`app`) and its query registry
+   * (`queries`), which each worker imports. Off by default.
+   */
+  fnWorkers?: FnWorkerOptions;
   /**
    * Hear what the server does, for tools: commits, which runs a write woke,
    * re-runs, what each connection was sent. See `inspectState()` for a
@@ -163,7 +170,7 @@ export class TripleServer<A extends AnyApp = AnyApp> {
     this.epoch = options.epoch ?? this.storage.epoch ?? Date.now();
     this.#adopt(options);
     this.auth = new ConnectionAuth<AuthOf<A>>(this);
-    this.functions = new FunctionQueryHost(this, options.queries, options.fnLimits, options.fnLingerMs);
+    this.functions = new FunctionQueryHost(this, options.queries, options.fnLimits, options.fnLingerMs, options.fnWorkers);
     this.#inspect = options.inspect;
     this.functions.inspect = options.inspect;
     this.mutations = new MutationHost(this, options.mutations);

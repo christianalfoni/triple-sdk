@@ -9,6 +9,13 @@ import type { StorageAdapter } from "../../packages/sdk/src/sdk/shared/storage.t
 import { mutationRegistry, queryRegistry } from "./registry.ts";
 import { app } from "./schema.ts";
 
-export function createAppServer(storage: StorageAdapter): TripleServer {
-  return new TripleServer({ app, storage, queries: queryRegistry, mutations: mutationRegistry });
+/** `workers`: query worker threads (`fnWorkers`), each importing `./workers.ts`. */
+export function createAppServer(storage: StorageAdapter, workers = 0): TripleServer {
+  return new TripleServer({
+    app,
+    storage,
+    queries: queryRegistry,
+    mutations: mutationRegistry,
+    ...(workers > 0 ? { fnWorkers: { count: workers, module: new URL("./workers.ts", import.meta.url) } } : {}),
+  });
 }
