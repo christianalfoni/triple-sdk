@@ -231,11 +231,18 @@ input { font: inherit; color: inherit; }
 .run-row code { font: 13px var(--mono); color: var(--text); }
 .run-people { display: inline-flex; gap: 12px; }
 
-.auth { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; font: 12.5px var(--mono); }
-.auth-id { color: var(--text); }
-.auth-field { color: #9CC3FF; }
+.auth { display: block; font: 12.5px var(--mono); color: #C9D2E1; }
 
 /* a role as written */
 .definition { font: 12.5px var(--mono); color: var(--dim); }
-.definition .auth-part { color: #9CC3FF; }
-.definition .op { color: var(--text); }
+
+/* plain lists: read sets, access checks, watches */
+.list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.list li { padding: 4px 0; border-bottom: 1px solid #1A2130; font: 12.5px var(--mono); color: #C9D2E1; }
+.list li:last-child { border-bottom: 0; }
+.list code { font: inherit; color: inherit; }
+.access { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.access b { font-weight: 600; }
+.access b.yes { color: var(--good); }
+.access b.no { color: var(--bad); }
+.definition { color: #C9D2E1; }

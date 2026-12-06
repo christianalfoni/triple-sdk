@@ -259,6 +259,26 @@ function Stats({ items }: { items: { label: string; value: string | number; help
   );
 }
 
+/**
+ * One thing the access rules checked about the person, as the role and the
+ * row it was checked on: `issue.owner: issue_17 is mine` is the owner role on
+ * issue_17. "who I am" is the query reading the caller itself.
+ */
+function AccessCheck({ question, answer }: { question: string; answer: string }) {
+  const role = /^[^.]+\.([^:]+): (.+) is mine$/.exec(question);
+  const tone = answer === "yes" ? "yes" : answer === "no" ? "no" : "";
+  if (question === "who I am") {
+    return <li className="access"><span>reads who you are</span><b>{who(answer)}</b></li>;
+  }
+  if (!role) return <li className="access"><span>{question}</span><b className={tone}>{answer}</b></li>;
+  return (
+    <li className="access">
+      <span><span className="role-pill">{role[1]}</span> <code>{role[2]}</code></span>
+      <b className={tone}>{answer}</b>
+    </li>
+  );
+}
+
 /** The run's number, from its id (`hash\0args\0number`). */
 const runNumber = (id: string) => id.split("\u0000")[2] ?? "?";
 
@@ -364,7 +384,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
         <span className="bar-stats">
           <span><b>v{state?.version ?? 0}</b></span>
           <span><b>{state?.connections.length ?? 0}</b> connections</span>
-          <span><b>{state?.executions.length ?? 0}</b> runs</span>
+          <span><b>{state?.executions.length ?? 0}</b> results</span>
         </span>
         {open ? (
           <nav className="tabs" onClick={(event) => event.stopPropagation()}>
@@ -457,37 +477,29 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                     </div>
                     <div className="card-people">{people.map((actor) => <Who key={actor} actor={actor} />)}</div>
                     <Stats items={[
-                      { label: "runs", value: query.runs.length, help: "runs on the server: people who answer its questions alike share one", tone: shared ? "good" : undefined },
-                      { label: "people", value: people.length, help: "people watching it" },
-                      { label: "result", value: `${query.runs.reduce((sum, run) => sum + run.resultBytes, 0)} B`, help: "result size, all runs together" },
+                      { label: query.runs.length === 1 ? "result" : "results", value: query.runs.length, help: "results the server keeps current: people the access rules answer alike share one", tone: shared ? "good" : undefined },
+                      { label: "subscribers", value: people.length, help: "people watching it" },
                     ]} />
                     {query.runs.map((run) => (
                       <details key={run.id} className="fold">
                         <summary>
-                          <span className="run-id">run #{runNumber(run.id)}</span>
+                          <span className="run-id">result #{runNumber(run.id)}</span>
                           {Object.keys(run.actors).map((actor) => <Who key={actor} actor={actor} />)}
                         </summary>
                         <Stats items={[
-                          { label: "questions", value: run.asked.length, help: "questions it asked about its caller: everyone on it answers them alike" },
-                          { label: "read set", value: run.keys.length + run.ranges.length, help: "keys a write is looked up in to wake it" },
-                          { label: "result", value: `${run.resultBytes} B`, help: "its result's size" },
+                          { label: "size", value: `${run.resultBytes} B`, help: "the result's size" },
                           { label: "version", value: `v${run.version}`, help: "the store version it last read" },
                         ]} />
                         {run.asked.length > 0 ? (
                           <>
-                            <h5>Questions</h5>
-                            <ul className="facts">
-                              {run.asked.map((fact) => (
-                                <li key={fact.question}>
-                                  <span>{fact.question}</span>
-                                  <b className={fact.answer === "yes" ? "yes" : fact.answer === "no" ? "no" : ""}>{fact.answer.startsWith("$auth_") ? who(fact.answer) : fact.answer}</b>
-                                </li>
-                              ))}
+                            <h5 title="what the access rules checked about the person: everyone sharing this result got the same answers">Access checks</h5>
+                            <ul className="list">
+                              {run.asked.map((fact) => <AccessCheck key={fact.question} question={fact.question} answer={fact.answer} />)}
                             </ul>
                           </>
                         ) : null}
-                        <h5>Read set</h5>
-                        <div className="keys">{run.keys.map((key) => <code key={key}>{key}</code>)}</div>
+                        <h5 title="what this result read: a write to any of these re-runs it">Read set</h5>
+                        <ul className="list">{run.keys.map((key) => <li key={key}><code>{key}</code></li>)}</ul>
                       </details>
                     ))}
                     {sourceOf(fn(query.hash)) ? (
@@ -520,9 +532,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                       {model.roles.map((role) => (
                         <div key={role.name} className="role">
                           <span className="role-name">{role.name}</span>
-                          <code className="definition">[{role.definition.map((part, i) => (
-                            <span key={i}>{i > 0 ? ", " : null}<span className={part.startsWith('"$auth') ? "auth-part" : i === 1 ? "op" : ""}>{part}</span></span>
-                          ))}]</code>
+                          <code className="definition">[{role.definition.join(", ")}]</code>
                         </div>
                       ))}
                     </>
@@ -584,21 +594,16 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
               {(state?.connections ?? []).map((connection) => (
                 <article className="card" key={connection.id}>
                   <div className="card-head"><Who actor={connection.actor} /><span className="quiet">#{connection.id}</span></div>
-                  <div className="auth" title="the $auth record this connection signed in as: what rules read about the caller">
-                    <code className="auth-id">{connection.actor}</code>
-                    {(state?.triples ?? []).filter((triple) => triple[0] === connection.actor).map((triple) => (
-                      <span key={triple[1]} className="auth-field"><span className="fname">{triple[1].slice(triple[1].indexOf("/") + 1)}</span> {show(triple[2])}</span>
-                    ))}
-                  </div>
-                  <Stats items={[
-                    { label: "watches", value: Object.values(connection.watching).reduce((sum, count) => sum + count, 0), help: "queries this connection watches" },
-                  ]} />
-                  <div className="keys">
+                  <code className="auth" title="the $auth record this connection signed in as: what rules read about the caller">
+                    {[connection.actor, ...(state?.triples ?? []).filter((triple) => triple[0] === connection.actor).map((triple) => `${triple[1].slice(triple[1].indexOf("/") + 1)} ${show(triple[2])}`)].join("  ·  ")}
+                  </code>
+                  <h5>Watching</h5>
+                  <ul className="list">
                     {Object.entries(connection.watching).map(([key, count]) => {
                       const [hash, args] = key.split("\u0000");
-                      return <code key={key}>{fn(hash!)}({args === "{}" ? "" : argsText(JSON.parse(args!))}){count > 1 ? ` ×${count}` : ""}</code>;
+                      return <li key={key}><code>{fn(hash!)}({args === "{}" ? "" : argsText(JSON.parse(args!))}){count > 1 ? ` ×${count}` : ""}</code></li>;
                     })}
-                  </div>
+                  </ul>
                 </article>
               ))}
             </div>

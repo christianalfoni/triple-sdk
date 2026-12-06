@@ -6,6 +6,7 @@
  *   pnpm lab   (from packages/sdk)
  */
 
+import * as prettier from "prettier";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { createServer, type ServerResponse } from "node:http";
@@ -158,6 +159,7 @@ function readable(key: string): string {
 
 /** Each exported declaration of app.ts, with its doc comment: what the Schema tab shows as source. */
 const declarations = new Map<string, string>();
+const written = new Map<string, string>();
 {
   const file = ts.createSourceFile("app.ts", source, ts.ScriptTarget.Latest, true);
   for (const statement of file.statements) {
@@ -167,8 +169,16 @@ const declarations = new Map<string, string>();
       if (!ts.isIdentifier(declaration.name)) continue;
       const comments = ts.getLeadingCommentRanges(source, statement.getFullStart()) ?? [];
       const doc = comments.map((range) => source.slice(range.pos, range.end)).filter((text) => text.startsWith("/**")).join("\n");
-      declarations.set(declaration.name.text, `${doc ? `${doc}\n` : ""}${statement.getText(file)}`);
+      written.set(declaration.name.text, `${doc ? `${doc}\n` : ""}${statement.getText(file)}`);
     }
+  }
+}
+// Formatted to the width of a card in the inspector.
+for (const [name, text] of written) {
+  try {
+    declarations.set(name, (await prettier.format(text, { parser: "typescript", printWidth: 60 })).trimEnd());
+  } catch {
+    declarations.set(name, text);
   }
 }
 
