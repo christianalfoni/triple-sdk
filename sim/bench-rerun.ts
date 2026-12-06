@@ -22,7 +22,8 @@ mkdirSync(dir, { recursive: true });
 const DB = `${dir}/bench.db`;
 for (const suffix of ["", "-wal", "-shm"]) rmSync(`${DB}${suffix}`, { force: true });
 // MEMORY=1: in-memory storage, to profile the query work without the disk.
-const server = createAppServer(process.env.MEMORY ? new MemoryStorage() : new SqliteStorage(DB));
+// WORKERS=n: queries on n worker threads (`fnWorkers`); needs the SQLite file.
+const server = createAppServer(process.env.MEMORY ? new MemoryStorage() : new SqliteStorage(DB), Number(process.env.WORKERS ?? 0));
 
 // ---- seed: as sim/server.ts does ----
 const members = teamMembers();
@@ -301,6 +302,7 @@ for (const action of actions) {
   reruns.clear();
   reads.clear();
   const cpu = process.cpuUsage();
+  const elu = performance.eventLoopUtilization();
   const wallFrom = performance.now();
   for (let n = 0; n < WRITES; n++) {
     await action.run(n);
@@ -311,11 +313,13 @@ for (const action of actions) {
   // waits on the disk). On a quiet machine this is what the one JavaScript
   // thread spent; process CPU also counts the garbage collector's threads.
   const mainMs = (performance.now() - wallFrom - commitWall) / WRITES;
+  // The main thread's busy time, whatever the workers do: what limits it.
+  const busyMs = (performance.eventLoopUtilization(elu).active - commitWall) / WRITES;
   const ms = ((used.user + used.system) / 1000 - commitCpu) / WRITES;
   perUserSecondMs += ms * action.perUserSecond;
   if (reads.size > 0) console.log(`  reads per ${action.name}: ${[...reads].sort((x, y) => y[1].rows - x[1].rows).slice(0, 8).map(([shape, entry]) => `${shape} ${(entry.calls / WRITES).toFixed(1)}x/${(entry.rows / WRITES).toFixed(0)} rows`).join("; ")}`);
   if (reruns.size > 0) console.log(`  re-runs per ${action.name}: ${[...reruns].map(([name, entry]) => `${name} ${(entry.n / WRITES).toFixed(2)} (${(entry.ms / entry.n).toFixed(2)} ms)`).join(", ")}`);
-  console.log(`${action.name.padEnd(14)} ${mainMs.toFixed(3)} ms main thread, ${ms.toFixed(3)} ms cpu each (commit ${(commitCpu / WRITES).toFixed(3)} ms apart), ${(delivered / WRITES).toFixed(1)} updates each, ${action.perUserSecond.toFixed(4)}/person/s`);
+  console.log(`${action.name.padEnd(14)} ${busyMs.toFixed(3)} ms main busy, ${mainMs.toFixed(3)} ms wall, ${ms.toFixed(3)} ms cpu each (commit ${(commitCpu / WRITES).toFixed(3)} ms apart), ${(delivered / WRITES).toFixed(1)} updates each, ${action.perUserSecond.toFixed(4)}/person/s`);
 }
 for (const [urgentRow, split] of createSplit) console.log(`  creates ${urgentRow ? "with" : "without"} priority 4: ${split.creates}, ${(split.urgent / split.creates).toFixed(2)} urgent re-runs each`);
 console.log(`server cpu per person: ${(perUserSecondMs * 1000).toFixed(1)} µs per second -> one core at 70% carries ${Math.round(700 / perUserSecondMs)} people (commits not counted)`);

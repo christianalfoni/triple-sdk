@@ -241,6 +241,7 @@ export class FunctionQueryHost {
       next: 0,
       handles: new WeakMap(),
       handle: 0,
+      mirrors: new WeakMap(),
       dropped: new FinalizationRegistry((handle: number) => {
         pool.workers[handle % pool.workers.length]?.postMessage({ kind: "drop", cache: handle } satisfies WorkerRequest);
       }),
@@ -310,6 +311,7 @@ export class FunctionQueryHost {
         actor,
         cache: handle,
         ...(now ? { written: [...now].map(([entity, predicates]): [string, string[]] => [entity, [...predicates]]) } : {}),
+        ...(cache && pool.mirrors.get(cache) ? { base: pool.mirrors.get(cache)!.seq } : {}),
       } satisfies WorkerRequest);
     });
     if (!cache) worker.postMessage({ kind: "drop", cache: handle } satisfies WorkerRequest);
@@ -317,6 +319,22 @@ export class FunctionQueryHost {
     while (this.#barrier) await this.#barrier;
     if (reply.error) throw new FnQueryError((reply.error.code as FnErrorCode | undefined) ?? "failed", reply.error.message);
     const out = reply.out!;
+    // Every reply moves the mirror, a run's result used or not: the worker's
+    // next changes are from this one.
+    let mirror = cache ? pool.mirrors.get(cache) : undefined;
+    const changesFrom = mirror?.array;
+    if (out.changes && mirror) {
+      for (const triple of out.changes.removed) mirror.triples.delete(tripleKey(triple));
+      for (const triple of out.changes.added) mirror.triples.set(tripleKey(triple), triple);
+      for (const key of out.changes.keysRemoved) mirror.keys.delete(key);
+      for (const key of out.changes.keysAdded) mirror.keys.add(key);
+    } else {
+      mirror = { seq: 0, triples: new Map((out.triples ?? []).map((triple) => [tripleKey(triple), triple])), keys: new Set(out.keys ?? []), array: [] };
+      if (cache) pool.mirrors.set(cache, mirror);
+    }
+    mirror.seq = out.seq;
+    mirror.array = [...mirror.triples.values()];
+    const triples = mirror.array;
     const facts = new CallerFacts();
     const entities = this.server.built.entities as unknown as Record<string, EntityDef>;
     for (const data of out.facts) facts.add(callerFactFrom(data, entities));
@@ -324,8 +342,9 @@ export class FunctionQueryHost {
       result: out.result,
       resultJson: out.resultJson,
       ...(out.elements ? { elements: out.elements } : {}),
-      triples: out.triples,
-      read: { keys: new Set(out.read.keys), ranges: out.read.ranges, widened: out.read.widened, ...(out.read.exact ? { exact: out.read.exact } : {}) },
+      triples,
+      ...(out.changes && changesFrom ? { changes: { added: out.changes.added, removed: out.changes.removed }, changesFrom } : {}),
+      read: { keys: new Set(mirror.keys), ranges: out.read.ranges, widened: out.read.widened, ...(out.read.exact ? { exact: out.read.exact } : {}) },
       ...(out.hidden ? { hidden: new Set(out.hidden) } : {}),
       facts,
       version: out.version,
@@ -1016,7 +1035,9 @@ export class FunctionQueryHost {
     const previousElements = exec.elements;
     // The exact difference, once: whether the facts changed, and what to send.
     // A sorted copy of the whole set just to compare it cost a sort per re-run.
-    const diff = diffTriples(exec.triples, out.triples);
+    // A worker sends what changed since its last reply; that is this run's
+    // difference only when its triples are that reply's.
+    const diff = out.changes && out.changesFrom === exec.triples ? out.changes : diffTriples(exec.triples, out.triples);
     const factsChanged = diff.added.length > 0 || diff.removed.length > 0;
     const wasServerOnly = exec.serverOnly;
     exec.result = out.result;
@@ -2006,7 +2027,13 @@ function serverOnlyFrame(exec: Exec): FnUpdateMessage {
 }
 
 /** What a run's execution returned, what it asked about its caller, and the store version it read. */
-type RunOutcome = ExecutedQuery & { facts: CallerFacts; version: number };
+type RunOutcome = ExecutedQuery & {
+  facts: CallerFacts;
+  version: number;
+  /** From a worker: what changed in the triples since `changesFrom`, the triples of the reply before. */
+  changes?: { added: Triple[]; removed: Triple[] };
+  changesFrom?: Triple[];
+};
 
 /**
  * A query worker thread. Run from TypeScript source through tsx, the worker
@@ -2038,6 +2065,8 @@ type WorkerPool = {
   next: number;
   handles: WeakMap<FindCache, number>;
   handle: number;
+  /** Each cache's triples and keys as of the worker's last reply for it. */
+  mirrors: WeakMap<FindCache, { seq: number; triples: Map<string, Triple>; keys: Set<string>; array: Triple[] }>;
   dropped: FinalizationRegistry<number>;
 };
 

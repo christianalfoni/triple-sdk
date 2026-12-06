@@ -142,24 +142,38 @@ export function callerFactData(fact: CallerFact): CallerFactData {
  * the key (`pathKey`), so it is rebuilt from it.
  */
 export function callerFactFrom(data: CallerFactData, entities: Record<string, EntityDef>): CallerFact {
+  // One question per key, whatever its answer: built once, then shared.
+  let asks = factAsks.get(entities);
+  if (!asks) factAsks.set(entities, (asks = new Map()));
+  let ask = asks.get(data.key);
+  if (!ask) {
+    if (asks.size > 200_000) asks.clear();
+    asks.set(data.key, (ask = factAsk(data.key, entities)));
+  }
+  return { key: data.key, question: data.question, answer: data.answer, ...(data.subject !== undefined ? { subject: data.subject } : {}), ask };
+}
+
+const factAsks = new WeakMap<object, Map<string, CallerFact["ask"]>>();
+
+function factAsk(key: string, entities: Record<string, EntityDef>): CallerFact["ask"] {
+  const data = { key };
   const parts = data.key.split("\u0000");
   const kind = parts[0];
-  const base = { key: data.key, question: data.question, answer: data.answer, ...(data.subject !== undefined ? { subject: data.subject } : {}) };
-  if (kind === "me") return { ...base, ask: (_store, other) => other };
+  if (kind === "me") return (_store, other) => other;
   if (kind === "s") {
     const subject = parts.slice(1).join("\u0000");
-    return { ...base, ask: (_store, other) => yesNo(subject === other) };
+    return (_store, other) => yesNo(subject === other);
   }
   if (kind === "f") {
     const field = parts.slice(1).join("\u0000");
-    return { ...base, ask: (store, actor) => JSON.stringify(callerAuth(store, entities, actor)?.[field] ?? null) };
+    return (store, actor) => JSON.stringify(callerAuth(store, entities, actor)?.[field] ?? null);
   }
   if (kind === "a" || kind === "d") {
     // [kind, authPredicate, ...steps, id]
     const id = parts[parts.length - 1]!;
     const path = pathFromKey(parts.slice(1, -1));
-    if (kind === "a") return { ...base, ask: (store, actor) => yesNo(actor !== "" && cachedAnchors(store, path, actor).has(id)) };
-    return { ...base, ask: (store, actor) => yesNo(actor !== "" && holdsForward(store, path, actor, id)) };
+    if (kind === "a") return (store, actor) => yesNo(actor !== "" && cachedAnchors(store, path, actor).has(id));
+    return (store, actor) => yesNo(actor !== "" && holdsForward(store, path, actor, id));
   }
   throw new Error(`Unknown caller fact "${data.key}".`);
 }

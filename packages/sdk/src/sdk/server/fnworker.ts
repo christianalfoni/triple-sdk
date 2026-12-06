@@ -26,6 +26,7 @@ import {
 import { subjectEntityName, type BuiltSchema } from "../shared/schema.ts";
 import type { Id, Readable, Triple } from "../shared/types.ts";
 import { SqliteStorage } from "./sqlite.ts";
+import { tripleKey } from "../shared/value.ts";
 
 export type WorkerRequest =
   | {
@@ -37,6 +38,12 @@ export type WorkerRequest =
       /** The run's find cache, kept here; a new number is a new cache. */
       cache: number;
       written?: [string, string[]][];
+      /**
+       * The reply the main thread's copy of this run's triples and keys is at:
+       * when it is this worker's last one for the cache, only what changed
+       * since is sent.
+       */
+      base?: number;
     }
   | { kind: "drop"; cache: number };
 
@@ -47,8 +54,13 @@ export type WorkerResult = {
     result: unknown;
     resultJson: string;
     elements?: string[];
-    triples: Triple[];
-    read: { keys: string[]; ranges: RangeKey[]; widened: boolean; exact?: string[] };
+    /** This reply's number for the cache: what the next request's `base` names. */
+    seq: number;
+    /** All of them, or (`changes`) what changed since `base`. */
+    triples?: Triple[];
+    keys?: string[];
+    changes?: { added: Triple[]; removed: Triple[]; keysAdded: string[]; keysRemoved: string[] };
+    read: { ranges: RangeKey[]; widened: boolean; exact?: string[] };
     hidden?: string[];
     facts: CallerFactData[];
     version: number;
@@ -63,6 +75,8 @@ const registry = loaded.queries;
 const storage = new SqliteStorage(data.path, { reader: true });
 /** Find caches by the number the main thread gave each run. */
 const caches = new Map<number, FindCache>();
+/** What each cache's last reply held, to send the next as changes. */
+const last = new Map<number, { seq: number; triples: Map<string, Triple>; keys: Set<string> }>();
 const MAX_CACHES = 20_000;
 
 function access(log: ReadCapture, actor: Id, facts: CallerFacts) {
@@ -83,7 +97,10 @@ async function run(request: Extract<WorkerRequest, { kind: "run" }>): Promise<Wo
   if (!query) return { id: request.id, error: { message: `Unknown function query "${request.hash}".` } };
   let cache = caches.get(request.cache);
   if (!cache) {
-    if (caches.size >= MAX_CACHES) caches.clear();
+    if (caches.size >= MAX_CACHES) {
+      caches.clear();
+      last.clear();
+    }
     caches.set(request.cache, (cache = { lists: new Map(), rows: new Map() }));
   }
   const written = request.written ? new Map(request.written.map(([entity, predicates]) => [entity, new Set(predicates)])) : undefined;
@@ -103,15 +120,35 @@ async function run(request: Extract<WorkerRequest, { kind: "run" }>): Promise<Wo
       cache,
       ...(written ? { written } : {}),
     });
+    // Only what changed, when the main thread holds this cache's last reply:
+    // a rename changes one triple of hundreds, and every triple and key sent
+    // again was most of what the main thread spent on a reply.
+    const triples = new Map<string, Triple>();
+    for (const triple of out.triples) triples.set(tripleKey(triple), triple);
+    const keys = new Set(out.read.keys);
+    const before = last.get(request.cache);
+    const seq = (before?.seq ?? 0) + 1;
+    last.set(request.cache, { seq, triples, keys });
+    let sent: Pick<NonNullable<WorkerResult["out"]>, "triples" | "keys" | "changes">;
+    if (before && request.base === before.seq) {
+      const changes = { added: [] as Triple[], removed: [] as Triple[], keysAdded: [] as string[], keysRemoved: [] as string[] };
+      for (const [key, triple] of triples) if (!before.triples.has(key)) changes.added.push(triple);
+      for (const [key, triple] of before.triples) if (!triples.has(key)) changes.removed.push(triple);
+      for (const key of keys) if (!before.keys.has(key)) changes.keysAdded.push(key);
+      for (const key of before.keys) if (!keys.has(key)) changes.keysRemoved.push(key);
+      sent = { changes };
+    } else {
+      sent = { triples: out.triples, keys: [...keys] };
+    }
     return {
       id: request.id,
       out: {
         result: out.result,
         resultJson: out.resultJson,
         ...(out.elements ? { elements: out.elements } : {}),
-        triples: out.triples,
+        seq,
+        ...sent,
         read: {
-          keys: [...out.read.keys],
           ranges: [...out.read.ranges],
           widened: out.read.widened,
           ...(out.read.exact ? { exact: [...out.read.exact] } : {}),
@@ -135,6 +172,7 @@ let chain: Promise<unknown> = Promise.resolve();
 parentPort!.on("message", (request: WorkerRequest) => {
   if (request.kind === "drop") {
     caches.delete(request.cache);
+    last.delete(request.cache);
     return;
   }
   chain = chain.then(async () => parentPort!.postMessage(await run(request)));
