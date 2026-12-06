@@ -7,6 +7,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import ts from "typescript";
 import { createServer, type ServerResponse } from "node:http";
 import { transformQueryModule } from "../sdk/fn/extract.ts";
 import { TripleServer } from "../sdk/server/server.ts";
@@ -15,6 +16,7 @@ import type { InspectEvent, InspectState } from "../sdk/server/inspect.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { defineRegistry } from "../sdk/shared/fnquery.ts";
 import { decodeValue } from "../sdk/shared/value.ts";
+import { FieldBuilder, entityName, isMany, manyTarget, modelRoles, modelRules, refTarget, ruleList, type EntityDef, type RuleTermInput } from "../sdk/shared/schema.ts";
 import * as lab from "./app.ts";
 
 const SOCKETS = 3001;
@@ -39,7 +41,14 @@ for (const entry of entries) {
 
 const listeners = new Set<ServerResponse>();
 const recent: InspectEvent[] = [];
+/** The mutation each person last sent: its commit is labelled with it. */
+const sent = new Map<string, { name: string; args: unknown }>();
 function broadcast(event: InspectEvent): void {
+  if (event.type === "commit" && sent.has(event.actor)) {
+    const actor = event.actor;
+    event = { ...event, mutation: sent.get(actor) } as InspectEvent;
+    sent.delete(actor);
+  }
   recent.push(event);
   if (recent.length > 400) recent.shift();
   const line = `data: ${JSON.stringify(event)}\n\n`;
@@ -52,6 +61,14 @@ const server = new TripleServer({
   mutations: defineMutations(mutations as never),
   inspect: broadcast,
 });
+
+// Which mutation each commit came from, for the inspector.
+const runMutation = server.mutations.run.bind(server.mutations);
+server.mutations.run = (message, actor) => {
+  const hash = message.hash.split("@")[0]!;
+  sent.set(actor, { name: names[hash] ?? hash.slice(0, 8), args: message.args });
+  return runMutation(message, actor);
+};
 
 // ---- seed: two teams, three people, four issues ----------------------------
 
@@ -116,6 +133,71 @@ function readable(key: string): string {
   }
 }
 
+// ---- the schema, for the inspector's Schema tab -------------------------------
+
+/** Each exported declaration of app.ts, with its doc comment: what the Schema tab shows as source. */
+const declarations = new Map<string, string>();
+{
+  const file = ts.createSourceFile("app.ts", source, ts.ScriptTarget.Latest, true);
+  for (const statement of file.statements) {
+    if (!ts.isVariableStatement(statement)) continue;
+    if (!statement.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(declaration.name)) continue;
+      const comments = ts.getLeadingCommentRanges(source, statement.getFullStart()) ?? [];
+      const doc = comments.map((range) => source.slice(range.pos, range.end)).filter((text) => text.startsWith("/**")).join("\n");
+      declarations.set(declaration.name.text, `${doc ? `${doc}\n` : ""}${statement.getText(file)}`);
+    }
+  }
+}
+
+function term(input: RuleTermInput): string {
+  if (typeof input === "string") return input;
+  const parts: string[] = [];
+  if (input.roles?.length) parts.push(input.roles.join(" and "));
+  if (input.where) {
+    if (typeof input.where === "function") parts.push("where (a function of the row)");
+    else if (Object.keys(input.where).length === 0) parts.push("everyone");
+    else parts.push(`where ${JSON.stringify(input.where)}`);
+  }
+  if (input.after) parts.push("after the write: …");
+  return parts.join(" ") || "anyone";
+}
+
+function schema() {
+  const exportOf = (entity: EntityDef) => Object.entries(lab).find(([, value]) => value === entity)?.[0];
+  const models = Object.entries(lab.app.schema.entities as Record<string, EntityDef>).map(([name, entity]) => {
+    const fields = Object.entries(entity).flatMap(([field, builder]) => {
+      if (isMany(builder)) return [{ name: field, type: `many ${entityName(manyTarget(builder))}`, optional: false }];
+      if (!(builder instanceof FieldBuilder)) return [];
+      const spec = builder.field as { type: string; optional?: boolean; multiple?: boolean; values?: readonly string[] };
+      const target = spec.type === "ref" ? refTarget(builder) : undefined;
+      const type = target ? `ref ${entityName(target)}` : spec.values ? spec.values.map((value) => JSON.stringify(value)).join(" | ") : spec.type;
+      return [{ name: field, type: `${type}${spec.multiple ? "[]" : ""}`, optional: spec.optional === true }];
+    });
+    const roles = Object.entries(modelRoles(entity) ?? {}).map(([role, path]) => ({ name: role, path: typeof path === "string" ? path : path.join(" ") }));
+    const fn = modelRules(entity);
+    const list = fn ? ruleList(fn) : undefined;
+    const verbs = (["read", "create", "update", "delete"] as const).flatMap((verb) => (list?.[verb] ? [{ verb, terms: list[verb]!.map(term) }] : []));
+    const fieldRules = Object.entries(list?.fields ?? {}).map(([field, bits]) => ({
+      field,
+      read: bits?.read?.map(term),
+      write: bits?.write?.map(term),
+    }));
+    const exported = exportOf(entity);
+    return {
+      name,
+      exported,
+      fields,
+      roles,
+      rules: fn ? (list ? { verbs, fields: fieldRules } : { callback: true }) : undefined,
+      source: exported ? declarations.get(exported) : undefined,
+    };
+  });
+  const functions = entries.map((entry) => ({ name: entry.name, kind: entry.kind, hash: entry.hash, source: declarations.get(entry.name) }));
+  return { models, functions };
+}
+
 function state(): InspectState & { names: Record<string, string> } {
   const snapshot = server.inspectState();
   return {
@@ -137,6 +219,11 @@ createServer((request, response) => {
   if (request.url === "/inspect/state") {
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify(state()));
+    return;
+  }
+  if (request.url === "/inspect/schema") {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify(schema()));
     return;
   }
   if (request.url === "/inspect/events") {

@@ -13,9 +13,9 @@ import type { Triple } from "../../sdk/shared/types.ts";
 import { addIssue, app, closeIssue, issueDetail, myIssues, renameIssue, reopenIssue, teamIssues } from "../app.ts";
 
 const PEOPLE = [
-  { id: "ada", name: "Ada", team: "team_web", teamName: "Web" },
-  { id: "bea", name: "Bea", team: "team_web", teamName: "Web" },
-  { id: "cal", name: "Cal", team: "team_ios", teamName: "iOS" },
+  { id: "ada", name: "Ada", team: "team_web", teamName: "Web", color: "#2F5BD3" },
+  { id: "bea", name: "Bea", team: "team_web", teamName: "Web", color: "#14866A" },
+  { id: "cal", name: "Cal", team: "team_ios", teamName: "iOS", color: "#8B44C9" },
 ] as const;
 type Person = (typeof PEOPLE)[number];
 
@@ -91,7 +91,7 @@ function UserPane({ person }: { person: Person }) {
   return (
     <div className={`pane ${online ? "" : "offline"}`}>
       <header>
-        <div className="avatar">{person.name[0]}</div>
+        <div className="avatar" style={{ background: person.color }}>{person.name[0]}</div>
         <div>
           <div className="pname">{person.name}</div>
           <div className="pteam">team {person.teamName}</div>
@@ -168,28 +168,96 @@ function UserPane({ person }: { person: Person }) {
 
 // ---- the inspector -----------------------------------------------------------------------
 
-function value(v: unknown): string {
-  if (typeof v === "object" && v !== null && "_id" in v) return `→ ${(v as { _id: string })._id}`;
-  return JSON.stringify(v);
+type State = InspectState & { names: Record<string, string> };
+type Schema = {
+  models: {
+    name: string;
+    exported?: string;
+    fields: { name: string; type: string; optional: boolean }[];
+    roles: { name: string; path: string }[];
+    rules?: { verbs?: { verb: string; terms: string[] }[]; fields?: { field: string; read?: string[]; write?: string[] }[]; callback?: boolean };
+    source?: string;
+  }[];
+  functions: { name: string; kind: string; hash: string; source?: string }[];
+};
+type Commit = Extract<InspectEvent, { type: "commit" }> & { mutation?: { name: string; args: unknown } };
+type Tab = "activity" | "queries" | "schema" | "store" | "connections";
+
+/** A person, in their color, wherever they appear. */
+function Who({ actor }: { actor: string }) {
+  const person = PEOPLE.find((each) => `$Auth_${each.id}` === actor);
+  if (!person) return <span className="pill server">{who(actor)}</span>;
+  return <span className="pill" style={{ ["--c" as string]: person.color }}>{person.name}</span>;
 }
 
-type State = InspectState & { names: Record<string, string> };
+function show(v: unknown): string {
+  if (typeof v === "object" && v !== null && "_id" in v) return (v as { _id: string })._id;
+  return typeof v === "string" ? `"${v}"` : JSON.stringify(v);
+}
+
+/** A commit as field changes: old → new per row and field, a new row as created. */
+function changesOf(commit: Commit): { entity: string; created: boolean; fields: { field: string; from?: string; to?: string }[] }[] {
+  const rows = new Map<string, Map<string, { from: string[]; to: string[] }>>();
+  const slot = (triple: Triple) => {
+    let row = rows.get(triple[0]);
+    if (!row) rows.set(triple[0], (row = new Map()));
+    const field = triple[1].slice(triple[1].indexOf("/") + 1);
+    let entry = row.get(field);
+    if (!entry) row.set(field, (entry = { from: [], to: [] }));
+    return entry;
+  };
+  for (const triple of commit.removed) slot(triple).from.push(show(triple[2]));
+  for (const triple of commit.added) slot(triple).to.push(show(triple[2]));
+  return [...rows].map(([entity, fields]) => ({
+    entity,
+    created: [...fields.values()].every((entry) => entry.from.length === 0),
+    fields: [...fields].map(([field, entry]) => ({ field, from: entry.from.join(", ") || undefined, to: entry.to.join(", ") || undefined })),
+  }));
+}
+
+/** What one person was sent for one write: each query and kind once, with how many (one per open tab). */
+function groupSent(delivers: Extract<InspectEvent, { type: "deliver" }>[]): [string, number][] {
+  const counts = new Map<string, number>();
+  for (const deliver of delivers) {
+    const label = `${NAMES_BY_HASH.get(deliver.hash) ?? deliver.hash.slice(0, 8)} · ${deliver.kind} · ${deliver.bytes} B`;
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return [...counts];
+}
+
+/** A write the server made to sign-in records ($Auth rows) only. */
+function authOnly(commit: Commit): boolean {
+  return [...commit.added, ...commit.removed].every((triple) => triple[0].startsWith("$Auth"));
+}
+
+/** Function names by hash, filled from the server's state. */
+const NAMES_BY_HASH = new Map<string, string>();
+
+function Code({ text }: { text?: string }) {
+  if (!text) return null;
+  return <pre className="code">{text}</pre>;
+}
 
 function Inspector() {
   const [events, setEvents] = useState<InspectEvent[]>([]);
   const [state, setState] = useState<State | undefined>();
-  const [tab, setTab] = useState<"store" | "connections" | "queries" | "writes">("store");
+  const [schema, setSchema] = useState<Schema | undefined>();
+  const [tab, setTab] = useState<Tab>("activity");
   const [order, setOrder] = useState<"eav" | "ave">("eav");
   const [filter, setFilter] = useState("");
+  const [live, setLive] = useState(false);
   const refresh = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
     const load = () => fetch("/inspect/state").then((response) => response.json()).then(setState);
     void load();
+    void fetch("/inspect/schema").then((response) => response.json()).then(setSchema);
     const source = new EventSource("/inspect/events");
+    source.onopen = () => setLive(true);
+    source.onerror = () => setLive(false);
     source.onmessage = (message) => {
       const event = JSON.parse(message.data) as InspectEvent;
-      setEvents((list) => [...list.slice(-500), event]);
+      setEvents((list) => [...list.slice(-800), event]);
       clearTimeout(refresh.current);
       refresh.current = setTimeout(load, 80);
     };
@@ -197,23 +265,27 @@ function Inspector() {
   }, []);
 
   const names = state?.names ?? {};
+  for (const [hash, name] of Object.entries(names)) NAMES_BY_HASH.set(hash, name);
   const fn = (hash: string) => names[hash] ?? hash.slice(0, 8);
   const execs = new Map((state?.executions ?? []).map((execution) => [execution.id, execution]));
+  const argsText = (args: unknown) => {
+    const text = JSON.stringify(args ?? {});
+    return text === "{}" ? "" : text.replace(/\{"_id":"([^"]+)"\}/g, "$1").replace(/"([a-zA-Z]+)":/g, "$1: ");
+  };
   const runName = (id: string, hash?: string) => {
     const execution = execs.get(id);
-    const name = fn(execution?.hash ?? hash ?? "");
-    const args = execution ? JSON.stringify(execution.args) : "";
-    return `${name}(${args === "{}" ? "" : args})`;
+    return `${fn(execution?.hash ?? hash ?? "")}(${execution ? argsText(execution.args) : ""})`;
   };
+  const sourceOf = (name: string) => schema?.functions.find((each) => each.name === name)?.source;
 
-  // The writes, newest first: each commit with what it woke, re-ran and sent.
+  // Each write with what it set off: the runs it woke, re-runs, moves, what was sent.
   const writes = useMemo(() => {
-    const byVersion = new Map<number, { commit?: InspectEvent; match?: InspectEvent; reruns: InspectEvent[]; delivers: InspectEvent[]; moves: InspectEvent[] }>();
+    const byVersion = new Map<number, { commit?: Commit; match?: Extract<InspectEvent, { type: "match" }>; reruns: Extract<InspectEvent, { type: "rerun" }>[]; delivers: Extract<InspectEvent, { type: "deliver" }>[]; moves: Extract<InspectEvent, { type: "move" }>[] }>();
     for (const event of events) {
       if (!("version" in event)) continue;
       let entry = byVersion.get(event.version);
       if (!entry) byVersion.set(event.version, (entry = { reruns: [], delivers: [], moves: [] }));
-      if (event.type === "commit") entry.commit = event;
+      if (event.type === "commit") entry.commit = event as Commit;
       else if (event.type === "match") entry.match = event;
       else if (event.type === "rerun") entry.reruns.push(event);
       else if (event.type === "deliver") entry.delivers.push(event);
@@ -221,6 +293,7 @@ function Inspector() {
     }
     return [...byVersion.entries()].filter(([, entry]) => entry.commit).sort((a, b) => b[0] - a[0]);
   }, [events]);
+
   const queries = useMemo(() => {
     const groups = new Map<string, { hash: string; args: Record<string, unknown>; runs: NonNullable<typeof state>["executions"] }>();
     for (const execution of state?.executions ?? []) {
@@ -232,76 +305,128 @@ function Inspector() {
     return [...groups.values()].sort((a, b) => fn(a.hash).localeCompare(fn(b.hash)) || JSON.stringify(a.args).localeCompare(JSON.stringify(b.args)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state]);
-  const latest = writes[0]?.[1].commit;
-  const fresh = new Set(latest && latest.type === "commit" ? latest.added.map((triple) => JSON.stringify(triple)) : []);
 
+  const latest = writes[0]?.[1].commit;
+  const fresh = new Set(latest ? latest.added.map((triple) => JSON.stringify(triple)) : []);
   const triples = useMemo(() => {
     const list = [...(state?.triples ?? [])].filter((triple) => !filter || JSON.stringify(triple).toLowerCase().includes(filter.toLowerCase()));
-    const key = (triple: Triple) => (order === "eav" ? [triple[0], triple[1], value(triple[2])] : [triple[1], value(triple[2]), triple[0]]).join("\u0000");
+    const key = (triple: Triple) => (order === "eav" ? [triple[0], triple[1], show(triple[2])] : [triple[1], show(triple[2]), triple[0]]).join("\u0000");
     return list.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
   }, [state, order, filter]);
 
+  const runs = state?.executions.length ?? 0;
+  const tabs: [Tab, string, number | undefined][] = [
+    ["activity", "Activity", writes.length],
+    ["queries", "Queries", queries.length],
+    ["schema", "Schema", schema?.models.length],
+    ["store", "Store", state?.triples.length],
+    ["connections", "Connections", state?.connections.length],
+  ];
+
   return (
     <div className="inspector">
-      <header>
-        <div className="brand">Server</div>
-        <nav>
-          {(["store", "connections", "queries", "writes"] as const).map((name) => (
-            <button key={name} className={tab === name ? "on" : ""} onClick={() => setTab(name)}>
-              {name}
-              {name === "queries" ? ` ${queries.length}` : name === "store" ? ` ${state?.triples.length ?? 0}` : name === "connections" ? ` ${state?.connections.length ?? 0}` : ""}
-            </button>
-          ))}
-        </nav>
-        <div className="ver">v{state?.version ?? 0}</div>
+      <header className="ihead">
+        <div className="ititle">
+          <div className="brand">Server</div>
+          <div className="sub">one TripleServer, shared by the three people</div>
+        </div>
+        <div className={`live ${live ? "on" : ""}`}>{live ? "live" : "offline"}</div>
+        <div className="stats">
+          <div><b>v{state?.version ?? 0}</b><span>version</span></div>
+          <div><b>{state?.connections.length ?? 0}</b><span>connections</span></div>
+          <div><b>{runs}</b><span>runs</span></div>
+          <div><b>{state?.triples.length ?? 0}</b><span>triples</span></div>
+        </div>
       </header>
+      <nav className="tabs">
+        {tabs.map(([id, label, count]) => (
+          <button key={id} className={tab === id ? "on" : ""} onClick={() => setTab(id)}>
+            {label}
+            {count !== undefined ? <span className="count">{count}</span> : null}
+          </button>
+        ))}
+      </nav>
 
-      {tab === "writes" ? (
+      {tab === "activity" ? (
         <div className="scroll">
-          {writes.map(([version, entry]) => {
-            const commit = entry.commit as Extract<InspectEvent, { type: "commit" }>;
-            const match = entry.match as Extract<InspectEvent, { type: "match" }> | undefined;
+          <p className="hint">Every write, newest first: what changed, which runs it woke, and who was sent what.</p>
+          {writes.map(([version, entry], index) => {
+            const commit = entry.commit!;
+            const changes = changesOf(commit);
+            const seed = commit.actor === "seed";
+            const recipients = new Map<string, Extract<InspectEvent, { type: "deliver" }>[]>();
+            for (const deliver of entry.delivers) recipients.set(deliver.actor, [...(recipients.get(deliver.actor) ?? []), deliver]);
             return (
-              <div className="write" key={version}>
-                <div className="whead"><b>v{version}</b> · {who(commit.actor)} · {commit.added.length + commit.removed.length} triples</div>
-                <div className="delta">
-                  {commit.removed.map((triple, index) => <div key={`r${index}`} className="minus">− {triple[0]} · {triple[1]} · {value(triple[2])}</div>)}
-                  {commit.added.map((triple, index) => <div key={`a${index}`} className="plus">+ {triple[0]} · {triple[1]} · {value(triple[2])}</div>)}
+              <article className={`card write ${index === 0 ? "latest" : ""}`} key={version}>
+                <div className="whead">
+                  {seed ? <span className="pill server">seed</span> : <Who actor={commit.actor} />}
+                  <span className="mutation">{commit.mutation ? `${commit.mutation.name}(${argsText(commit.mutation.args)})` : seed ? "the starting data" : authOnly(commit) ? "a sign-in record" : "a write"}</span>
+                  <span className="vchip">v{version}</span>
                 </div>
-                {match ? (
-                  <div className="step">
-                    <span className="label">matched</span>
-                    {match.woke.length} of {match.live} runs · {match.ms.toFixed(2)} ms
+                {seed ? (
+                  <div className="muted">{commit.added.length} triples: teams, people, issues</div>
+                ) : (
+                  <div className="changes">
+                    {changes.map((change) => (
+                      <div key={change.entity} className="change">
+                        <span className="entity">{change.entity}</span>
+                        {change.created ? <span className="tag new">created</span> : null}
+                        {change.fields.map((field) => (
+                          <span key={field.field} className="field">
+                            <span className="fname">{field.field}</span>
+                            {field.from !== undefined ? <span className="from">{field.from}</span> : null}
+                            {field.from !== undefined && field.to !== undefined ? <span className="arrow">→</span> : null}
+                            {field.to !== undefined ? <span className="to">{field.to}</span> : <span className="tag gone">removed</span>}
+                          </span>
+                        ))}
+                      </div>
+                    ))}
                   </div>
+                )}
+                {!seed ? (
+                  <ol className="flow">
+                    <li>
+                      <span className="step">woke</span>
+                      <span><b>{entry.match?.woke.length ?? 0}</b> of {entry.match?.live ?? 0} runs: only those whose read set holds what changed{entry.match ? ` · ${entry.match.ms.toFixed(2)} ms` : ""}</span>
+                    </li>
+                    {entry.reruns.length > 0 ? (
+                      <li>
+                        <span className="step">re-ran</span>
+                        <span className="chips">
+                          {entry.reruns.map((rerun, i) => (
+                            <span key={i} className={`run-chip ${rerun.changed ? "changed" : "same"}`} title={rerun.changed ? "the result changed" : "same result: nothing sent"}>
+                              {runName(rerun.execution, rerun.hash)} <em>{rerun.ms.toFixed(1)} ms</em>
+                            </span>
+                          ))}
+                        </span>
+                      </li>
+                    ) : null}
+                    {entry.moves.length > 0 ? (
+                      <li>
+                        <span className="step">moved</span>
+                        <span className="chips">
+                          {entry.moves.map((move, i) => (
+                            <span key={i} className="moved"><Who actor={move.actor} /> off a shared {fn(move.hash)}: their answers to its questions changed</span>
+                          ))}
+                        </span>
+                      </li>
+                    ) : null}
+                    <li>
+                      <span className="step">sent</span>
+                      {recipients.size === 0 ? <span className="muted">nothing: no one's answer changed</span> : (
+                        <span className="chips">
+                          {[...recipients].map(([actor, delivers]) => (
+                            <span key={actor} className="recipient">
+                              <Who actor={actor} />
+                              {groupSent(delivers).map(([label, count]) => <span key={label} className="sent">{label}{count > 1 ? ` ×${count}` : ""}</span>)}
+                            </span>
+                          ))}
+                        </span>
+                      )}
+                    </li>
+                  </ol>
                 ) : null}
-                {entry.reruns.map((event, index) => {
-                  const rerun = event as Extract<InspectEvent, { type: "rerun" }>;
-                  return (
-                    <div className="step" key={`x${index}`}>
-                      <span className="label">re-ran</span>
-                      {runName(rerun.execution, rerun.hash)} · {rerun.ms.toFixed(2)} ms · {rerun.changed ? "changed" : "same result"}
-                    </div>
-                  );
-                })}
-                {entry.moves.map((event, index) => {
-                  const move = event as Extract<InspectEvent, { type: "move" }>;
-                  return (
-                    <div className="step split" key={`s${index}`}>
-                      <span className="label">moved</span>
-                      {who(move.actor)} · {fn(move.hash)} · their answers no longer match the run they were on
-                    </div>
-                  );
-                })}
-                {entry.delivers.map((event, index) => {
-                  const deliver = event as Extract<InspectEvent, { type: "deliver" }>;
-                  return (
-                    <div className="step" key={`d${index}`}>
-                      <span className="label">sent</span>
-                      → {who(deliver.actor)} · {fn(deliver.hash)} · {deliver.kind} · {deliver.bytes} B
-                    </div>
-                  );
-                })}
-              </div>
+              </article>
             );
           })}
         </div>
@@ -309,64 +434,147 @@ function Inspector() {
 
       {tab === "queries" ? (
         <div className="scroll">
+          <p className="hint">Each watched query, with its arguments. People who would get the same answer share one run; a rule that answers differently per person gives each their own.</p>
           {queries.length === 0 ? <div className="empty">No query is being watched.</div> : null}
           {queries.map((query) => {
-            const users = query.runs.flatMap((run) => Object.keys(run.actors));
+            const people = query.runs.flatMap((run) => Object.keys(run.actors));
             return (
-              <div className="run" key={`${query.hash}${JSON.stringify(query.args)}`}>
-                <div className="rhead">
-                  <b>{fn(query.hash)}</b>({JSON.stringify(query.args) === "{}" ? "" : JSON.stringify(query.args)})
+              <article className="card" key={`${query.hash}${JSON.stringify(query.args)}`}>
+                <div className="qhead">
+                  <span className="qname">{fn(query.hash)}<span className="qargs">({argsText(query.args)})</span></span>
+                  <span className="q-people">{people.map((actor) => <Who key={actor} actor={actor} />)}</span>
                 </div>
-                <div className="users">
-                  <span className="label">used by</span>
-                  {users.map((actor) => <span key={actor} className="who">{who(actor)}</span>)}
-                </div>
-                <div className="runs-note">
+                <div className={`verdict ${query.runs.length === 1 && people.length > 1 ? "shared" : ""}`}>
                   {query.runs.length === 1
-                    ? users.length > 1 ? "one run on the server, shared" : "one run on the server"
-                    : `${query.runs.length} runs on the server, one per person`}
+                    ? people.length > 1 ? `one run, shared by ${people.length}: they answer its questions alike` : "one run"
+                    : `${query.runs.length} runs: their answers to its questions differ`}
                 </div>
                 {query.runs.map((run) => (
                   <details key={run.id} className="runbox">
                     <summary>
-                      run for {Object.keys(run.actors).map(who).join(", ")} · {run.resultBytes} B · v{run.version}
+                      run for {Object.keys(run.actors).map((actor) => <Who key={actor} actor={actor} />)}
+                      <span className="muted">{run.resultBytes} B · v{run.version}</span>
                     </summary>
-                    <div className="kv top"><span>asked</span>
-                      <div>
-                        {run.asked.length === 0 ? <div className="key">nothing about the caller</div> : null}
-                        {run.asked.map((fact) => <div key={fact.question} className="key">{fact.question} → {fact.answer}</div>)}
-                      </div>
-                    </div>
-                    <div className="kv top"><span>read set</span>
-                      <div>{run.keys.map((key) => <div key={key} className="key">{key}</div>)}
-                        {run.ranges.map((range, index) => <div key={`g${index}`} className="key">{range.predicate} range</div>)}
-                      </div>
-                    </div>
+                    <div className="section-label">questions about the caller</div>
+                    {run.asked.length === 0 ? <div className="muted small">none: the answer is the same for anyone who may see it</div> : (
+                      <ul className="facts">
+                        {run.asked.map((fact) => (
+                          <li key={fact.question}>
+                            <span>{fact.question}</span>
+                            <span className={`answer ${fact.answer === "yes" ? "yes" : fact.answer === "no" ? "no" : ""}`}>{fact.answer.startsWith("$Auth_") ? who(fact.answer) : fact.answer}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <div className="section-label">wakes on a write to</div>
+                    <div className="keys">{run.keys.map((key) => <code key={key}>{key}</code>)}{run.ranges.map((range, i) => <code key={`r${i}`}>{range.predicate} in a range</code>)}</div>
                   </details>
                 ))}
-              </div>
+                {sourceOf(fn(query.hash)) ? (
+                  <details className="srcbox"><summary>source: the query function, as written</summary><Code text={sourceOf(fn(query.hash))} /></details>
+                ) : null}
+              </article>
             );
           })}
         </div>
       ) : null}
 
+      {tab === "schema" ? (
+        <div className="scroll">
+          <p className="hint">The app's models: their fields, the roles a person can hold on a row, and the rules that say which role may do what.</p>
+          {(schema?.models ?? []).filter((model) => model.name !== "$Auth").map((model) => (
+            <article className="card model" key={model.name}>
+              <div className="mhead">
+                <span className="mname">{model.exported ?? model.name}</span>
+                <span className="muted">{model.name}</span>
+              </div>
+              <table className="fields">
+                <tbody>
+                  {model.fields.map((field) => (
+                    <tr key={field.name}>
+                      <td className="fname">{field.name}</td>
+                      <td className="ftype">{field.type}{field.optional ? <span className="tag opt">optional</span> : null}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {model.roles.length > 0 ? (
+                <div className="block">
+                  <div className="section-label">roles: who you are to a row</div>
+                  {model.roles.map((role) => (
+                    <div key={role.name} className="role">
+                      <span className="rname">{role.name}</span>
+                      <span className="path" title={role.path}>
+                        {[model.name, ...role.path.split(".")].map((step, i) => (
+                          <span key={i} className="hop-wrap">
+                            {i > 0 ? <span className="arrow">→</span> : null}
+                            <span className="hop">{step}</span>
+                          </span>
+                        ))}
+                        <span className="you">is you</span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              {model.rules ? (
+                <div className="block">
+                  <div className="section-label">rules: what each role may do</div>
+                  {model.rules.callback ? <div className="muted small">a function of the row and the caller</div> : null}
+                  {(model.rules.verbs ?? []).map((verb) => (
+                    <div key={verb.verb} className="rule">
+                      <span className="verb">{verb.verb}</span>
+                      <span className="chips">{verb.terms.map((term, i) => <span key={i} className="role-pill">{term}</span>)}</span>
+                    </div>
+                  ))}
+                  {(model.rules.fields ?? []).map((field) => (
+                    <div key={field.field} className="rule">
+                      <span className="verb">{field.field}</span>
+                      <span className="chips">
+                        {field.read ? <>read by {field.read.map((term, i) => <span key={i} className="role-pill">{term}</span>)}</> : null}
+                        {field.write ? <> · written by {field.write.map((term, i) => <span key={i} className="role-pill">{term}</span>)}</> : null}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : <div className="muted small">no rules: anyone may read and write it</div>}
+              <details className="srcbox"><summary>source: the model, its roles and rules, as written</summary><Code text={model.source} /></details>
+            </article>
+          ))}
+          <h3 className="group-title">Queries and mutations</h3>
+          {(schema?.functions ?? []).map((each) => (
+            <article className="card" key={each.name}>
+              <div className="mhead">
+                <span className="mname">{each.name}</span>
+                <span className={`tag ${each.kind === "mutation" ? "mut" : "qry"}`}>{each.kind}</span>
+                <span className="muted mono">#{each.hash.slice(0, 8)}</span>
+              </div>
+              <Code text={each.source} />
+            </article>
+          ))}
+        </div>
+      ) : null}
+
       {tab === "store" ? (
         <div className="scroll">
+          <p className="hint">Everything the server holds: one triple per field of a row. The last write is highlighted.</p>
           <div className="tools">
-            <button className={order === "eav" ? "on" : ""} onClick={() => setOrder("eav")}>EAV</button>
-            <button className={order === "ave" ? "on" : ""} onClick={() => setOrder("ave")}>AVE</button>
+            <div className="seg">
+              <button className={order === "eav" ? "on" : ""} onClick={() => setOrder("eav")}>by row</button>
+              <button className={order === "ave" ? "on" : ""} onClick={() => setOrder("ave")}>by field</button>
+            </div>
             <input placeholder="filter…" value={filter} onChange={(event) => setFilter(event.target.value)} />
           </div>
           <table className="triples">
             <thead>
-              <tr>{order === "eav" ? <><th>entity</th><th>attribute</th><th>value</th></> : <><th>attribute</th><th>value</th><th>entity</th></>}</tr>
+              <tr>{order === "eav" ? <><th>row</th><th>field</th><th>value</th></> : <><th>field</th><th>value</th><th>row</th></>}</tr>
             </thead>
             <tbody>
               {triples.map((triple, index) => (
                 <tr key={index} className={fresh.has(JSON.stringify(triple)) ? "fresh" : ""}>
                   {order === "eav"
-                    ? <><td>{triple[0]}</td><td>{triple[1]}</td><td>{value(triple[2])}</td></>
-                    : <><td>{triple[1]}</td><td>{value(triple[2])}</td><td>{triple[0]}</td></>}
+                    ? <><td>{triple[0]}</td><td>{triple[1]}</td><td>{show(triple[2])}</td></>
+                    : <><td>{triple[1]}</td><td>{show(triple[2])}</td><td>{triple[0]}</td></>}
                 </tr>
               ))}
             </tbody>
@@ -376,14 +584,21 @@ function Inspector() {
 
       {tab === "connections" ? (
         <div className="scroll">
+          <p className="hint">Each open connection and what it watches. Toggle a person offline to see theirs close, and their runs let go.</p>
           {(state?.connections ?? []).map((connection) => (
-            <div className="run" key={connection.id}>
-              <div className="rhead"><b>#{connection.id}</b> {who(connection.actor)} <span className="shared">{connection.patches ? "applies patches" : "whole results"}</span></div>
-              {Object.entries(connection.watching).map(([key, count]) => {
-                const [hash, args] = key.split("\u0000");
-                return <div key={key} className="key">{fn(hash!)}({args === "{}" ? "" : args}){count > 1 ? ` ×${count}` : ""}</div>;
-              })}
-            </div>
+            <article className="card" key={connection.id}>
+              <div className="qhead">
+                <Who actor={connection.actor} />
+                <span className="muted mono">connection #{connection.id}</span>
+                <span className="tag">{connection.patches ? "applies patches" : "whole results"}</span>
+              </div>
+              <div className="keys">
+                {Object.entries(connection.watching).map(([key, count]) => {
+                  const [hash, args] = key.split("\u0000");
+                  return <code key={key}>{fn(hash!)}({args === "{}" ? "" : argsText(JSON.parse(args!))}){count > 1 ? ` ×${count}` : ""}</code>;
+                })}
+              </div>
+            </article>
           ))}
         </div>
       ) : null}
