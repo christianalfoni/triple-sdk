@@ -134,6 +134,10 @@ type Exec = {
    * writes reflects every one, and the others' re-runs can be skipped.
    */
   pending?: Map<string, Set<string>>;
+  /** The facts object it was last filed under (a worker's unchanged facts are the same object). */
+  factsSource?: CallerFacts;
+  /** The key set it was last indexed with. */
+  keysFrom?: ReadonlySet<string>;
   /**
    * Writes `#unseen` decided needed no re-run. The next re-run takes them with
    * its own: a cached find list is patched only with the writes it is given,
@@ -315,7 +319,9 @@ export class FunctionQueryHost {
       } satisfies WorkerRequest);
     });
     if (!cache) worker.postMessage({ kind: "drop", cache: handle } satisfies WorkerRequest);
-    tracePhase("run", performance.now() - began);
+    // A round trip to a worker, not a block of this thread: its own phase,
+    // so stall reports do not list it as one.
+    tracePhase("worker", performance.now() - began);
     while (this.#barrier) await this.#barrier;
     if (reply.error) throw new FnQueryError((reply.error.code as FnErrorCode | undefined) ?? "failed", reply.error.message);
     const out = reply.out!;
@@ -324,27 +330,37 @@ export class FunctionQueryHost {
     let mirror = cache ? pool.mirrors.get(cache) : undefined;
     const changesFrom = mirror?.array;
     if (out.changes && mirror) {
+      const triplesMoved = out.changes.added.length > 0 || out.changes.removed.length > 0;
+      const keysMoved = out.changes.keysAdded.length > 0 || out.changes.keysRemoved.length > 0;
       for (const triple of out.changes.removed) mirror.triples.delete(tripleKey(triple));
       for (const triple of out.changes.added) mirror.triples.set(tripleKey(triple), triple);
       for (const key of out.changes.keysRemoved) mirror.keys.delete(key);
       for (const key of out.changes.keysAdded) mirror.keys.add(key);
+      if (triplesMoved) mirror.array = [...mirror.triples.values()];
+      if (keysMoved) mirror.keysSnapshot = new Set(mirror.keys);
     } else {
-      mirror = { seq: 0, triples: new Map((out.triples ?? []).map((triple) => [tripleKey(triple), triple])), keys: new Set(out.keys ?? []), array: [] };
+      const triplesNow = new Map((out.triples ?? []).map((triple): [string, Triple] => [tripleKey(triple), triple]));
+      const keysNow = new Set(out.keys ?? []);
+      mirror = { seq: 0, triples: triplesNow, keys: keysNow, array: [...triplesNow.values()], keysSnapshot: new Set(keysNow) };
       if (cache) pool.mirrors.set(cache, mirror);
     }
     mirror.seq = out.seq;
-    mirror.array = [...mirror.triples.values()];
     const triples = mirror.array;
-    const facts = new CallerFacts();
-    const entities = this.server.built.entities as unknown as Record<string, EntityDef>;
-    for (const data of out.facts) facts.add(callerFactFrom(data, entities));
+    let facts: CallerFacts;
+    if (out.factsSame && mirror.facts) facts = mirror.facts;
+    else {
+      facts = new CallerFacts();
+      const entities = this.server.built.entities as unknown as Record<string, EntityDef>;
+      for (const data of out.facts ?? []) facts.add(callerFactFrom(data, entities));
+    }
+    mirror.facts = facts;
     return {
       result: out.result,
       resultJson: out.resultJson,
       ...(out.elements ? { elements: out.elements } : {}),
       triples,
       ...(out.changes && changesFrom ? { changes: { added: out.changes.added, removed: out.changes.removed }, changesFrom } : {}),
-      read: { keys: new Set(mirror.keys), ranges: out.read.ranges, widened: out.read.widened, ...(out.read.exact ? { exact: out.read.exact } : {}) },
+      read: { keys: mirror.keysSnapshot, ranges: out.read.ranges, widened: out.read.widened, ...(out.read.exact ? { exact: out.read.exact } : {}) },
       ...(out.hidden ? { hidden: new Set(out.hidden) } : {}),
       facts,
       version: out.version,
@@ -1019,12 +1035,16 @@ export class FunctionQueryHost {
     // its owner may see came in. Whoever answers them differently from the
     // caller it ran as is moved to a run of their own, before anyone is sent
     // this result.
-    const movers = this.#refile(exec, out.facts, actor);
+    // The same facts object it was last filed with: nothing to refile.
+    const movers = out.facts === exec.factsSource ? [] : this.#refile(exec, out.facts, actor);
+    exec.factsSource = out.facts;
     const diffedAt = profiling ? performance.now() : 0;
     // Only the keys that changed: a rename reads the same keys again, and
     // taking every key out of the index and putting it back was most of
     // what keeping the index cost.
-    this.#reindexKeys(exec, out.read.keys);
+    // The same key set as last time (a worker's unchanged keys): already indexed.
+    if (out.read.keys !== exec.keysFrom) this.#reindexKeys(exec, out.read.keys);
+    exec.keysFrom = out.read.keys;
     this.#unindexRanges(exec);
     exec.ranges = out.read.ranges;
     exec.widened = out.read.widened;
@@ -1077,7 +1097,7 @@ export class FunctionQueryHost {
             version,
             cursor: version,
             resultHash: hashResult(out.resultJson),
-            covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
+            covered: coverOf(exec),
             ...(exec.exact ? { exact: [...exec.exact] } : {}),
             reset: false,
             ...(resultChanged ? resultChange(previousJson, previousElements, out) : {}),
@@ -1157,6 +1177,8 @@ export class FunctionQueryHost {
     const keys = new Set(exec.pointKeys);
     for (const key of read.keys) keys.add(key);
     this.#reindexKeys(exec, keys);
+    // Its keys are no longer a worker reply's: the next reply re-indexes.
+    exec.keysFrom = undefined;
     const hidden = new Set(exec.hidden);
     for (const entity of written.keys()) hidden.add(entity);
     exec.hidden = hidden;
@@ -1680,6 +1702,8 @@ export class FunctionQueryHost {
       widened: out.read.widened,
       cache,
       actors: new Map([[actor, count]]),
+      factsSource: out.facts,
+      keysFrom: out.read.keys,
     };
     this.#execs.set(id, exec);
     return exec;
@@ -2123,6 +2147,13 @@ function startWorker(workerData: { path: string; module: string; limits: FnLimit
 /** Worker threads that run queries: a module exporting `app` and `queries`, and how many. */
 export type FnWorkerOptions = { count: number; module: string | URL };
 
+/**
+ * A cache's state as of the worker's last reply. What a reply leaves as it
+ * was stays the same object: the triples array, a snapshot of the keys, the
+ * facts, so a run can tell "unchanged" by identity.
+ */
+type Mirror = { seq: number; triples: Map<string, Triple>; keys: Set<string>; array: Triple[]; keysSnapshot: ReadonlySet<string>; facts?: CallerFacts };
+
 type WorkerPool = {
   workers: Worker[];
   calls: Map<number, { resolve: (result: WorkerResult) => void; reject: (error: unknown) => void }>;
@@ -2130,7 +2161,7 @@ type WorkerPool = {
   handles: WeakMap<FindCache, number>;
   handle: number;
   /** Each cache's triples and keys as of the worker's last reply for it. */
-  mirrors: WeakMap<FindCache, { seq: number; triples: Map<string, Triple>; keys: Set<string>; array: Triple[] }>;
+  mirrors: WeakMap<FindCache, Mirror>;
   dropped: FinalizationRegistry<number>;
 };
 
@@ -2162,10 +2193,24 @@ function resetMessage(exec: Exec): FnUpdateMessage {
     result: exec.result,
     reset: true,
     triples: exec.triples,
-    covered: coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened }),
+    covered: coverOf(exec),
     ...(exec.exact ? { exact: [...exec.exact] } : {}),
   };
 }
+
+/**
+ * A run's covered keys, as sent with an update: worked out once per key list
+ * (replaced, not changed, when its keys change) when it has no ranges and is
+ * not widened, the usual case; otherwise each time.
+ */
+function coverOf(exec: Exec): string[] {
+  if (exec.ranges.length > 0 || exec.widened) return coveredKeys({ keys: new Set(exec.pointKeys), ranges: exec.ranges, widened: exec.widened });
+  let cover = covers.get(exec.pointKeys);
+  if (!cover) covers.set(exec.pointKeys, (cover = coveredKeys({ keys: new Set(exec.pointKeys), ranges: [], widened: false })));
+  return cover;
+}
+
+const covers = new WeakMap<readonly string[], string[]>();
 
 /** A run's question keys, by its facts array (replaced, not changed, when a run is refiled). */
 const factKeySets = new WeakMap<readonly CallerFact[], ReadonlySet<string>>();

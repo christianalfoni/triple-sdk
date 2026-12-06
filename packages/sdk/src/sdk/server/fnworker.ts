@@ -62,7 +62,9 @@ export type WorkerResult = {
     changes?: { added: Triple[]; removed: Triple[]; keysAdded: string[]; keysRemoved: string[] };
     read: { ranges: RangeKey[]; widened: boolean; exact?: string[] };
     hidden?: string[];
-    facts: CallerFactData[];
+    /** The questions asked; absent when `factsSame`: as the last reply's for the cache. */
+    facts?: CallerFactData[];
+    factsSame?: boolean;
     version: number;
   };
 };
@@ -76,7 +78,7 @@ const storage = new SqliteStorage(data.path, { reader: true });
 /** Find caches by the number the main thread gave each run. */
 const caches = new Map<number, FindCache>();
 /** What each cache's last reply held, to send the next as changes. */
-const last = new Map<number, { seq: number; triples: Map<string, Triple>; keys: Set<string> }>();
+const last = new Map<number, { seq: number; triples: Map<string, Triple>; keys: Set<string>; factsSig: string }>();
 const MAX_CACHES = 20_000;
 
 function access(log: ReadCapture, actor: Id, facts: CallerFacts) {
@@ -128,7 +130,12 @@ async function run(request: Extract<WorkerRequest, { kind: "run" }>): Promise<Wo
     const keys = new Set(out.read.keys);
     const before = last.get(request.cache);
     const seq = (before?.seq ?? 0) + 1;
-    last.set(request.cache, { seq, triples, keys });
+    const asked = [...facts.asked.values()];
+    // Most re-runs ask the same questions and get the same answers: then they
+    // are not sent, and the main thread keeps what it has.
+    const factsSig = asked.map((fact) => `${fact.key}\u0002${fact.answer}`).join("\u0001");
+    last.set(request.cache, { seq, triples, keys, factsSig });
+    const factsSame = before !== undefined && request.base === before.seq && before.factsSig === factsSig;
     let sent: Pick<NonNullable<WorkerResult["out"]>, "triples" | "keys" | "changes">;
     if (before && request.base === before.seq) {
       const changes = { added: [] as Triple[], removed: [] as Triple[], keysAdded: [] as string[], keysRemoved: [] as string[] };
@@ -154,7 +161,7 @@ async function run(request: Extract<WorkerRequest, { kind: "run" }>): Promise<Wo
           ...(out.read.exact ? { exact: [...out.read.exact] } : {}),
         },
         ...(out.hidden ? { hidden: [...out.hidden] } : {}),
-        facts: [...facts.asked.values()].map(callerFactData),
+        ...(factsSame ? { factsSame: true } : { facts: asked.map(callerFactData) }),
         version,
       },
     };

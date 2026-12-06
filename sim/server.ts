@@ -367,7 +367,16 @@ void (async () => {
       const match = state.executions.some((run) => run.hash === hash && run.actors[connection.actor] !== undefined && argsKeyOf(run.args) === args);
       if (!match) {
         orphans++;
-        if (finalAudit.orphans.length < 10) finalAudit.orphans.push(`${connection.actor} ${names.get(hash!) ?? hash} ${args}`);
+        const name = names.get(hash!) ?? hash!;
+        if (finalAudit.orphans.length < 10) finalAudit.orphans.push(`${connection.actor} ${name} ${args}`);
+        // Its history, as for a stranded person: the log is all a later
+        // reader has when this happens once in a few runs.
+        if (orphans <= 3) {
+          console.log(`sim server: ORPHAN ${connection.actor} ${name} ${args} on connection ${connection.id}`);
+          for (const line of history.get(connection.actor) ?? []) {
+            if ((line.includes(name) && line.includes(args!)) || line.includes("connect") || line.includes("move")) console.log(`sim server:   ${line}`);
+          }
+        }
       }
     }
   }
