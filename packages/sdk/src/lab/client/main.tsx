@@ -245,6 +245,23 @@ function changesOf(commit: Commit): { entity: string; created: boolean; fields: 
   }));
 }
 
+/** A row of figures: each a value over its label, what it counts in its tooltip. */
+function Stats({ items }: { items: { label: string; value: string | number; help: string; tone?: "good" | "warn" }[] }) {
+  return (
+    <div className="stats">
+      {items.map((item) => (
+        <div key={item.label} className={`stat ${item.tone ?? ""}`} title={item.help}>
+          <b>{item.value}</b>
+          <span>{item.label}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** The run's number, from its id (`hash\0args\0number`). */
+const runNumber = (id: string) => id.split("\u0000")[2] ?? "?";
+
 /** Repeated labels once each, with how many: one per open tab of the same person. */
 function grouped(labels: string[]): string[] {
   const counts = new Map<string, number>();
@@ -368,7 +385,6 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
         {tab === "activity" ? (
           <div className="pane-scroll">
             <div className="toolbar">
-              <p className="lede">Each write, newest first, and what it set off.</p>
               <label className="check"><input type="checkbox" checked={system} onChange={(event) => setSystem(event.target.checked)} /> Show server writes</label>
             </div>
             {shown.length === 0 ? <p className="quiet">Nothing yet. Rename, close or add an issue as one of the people.</p> : null}
@@ -402,31 +418,30 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                     {entry.match ? (
                       <details className="effect">
                         <summary>
-                          <span>Woke <b>{entry.match.woke.length}</b> of {entry.match.live} runs</span>
-                          <span className="dot-sep" />
-                          <span><b>{changed}</b> changed</span>
-                          <span className="dot-sep" />
-                          {recipients.size === 0 ? <span className="quiet">nothing sent</span> : (
-                            <span className="sent-to">Sent to {[...recipients.keys()].map((actor) => (
-                              <span key={actor} className="recipient"><Who actor={actor} /></span>
-                            ))}</span>
-                          )}
-                          {entry.moves.length > 0 ? <><span className="dot-sep" /><span className="moved">{entry.moves.length} moved</span></> : null}
+                          <Stats items={[
+                            { label: "woke", value: `${entry.match.woke.length}/${entry.match.live}`, help: "runs this write woke, of all live runs: only those whose read set holds a field it changed" },
+                            { label: "changed", value: changed, help: "re-runs whose result changed", tone: changed > 0 ? "good" : undefined },
+                            { label: "updates", value: entry.delivers.length, help: "updates sent, one per connection per run" },
+                            ...(entry.moves.length > 0 ? [{ label: "moved", value: entry.moves.length, help: "people moved off a shared run: an answer about them changed", tone: "warn" as const }] : []),
+                            { label: "match", value: `${entry.match.ms.toFixed(2)} ms`, help: "time to find the runs this write woke" },
+                          ]} />
+                          <span className="sent-to">{[...recipients.keys()].map((actor) => <Who key={actor} actor={actor} />)}</span>
                         </summary>
                         <div className="effect-body">
-                          <p className="quiet">Only runs whose read set holds a field this write changed are woken, found in {entry.match.ms.toFixed(2)} ms.</p>
                           {entry.reruns.map((rerun, i) => (
                             <div key={i} className="line">
                               <span className={`mark ${rerun.changed ? "yes" : ""}`} />
                               <code>{runName(rerun.execution, rerun.hash)}</code>
-                              <span className="quiet">{rerun.changed ? "changed" : "same result, nothing sent"} · {rerun.ms.toFixed(1)} ms</span>
+                              <span className={`tag ${rerun.changed ? "good" : ""}`}>{rerun.changed ? "changed" : "same"}</span>
+                              <span className="quiet">{rerun.ms.toFixed(1)} ms</span>
                             </div>
                           ))}
                           {entry.moves.map((move, i) => (
                             <div key={`m${i}`} className="line">
                               <span className="mark move" />
                               <Who actor={move.actor} />
-                              <span className="quiet">moved off a shared {fn(move.hash)}: an answer about them changed</span>
+                              <span className="tag warn">moved</span>
+                              <span className="quiet">{fn(move.hash)}</span>
                             </div>
                           ))}
                           {[...recipients].map(([actor, delivers]) => (
@@ -448,7 +463,6 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
 
         {tab === "queries" ? (
           <div className="pane-scroll">
-            <p className="lede">The queries being watched. People who would get the same answer share one run on the server.</p>
             {queries.length === 0 ? <p className="quiet">No query is being watched.</p> : null}
             <div className="grid">
               {queries.map((query) => {
@@ -460,15 +474,26 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                       <code className="qname">{fn(query.hash)}<span>({argsText(query.args)})</span></code>
                     </div>
                     <div className="card-people">{people.map((actor) => <Who key={actor} actor={actor} />)}</div>
-                    <p className={`verdict ${shared ? "shared" : ""}`}>
-                      {shared ? `One run, shared by ${people.length}.` : query.runs.length === 1 ? "One run." : `${query.runs.length} runs: one per answer.`}
-                    </p>
+                    <Stats items={[
+                      { label: "runs", value: query.runs.length, help: "runs on the server: people who answer its questions alike share one", tone: shared ? "good" : undefined },
+                      { label: "people", value: people.length, help: "people watching it" },
+                      { label: "result", value: `${query.runs.reduce((sum, run) => sum + run.resultBytes, 0)} B`, help: "result size, all runs together" },
+                    ]} />
                     {query.runs.map((run) => (
                       <details key={run.id} className="fold">
-                        <summary>Run for {Object.keys(run.actors).map(who).join(", ")}</summary>
+                        <summary>
+                          <span className="run-id">run #{runNumber(run.id)}</span>
+                          {Object.keys(run.actors).map((actor) => <Who key={actor} actor={actor} />)}
+                        </summary>
+                        <Stats items={[
+                          { label: "questions", value: run.asked.length, help: "questions it asked about its caller: everyone on it answers them alike" },
+                          { label: "read set", value: run.keys.length + run.ranges.length, help: "keys a write is looked up in to wake it" },
+                          { label: "result", value: `${run.resultBytes} B`, help: "its result's size" },
+                          { label: "version", value: `v${run.version}`, help: "the store version it last read" },
+                        ]} />
                         {run.asked.length > 0 ? (
                           <>
-                            <h5>Asks about the caller</h5>
+                            <h5>Questions</h5>
                             <ul className="facts">
                               {run.asked.map((fact) => (
                                 <li key={fact.question}>
@@ -478,8 +503,8 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                               ))}
                             </ul>
                           </>
-                        ) : <p className="quiet">Asks nothing about the caller.</p>}
-                        <h5>Wakes on</h5>
+                        ) : null}
+                        <h5>Read set</h5>
                         <div className="keys">{run.keys.map((key) => <code key={key}>{key}</code>)}</div>
                       </details>
                     ))}
@@ -495,7 +520,6 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
 
         {tab === "schema" ? (
           <div className="pane-scroll">
-            <p className="lede">The models, the roles a person can have on a row, and what each role may do.</p>
             <div className="grid">
               {(schema?.models ?? []).filter((model) => model.name !== "$Auth").map((model) => (
                 <article className="card" key={model.name}>
@@ -577,11 +601,14 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
 
         {tab === "connections" ? (
           <div className="pane-scroll">
-            <p className="lede">Open connections and what each watches. Take someone offline to see theirs close.</p>
             <div className="grid">
               {(state?.connections ?? []).map((connection) => (
                 <article className="card" key={connection.id}>
                   <div className="card-head"><Who actor={connection.actor} /><span className="quiet">#{connection.id}</span></div>
+                  <Stats items={[
+                    { label: "watches", value: Object.values(connection.watching).reduce((sum, count) => sum + count, 0), help: "queries this connection watches" },
+                    { label: "updates as", value: connection.patches ? "patches" : "whole", help: "how it is sent changes: the rows that changed, or whole results" },
+                  ]} />
                   <div className="keys">
                     {Object.entries(connection.watching).map(([key, count]) => {
                       const [hash, args] = key.split("\u0000");

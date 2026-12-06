@@ -207,3 +207,19 @@ input { font: inherit; color: inherit; }
 .triples th { text-align: left; color: var(--faint-d); font: 600 11px var(--display); text-transform: uppercase; letter-spacing: 0.08em; padding: 6px 10px; border-bottom: 1px solid var(--line); position: sticky; top: -22px; background: var(--bg); }
 .triples td { padding: 4px 10px; border-bottom: 1px solid #1A2130; color: #C9D2E1; }
 .triples tr.fresh td { background: rgba(240, 162, 75, 0.14); color: var(--text); }
+
+/* figures */
+.stats { display: flex; flex-wrap: wrap; gap: 6px; }
+.stat { display: flex; flex-direction: column; gap: 1px; min-width: 64px; padding: 6px 10px; background: var(--card-2); border-radius: 8px; cursor: default; }
+.stat b { font: 600 15px var(--display); color: var(--text); font-variant-numeric: tabular-nums; }
+.stat span { font-size: 11px; color: var(--faint-d); text-transform: uppercase; letter-spacing: 0.06em; }
+.stat.good b { color: var(--good); }
+.stat.warn b { color: #FFD29A; }
+.effect summary { gap: 14px; }
+.effect summary::after { align-self: center; }
+.sent-to { display: inline-flex; gap: 12px; }
+.run-id { font: 600 12.5px var(--mono); color: var(--text); margin-right: 6px; }
+.fold summary { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.tag { font: 11px var(--mono); padding: 1px 7px; border-radius: 6px; background: var(--card-2); color: var(--dim); }
+.tag.good { color: var(--good); }
+.tag.warn { color: #FFD29A; }
