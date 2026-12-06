@@ -113,6 +113,8 @@ export class FunctionLive<Result> {
   #read: SealedReadSet | undefined;
   #json = "";
   #serverJson: string | undefined;
+  /** `hashResult(#serverJson)`, once worked out: the base a patch names. */
+  #serverHash: string | undefined;
   #serverResult: Result | undefined;
   #listeners = new Set<(data: Result | undefined) => void>();
   #registered = false;
@@ -208,11 +210,16 @@ export class FunctionLive<Result> {
       this.#takeServerOnly(message);
       return;
     }
+    let json: string | undefined;
     if (message.patch && message.result === undefined) {
       // The rows that changed, against the last server result. Applied and
       // checked against the result's hash; anything off, and the watch reloads
       // for the whole result.
-      const next = this.#serverJson !== undefined && hashResult(this.#serverJson) === message.patch.base
+      // The JSON and hash checked here are the ones kept: each update used to
+      // write out the whole result three times and hash it twice, most of
+      // what a client spent on a busy board.
+      if (this.#serverJson !== undefined && this.#serverHash === undefined) this.#serverHash = hashResult(this.#serverJson);
+      const next = this.#serverJson !== undefined && this.#serverHash === message.patch.base
         ? applyResultPatch(this.#serverResult, message.patch.splices)
         : undefined;
       let nextJson: string | undefined;
@@ -227,16 +234,15 @@ export class FunctionLive<Result> {
         return;
       }
       message = { ...message, result: next };
+      json = nextJson;
     }
     const coveredBefore = this.syncedKeys;
     this.#takeSync(message);
     if (message.result !== undefined) {
       this.#serverResult = message.result as Result;
-      try {
-        this.#serverJson = canonicalJson(message.result);
-      } catch {
-        this.#serverJson = undefined;
-      }
+      if (json === undefined) json = this.#canonical(message.result);
+      this.#serverJson = json;
+      this.#serverHash = message.patch ? message.resultHash : undefined;
     }
     // Same read set and no optimistic write: the server already computed the
     // result. Painting it skips another walk of every row in the list.
@@ -249,7 +255,7 @@ export class FunctionLive<Result> {
       if (message.result !== undefined) {
         this.status = "confirmed";
         this.error = undefined;
-        this.#assign(message.result as Result, true);
+        this.#assign(message.result as Result, true, json);
       }
       return;
     }
@@ -266,7 +272,7 @@ export class FunctionLive<Result> {
         this.#host.reindex(this, read);
         this.status = "confirmed";
         this.error = undefined;
-        this.#assign(message.result as Result, true);
+        this.#assign(message.result as Result, true, json);
         return;
       }
     }
@@ -361,6 +367,7 @@ export class FunctionLive<Result> {
       this.#takeSync(response);
       this.#serverResult = response.result as Result;
       this.#serverJson = canonicalJson(response.result);
+      this.#serverHash = undefined;
       // The triples are stored either way. With nothing pending that touches
       // this read set, the server result is already the answer: index the
       // covered keys and paint it. A later update does the same when the cover
@@ -496,24 +503,27 @@ export class FunctionLive<Result> {
     this.#read = undefined;
     this.#host.reindex(this, undefined);
     this.#serverResult = message.result as Result;
-    try {
-      this.#serverJson = canonicalJson(message.result);
-    } catch {
-      this.#serverJson = undefined;
-    }
+    const json = message.result === undefined ? undefined : this.#canonical(message.result);
+    this.#serverJson = json;
+    this.#serverHash = undefined;
     this.status = "confirmed";
     this.error = undefined;
-    this.#assign(message.result as Result, false);
+    this.#assign(message.result as Result, false, json);
     this.#emit();
   }
 
-  #assign(result: Result, emit: boolean): void {
-    let json: string;
+  /** `canonicalJson`, or undefined for a result it cannot write out. */
+  #canonical(value: unknown): string | undefined {
     try {
-      json = canonicalJson(result);
+      return canonicalJson(value);
     } catch {
-      json = "";
+      return undefined;
     }
+  }
+
+  /** `known`: the result's `canonicalJson`, when the caller already has it. */
+  #assign(result: Result, emit: boolean, known?: string): void {
+    const json = known ?? this.#canonical(result) ?? "";
     const changed = json !== this.#json;
     this.data = result;
     this.#json = json;

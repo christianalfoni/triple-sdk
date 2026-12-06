@@ -898,13 +898,14 @@ export class TripleClient {
     }
     if (patch.reset || patch.triples) {
       const next = patch.triples ?? [];
-      const prevKeys = new Set(live.facts.map((triple) => tripleKey(triple)));
-      const nextKeys = new Set(next.map((triple) => tripleKey(triple)));
-      this.#releaseFacts(
-        live.facts.filter((triple) => !nextKeys.has(tripleKey(triple))),
-        false,
-      );
-      this.#holdFacts(next.filter((triple) => !prevKeys.has(tripleKey(triple))));
+      const prevKeys = factIndexes.get(live.facts) ?? indexFacts(live.facts);
+      const nextKeys = indexFacts(next);
+      const release: Triple[] = [];
+      for (const [key, triple] of prevKeys) if (!nextKeys.has(key)) release.push(triple);
+      this.#releaseFacts(release, false);
+      const hold: Triple[] = [];
+      for (const [key, triple] of nextKeys) if (!prevKeys.has(key)) hold.push(triple);
+      this.#holdFacts(hold);
       live.facts = next;
     } else {
       const diff = diffFacts(live.facts, patch.added ?? [], patch.removed ?? []);
@@ -1404,31 +1405,44 @@ export class Room<S = unknown> {
   }
 }
 
+/**
+ * Each facts array's facts by key. An update diffed every fact the watch held,
+ * writing out each one's key, though it changes a few: on a busy board, a
+ * large share of what a client spent. An array's index moves to the next one.
+ */
+const factIndexes = new WeakMap<Triple[], Map<string, Triple>>();
+
+function indexFacts(facts: Triple[]): Map<string, Triple> {
+  const index = new Map<string, Triple>();
+  for (const triple of facts) index.set(tripleKey(triple), triple);
+  factIndexes.set(facts, index);
+  return index;
+}
+
 function diffFacts(
   current: Triple[],
   added: Triple[],
   removed: Triple[],
 ): { next: Triple[]; hold: Triple[]; release: Triple[] } {
-  const drop = new Set(removed.map((triple) => tripleKey(triple)));
-  const next: Triple[] = [];
+  const index = factIndexes.get(current) ?? indexFacts(current);
+  factIndexes.delete(current);
   const release: Triple[] = [];
-  const have = new Set<string>();
-  for (const triple of current) {
+  for (const triple of removed) {
     const key = tripleKey(triple);
-    if (drop.has(key)) release.push(triple);
-    else {
-      next.push(triple);
-      have.add(key);
-    }
+    const had = index.get(key);
+    if (had === undefined) continue;
+    index.delete(key);
+    release.push(had);
   }
   const hold: Triple[] = [];
   for (const triple of added) {
     const key = tripleKey(triple);
-    if (have.has(key)) continue;
-    have.add(key);
-    next.push(triple);
+    if (index.has(key)) continue;
+    index.set(key, triple);
     hold.push(triple);
   }
+  const next = [...index.values()];
+  factIndexes.set(next, index);
   return { next, hold, release };
 }
 
