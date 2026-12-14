@@ -91,7 +91,10 @@ function UserPane({ person }: { person: Person }) {
   const [draft, setDraft] = useState("");
   const [renaming, setRenaming] = useState<{ id: string; title: string } | undefined>();
   const [error, setError] = useState<string | undefined>();
+  const [view, setView] = useState<"team" | "mine">("team");
 
+  // Both lists are watched here, above the tabs, whichever tab is showing:
+  // switching tabs shows a result the client already has, so it is instant.
   const team = useLive<{ _id: string; title: string; owner: { name: string } | null }[]>(
     () => client.watch(teamIssues, { team: { _id: person.team } }) as never,
     [client],
@@ -128,8 +131,18 @@ function UserPane({ person }: { person: Person }) {
 
       {error ? <div className="error" onClick={() => setError(undefined)}>{error}</div> : null}
 
+      <nav className="ptabs" role="tablist">
+        {([["team", "Team", team], ["mine", "Mine", mine]] as const).map(([id, label, live]) => (
+          <button key={id} role="tab" aria-selected={view === id} className={view === id ? "on" : ""} onClick={() => setView(id)}>
+            {label}
+            <span className="count">{live.data?.length ?? "–"}</span>
+            <Status status={live.status} />
+          </button>
+        ))}
+      </nav>
+
+      {view === "team" ? (
       <section>
-        <h4>Team <Status status={team.status} /></h4>
         <ul className="issues">
           {(team.data ?? []).map((issue) => (
             <li key={issue._id} className={selected === issue._id ? "sel" : ""} onClick={() => pick(issue._id)}>
@@ -165,9 +178,8 @@ function UserPane({ person }: { person: Person }) {
           <input className="add" placeholder="Add an issue" value={draft} onChange={(event) => setDraft(event.target.value)} />
         </form>
       </section>
-
+      ) : (
       <section>
-        <h4>Mine <Status status={mine.status} /></h4>
         <ul className="issues">
           {(mine.data ?? []).map((issue) => (
             <li key={issue._id} className={`${issue.status === "done" ? "done" : ""} ${selected === issue._id ? "sel" : ""}`} onClick={() => pick(issue._id)}>
@@ -181,7 +193,9 @@ function UserPane({ person }: { person: Person }) {
             </li>
           ))}
         </ul>
+        {mine.data?.length === 0 ? <p className="quiet">No issues assigned to {person.name}.</p> : null}
       </section>
+      )}
 
       {selected ? (
         <section className="detail">

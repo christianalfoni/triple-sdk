@@ -45,6 +45,13 @@ input { font: inherit; color: inherit; }
 .switch.on span { background: var(--ok); }
 
 .pane section { display: flex; flex-direction: column; gap: 8px; }
+.ptabs { display: flex; gap: 2px; border-bottom: 1px solid var(--rule); margin-bottom: -4px; }
+.ptabs button { display: inline-flex; align-items: center; gap: 8px; background: transparent; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; padding: 6px 10px 8px; font: 600 12px var(--display); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); cursor: pointer; }
+.ptabs button:hover { color: var(--ink); }
+.ptabs button.on { color: var(--ink); border-bottom-color: var(--c); }
+.ptabs .count { font: 500 11.5px var(--mono); letter-spacing: 0; color: var(--faint); }
+.ptabs button.on .count { color: var(--muted); }
+.ptabs .status { font-size: 0; gap: 0; }
 .pane h4 { margin: 0; font: 600 12px var(--display); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); display: flex; align-items: center; gap: 8px; }
 
 .status { display: inline-flex; align-items: center; gap: 6px; text-transform: none; letter-spacing: 0; font: 400 11.5px var(--mono); }
