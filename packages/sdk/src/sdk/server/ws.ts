@@ -39,7 +39,7 @@ const defaultLimits: SocketLimits = { holdBytes: 256 * 1024, closeBytes: 8 * 102
 export type SocketStats = { held: number; replaced: number; closed: number };
 
 export type TripleSocket = {
-  actor: Id;
+  actorId: Id;
   send: SocketSend;
   close: () => void;
 };
@@ -78,11 +78,11 @@ export function encodeServerText(text: string): Buffer {
 }
 
 /**
- * Listen on `port`. Each connection is `GET /api/ws?actor=...` upgraded to a
+ * Listen on `port`. Each connection is `GET /api/ws?actorId=...` upgraded to a
  * WebSocket. The actor query is the bench's stand-in for the header the HTTP
  * binding uses: the transport authenticated the socket. After that check,
- * `server.auth.upsert(actor, fields)` writes the auth row from the verified
- * token. A client transact or mutate that touches `$auth` is rejected.
+ * `server.actor.upsert(actorId, fields)` writes the actor row from the verified
+ * token. A client transact or mutate that touches `$actor` is rejected.
  *
  * Client text frames:
  *   {"op":"subscribe"}
@@ -139,9 +139,9 @@ export function listenTripleSockets(
       socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
       return;
     }
-    const actor = url.searchParams.get("actor");
+    const actorId = url.searchParams.get("actorId");
     const key = req.headers["sec-websocket-key"];
-    if (!actor || typeof key !== "string") {
+    if (!actorId || typeof key !== "string") {
       socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
       return;
     }
@@ -155,7 +155,7 @@ export function listenTripleSockets(
     const send: SocketSend = (message, encoded, whole) => write(socket, message, encoded, whole);
     const parser = createParser(
       (text) => {
-        void onClient(server, actor, text, send, (stop) => {
+        void onClient(server, actorId, text, send, (stop) => {
           unsubscribe = stop;
         });
       },
@@ -285,7 +285,7 @@ export function listenTripleSockets(
 
 async function onClient(
   server: TripleServer,
-  actor: Id,
+  actorId: Id,
   text: string,
   send: SocketSend,
   setStop: (stop: () => void) => void,
@@ -298,27 +298,27 @@ async function onClient(
   }
   try {
     if (message.op === "subscribe") {
-      const stop = server.subscribe(actor, send);
+      const stop = server.subscribe(actorId, send);
       setStop(stop);
       return;
     }
     if (message.op === "fn") {
       const body = message.body as FnRequestMessage;
-      const result = body.watch ? await server.functions.watch(body, actor, send) : await server.functions.run(body, actor);
+      const result = body.watch ? await server.functions.watch(body, actorId, send) : await server.functions.run(body, actorId);
       send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
       return;
     }
     if (message.op === "unwatch") {
-      server.functions.unwatch(message.body as FnUnwatchMessage, actor, send);
+      server.functions.unwatch(message.body as FnUnwatchMessage, actorId, send);
       return;
     }
     if (message.op === "transact") {
-      const result = await server.transactJoined(message.body as TransactMessage, actor);
+      const result = await server.transactJoined(message.body as TransactMessage, actorId);
       send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
       return;
     }
     if (message.op === "mutate") {
-      const result = await server.mutations.run(message.body as MutateMessage, actor);
+      const result = await server.mutations.run(message.body as MutateMessage, actorId);
       send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
     }
   } catch (cause) {

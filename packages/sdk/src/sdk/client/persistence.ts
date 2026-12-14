@@ -24,7 +24,7 @@ export type PersistedOutboxEntry = {
 export type PersistedSnapshot = {
   schema: string;
   /** Who the cache was filled for. A different caller does not inherit it. */
-  auth?: string;
+  actor?: string;
   epoch?: number;
   triples: Triple[];
   outbox: PersistedOutboxEntry[];
@@ -39,7 +39,7 @@ export type PersistedSnapshot = {
  * change that then puts back the triples that still validate).
  */
 export type PersistenceBatch = {
-  meta: { schema: string; auth?: string; epoch?: number };
+  meta: { schema: string; actor?: string; epoch?: number };
   putTriples: Triple[];
   deleteTripleKeys: string[];
   outbox?: PersistedOutboxEntry[];
@@ -55,7 +55,7 @@ export interface ClientPersistence {
 
 type MemoryState = {
   schema: string;
-  auth?: string;
+  actor?: string;
   epoch?: number;
   triples: Map<string, Triple>;
   outbox: PersistedOutboxEntry[];
@@ -75,7 +75,7 @@ export type MemoryPersistence = ClientPersistence & {
 function cloneSnapshot(state: MemoryState): PersistedSnapshot {
   return {
     schema: state.schema,
-    ...(state.auth !== undefined ? { auth: state.auth } : {}),
+    ...(state.actor !== undefined ? { actor: state.actor } : {}),
     ...(state.epoch !== undefined ? { epoch: state.epoch } : {}),
     triples: [...state.triples.values()].map((triple) => structuredClone(triple)),
     outbox: structuredClone(state.outbox),
@@ -87,7 +87,7 @@ function cloneSnapshot(state: MemoryState): PersistedSnapshot {
 function stateFromSnapshot(snapshot: PersistedSnapshot): MemoryState {
   return {
     schema: snapshot.schema,
-    ...(snapshot.auth !== undefined ? { auth: snapshot.auth } : {}),
+    ...(snapshot.actor !== undefined ? { actor: snapshot.actor } : {}),
     ...(snapshot.epoch !== undefined ? { epoch: snapshot.epoch } : {}),
     triples: new Map(snapshot.triples.map((triple) => [tripleKey(triple), structuredClone(triple)])),
     outbox: structuredClone(snapshot.outbox),
@@ -115,8 +115,8 @@ export function memoryPersistence(initial?: PersistedSnapshot | null): MemoryPer
       };
       if (batch.meta.epoch !== undefined) next.epoch = batch.meta.epoch;
       else delete next.epoch;
-      if (batch.meta.auth !== undefined) next.auth = batch.meta.auth;
-      else delete next.auth;
+      if (batch.meta.actor !== undefined) next.actor = batch.meta.actor;
+      else delete next.actor;
       next.schema = batch.meta.schema;
       if (batch.replaceTriples) next.triples.clear();
       for (const key of batch.deleteTripleKeys) next.triples.delete(key);
@@ -137,7 +137,7 @@ export function memoryPersistence(initial?: PersistedSnapshot | null): MemoryPer
 
 const STORES = ["triples", "meta", "outbox", "cursors", "covered"] as const;
 
-type MetaRecord = { schema: string; epoch?: number; auth?: string };
+type MetaRecord = { schema: string; epoch?: number; actor?: string };
 
 function transactionDone(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -201,7 +201,7 @@ export function indexedDbPersistence(options?: { name?: string }): ClientPersist
       const covered = (coveredReq.result as IDBValidKey[]).filter((key): key is string => typeof key === "string");
       return {
         schema: meta.schema,
-        ...(typeof meta.auth === "string" ? { auth: meta.auth } : {}),
+        ...(typeof meta.actor === "string" ? { actor: meta.actor } : {}),
         ...(meta.epoch !== undefined ? { epoch: meta.epoch } : {}),
         triples,
         outbox,
@@ -220,7 +220,7 @@ export function indexedDbPersistence(options?: { name?: string }): ClientPersist
       for (const triple of batch.putTriples) triples.put(triple, tripleKey(triple));
       const meta: MetaRecord = { schema: batch.meta.schema };
       if (batch.meta.epoch !== undefined) meta.epoch = batch.meta.epoch;
-      if (batch.meta.auth !== undefined) meta.auth = batch.meta.auth;
+      if (batch.meta.actor !== undefined) meta.actor = batch.meta.actor;
       tx.objectStore("meta").put(meta, "meta");
       if (batch.outbox) tx.objectStore("outbox").put(batch.outbox, "outbox");
       if (batch.cursors) {

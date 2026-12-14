@@ -9,9 +9,9 @@ import "../sdk/shared/fnquery.ts";
 import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 
-const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
 
-export const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") }).rules({ read: [{ where: {} }] });
+export const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: [{ where: {} }] });
 
 // Team and Member refer to each other, so each side is typed explicitly.
 type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
@@ -21,7 +21,7 @@ type MemberFields = {
 };
 /** A team: its members may see it; only an admin may change it. */
 export const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") })
-  .roles({ member: ["members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
+  .roles({ member: ["members.user.actor", "=", "$actor"], admin: ["$actor.isAdmin", "=", true] })
   .rules({
     read: ["member", "admin"],
     create: ["admin"],
@@ -30,7 +30,7 @@ export const Team: TeamFields = AppSchema.from({ name: Schema.string(), members:
   });
 /** Someone on a team: their teammates may see it; an admin adds people, and anyone may leave. */
 export const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) })
-  .roles({ self: ["user.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
+  .roles({ self: ["user.actor", "=", "$actor"], teammate: ["team.members.user.actor", "=", "$actor"], admin: ["$actor.isAdmin", "=", true] })
   .rules({
     read: ["teammate", "admin"],
     create: ["admin"],
@@ -45,7 +45,7 @@ export const Issue = AppSchema.from({
   owner: Schema.ref(User),
   team: Schema.ref(Team),
 })
-  .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"] })
+  .roles({ owner: ["owner.actor", "=", "$actor"], teammate: ["team.members.user.actor", "=", "$actor"] })
   .rules({
     read: ["owner", "teammate"],
     update: ["owner", "teammate"],
@@ -62,8 +62,8 @@ export const teamIssues = app.query(async (db, _ctx, { team }: { team: Ref<typeo
 );
 
 /** The caller's own issues, with their notes, which only the owner may read: an answer per person. */
-export const myIssues = app.query(async (db, { auth }) =>
-  db.issues.where({ owner: { auth } }).select({ title: true, status: true, notes: true }),
+export const myIssues = app.query(async (db, { actor }) =>
+  db.issues.where({ owner: { actor } }).select({ title: true, status: true, notes: true }),
 );
 
 /** One issue. Teammates looking at the same issue share one run. */

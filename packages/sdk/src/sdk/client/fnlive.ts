@@ -45,7 +45,7 @@ const RETRY_MS = 50;
 export type FnLiveHost = {
   schema: BuiltSchema;
   schemaHash: string;
-  actor?: string;
+  actorId?: string;
   /** False until the persisted cache has been read. */
   booted(): boolean;
   whenReady(): Promise<void>;
@@ -459,7 +459,7 @@ export class FunctionLive<Result> {
         args: this.args,
         store: this.#host.view(),
         schema: this.#host.schema,
-        actor: this.#host.actor,
+        actorId: this.#host.actorId,
         limits: resolveFnLimits({ maxKeys: Number.MAX_SAFE_INTEGER }),
         widen: false,
         knows: (key) => this.#host.knows(key),

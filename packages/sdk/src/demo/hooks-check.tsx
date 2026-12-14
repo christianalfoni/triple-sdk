@@ -22,7 +22,7 @@ const { TripleClient } = await import("../sdk/client/client.ts");
 const { createHooks } = await import("../sdk/client/react.ts");
 const { defineRegistry } = await import("../sdk/shared/fnquery.ts");
 const { Transaction } = await import("../sdk/shared/transaction.ts");
-const { app, Todo, User, DEMO_AUTH, DEMO_USER } = await import("./shared/schema.ts");
+const { app, Todo, User, DEMO_ACTOR, DEMO_USER } = await import("./shared/schema.ts");
 type Transport = import("../sdk/client/transport.ts").Transport;
 
 // Ordered by text so the rendered list is stable.
@@ -39,9 +39,9 @@ const server = new TripleServer({
   queries: defineRegistry({ [mine.hash]: mine }),
 });
 const seed = new Transaction(server.schema, server.storage);
-seed.edit(app.$auth, DEMO_AUTH).email = "christian@demo.test";
+seed.edit(app.$actor, DEMO_ACTOR).email = "christian@demo.test";
 seed.edit(User, DEMO_USER).name = "Christian";
-seed.edit(User, DEMO_USER).auth = { _id: DEMO_AUTH };
+seed.edit(User, DEMO_USER).actor = { _id: DEMO_ACTOR };
 seed.edit(Todo, "todo_h1").text = "hook it up";
 seed.edit(Todo, "todo_h1").completed = false;
 seed.edit(Todo, "todo_h1").owner = { _id: DEMO_USER };
@@ -51,15 +51,15 @@ seed.edit(Todo, "todo_h2").owner = { _id: DEMO_USER };
 server.commit(seed);
 
 const transport: Transport = {
-  transact: async (message) => server.transact(message, DEMO_AUTH),
+  transact: async (message) => server.transact(message, DEMO_ACTOR),
   broadcast: async () => {},
   fn: async (message) =>
-    message.watch ? server.functions.watch(message, DEMO_AUTH) : server.functions.run(message, DEMO_AUTH),
-  fnUnwatch: async (message) => server.functions.unwatch(message, DEMO_AUTH),
-  stream: (onMessage) => server.subscribe(DEMO_AUTH, onMessage),
+    message.watch ? server.functions.watch(message, DEMO_ACTOR) : server.functions.run(message, DEMO_ACTOR),
+  fnUnwatch: async (message) => server.functions.unwatch(message, DEMO_ACTOR),
+  stream: (onMessage) => server.subscribe(DEMO_ACTOR, onMessage),
 };
 // A short grace, so step 4 sees the drop without waiting long.
-const client = new TripleClient({ app, transport, auth: DEMO_AUTH, fnGraceMs: 20 });
+const client = new TripleClient({ app, transport, actor: DEMO_ACTOR, fnGraceMs: 20 });
 client.connect();
 const { useQuery } = createHooks(client);
 

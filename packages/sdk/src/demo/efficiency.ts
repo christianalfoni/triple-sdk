@@ -18,12 +18,12 @@ function check(label: string, ok: boolean, detail?: string): void {
 }
 
 /**
- * Issues a teammate reads and only the owner edits, with an auth field
+ * Issues a teammate reads and only the owner edits, with an actor field
  * (`email`) no role uses.
  */
 function teamApp() {
-  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean(), email: Schema.string().optional() } });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
+  const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean(), email: Schema.string().optional() } });
+  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = {
     team: FieldBuilder<"ref", false, false, TeamFields>;
@@ -38,7 +38,7 @@ function teamApp() {
     user: Schema.ref(User),
   });
   const Issue = AppSchema.from({ title: Schema.string(), owner: Schema.ref(User), team: Schema.ref(Team) })
-    .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"] })
+    .roles({ owner: ["owner.actor", "=", "$actor"], teammate: ["team.members.user.actor", "=", "$actor"] })
     .rules({ read: ["teammate"], update: ["owner"] });
   const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
   const titles = app.query(async (db, _ctx, args: { team: Ref<typeof Team> }) =>
@@ -47,10 +47,10 @@ function teamApp() {
   const server = new TripleServer({ app, queries: defineRegistry({ [titles.hash]: titles }) });
   const seed = server.transaction();
   for (const name of ["ada", "bea", "cy"]) {
-    seed.edit(app.$auth, `$auth_${name}`).isAdmin = false;
-    seed.edit(app.$auth, `$auth_${name}`).email = `${name}@example.com`;
+    seed.edit(app.$actor, `$actor_${name}`).isAdmin = false;
+    seed.edit(app.$actor, `$actor_${name}`).email = `${name}@example.com`;
     seed.edit(User, `user_${name}`).name = name;
-    seed.edit(User, `user_${name}`).auth = { _id: `$auth_${name}` };
+    seed.edit(User, `user_${name}`).actor = { _id: `$actor_${name}` };
     seed.edit(Member, `member_${name}`).team = { _id: "team_1" };
     seed.edit(Member, `member_${name}`).user = { _id: `user_${name}` };
   }
@@ -60,10 +60,10 @@ function teamApp() {
   issue.owner = { _id: "user_ada" };
   issue.team = { _id: "team_1" };
   server.commit(seed);
-  const watch = (actor: string) =>
+  const watch = (actorId: string) =>
     server.functions.watch(
       { kind: "fn", schema: app.schema.hash, hash: titles.hash, args: { team: { _id: "team_1" } }, watch: true },
-      actor,
+      actorId,
     );
   return { app, server, Issue, watch };
 }
@@ -75,7 +75,7 @@ function teamApp() {
  */
 async function testWriteOnlyRoles(): Promise<void> {
   const { server, Issue, watch } = teamApp();
-  await watch("$auth_bea");
+  await watch("$actor_bea");
   server.functions.resetStats();
   const tx = server.transaction();
   tx.edit(Issue, "issue_1").owner = { _id: "user_cy" };
@@ -85,20 +85,20 @@ async function testWriteOnlyRoles(): Promise<void> {
 }
 
 /**
- * Callers share a run when their roles resolve the same. An auth field no role
+ * Callers share a run when their roles resolve the same. An actor field no role
  * reads (`email`) is not part of that, so two teammates with different emails
  * are one execution.
  */
-async function testUnusedAuthFields(): Promise<void> {
+async function testUnusedActorFields(): Promise<void> {
   const { server, Issue, watch } = teamApp();
-  await watch("$auth_bea");
-  await watch("$auth_cy");
+  await watch("$actor_bea");
+  await watch("$actor_cy");
   server.functions.resetStats();
   const tx = server.transaction();
   tx.edit(Issue, "issue_1").title = "Fix login timeout";
   server.commit(tx);
   await server.functions.idle();
-  check("an auth field no role reads does not split the run", server.functions.stats.runs === 1, `${server.functions.stats.runs} re-runs for one write`);
+  check("an actor field no role reads does not split the run", server.functions.stats.runs === 1, `${server.functions.stats.runs} re-runs for one write`);
 }
 
 /**
@@ -271,7 +271,7 @@ async function testUpdatesFirst(): Promise<void> {
 export async function testEfficiency(): Promise<void> {
   console.log("efficiency");
   await testWriteOnlyRoles();
-  await testUnusedAuthFields();
+  await testUnusedActorFields();
   await testWidenedCoverage();
   await testSelectedPrefetch();
   await testRunsYield();

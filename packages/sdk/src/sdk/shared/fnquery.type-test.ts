@@ -23,8 +23,8 @@ const Issue = AppSchema.from({
 
 const app = AppSchema.build({ user: User, issue: Issue });
 
-const openForMe = app.query(async (db, { auth }) => {
-  const open = await db.issues.where({ owner: auth?._id, status: Query.not("done") }).select({ title: true });
+const openForMe = app.query(async (db, { actor }) => {
+  const open = await db.issues.where({ owner: actor?._id, status: Query.not("done") }).select({ title: true });
   return open.map((issue) => ({ title: issue.title }));
 });
 
@@ -45,7 +45,7 @@ type _pickedNote = Expect<Equal<Picked["note"], string | undefined>>;
 export type _selectAnchors = [_labels, _pickedNote];
 
 // A caller id is a string. The read coerces it to `{ id }` on a ref field.
-app.query(async (db, { auth }) => db.issues.where({ owner: auth?._id }));
+app.query(async (db, { actor }) => db.issues.where({ owner: actor?._id }));
 
 // A nested object walks the ref and filters the target by its fields.
 app.query(async (db) => db.issues.where({ owner: { name: "Ada" } }));

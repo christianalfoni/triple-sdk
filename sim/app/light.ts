@@ -42,8 +42,8 @@ function nonce(): string {
   return hex;
 }
 
-export function startLightClient(options: { url: string; actor: string }): ClientApp {
-  const url = `${options.url}?actor=${encodeURIComponent(options.actor)}`;
+export function startLightClient(options: { url: string; actorId: string }): ClientApp {
+  const url = `${options.url}?actorId=${encodeURIComponent(options.actorId)}`;
   const slots = new Map<string, Watch>();
   const byKey = new Map<string, Watch>();
   const calls = new Map<number, Call>();
@@ -199,7 +199,7 @@ export function startLightClient(options: { url: string; actor: string }): Clien
   }
 
   function mutate(query: { hash: string }, args: Record<string, unknown>): Promise<unknown> {
-    const mutationId = `${options.actor}-${nonces++}`;
+    const mutationId = `${options.actorId}-${nonces++}`;
     return send(
       "mutate",
       {

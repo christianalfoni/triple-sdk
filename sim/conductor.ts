@@ -58,7 +58,7 @@ type ServerReport = {
     sharing: { watches: number; runs: number; groups: number; twins: number; alike: number };
   }[];
   finalAudit?: { orphanCount: number; strandedCount: number };
-  audit: { checked: number; skipped: number; mismatches: { execution: string; hash: string; args: unknown; actor: string; problem: string; shared: string; fresh: string }[] };
+  audit: { checked: number; skipped: number; mismatches: { execution: string; hash: string; args: unknown; actorId: string; problem: string; shared: string; fresh: string }[] };
 };
 type GenReport = {
   clients: number;
@@ -280,7 +280,7 @@ function finish(problem?: string): void {
     lines.push(`Twins (a run that asked and answered the same as another, which should not exist): at most ${twins} at once. Groups where two runs not asking "who I am" held the same result (a question asked that may not have been needed): at most ${alike} at once.`, "");
     lines.push(`Audit: ${server.audit.checked} shared runs recomputed from scratch for one of their callers, ${server.audit.skipped} skipped mid-update, ${server.audit.mismatches.length} mismatches.`, "");
     for (const mismatch of server.audit.mismatches.slice(0, 5)) {
-      lines.push("```", `${mismatch.problem}: ${mismatch.hash.slice(0, 8)} ${JSON.stringify(mismatch.args)} for ${mismatch.actor}`, `shared: ${mismatch.shared}`, `fresh:  ${mismatch.fresh}`, "```");
+      lines.push("```", `${mismatch.problem}: ${mismatch.hash.slice(0, 8)} ${JSON.stringify(mismatch.args)} for ${mismatch.actorId}`, `shared: ${mismatch.shared}`, `fresh:  ${mismatch.fresh}`, "```");
     }
   }
 

@@ -73,16 +73,16 @@ export type TripleClientOptions = {
   /** How long an unwatched triple stays before it is dropped. Default 200ms. */
   fnGraceMs?: number;
   /**
-   * The signed-in caller's auth id, the `_id` a query sees as `auth._id`.
-   * Local runs read the auth row through it, and the device cache is tied to
+   * The signed-in caller's actor id, the `_id` a query sees as `actor._id`.
+   * Local runs read the actor row through it, and the device cache is tied to
    * it. The server does not trust this. It uses the connection.
    */
-  auth?: Id;
+  actor?: Id;
 };
 
 /**
  * The client does not tell the server who it is. The server derives that from
- * the authenticated connection (SPEC §7.4). `actor` is only for local runs.
+ * the authenticated connection (SPEC §7.4). `actorId` is only for local runs.
  */
 export class TripleClient {
   /** The flat predicate map. The triple layer speaks predicates, not entities. */
@@ -108,7 +108,7 @@ export class TripleClient {
   #mutationCounter = 0;
   #disconnect?: () => void;
   #epoch?: number;
-  #ephemeralListeners = new Set<(auth: Id, payload: unknown) => void>();
+  #ephemeralListeners = new Set<(actor: Id, payload: unknown) => void>();
   #presenceListeners = new Set<(online: Id[]) => void>();
   #syncListeners = new Set<(status: TripleClient["syncStatus"]) => void>();
   #collab = new Map<string, CollabText>();
@@ -139,7 +139,7 @@ export class TripleClient {
   #flushTimer?: ReturnType<typeof setTimeout>;
   #fnLives = new Set<FunctionLive<any>>();
   #fnGraceMs: number;
-  #actor?: Id;
+  #actorId?: Id;
   /** triple key → holders. Count 0 is inside the grace window. */
   #factRefs = new Map<string, { triple: Triple; count: number; timer?: ReturnType<typeof setTimeout> }>();
   #covered = new Set<string>();
@@ -185,7 +185,7 @@ export class TripleClient {
     this.#transport = options.transport;
     this.#persistence = options.persistence;
     this.#fnGraceMs = options.fnGraceMs ?? 200;
-    this.#actor = options.auth;
+    this.#actorId = options.actor;
     this.ready = new Promise((resolve) => {
       this.#resolveReady = resolve;
     });
@@ -213,7 +213,7 @@ export class TripleClient {
   #install(saved: PersistedSnapshot): void {
     // A cache saved before owners were recorded has none; it carries over once
     // and is stamped with this caller on the next flush.
-    if (saved.auth !== undefined && saved.auth !== this.#actor) {
+    if (saved.actor !== undefined && saved.actor !== this.#actorId) {
       // Filled for someone else: their rows are not ours to show, and their
       // unsent writes must not go out on our connection. Start empty.
       for (const entry of saved.outbox) {
@@ -340,7 +340,7 @@ export class TripleClient {
     const batch: PersistenceBatch = {
       meta: {
         schema: this.#schemaHash,
-        ...(this.#actor !== undefined ? { auth: this.#actor } : {}),
+        ...(this.#actorId !== undefined ? { actor: this.#actorId } : {}),
         ...(this.#epoch !== undefined ? { epoch: this.#epoch } : {}),
       },
       putTriples,
@@ -602,7 +602,7 @@ export class TripleClient {
   }
 
   /** Ephemeral payloads from other clients (and echoes of our own). */
-  onEphemeral(listener: (auth: Id, payload: unknown) => void): () => void {
+  onEphemeral(listener: (actor: Id, payload: unknown) => void): () => void {
     this.#ephemeralListeners.add(listener);
     return () => this.#ephemeralListeners.delete(listener);
   }
@@ -615,7 +615,7 @@ export class TripleClient {
 
   #onStream(message: StreamMessage): void {
     if (message.kind === "ephemeral") {
-      for (const listener of this.#ephemeralListeners) listener(message.auth, message.payload);
+      for (const listener of this.#ephemeralListeners) listener(message.actor, message.payload);
       return;
     }
     if (message.kind === "presence") {
@@ -756,7 +756,7 @@ export class TripleClient {
     return {
       schema: this.#app,
       schemaHash: this.#schemaHash,
-      actor: this.#actor,
+      actorId: this.#actorId,
       booted: () => this.#booted,
       whenReady: () => this.ready,
       view: () => this.#view(),
@@ -1081,18 +1081,18 @@ export class TripleClient {
     // means "do not paint it first". The write still goes to the server,
     // which decides.
     let paint = true;
-    const run = (actor: Id | undefined) =>
+    const run = (actorId: Id | undefined) =>
       executeMutation({
         mutation: fn as AnyFunctionMutation,
         args,
         store: this.#view(),
         schema: this.#app,
         seed,
-        ...(actor !== undefined ? { actor } : {}),
+        ...(actorId !== undefined ? { actorId } : {}),
       });
     try {
       try {
-        local = await run(this.#actor);
+        local = await run(this.#actorId);
       } catch (cause) {
         if (!(cause instanceof MutationRejected) || cause.code !== "access") throw cause;
         local = await run(undefined);
@@ -1375,8 +1375,8 @@ export class CollabText {
 }
 
 export class Room<S = unknown> {
-  peers: { auth: string; state: S }[] = [];
-  #listeners = new Set<(peers: { auth: string; state: S }[]) => void>();
+  peers: { actor: string; state: S }[] = [];
+  #listeners = new Set<(peers: { actor: string; state: S }[]) => void>();
 
   constructor(
     readonly room: string,
@@ -1392,15 +1392,15 @@ export class Room<S = unknown> {
     void this.send({ kind: "room", room: this.room, state: null });
   }
 
-  watch(listener: (peers: { auth: string; state: S }[]) => void): () => void {
+  watch(listener: (peers: { actor: string; state: S }[]) => void): () => void {
     this.#listeners.add(listener);
     listener(this.peers);
     void this.send({ kind: "room", room: this.room, watch: true });
     return () => this.#listeners.delete(listener);
   }
 
-  apply(peers: { auth: string; state: unknown }[]): void {
-    this.peers = peers as { auth: string; state: S }[];
+  apply(peers: { actor: string; state: unknown }[]): void {
+    this.peers = peers as { actor: string; state: S }[];
     for (const listener of this.#listeners) listener(this.peers);
   }
 }

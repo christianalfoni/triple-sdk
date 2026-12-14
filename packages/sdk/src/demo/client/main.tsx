@@ -5,7 +5,7 @@ import { createHooks } from "../../sdk/client/react.ts";
 import type { FunctionQueryResult } from "../../sdk/shared/fnquery.ts";
 import { isRef } from "../../sdk/shared/value.ts";
 import type { Triple } from "../../sdk/shared/types.ts";
-import { DEMO_AUTH, DEMO_TEAM, DEMO_USER, app, Todo } from "../shared/schema.ts";
+import { DEMO_ACTOR, DEMO_TEAM, DEMO_USER, app, Todo } from "../shared/schema.ts";
 import { myTodos, teamTodos } from "../shared/queries.ts";
 
 // The client holds two layers, never merged: CONFIRMED (only what the server
@@ -17,8 +17,8 @@ const client = new TripleClient({
   app,
   transport: new HttpTransport("/api"),
   persistence: indexedDbPersistence({ name: "rdf-demo" }),
-  // The demo server signs everyone in as Christian. Local runs read `auth` through this.
-  auth: DEMO_AUTH,
+  // The demo server signs everyone in as Christian. Local runs read `actor` through this.
+  actor: DEMO_ACTOR,
 });
 
 client.connect(); // one stream: query-function updates + reconnect + epoch/schema handshakes

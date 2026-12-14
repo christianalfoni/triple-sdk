@@ -48,8 +48,8 @@ const TITLES = ["Login", "Search", "Billing", "Export", "Import", "Zebra", "Ａl
  * was once missing from the read set, and a new owner kept the old notes.
  */
 function makeApp(ruled: boolean, teammateFirst = false) {
-  const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() }, rawWrites: true });
-  const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") });
+  const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() }, rawWrites: true });
+  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") });
   // Team and Member refer to each other, so each side is typed explicitly.
   type TeamFields = {
     name: FieldBuilder<"string", false, false>;
@@ -74,7 +74,7 @@ function makeApp(ruled: boolean, teammateFirst = false) {
   };
   const Issue = ruled
     ? AppSchema.from(fields)
-        .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"], admin: ["$auth.isAdmin", "=", true] })
+        .roles({ owner: ["owner.actor", "=", "$actor"], teammate: ["team.members.user.actor", "=", "$actor"], admin: ["$actor.isAdmin", "=", true] })
         .rules({
           read: teammateFirst
             ? [{ roles: ["teammate"], where: { status: Query.not("draft") } }, "owner", "admin"]
@@ -136,7 +136,7 @@ type Model = {
   issues: Map<string, IssueRow>;
   teams: Map<string, { name: string; org: string }>;
   members: Map<string, { team: string; user: string }>;
-  users: Map<string, { name: string; auth: string }>;
+  users: Map<string, { name: string; actor: string }>;
   admins: Set<string>;
 };
 
@@ -330,12 +330,12 @@ function seedData(r: R, built: Built, server: TripleServer, model: Model, issues
     model.teams.set(id, { name: names[i]!, org: orgs[i]! });
   });
   USER_IDS.forEach((id, i) => {
-    const auth = `$auth_${i + 1}`;
-    tx.edit(built.app.$auth, auth).isAdmin = i === 5;
-    if (i === 5) model.admins.add(auth);
+    const actor = `$actor_${i + 1}`;
+    tx.edit(built.app.$actor, actor).isAdmin = i === 5;
+    if (i === 5) model.admins.add(actor);
     tx.edit(built.User, id).name = id;
-    tx.edit(built.User, id).auth = { _id: auth };
-    model.users.set(id, { name: id, auth });
+    tx.edit(built.User, id).actor = { _id: actor };
+    model.users.set(id, { name: id, actor });
   });
   for (let i = 0; i < 8; i++) {
     const id = `member_${i}`;
@@ -488,47 +488,47 @@ async function runPhase(phase: "open" | "ruled", seed: number, steps: number): P
   const model: Model = { issues: new Map(), teams: new Map(), members: new Map(), users: new Map(), admins: new Set() };
   seedData(r, built, server, model, 40);
 
-  const callers = phase === "open" ? ["$auth_1"] : ["$auth_1", "$auth_2", "$auth_3", "$auth_6"];
-  const userOf = (auth: string) => [...model.users.entries()].find(([, u]) => u.auth === auth)?.[0];
-  const visibleFor = (auth: string) => (_id: string, row: IssueRow) => {
+  const callers = phase === "open" ? ["$actor_1"] : ["$actor_1", "$actor_2", "$actor_3", "$actor_6"];
+  const userOf = (actor: string) => [...model.users.entries()].find(([, u]) => u.actor === actor)?.[0];
+  const visibleFor = (actor: string) => (_id: string, row: IssueRow) => {
     if (phase === "open") return true;
-    if (model.admins.has(auth)) return true;
-    const user = userOf(auth);
+    if (model.admins.has(actor)) return true;
+    const user = userOf(actor);
     if (row.owner !== undefined && row.owner === user) return true;
-    const teammate = [...model.members.values()].some((m) => m.team === row.team && model.users.get(m.user)?.auth === auth);
+    const teammate = [...model.members.values()].some((m) => m.team === row.team && model.users.get(m.user)?.actor === actor);
     return teammate && row.status !== "draft";
   };
-  const readableFor = (auth: string) => (_id: string, row: IssueRow, field: string) => {
+  const readableFor = (actor: string) => (_id: string, row: IssueRow, field: string) => {
     if (phase === "open" || field !== "notes") return true;
-    return model.admins.has(auth) || (row.owner !== undefined && row.owner === userOf(auth));
+    return model.admins.has(actor) || (row.owner !== undefined && row.owner === userOf(actor));
   };
-  const want = (auth: string, spec: Spec) => reference(model, spec, visibleFor(auth), readableFor(auth));
+  const want = (actor: string, spec: Spec) => reference(model, spec, visibleFor(actor), readableFor(actor));
 
   const specs = Array.from({ length: 24 }, () => randomSpec(r));
   // Live watches, per caller, fed by the raw stream (whole results).
   const latest = new Map<string, unknown>();
-  const keyOf = (auth: string, i: number) => `${auth}\u0000${i}`;
+  const keyOf = (actor: string, i: number) => `${actor}\u0000${i}`;
   // Two identical specs share one argsKey, so a key maps to every index using it.
   const argsKeys = new Map<string, number[]>();
-  for (const auth of callers) {
-    server.subscribe(auth, (message: StreamMessage) => {
+  for (const actor of callers) {
+    server.subscribe(actor, (message: StreamMessage) => {
       if (message.kind !== "fn") return;
       const update = message as { argsKey: string; result?: unknown };
       if (update.result === undefined) return;
-      for (const i of argsKeys.get(`${auth}\u0000${update.argsKey}`) ?? []) latest.set(keyOf(auth, i), update.result);
+      for (const i of argsKeys.get(`${actor}\u0000${update.argsKey}`) ?? []) latest.set(keyOf(actor, i), update.result);
     });
     for (let i = 0; i < specs.length; i++) {
-      const out = await server.functions.watch({ kind: "fn", schema: built.app.schema.hash, hash: query.hash, args: { spec: specs[i] }, watch: true }, auth);
-      const key = `${auth}\u0000${out.argsKey}`;
+      const out = await server.functions.watch({ kind: "fn", schema: built.app.schema.hash, hash: query.hash, args: { spec: specs[i] }, watch: true }, actor);
+      const key = `${actor}\u0000${out.argsKey}`;
       argsKeys.set(key, [...(argsKeys.get(key) ?? []), i]);
-      latest.set(keyOf(auth, i), out.result);
+      latest.set(keyOf(actor, i), out.result);
     }
   }
 
   // A real client over a WebSocket, for the first caller, watching a third of the queries.
   const port = 41_000 + Math.floor(Math.random() * 8_000);
   const listener = await listenTripleSockets(server, port);
-  const client = new TripleClient({ app: built.app, transport: new WebSocketTransport(`ws://127.0.0.1:${port}/api/ws?actor=${encodeURIComponent(callers[0]!)}`) });
+  const client = new TripleClient({ app: built.app, transport: new WebSocketTransport(`ws://127.0.0.1:${port}/api/ws?actorId=${encodeURIComponent(callers[0]!)}`) });
   client.connect();
   const clientWatches = specs.map((spec, i) => (i % 3 === 0 ? { i, live: client.watch(query, { spec }) } : undefined)).filter((x) => x !== undefined);
   await Promise.all(clientWatches.map((watch) => watch!.live.ready));
@@ -542,13 +542,13 @@ async function runPhase(phase: "open" | "ruled", seed: number, steps: number): P
         checks++;
         if (canonicalJson(fresh) !== canonicalJson(want(callers[0]!, spec))) fail(phase, seed, step, write, spec, "fresh run", fresh, want(callers[0]!, spec));
       }
-      for (const auth of callers) {
+      for (const actor of callers) {
         checks++;
-        const expected = want(auth, spec);
-        const got = latest.get(keyOf(auth, i));
+        const expected = want(actor, spec);
+        const got = latest.get(keyOf(actor, i));
         if (canonicalJson(got ?? null) !== canonicalJson(expected)) {
-          fail(phase, seed, step, write, spec, `live watch, ${auth}`, got, expected);
-          latest.set(keyOf(auth, i), expected);
+          fail(phase, seed, step, write, spec, `live watch, ${actor}`, got, expected);
+          latest.set(keyOf(actor, i), expected);
         }
       }
     }

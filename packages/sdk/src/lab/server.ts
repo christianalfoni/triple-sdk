@@ -45,10 +45,10 @@ const recent: InspectEvent[] = [];
 /** The mutation each person last sent: its commit is labelled with it. */
 const sent = new Map<string, { name: string; args: unknown }>();
 function broadcast(event: InspectEvent): void {
-  if (event.type === "commit" && sent.has(event.actor)) {
-    const actor = event.actor;
-    event = { ...event, mutation: sent.get(actor) } as InspectEvent;
-    sent.delete(actor);
+  if (event.type === "commit" && sent.has(event.actorId)) {
+    const actorId = event.actorId;
+    event = { ...event, mutation: sent.get(actorId) } as InspectEvent;
+    sent.delete(actorId);
   }
   recent.push(event);
   if (recent.length > 400) recent.shift();
@@ -65,10 +65,10 @@ const server = new TripleServer({
 
 // Which mutation each commit came from, for the inspector.
 const runMutation = server.mutations.run.bind(server.mutations);
-server.mutations.run = (message, actor) => {
+server.mutations.run = (message, actorId) => {
   const hash = message.hash.split("@")[0]!;
-  sent.set(actor, { name: names[hash] ?? hash.slice(0, 8), args: message.args });
-  return runMutation(message, actor);
+  sent.set(actorId, { name: names[hash] ?? hash.slice(0, 8), args: message.args });
+  return runMutation(message, actorId);
 };
 
 // ---- seed: two teams, three people, four issues ----------------------------
@@ -78,13 +78,13 @@ const PEOPLE = [
   { id: "bea", name: "Bea", team: "web" },
   { id: "cal", name: "Cal", team: "ios" },
 ];
-for (const person of PEOPLE) server.auth.upsert(person.id, { isAdmin: false } as never);
+for (const person of PEOPLE) server.actor.upsert(person.id, { isAdmin: false } as never);
 const seed = server.transaction();
 seed.edit(lab.Team, "team_web").name = "Web";
 seed.edit(lab.Team, "team_ios").name = "iOS";
 for (const person of PEOPLE) {
   seed.edit(lab.User, `user_${person.id}`).name = person.name;
-  seed.edit(lab.User, `user_${person.id}`).auth = { _id: `$auth_${person.id}` };
+  seed.edit(lab.User, `user_${person.id}`).actor = { _id: `$actor_${person.id}` };
   seed.edit(lab.Member, `member_${person.id}`).team = { _id: `team_${person.team}` };
   seed.edit(lab.Member, `member_${person.id}`).user = { _id: `user_${person.id}` };
 }
@@ -213,7 +213,7 @@ function schema() {
       const type = target ? `ref ${entityName(target)}` : spec.values ? spec.values.map((value) => JSON.stringify(value)).join(" | ") : spec.type;
       return [{ name: field, type: `${type}${spec.multiple ? "[]" : ""}`, optional: spec.optional === true }];
     });
-    // As written in `.roles()`: `["owner.auth", "=", "$auth"]`.
+    // As written in `.roles()`: `["owner.actor", "=", "$actor"]`.
     const roles = Object.entries(modelRoleSource(entity) ?? {}).map(([role, written]) => ({ name: role, definition: written.map((part) => JSON.stringify(part)) }));
     const fn = modelRules(entity);
     const list = fn ? ruleList(fn) : undefined;

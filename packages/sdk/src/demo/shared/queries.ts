@@ -9,10 +9,10 @@ import { Query } from "../../sdk/shared/fnquery.ts";
 import { app } from "./schema.ts";
 
 /** The signed-in caller's todos, ordered by text, with the owner's name. */
-export const myTodos = app.query(async (db, { auth }) => {
-  if (!auth) return [];
+export const myTodos = app.query(async (db, { actor }) => {
+  if (!actor) return [];
   return db.todos
-    .where({ owner: { auth: auth._id } })
+    .where({ owner: { actor: actor._id } })
     .orderBy("text")
     .select({ text: true, completed: true, tags: true, owner: { name: true } });
 });

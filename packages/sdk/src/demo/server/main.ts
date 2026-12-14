@@ -6,7 +6,7 @@
 import { createServer } from "node:http";
 import { SqliteStorage, TripleServer } from "../../sdk/server/index.ts";
 import { createHttpHandler } from "../../sdk/server/http.ts";
-import { DEMO_AUTH, app } from "../shared/schema.ts";
+import { DEMO_ACTOR, app } from "../shared/schema.ts";
 import { queryRegistry } from "./queries.registry.ts";
 import { seed } from "./seed.ts";
 
@@ -19,10 +19,10 @@ const storage = process.env.RDF_DB ? new SqliteStorage(process.env.RDF_DB) : und
 const triples = new TripleServer({ app, queries: queryRegistry, ...(storage ? { storage } : {}) });
 if (triples.storage.version === 0) seed(triples);
 
-// The demo signs everyone in as Christian's auth row; production verifies a token here.
-const resolveAuth = () => DEMO_AUTH;
+// The demo signs everyone in as Christian's actor row; production verifies a token here.
+const resolveActor = () => DEMO_ACTOR;
 
-const http = createServer(createHttpHandler(triples, resolveAuth));
+const http = createServer(createHttpHandler(triples, resolveActor));
 
 http.listen(PORT, () => {
   const { version, triples: all } = triples.storage.snapshot();

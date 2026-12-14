@@ -12,7 +12,7 @@
  */
 
 import { checkRoleWrite, rowMatches } from "./access.ts";
-import { callerAuth, isAuthPredicate, isAuthSubject } from "./auth.ts";
+import { callerActor, isActorPredicate, isActorSubject } from "./actor.ts";
 import { collabPlainText } from "./collab.ts";
 import { hashText, type QueryCtx, type QueryWhere } from "./fnquery.ts";
 import type { ValueOfField } from "./result.ts";
@@ -113,7 +113,7 @@ type MutModels<Es> = {
     ? never
     : number extends K
       ? never
-      : K extends "$auth"
+      : K extends "$actor"
         ? never
         : Collection<K & string>]: Es[K] extends EntityDef ? MutModel<Es[K]> : never;
 };
@@ -209,7 +209,7 @@ export async function executeMutation(options: {
    */
   now?: number;
   /** The connection's caller. Writes are checked against the rules when this is set. */
-  actor?: Id;
+  actorId?: Id;
   visible?: (subject: Id) => boolean;
 }): Promise<ExecutedMutation> {
   const subjects = new Set<Id>();
@@ -316,7 +316,7 @@ export async function executeMutation(options: {
   };
 
   for (const [name, entity] of Object.entries(options.schema.entities)) {
-    if (name === "$auth") continue;
+    if (name === "$actor") continue;
     const model = collectionName(name);
     // `db.issues.update(userId, …)` would write a user. Each model only takes its own ids.
     const own = (id: RefInput): RefInput => {
@@ -349,7 +349,7 @@ export async function executeMutation(options: {
   try {
     returned = await options.mutation.fn(
       db as never,
-      { auth: callerAuth(options.store, options.schema.entities, options.actor) },
+      { actor: callerActor(options.store, options.schema.entities, options.actorId) },
       options.args as never,
     );
   } catch (cause) {
@@ -364,17 +364,17 @@ export async function executeMutation(options: {
     throw new MutationRejected("invalid", "A mutation must return JSON.");
   }
   const built = tx.build();
-  if ([...built.delta.added, ...built.delta.removed].some((triple) => isAuthSubject(triple[0]) || isAuthPredicate(triple[1]))) {
-    throw new MutationRejected("access", "Clients cannot write $auth.");
+  if ([...built.delta.added, ...built.delta.removed].some((triple) => isActorSubject(triple[0]) || isActorPredicate(triple[1]))) {
+    throw new MutationRejected("access", "Clients cannot write $actor.");
   }
-  if (options.actor) {
+  if (options.actorId) {
     // The same check the server makes, so a write the server would refuse
     // fails here before it paints. The server's answer is still the one kept.
     const deleted = new Set<Id>();
     for (const operation of built.operations) {
       if (operation.op === "delete") deleted.add(operation.subject);
     }
-    const reason = checkRoleWrite(options.store, options.schema.entities, options.actor, built.delta, deleted);
+    const reason = checkRoleWrite(options.store, options.schema.entities, options.actorId, built.delta, deleted);
     if (reason) throw new MutationRejected("access", reason);
   }
   return { result, operations: built.operations, delta: built.delta, subjects: [...subjects] };

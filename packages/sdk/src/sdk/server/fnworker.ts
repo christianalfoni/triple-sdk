@@ -34,7 +34,7 @@ export type WorkerRequest =
       id: number;
       hash: string;
       args: Record<string, unknown>;
-      actor: Id;
+      actorId: Id;
       /** The run's find cache, kept here; a new number is a new cache. */
       cache: number;
       written?: [string, string[]][];
@@ -81,15 +81,15 @@ const caches = new Map<number, FindCache>();
 const last = new Map<number, { seq: number; triples: Map<string, Triple>; keys: Set<string>; factsSig: string }>();
 const MAX_CACHES = 20_000;
 
-function access(log: ReadCapture, actor: Id, facts: CallerFacts) {
+function access(log: ReadCapture, actorId: Id, facts: CallerFacts) {
   const recording: Readable = recordingReadable(storage, log);
   return {
-    actor,
+    actorId,
     facts,
     canSee: (subject: Id) => {
       const entity = schema.entities[subjectEntityName(subject)];
       if (!entity) return false;
-      return accessAllows(recording, entity, actor, subject, facts);
+      return accessAllows(recording, entity, actorId, subject, facts);
     },
   };
 }
@@ -117,8 +117,8 @@ async function run(request: Extract<WorkerRequest, { kind: "run" }>): Promise<Wo
       schema,
       limits: data.limits,
       widen: true,
-      access: (log) => access(log, request.actor, facts),
-      actor: request.actor,
+      access: (log) => access(log, request.actorId, facts),
+      actorId: request.actorId,
       cache,
       ...(written ? { written } : {}),
     });

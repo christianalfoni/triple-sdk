@@ -30,7 +30,7 @@
  */
 
 import { journalWrite } from "../shared/journal.ts";
-import { forgetAuth, isAuthSubject } from "../shared/auth.ts";
+import { forgetActor, isActorSubject } from "../shared/actor.ts";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { closeSync, fdatasync, fdatasyncSync, openSync } from "node:fs";
 import { Worker } from "node:worker_threads";
@@ -95,7 +95,7 @@ export class SqliteStorage implements StorageAdapter {
       -- predicate. It cost a third of the file and slowed every insert.
       DROP INDEX IF EXISTS idx_o;
       CREATE TABLE IF NOT EXISTS log (
-        version INTEGER PRIMARY KEY, actor TEXT NOT NULL,
+        version INTEGER PRIMARY KEY, actorId TEXT NOT NULL,
         at INTEGER NOT NULL, delta TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -242,7 +242,7 @@ export class SqliteStorage implements StorageAdapter {
       const delta = JSON.parse(entry.delta) as Delta;
       for (const triple of [...delta.added, ...delta.removed]) {
         this.#forget(triple);
-        if (isAuthSubject(triple[0])) forgetAuth(this, triple[0]);
+        if (isActorSubject(triple[0])) forgetActor(this, triple[0]);
       }
       journalWrite(this, entry.version, delta);
     }
@@ -375,8 +375,8 @@ export class SqliteStorage implements StorageAdapter {
     return rows.map((r) => [r.subject, r.predicate, decodeValue(r.object)]);
   }
 
-  apply(delta: Delta, actor: Id): LogEntry | null {
-    const [entry] = this.applyMany([{ delta, actor }]);
+  apply(delta: Delta, actorId: Id): LogEntry | null {
+    const [entry] = this.applyMany([{ delta, actorId }]);
     return entry ?? null;
   }
 
@@ -384,7 +384,7 @@ export class SqliteStorage implements StorageAdapter {
    * One BEGIN/COMMIT for every delta in the batch, so callers that arrived
    * together share a single WAL flush. Each delta still gets its own version.
    */
-  applyMany(items: readonly { delta: Delta; actor: Id }[], options?: { defer?: boolean }): (LogEntry | null)[] {
+  applyMany(items: readonly { delta: Delta; actorId: Id }[], options?: { defer?: boolean }): (LogEntry | null)[] {
     const began = performance.now();
     let version = this.version;
     this.#db.exec("BEGIN");
@@ -407,10 +407,10 @@ export class SqliteStorage implements StorageAdapter {
         const entry: LogEntry = {
           version: ++version,
           delta: effective,
-          actor: item.actor,
+          actorId: item.actorId,
           at: Date.now(),
         };
-        this.#stmt.appendLog!.run(entry.version, item.actor, entry.at, JSON.stringify(effective));
+        this.#stmt.appendLog!.run(entry.version, item.actorId, entry.at, JSON.stringify(effective));
         out.push(entry);
       }
       const wrote = performance.now();
@@ -437,10 +437,10 @@ export class SqliteStorage implements StorageAdapter {
   entriesSince(since: number): LogEntry[] | null {
     if (since < this.#floor) return null;
     const rows = this.#stmt.logSince!.all(since) as {
-      version: number; actor: string; at: number; delta: string;
+      version: number; actorId: string; at: number; delta: string;
     }[];
     return rows.map((r) => ({
-      version: r.version, actor: r.actor, at: r.at,
+      version: r.version, actorId: r.actorId, at: r.at,
       delta: JSON.parse(r.delta) as Delta,
     }));
   }

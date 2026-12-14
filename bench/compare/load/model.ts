@@ -15,43 +15,43 @@ export const DURATION_MS = 12_000;
 export const WRITE_EVERY_MS = 500;
 export const RUNS = 3;
 
-const auth = Schema.configure({ auth: { isAdmin: Schema.boolean(), teamId: Schema.string().optional() } });
-const User = auth.from({ name: Schema.string(), auth: Schema.ref("$auth") });
+const actor = Schema.configure({ actor: { isAdmin: Schema.boolean(), teamId: Schema.string().optional() } });
+const User = actor.from({ name: Schema.string(), actor: Schema.ref("$actor") });
 // Team and Member refer to each other, so each side is typed explicitly.
 type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
 type MemberFields = {
   team: FieldBuilder<"ref", false, false, TeamFields>;
   user: FieldBuilder<"ref", false, false, typeof User>;
 };
-const Team: TeamFields = auth.from({
+const Team: TeamFields = actor.from({
   name: Schema.string(),
   members: Schema.many((): MemberFields => Member, "team"),
 });
-export const Member: MemberFields = auth.from({
+export const Member: MemberFields = actor.from({
   team: Schema.ref((): TeamFields => Team),
   user: Schema.ref(User),
 });
-export const Issue = auth.from({
+export const Issue = actor.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
 })
-  .roles({ member: ["team.members.user.auth", "=", "$auth"] })
+  .roles({ member: ["team.members.user.actor", "=", "$actor"] })
   .rules({ read: ["member"], update: ["member"] });
 /**
  * The claim model is Triplit's rule, `team = $session.team`: the team comes
- * from the sign-in (`$auth.teamId`), with no membership rows read.
+ * from the sign-in (`$actor.teamId`), with no membership rows read.
  */
-export const IssueClaim = auth.from({
+export const IssueClaim = actor.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
 })
-  .roles({ onTeam: ["$auth.teamId", "=", "team"] })
+  .roles({ onTeam: ["$actor.teamId", "=", "team"] })
   .rules({ read: ["onTeam"], update: ["onTeam"] });
-export const app = auth.build({ user: User, team: Team, member: Member, issue: Issue });
-export const claimApp = auth.build({ user: User, team: Team, member: Member, issue: IssueClaim });
-export const Auth = app.$auth;
+export const app = actor.build({ user: User, team: Team, member: Member, issue: Issue });
+export const claimApp = actor.build({ user: User, team: Team, member: Member, issue: IssueClaim });
+export const Actor = app.$actor;
 export const TeamModel = Team;
 export const UserModel = User;
 export const schema = app.schema;

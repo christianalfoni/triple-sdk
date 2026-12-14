@@ -1,6 +1,6 @@
 // SHAPE ONLY — imported by client AND server. The rules live here too, as
 // data: `.roles()` names who a caller can be for a row (a path that reaches
-// their `$auth` row: `["owner.auth", "=", "$auth"]`), `.rules()` lists which roles may do what. Clients never
+// their `$actor` row: `["owner.actor", "=", "$actor"]`), `.rules()` lists which roles may do what. Clients never
 // evaluate them; the server applies them inside every scan and write.
 //
 // Why entities: an entity is just its fields — the NAME is the key in
@@ -13,17 +13,17 @@
 
 import { Schema, type FieldBuilder, type ManyBuilder } from "../../sdk/shared/schema.ts";
 
-// The caller is a `$auth` row (`$auth_christian`); each User points at one.
+// The caller is a `$actor` row (`$actor_christian`); each User points at one.
 // The demo writes with client.transact (raw operations), so it opts in.
-const AppSchema = Schema.configure({ auth: { email: Schema.string() }, rawWrites: true });
+const AppSchema = Schema.configure({ actor: { email: Schema.string() }, rawWrites: true });
 
 // Names are public; only you may create, change or delete your own user.
 // `{ where: {} }` is a clause with no roles that every row matches: anyone.
 export const User = AppSchema.from({
   name: Schema.string(),
-  auth: Schema.ref("$auth"),
+  actor: Schema.ref("$actor"),
 })
-  .roles({ self: ["auth", "=", "$auth"] })
+  .roles({ self: ["actor", "=", "$actor"] })
   .rules({ read: [{ where: {} }], update: ["self"] });
 
 // Team ↔ Member is a cycle, so each side gets a type alias: TypeScript cannot
@@ -43,7 +43,7 @@ export const Team: TeamFields = AppSchema.from({
   name: Schema.string(),
   members: Schema.many((): MemberFields => Member, "team"), // reverse relation: Member where team = this
 })
-  .roles({ member: ["members.user.auth", "=", "$auth"] })
+  .roles({ member: ["members.user.actor", "=", "$actor"] })
   .rules({ read: ["member"], update: ["member"], create: [], delete: [] });
 
 // One row per (team, user). Members see each other, and a member may remove a
@@ -55,7 +55,7 @@ export const Member: MemberFields = AppSchema.from({
   team: Schema.ref((): TeamFields => Team),
   user: Schema.ref(User),
 })
-  .roles({ teammate: ["team.members.user.auth", "=", "$auth"] })
+  .roles({ teammate: ["team.members.user.actor", "=", "$actor"] })
   .rules({ read: ["teammate"], create: [], update: [], delete: ["teammate"] });
 
 export const Todo = AppSchema.from({
@@ -70,7 +70,7 @@ export const Todo = AppSchema.from({
 })
   // Read: yours, or your team's. Write: yours. A create is judged on the row as
   // it lands, so it must name you as owner.
-  .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"] })
+  .roles({ owner: ["owner.actor", "=", "$actor"], teammate: ["team.members.user.actor", "=", "$actor"] })
   .rules({
     read: ["owner", "teammate"],
     update: ["owner"],
@@ -86,9 +86,9 @@ export const schema = app.schema;
 // User ids, as stored in data (`todo.owner`, `member.user`).
 export const DEMO_USER = "user_christian";
 export const OTHER_USER = "user_ada";
-// The callers: the `$auth` rows those users point at. The server and clients act as these.
-export const DEMO_AUTH = "$auth_christian";
-export const OTHER_AUTH = "$auth_ada";
+// The callers: the `$actor` rows those users point at. The server and clients act as these.
+export const DEMO_ACTOR = "$actor_christian";
+export const OTHER_ACTOR = "$actor_ada";
 export const DEMO_TEAM = "team_platform";
 
 /** One membership row per (team, user), so adding the same member twice is one row. */

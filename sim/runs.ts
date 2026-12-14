@@ -14,7 +14,7 @@ import { SqliteStorage } from "../packages/sdk/src/sdk/server/sqlite.ts";
 import { createAppServer } from "./app/server.ts";
 import { Issue, Member, Team, User, app } from "./app/schema.ts";
 import { issueDetail, myIssues, teamCount, teamIssues, urgent } from "./app/queries.ts";
-import { CLIENTS, ISSUES, TEAMS, WORDS, authId, issueId, memberId, membershipsOf, rng, teamId, teamMembers, userId } from "./model.ts";
+import { CLIENTS, ISSUES, TEAMS, WORDS, actorOf, issueId, memberId, membershipsOf, rng, teamId, teamMembers, userId } from "./model.ts";
 
 const file = join(tmpdir(), `sim-runs-${process.pid}.db`);
 const server = createAppServer(new SqliteStorage(file));
@@ -29,9 +29,9 @@ const members = teamMembers();
   };
   for (let team = 0; team < TEAMS; team++) tx.edit(Team, teamId(team)).name = `Team ${team}`;
   for (let user = 0; user < CLIENTS; user++) {
-    tx.edit(app.$auth, authId(user)).isAdmin = false;
+    tx.edit(app.$actor, actorOf(user)).isAdmin = false;
     tx.edit(User, userId(user)).name = `User ${user}`;
-    tx.edit(User, userId(user)).auth = { _id: authId(user) } as never;
+    tx.edit(User, userId(user)).actor = { _id: actorOf(user) } as never;
     for (const team of membershipsOf(user)) {
       tx.edit(Member, memberId(user, team)).team = { _id: teamId(team) } as never;
       tx.edit(Member, memberId(user, team)).user = { _id: userId(user) } as never;
@@ -60,7 +60,7 @@ const members = teamMembers();
 }
 
 const member = members[0]![0]!;
-const actor = authId(member);
+const actorId = actorOf(member);
 const cases: [string, { hash: string }, Record<string, unknown>][] = [
   [`board of the biggest team (${members[0]!.length} members)`, teamIssues, { team: { _id: teamId(0) } }],
   ["count of the biggest team", teamCount, { team: { _id: teamId(0) } }],
@@ -79,22 +79,22 @@ const time = async (run: () => Promise<unknown>, times = 5) => {
   all.sort((a, b) => a - b);
   return all[Math.floor(all.length / 2)]!;
 };
-console.log(`${CLIENTS} users, ${TEAMS} teams, ${ISSUES} issues; caller ${actor}`);
+console.log(`${CLIENTS} users, ${TEAMS} teams, ${ISSUES} issues; caller ${actorId}`);
 // SIM_RUNS_PROFILE=n: n first runs of the board only, for a CPU profile.
 if (process.env.SIM_RUNS_PROFILE) {
   const n = Number(process.env.SIM_RUNS_PROFILE);
   const started = performance.now();
-  for (let index = 0; index < n; index++) await server.functions.run({ kind: "fn", schema, hash: teamIssues.hash, args: { team: { _id: teamId(0) } } } as never, actor);
+  for (let index = 0; index < n; index++) await server.functions.run({ kind: "fn", schema, hash: teamIssues.hash, args: { team: { _id: teamId(0) } } } as never, actorId);
   console.log(`${n} board runs: ${((performance.now() - started) / n).toFixed(1)} ms each`);
   rmSync(file, { force: true });
   process.exit(0);
 }
 for (const [label, query, args] of cases) {
   // A fresh run each time: run() answers from a live run when there is one.
-  const first = await time(() => server.functions.run({ kind: "fn", schema, hash: query.hash, args } as never, actor));
+  const first = await time(() => server.functions.run({ kind: "fn", schema, hash: query.hash, args } as never, actorId));
   const send = () => {};
-  server.subscribe(actor, send);
-  const reply = await server.functions.watch({ kind: "fn", schema, hash: query.hash, args, watch: true } as never, actor, send);
+  server.subscribe(actorId, send);
+  const reply = await server.functions.watch({ kind: "fn", schema, hash: query.hash, args, watch: true } as never, actorId, send);
   const sent = JSON.stringify(reply);
   const triples = (reply as { triples?: unknown[] }).triples?.length ?? 0;
   const rerun = await time(async () => {

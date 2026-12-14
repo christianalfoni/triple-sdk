@@ -45,7 +45,7 @@ import {
   type ReadGuarded,
 } from "./schema.ts";
 import { fieldReadable, narrowAccess, noteMe, refId, uniformAccess, type CallerFacts } from "./access.ts";
-import { callerAuth } from "./auth.ts";
+import { callerActor } from "./actor.ts";
 import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
 import type { EntityResult, ValueOfField } from "./result.ts";
 import type { Delta, Id, Pattern, Readable, Ref, Triple, Value } from "./types.ts";
@@ -909,14 +909,14 @@ export type FollowOne<E extends EntityDef, K extends RefKeys<E>> = E[K] extends 
 
 /**
  * The caller, supplied by the server from the connection (and by the client
- * for a local run). It is not a query argument. Reading `auth` puts the
+ * for a local run). It is not a query argument. Reading `actor` puts the
  * caller in the sharing key, so two people do not share that execution.
- * With `Schema.configure({ auth })`, `auth` is the auth row, or null when it has not
+ * With `Schema.configure({ actor })`, `actor` is the actor row, or null when it has not
  * been upserted. Without one, it is `{ _id }` of the connection.
  * `_id` is assigned by the system and is not writable.
  */
 export type QueryCtx = {
-  readonly auth: { readonly _id: string; readonly [field: string]: unknown } | null;
+  readonly actor: { readonly _id: string; readonly [field: string]: unknown } | null;
 };
 
 type NotOf<V> = { readonly not: V | readonly V[] };
@@ -938,7 +938,7 @@ type QueryCmp<B> = B extends AnyFieldBuilder
 /**
  * Equalities, `Query.not`, an indexed range, a many-relation used as a
  * semi-join (`where({ members: { user: me } })`), or a ref followed by a
- * where on the target (`where({ owner: { auth } })`). An object with `_id`
+ * where on the target (`where({ owner: { actor } })`). An object with `_id`
  * compares as that ref.
  */
 export type QueryWhere<E extends EntityDef> = {
@@ -1054,7 +1054,7 @@ export type FnAccess = {
   facts?: CallerFacts;
   allow?(triple: Triple): boolean;
   /** Set on the server, where the store still holds every row. */
-  actor?: Id;
+  actorId?: Id;
 };
 
 const fullScans = new Set<string>();
@@ -1516,7 +1516,7 @@ class QueryDb {
         ids = ids === undefined ? matched : intersect(ids, matched);
         for (const id of targets) nestScopes.push({ predicate: predicateOf(entity, field), encoded: encodeValue({ _id: id }) });
       }
-      // `where({ owner: { auth } })` alone: the rows are those whose owner is
+      // `where({ owner: { actor } })` alone: the rows are those whose owner is
       // the one user it resolved to, so field reads are scoped to that, like a
       // plain equality. Unscoped, each row's fields were their own keys, and
       // past the key budget they widened to every row's title, which woke
@@ -1737,7 +1737,7 @@ class QueryDb {
   }
 
   /**
-   * `where({ owner: { auth: me } })` — ids whose ref points at a target row
+   * `where({ owner: { actor: me } })` — ids whose ref points at a target row
    * matching the nested where. The target where is an index lookup, then the
    * ref predicate is an index lookup on those ids.
    */
@@ -1867,7 +1867,7 @@ class QueryDb {
     for (const equality of keyEqualities) this.log.noteEquality(equality.predicate, equality.encoded);
     const rows: EntityRow<E>[] = [];
     const returned: string[] = [];
-    // A nested ref resolved to its row (`owner: { auth }` → user_7) is an
+    // A nested ref resolved to its row (`owner: { actor }` → user_7) is an
     // equality for this too.
     const known = new Set(equalities.map((equality) => `${equality.predicate}\u0000${equality.encoded}`));
     const allEqualities = [...equalities, ...keyEqualities.filter((equality) => !known.has(`${equality.predicate}\u0000${equality.encoded}`))];
@@ -1940,11 +1940,11 @@ class QueryDb {
     keyEqualities: { predicate: string; encoded: string }[],
     ids: string[],
   ): Set<string> | undefined {
-    const actor = this.access.actor;
-    if (!this.access.canSee || !actor || ids.length === 0 || equalities.length === 0) return undefined;
-    const narrow = narrowAccess(this.base, entity, actor, equalities, this.access.facts);
+    const actorId = this.access.actorId;
+    if (!this.access.canSee || !actorId || ids.length === 0 || equalities.length === 0) return undefined;
+    const narrow = narrowAccess(this.base, entity, actorId, equalities, this.access.facts);
     if (!narrow) return undefined;
-    this.log.noteEquality(narrow.authPredicate, encodeValue({ _id: narrow.authId }));
+    this.log.noteEquality(narrow.actorPredicate, encodeValue({ _id: narrow.actorId }));
     if (keyEqualities.length === 0) this.log.noteAttribute(narrow.predicate);
     else for (const equality of keyEqualities) this.log.noteScoped(equality.predicate, equality.encoded, narrow.predicate);
     const triples = this.base.matchSubjects ? this.base.matchSubjects(ids, narrow.predicate) : ids.flatMap((id) => this.base.match([id, narrow.predicate, undefined]));
@@ -1963,9 +1963,9 @@ class QueryDb {
     ids: string[],
   ): boolean | undefined {
     if (!this.access.canSee) return ids.length > 0 && equalities.length > 0 ? true : undefined;
-    const actor = this.access.actor;
-    if (!actor || ids.length === 0 || equalities.length === 0) return undefined;
-    return uniformAccess(this.base, entity, actor, equalities, this.access.facts);
+    const actorId = this.access.actorId;
+    if (!actorId || ids.length === 0 || equalities.length === 0) return undefined;
+    return uniformAccess(this.base, entity, actorId, equalities, this.access.facts);
   }
 
   /** One query per attribute for the whole id list, instead of one query per row. */
@@ -2127,11 +2127,11 @@ class QueryDb {
     read: (entity, subject, grouped, field) => {
       const builder = entity[field];
       if (!(builder instanceof FieldBuilder)) return undefined;
-      const actor = this.access.actor;
+      const actorId = this.access.actorId;
       // Through the recording view: what a field rule reads (the owner, for
       // an owner-only field) is part of what this answer depends on. Read
       // through the plain store, a change of owner left the field as it was.
-      if (actor && !fieldReadable(this.#recording, entity, actor, subject, field, this.access.facts)) return undefined;
+      if (actorId && !fieldReadable(this.#recording, entity, actorId, subject, field, this.access.facts)) return undefined;
       const predicate = predicateOf(entity, field);
       this.#complete(subject, grouped, predicate);
       const triples = grouped.get(predicate) ?? [];
@@ -2470,7 +2470,7 @@ export type FunctionQueryResult<Q> = Q extends FunctionQuery<any, infer R> ? R :
 export class FunctionQuery<Args extends object, Result> {
   readonly kind = "function-query" as const;
   readonly fn: (sets: QuerySets<Record<string, EntityDef>>, ctx: QueryCtx, args: Args) => Result | Promise<Result>;
-  /** True when the function reads `auth`. Those executions are not shared across callers. */
+  /** True when the function reads `actor`. Those executions are not shared across callers. */
   readonly readsMe: boolean;
   hash: string;
 
@@ -2502,8 +2502,8 @@ export const Query = {
 /**
  * May this function read the caller? This decides, before any run, whether
  * callers can share an execution, so it errs toward "yes": a query is shared
- * only when its source shows it cannot reach `auth` — no second parameter, a
- * destructured one that does not name `auth`, or a named one the body never
+ * only when its source shows it cannot reach `actor` — no second parameter, a
+ * destructured one that does not name `actor`, or a named one the body never
  * mentions (`_ctx`). A rest parameter, `arguments`, or anything this reader
  * does not understand counts as reading it. The run itself enforces the
  * answer: see `executeFunctionQuery`'s `shared`.
@@ -2517,7 +2517,7 @@ export function readsCaller(fn: Function): boolean {
   if (/\barguments\b/.test(body)) return true;
   const ctx = params[1]?.replace(/=[\s\S]*$/, "").trim();
   if (!ctx) return false;
-  if (ctx.startsWith("{")) return ctx.includes("...") || /\bauth\b/.test(ctx);
+  if (ctx.startsWith("{")) return ctx.includes("...") || /\bactor\b/.test(ctx);
   if (!/^[A-Za-z_$][\w$]*$/.test(ctx)) return true;
   return new RegExp(`(?<![\\w$.])${ctx.replace(/\$/g, "\\$")}(?![\\w$])`).test(body);
 }
@@ -2647,7 +2647,7 @@ export async function executeFunctionQuery(options: {
   widen?: boolean;
   access?: (log: ReadCapture) => FnAccess;
   /** The connection's caller. Local runs pass the client's actor. Not a query argument. */
-  actor?: Id;
+  actorId?: Id;
   /** Reused across re-runs of the same execution. */
   cache?: FindCache;
   /** Predicates this re-run's write changed, per entity. Absent on the first run. */
@@ -2665,22 +2665,22 @@ export async function executeFunctionQuery(options: {
   const log = new ReadCapture(options.query.hash, limits, performance.now());
   const access = options.access?.(log) ?? {};
   const db = new QueryDb(options.store, log, access, options.cache, options.written, options.knows);
-  const sets = querySets(db, options.schema, options.actor ?? "");
+  const sets = querySets(db, options.schema, options.actorId ?? "");
   let returned: unknown;
   try {
-    const auth = callerAuth(options.store, options.schema.entities, options.actor);
-    // A run that records what it asks about its caller records reading `auth`
+    const actor = callerActor(options.store, options.schema.entities, options.actorId);
+    // A run that records what it asks about its caller records reading `actor`
     // as "who I am": nobody else gives that answer, so the run is theirs alone.
     const facts = access.facts;
-    const actor = options.actor ?? "";
+    const actorId = options.actorId ?? "";
     const ctx = facts
       ? {
-          get auth() {
-            noteMe(facts, actor);
-            return auth;
+          get actor() {
+            noteMe(facts, actorId);
+            return actor;
           },
         }
-      : { auth };
+      : { actor };
     returned = await options.query.fn(sets, ctx, options.args as never);
   } catch (cause) {
     if (cause instanceof FnQueryError) throw cause;

@@ -11,7 +11,7 @@ import type { Id, Triple } from "../shared/types.ts";
 export type ConnectionId = number;
 
 export type InspectEvent =
-  | { type: "commit"; version: number; actor: Id; at: number; added: Triple[]; removed: Triple[] }
+  | { type: "commit"; version: number; actorId: Id; at: number; added: Triple[]; removed: Triple[] }
   | {
       type: "match";
       version: number;
@@ -28,7 +28,7 @@ export type InspectEvent =
       execution: string;
       hash: string;
       connection: ConnectionId;
-      actor: Id;
+      actorId: Id;
       /** A patch of the rows that changed, or the whole result. */
       kind: "patch" | "whole";
       bytes: number;
@@ -42,7 +42,7 @@ export type InspectEvent =
       type: "move";
       version: number;
       hash: string;
-      actor: Id;
+      actorId: Id;
       from: string;
       to: string;
     }
@@ -53,8 +53,8 @@ export type InspectEvent =
       hash: string;
       message: string;
     }
-  | { type: "connect" | "disconnect"; connection: ConnectionId; actor: Id }
-  | { type: "watch" | "unwatch"; connection: ConnectionId; actor: Id; hash: string; argsKey: string };
+  | { type: "connect" | "disconnect"; connection: ConnectionId; actorId: Id }
+  | { type: "watch" | "unwatch"; connection: ConnectionId; actorId: Id; hash: string; argsKey: string };
 
 export type InspectedExecution = {
   id: string;
@@ -75,7 +75,7 @@ export type InspectedExecution = {
 
 export type InspectedConnection = {
   id: ConnectionId;
-  actor: Id;
+  actorId: Id;
   /** `hash\0argsKey` of each watch, with its count. */
   watching: Record<string, number>;
   patches: boolean;

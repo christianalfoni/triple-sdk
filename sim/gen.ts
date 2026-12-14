@@ -10,7 +10,7 @@
 
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import type { ClientApp, View, ViewKind, startClient as StartClient } from "./app/client.ts";
-import { CLIENTS, HOT_TEAM, TIMELINE, WORDS, authId, membershipsOf, readStamp, rng, stamp, teamId, teamMembers, userId } from "./model.ts";
+import { CLIENTS, HOT_TEAM, TIMELINE, WORDS, actorOf, membershipsOf, readStamp, rng, stamp, teamId, teamMembers, userId } from "./model.ts";
 import { getJson, postJson, waitUntil } from "./net.ts";
 import { lightStats, startLightClient } from "./app/light.ts";
 import { argsKey } from "../packages/sdk/src/sdk/shared/fnquery.ts";
@@ -273,8 +273,8 @@ await Promise.all(
       onlineSince: Date.now(),
     };
     person.app = isFull(user)
-      ? startClient({ url: SERVER, actor: authId(user), onUpdate: (view) => onUpdate(person, view) })
-      : startLightClient({ url: SERVER, actor: authId(user) });
+      ? startClient({ url: SERVER, actorId: actorOf(user), onUpdate: (view) => onUpdate(person, view) })
+      : startLightClient({ url: SERVER, actorId: actorOf(user) });
     people.push(person);
     openBoard(person, person.team);
     person.app.openMine();
@@ -399,7 +399,7 @@ async function worker(): Promise<void> {
             sync: person.app.syncStatus,
             queued: person.app.queued,
             cursor: view.cursor,
-            sentKey: `${authId(person.user)}\u0000${QUERY_NAMES[view.kind]}\u0000${argsKey(view.args)}`,
+            sentKey: `${actorOf(person.user)}\u0000${QUERY_NAMES[view.kind]}\u0000${argsKey(view.args)}`,
             lastUpdate: Math.round((view.updatedAt - startAt) / 100) / 10,
             updates: view.updates,
             shown: clip(shown),

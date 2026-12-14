@@ -215,8 +215,8 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
   for (const index of mine) {
     const team = teamOf(index);
     const claim = process.env.GRANT === "claim";
-    const actor = claim ? `$auth_team_${team}` : `$auth_${index}`;
-    const transport = new WebSocketTransport(`${base}?actor=${encodeURIComponent(actor)}`);
+    const actorId = claim ? `$actor_team_${team}` : `$actor_${index}`;
+    const transport = new WebSocketTransport(`${base}?actorId=${encodeURIComponent(actorId)}`);
     const client = new TripleClient({ app: claim ? claimApp : app, transport });
     client.connect();
     const kind = shapeOf(index);

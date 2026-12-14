@@ -229,7 +229,7 @@ input { font: inherit; color: inherit; }
 .run-row code { font: 13px var(--mono); color: var(--text); }
 .run-people { display: inline-flex; gap: 12px; }
 
-.auth { display: block; font: 12.5px var(--mono); color: #C9D2E1; }
+.actor { display: block; font: 12.5px var(--mono); color: #C9D2E1; }
 
 /* a role as written */
 .definition { font: 12.5px var(--mono); color: var(--dim); }

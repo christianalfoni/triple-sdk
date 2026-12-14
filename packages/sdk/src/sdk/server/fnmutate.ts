@@ -48,11 +48,11 @@ export class MutationHost {
     this.#registry = registry ?? emptyRegistry;
   }
 
-  run(message: MutateMessage, actor: Id): Promise<AckMessage | RejectMessage> {
-    const cached = this.#recall(actor, message.seed);
+  run(message: MutateMessage, actorId: Id): Promise<AckMessage | RejectMessage> {
+    const cached = this.#recall(actorId, message.seed);
     if (cached) return Promise.resolve(cached);
     const key = message.seed && typeof message.seed.nonce === "string" ? this.#key(message.seed) : undefined;
-    const flying = key ? this.#flying.get(actor)?.get(key) : undefined;
+    const flying = key ? this.#flying.get(actorId)?.get(key) : undefined;
     if (flying) return flying;
     const previous = this.#tail;
     let release = () => {};
@@ -62,16 +62,16 @@ export class MutationHost {
     // The tail releases once this call is on the flush group, not when the
     // fsync returns. The next mutation, from anyone, can join that flush.
     const finished = previous.then(async () => {
-      const again = this.#recall(actor, message.seed);
+      const again = this.#recall(actorId, message.seed);
       if (again) {
         release();
         return again;
       }
       try {
-        const { ack } = await this.#prepareAndJoin(message, actor);
+        const { ack } = await this.#prepareAndJoin(message, actorId);
         release();
         const result = await ack;
-        if (result.kind === "ack") this.#remember(actor, message.seed, result);
+        if (result.kind === "ack") this.#remember(actorId, message.seed, result);
         return result;
       } catch (cause) {
         release();
@@ -83,8 +83,8 @@ export class MutationHost {
       () => undefined,
     );
     if (key) {
-      let table = this.#flying.get(actor);
-      if (!table) this.#flying.set(actor, (table = new Map()));
+      let table = this.#flying.get(actorId);
+      if (!table) this.#flying.set(actorId, (table = new Map()));
       table.set(key, finished);
       void finished.finally(() => table.delete(key));
     }
@@ -95,14 +95,14 @@ export class MutationHost {
     return `${seed.nonce}:${seed.now}`;
   }
 
-  #recall(actor: Id, seed: MutateMessage["seed"] | undefined): AckMessage | undefined {
+  #recall(actorId: Id, seed: MutateMessage["seed"] | undefined): AckMessage | undefined {
     if (!seed || typeof seed.nonce !== "string") return undefined;
-    return this.#done.get(actor)?.get(this.#key(seed));
+    return this.#done.get(actorId)?.get(this.#key(seed));
   }
 
-  #remember(actor: Id, seed: MutateMessage["seed"], ack: AckMessage): void {
-    let table = this.#done.get(actor);
-    if (!table) this.#done.set(actor, (table = new Map()));
+  #remember(actorId: Id, seed: MutateMessage["seed"], ack: AckMessage): void {
+    let table = this.#done.get(actorId);
+    if (!table) this.#done.set(actorId, (table = new Map()));
     const key = this.#key(seed);
     if (table.has(key)) return;
     table.set(key, ack);
@@ -113,7 +113,7 @@ export class MutationHost {
     }
   }
 
-  async #prepareAndJoin(message: MutateMessage, actor: Id): Promise<{ ack: Promise<AckMessage | RejectMessage> }> {
+  async #prepareAndJoin(message: MutateMessage, actorId: Id): Promise<{ ack: Promise<AckMessage | RejectMessage> }> {
     if (!this.server.acceptedSchemas.has(message.schema)) {
       return { ack: Promise.resolve(reject(message.mutationId, "schema_mismatch", new SchemaMismatchError().message)) };
     }
@@ -159,8 +159,8 @@ export class MutationHost {
         // The server decides the time: a client's clock can be wrong, or set
         // on purpose. Ids still come from the seed, so they match the client's.
         now: Date.now(),
-        actor,
-        visible: (subject) => this.#visible(subject, actor, view),
+        actorId,
+        visible: (subject) => this.#visible(subject, actorId, view),
       });
     } catch (cause) {
       if (cause instanceof MutationRejected) {
@@ -180,7 +180,7 @@ export class MutationHost {
         mutationId: message.mutationId,
         operations: executed.operations,
       },
-      actor,
+      actorId,
     );
     return {
       ack: committed.then((result) => {
@@ -192,19 +192,19 @@ export class MutationHost {
           ...result,
           result: executed.result,
           touched: executed.subjects,
-          subjects: this.#snapshot(executed.subjects, actor),
+          subjects: this.#snapshot(executed.subjects, actorId),
         };
       }),
     };
   }
 
   /** A brand-new id has no triples yet, so it is not hidden. */
-  #visible(subject: Id, actor: Id, view: Readable = this.server.storage): boolean {
+  #visible(subject: Id, actorId: Id, view: Readable = this.server.storage): boolean {
     const triples = view.match([subject, undefined, undefined]);
     if (triples.length === 0) return true;
     const entity = this.server.built.entities[subjectEntityName(subject)];
     if (!entity) return false;
-    return accessAllows(view, entity, actor, subject);
+    return accessAllows(view, entity, actorId, subject);
   }
 
   /**
@@ -212,12 +212,12 @@ export class MutationHost {
    * the rows the caller may see, and only the fields they may read. The ack
    * goes to the author alone, but it is still a read.
    */
-  #snapshot(subjects: readonly Id[], actor: Id): Triple[] {
-    const visible = subjects.filter((subject) => this.#visible(subject, actor));
+  #snapshot(subjects: readonly Id[], actorId: Id): Triple[] {
+    const visible = subjects.filter((subject) => this.#visible(subject, actorId));
     const triples = subjectSnapshot(this.server.storage, visible);
     const guard = this.server.guard;
     if (!guard) return triples;
-    const readable = guard.filterFactory(this.server.storage)(actor);
+    const readable = guard.filterFactory(this.server.storage)(actorId);
     return triples.filter(readable);
   }
 }

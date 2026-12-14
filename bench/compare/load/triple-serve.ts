@@ -9,7 +9,7 @@ import { listenTripleSockets } from "../../../packages/sdk/src/sdk/server/ws.ts"
 import { onLongBlock, tracePhase } from "../../../packages/sdk/src/sdk/server/writetrace.ts";
 import { PerformanceObserver } from "node:perf_hooks";
 import {
-  Auth,
+  Actor,
   Issue,
   IssueClaim,
   Member,
@@ -76,16 +76,16 @@ for (let team = 0; team < TEAMS; team++) {
 for (let index = 0; index < SUBSCRIBERS; index++) {
   const team = index % TEAMS;
   const user = `user_${index}`;
-  tx.edit(Auth, `$auth_${index}`).isAdmin = false;
+  tx.edit(Actor, `$actor_${index}`).isAdmin = false;
   tx.edit(UserModel, user).name = user;
-  tx.edit(UserModel, user).auth = { _id: `$auth_${index}` };
+  tx.edit(UserModel, user).actor = { _id: `$actor_${index}` };
   const member = tx.edit(Member, `member_${index}`);
   member.team = { _id: `team_${team}` };
   member.user = { _id: user };
 }
 if (claim) {
   for (let team = 0; team < TEAMS; team++) {
-    tx.edit(Auth, `$auth_team_${team}`).teamId = `team_${team}`;
+    tx.edit(Actor, `$actor_team_${team}`).teamId = `team_${team}`;
   }
 }
 server.commit(tx);

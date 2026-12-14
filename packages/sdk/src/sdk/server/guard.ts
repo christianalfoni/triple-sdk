@@ -21,18 +21,18 @@ import type { Delta, Id, Readable, Triple } from "../shared/types.ts";
 export type Guard = {
   readonly kind: "roles";
   /** One factory per store state, shared across callers. */
-  filterFactory(store: Readable): (actor: Id) => (triple: Triple) => boolean;
+  filterFactory(store: Readable): (actorId: Id) => (triple: Triple) => boolean;
   /** May this caller see this row at all? */
-  canSee(store: Readable, actor: Id, subject: Id): boolean;
+  canSee(store: Readable, actorId: Id, subject: Id): boolean;
   /** A rejection reason, or null. `store` is the state before the write. */
-  checkWrite(store: Readable, actor: Id, delta: Delta, deleted: ReadonlySet<Id>): string | null;
+  checkWrite(store: Readable, actorId: Id, delta: Delta, deleted: ReadonlySet<Id>): string | null;
   /** Rows whose visibility this write may have changed, for anyone (§10.6). */
   affected(delta: Delta, pre: Readable, post: Readable): Set<Id>;
 };
 
 /**
  * The roles on the models, as a guard. Undefined when no model has rules: an
- * app without auth or rules is open, and the server skips every check.
+ * app without actor or rules is open, and the server skips every check.
  */
 export function rolesGuard(built: BuiltSchema): Guard | undefined {
   const entities = built.entities;
@@ -45,14 +45,14 @@ export function rolesGuard(built: BuiltSchema): Guard | undefined {
     // filtered for every connection; for one author it walked all 560
     // members of a team to answer about one.
     filterFactory(store) {
-      return (actor) => roleReadFilter(store, entities, actor);
+      return (actorId) => roleReadFilter(store, entities, actorId);
     },
-    canSee(store, actor, subject) {
+    canSee(store, actorId, subject) {
       const entity = entities[subjectEntityName(subject)];
       if (!entity) return false;
-      return accessAllows(store, entity, actor, subject);
+      return accessAllows(store, entity, actorId, subject);
     },
-    checkWrite: (store, actor, delta, deleted) => checkRoleWrite(store, entities, actor, delta, deleted),
+    checkWrite: (store, actorId, delta, deleted) => checkRoleWrite(store, entities, actorId, delta, deleted),
     affected: (delta, pre, post) => visibilityRoots(entities, delta, pre, post),
   };
 }

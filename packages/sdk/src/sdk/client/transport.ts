@@ -55,7 +55,7 @@ export interface Transport {
   /** Run a registered mutation. Optional so older transports still typecheck. */
   mutate?(message: MutateMessage): Promise<AckMessage | RejectMessage>;
   collab?(message: CollabMessage): Promise<CollabResultMessage | RejectMessage>;
-  presence?(message: RoomMessage): Promise<{ peers: { auth: string; state: unknown }[] }>;
+  presence?(message: RoomMessage): Promise<{ peers: { actor: string; state: unknown }[] }>;
   /**
    * Open the stream (SPEC §7.7): `hello` first, then query-function updates,
    * collaborative-text updates, presence rosters and ephemeral broadcasts. It
@@ -72,7 +72,7 @@ export interface Transport {
 export class HttpTransport implements Transport {
   constructor(
     private readonly baseUrl = "/api",
-    /** Sent with every request AND the stream — where auth rides. */
+    /** Sent with every request AND the stream — where actor rides. */
     private readonly headers: Record<string, string> = {},
   ) {}
 
@@ -114,14 +114,14 @@ export class HttpTransport implements Transport {
     return (await res.json()) as CollabResultMessage | RejectMessage;
   }
 
-  async presence(message: RoomMessage): Promise<{ peers: { auth: string; state: unknown }[] }> {
+  async presence(message: RoomMessage): Promise<{ peers: { actor: string; state: unknown }[] }> {
     const res = await fetch(`${this.baseUrl}/presence`, {
       method: "POST",
       headers: { ...this.headers, "content-type": "application/json" },
       body: JSON.stringify(message),
     });
     if (!res.ok) throw new Error(`presence failed: ${res.status}`);
-    return (await res.json()) as { peers: { auth: string; state: unknown }[] };
+    return (await res.json()) as { peers: { actor: string; state: unknown }[] };
   }
 
   async fnUnwatch(message: FnUnwatchMessage): Promise<void> {

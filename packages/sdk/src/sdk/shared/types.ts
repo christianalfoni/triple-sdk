@@ -116,7 +116,7 @@ export interface Readable {
  *
  * `version` is the sync cursor and is assigned by the server only (§3.2).
  *
- * `actor` is whoever made the change — any id you choose. It is the reason a triple
+ * `actorId` is whoever made the change — any id you choose. It is the reason a triple
  * can stay a 3-tuple instead of carrying a fourth "named graph" position (§3.1).
  * Nothing reads it yet; §7 needs it so a client can recognise the echo of its own
  * write, and §10 needs it for audit.
@@ -126,7 +126,7 @@ export interface Readable {
 export type LogEntry = {
   version: number;
   delta: Delta;
-  actor: Id;
+  actorId: Id;
   at: number;
 };
 

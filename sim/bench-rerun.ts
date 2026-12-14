@@ -15,7 +15,7 @@ import { MemoryStorage } from "../packages/sdk/src/sdk/shared/storage.ts";
 import { createAppServer } from "./app/server.ts";
 import { Issue, Member, Team, User, app } from "./app/schema.ts";
 import { issueDetail, myIssues, teamCount, teamIssues, urgent } from "./app/queries.ts";
-import { CLIENTS, ISSUES, TEAMS, WORDS, authId, issueId, memberId, membershipsOf, rng, teamId, teamMembers, userId } from "./model.ts";
+import { CLIENTS, ISSUES, TEAMS, WORDS, actorOf, issueId, memberId, membershipsOf, rng, teamId, teamMembers, userId } from "./model.ts";
 
 const WRITES = Number(process.env.WRITES ?? 600);
 const dir = `${tmpdir()}/triple-bench-rerun`;
@@ -41,9 +41,9 @@ const open: string[] = [];
   };
   for (let team = 0; team < TEAMS; team++) tx.edit(Team, teamId(team)).name = `Team ${team}`;
   for (let user = 0; user < CLIENTS; user++) {
-    tx.edit(app.$auth, authId(user)).isAdmin = false;
+    tx.edit(app.$actor, actorOf(user)).isAdmin = false;
     tx.edit(User, userId(user)).name = `User ${user}`;
-    tx.edit(User, userId(user)).auth = { _id: authId(user) } as never;
+    tx.edit(User, userId(user)).actor = { _id: actorOf(user) } as never;
     for (const team of membershipsOf(user)) {
       const member = tx.edit(Member, memberId(user, team));
       member.team = { _id: teamId(team) } as never;
@@ -84,7 +84,7 @@ const schema = app.schema.hash;
 const request = (hash: string, args: Record<string, unknown>) => ({ kind: "fn" as const, schema, hash, args, watch: true, patches: true });
 const random = rng(7);
 for (let user = 0; user < CLIENTS; user++) {
-  const actor = authId(user);
+  const actorId = actorOf(user);
   const send = (message: unknown) => {
     delivered++;
     const text = JSON.stringify(message);
@@ -102,13 +102,13 @@ for (let user = 0; user < CLIENTS; user++) {
       }
     }
   };
-  server.subscribe(actor, send as never);
+  server.subscribe(actorId, send as never);
   const team = membershipsOf(user)[0]!;
-  await server.functions.watch(request(teamIssues.hash, { team: { _id: teamId(team) } }), actor, send as never);
-  await server.functions.watch(request(teamCount.hash, { team: { _id: teamId(team) } }), actor, send as never);
-  await server.functions.watch(request(myIssues.hash, {}), actor, send as never);
-  await server.functions.watch(request(urgent.hash, {}), actor, send as never);
-  await server.functions.watch(request(issueDetail.hash, { id: open[Math.floor(random() * open.length)]! }), actor, send as never);
+  await server.functions.watch(request(teamIssues.hash, { team: { _id: teamId(team) } }), actorId, send as never);
+  await server.functions.watch(request(teamCount.hash, { team: { _id: teamId(team) } }), actorId, send as never);
+  await server.functions.watch(request(myIssues.hash, {}), actorId, send as never);
+  await server.functions.watch(request(urgent.hash, {}), actorId, send as never);
+  await server.functions.watch(request(issueDetail.hash, { id: open[Math.floor(random() * open.length)]! }), actorId, send as never);
 }
 await server.functions.idle();
 const state = server.functions.inspectState();
@@ -139,7 +139,7 @@ const watchedTeam = new Map<number, number>();
 const detailOf = new Map<number, string>();
 for (let user = 0; user < CLIENTS; user++) watchedTeam.set(user, membershipsOf(user)[0]!);
 const unwatch = (hash: string, args: Record<string, unknown>, user: number) =>
-  server.functions.unwatch({ kind: "fnUnwatch", schema, hash, args }, authId(user), undefined);
+  server.functions.unwatch({ kind: "fnUnwatch", schema, hash, args }, actorOf(user), undefined);
 
 const createSplit = new Map<boolean, { creates: number; urgent: number }>();
 type Action = { name: string; perUserSecond: number; run: (n: number) => Promise<void> };
@@ -226,7 +226,7 @@ const actions: Action[] = [
       const before = detailOf.get(user);
       if (before) unwatch(issueDetail.hash, { id: before }, user);
       detailOf.set(user, id);
-      await server.functions.watch(request(issueDetail.hash, { id }), authId(user), undefined);
+      await server.functions.watch(request(issueDetail.hash, { id }), actorOf(user), undefined);
     },
   },
   {
@@ -240,8 +240,8 @@ const actions: Action[] = [
       unwatch(teamIssues.hash, { team: { _id: teamId(from) } }, user);
       unwatch(teamCount.hash, { team: { _id: teamId(from) } }, user);
       watchedTeam.set(user, to);
-      await server.functions.watch(request(teamIssues.hash, { team: { _id: teamId(to) } }), authId(user), undefined);
-      await server.functions.watch(request(teamCount.hash, { team: { _id: teamId(to) } }), authId(user), undefined);
+      await server.functions.watch(request(teamIssues.hash, { team: { _id: teamId(to) } }), actorOf(user), undefined);
+      await server.functions.watch(request(teamCount.hash, { team: { _id: teamId(to) } }), actorOf(user), undefined);
     },
   },
 ];

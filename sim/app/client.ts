@@ -35,9 +35,9 @@ const QUERIES: Record<ViewKind, Query> = { board: teamIssues, count: teamCount, 
 
 export type ClientApp = ReturnType<typeof startClient>;
 
-export function startClient(options: { url: string; actor: string; onUpdate?: (view: View) => void }) {
-  const transport = new WebSocketTransport(`${options.url}?actor=${encodeURIComponent(options.actor)}`);
-  const client = new TripleClient({ app, transport, auth: options.actor });
+export function startClient(options: { url: string; actorId: string; onUpdate?: (view: View) => void }) {
+  const transport = new WebSocketTransport(`${options.url}?actorId=${encodeURIComponent(options.actorId)}`);
+  const client = new TripleClient({ app, transport, actor: options.actorId });
   client.connect();
   const views = new Map<string, { view: View; live: Live; stop: () => void }>();
 

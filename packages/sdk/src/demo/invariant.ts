@@ -23,13 +23,13 @@ import type { Transport } from "../sdk/client/transport.ts";
 
 const AppSchema = Schema.configure();
 
-/** A demo user and the `$auth` row it signs in as. The caller is `$auth_<name>`. */
+/** A demo user and the `$actor` row it signs in as. The caller is `$actor_<name>`. */
 function seedUser(tx: Transaction, name: string, display: string): string {
-  const auth = `$auth_${name}`;
-  tx.edit(demoApp.$auth, auth).email = `${name}@demo.test`;
+  const actor = `$actor_${name}`;
+  tx.edit(demoApp.$actor, actor).email = `${name}@demo.test`;
   tx.edit(User, `user_${name}`).name = display;
-  tx.edit(User, `user_${name}`).auth = { _id: auth };
-  return auth;
+  tx.edit(User, `user_${name}`).actor = { _id: actor };
+  return actor;
 }
 
 function seedMember(tx: Transaction, team: string, user: string): void {
@@ -50,7 +50,7 @@ function run(label: string, storage: StorageAdapter, retainLog?: number): void {
   });
   const user = "user_inv";
   const boot = new Transaction(server.schema, server.storage);
-  const actor = seedUser(boot, "inv", "Invariant");
+  const actorId = seedUser(boot, "inv", "Invariant");
   server.commit(boot);
 
   const alive: string[] = [];
@@ -82,7 +82,7 @@ function run(label: string, storage: StorageAdapter, retainLog?: number): void {
     }
     const res = server.transact(
       { kind: "transact", schema: server.schemaHash, mutationId: `m${i}`, operations: tx.build().operations },
-      actor,
+      actorId,
     );
     if (res.kind === "ack") accepted++;
   }
@@ -230,7 +230,7 @@ await (async () => {
   });
   const seedTx = new Transaction(server.schema, server.storage);
   const owner = seedUser(seedTx, "owner2", "Owner");
-  const mateAuth = seedUser(seedTx, "mate2", "Mate");
+  const mateActor = seedUser(seedTx, "mate2", "Mate");
   seedTx.edit(Team, "team_r").name = "R";
   seedMember(seedTx, "team_r", "user_owner2");
   seedMember(seedTx, "team_r", "user_mate2");
@@ -240,16 +240,16 @@ await (async () => {
   seedTx.edit(Todo, "todo_secret").team = { _id: "team_r" };
   server.commit(seedTx);
 
-  const inProcess = (actor: string): Transport => ({
-    transact: async (message) => server.transact(message, actor),
+  const inProcess = (actorId: string): Transport => ({
+    transact: async (message) => server.transact(message, actorId),
     broadcast: async () => {},
     fn: async (message) =>
-      message.watch ? server.functions.watch(message, actor) : server.functions.run(message, actor),
-    fnUnwatch: async (message) => server.functions.unwatch(message, actor),
-    stream: (onMessage) => server.subscribe(actor, onMessage),
+      message.watch ? server.functions.watch(message, actorId) : server.functions.run(message, actorId),
+    fnUnwatch: async (message) => server.functions.unwatch(message, actorId),
+    stream: (onMessage) => server.subscribe(actorId, onMessage),
   });
 
-  const mate = new TripleClient({ app: demoApp, transport: inProcess(mateAuth), auth: mateAuth });
+  const mate = new TripleClient({ app: demoApp, transport: inProcess(mateActor), actor: mateActor });
   mate.connect();
   const live = mate.watch(teamTodos, { team: "team_r" });
   await live.ready;

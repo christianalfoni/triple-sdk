@@ -7,9 +7,9 @@
 import "../../packages/sdk/src/sdk/shared/fnquery.ts";
 import { Schema, type FieldBuilder, type ManyBuilder } from "../../packages/sdk/src/sdk/shared/schema.ts";
 
-const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
 
-export const User = AppSchema.from({ name: Schema.string(), auth: Schema.ref("$auth") }).rules({ read: [{ where: {} }] });
+export const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: [{ where: {} }] });
 
 // Team and Member refer to each other, so each side is typed explicitly.
 type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
@@ -28,7 +28,7 @@ export const Issue = AppSchema.from({
   owner: Schema.ref(User),
   team: Schema.ref(Team),
 })
-  .roles({ owner: ["owner.auth", "=", "$auth"], teammate: ["team.members.user.auth", "=", "$auth"] })
+  .roles({ owner: ["owner.actor", "=", "$actor"], teammate: ["team.members.user.actor", "=", "$actor"] })
   .rules({
     read: ["owner", "teammate"],
     update: ["owner", "teammate"],

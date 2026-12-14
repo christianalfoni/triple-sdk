@@ -70,7 +70,7 @@ async function benchFn(subscribers: number): Promise<void> {
   seed(server);
   for (let index = 0; index < subscribers; index++) {
     const owner = `user_${index % OWNERS}`;
-    const actor = `sub_${index}`;
+    const actorId = `sub_${index}`;
     await server.functions.watch(
       {
         kind: "fn",
@@ -79,9 +79,9 @@ async function benchFn(subscribers: number): Promise<void> {
         args: { owner: { _id: owner } },
         watch: true,
       },
-      actor,
+      actorId,
     );
-    server.functions.attach(actor, () => {});
+    server.functions.attach(actorId, () => {});
   }
 
   server.functions.resetStats();
@@ -128,8 +128,8 @@ async function timed(fn: () => void | Promise<void>, writes: number): Promise<nu
   return (performance.now() - start) / writes;
 }
 
-const benchAuth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-const BenchUser = benchAuth.from({ name: Schema.string(), auth: Schema.ref("$auth") });
+const benchActor = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
+const BenchUser = benchActor.from({ name: Schema.string(), actor: Schema.ref("$actor") });
 type BenchTeamFields = {
   name: FieldBuilder<"string", false, false>;
   member: FieldBuilder<"ref", true, false, typeof BenchUser>;
@@ -139,23 +139,23 @@ type BenchMemberFields = {
   team: FieldBuilder<"ref", false, false, BenchTeamFields>;
   user: FieldBuilder<"ref", false, false, typeof BenchUser>;
 };
-const BenchTeam: BenchTeamFields = benchAuth.from({
+const BenchTeam: BenchTeamFields = benchActor.from({
   name: Schema.string(),
   member: Schema.ref(BenchUser).multiple(),
   members: Schema.many((): BenchMemberFields => BenchMember, "team"),
 });
-const BenchMember: BenchMemberFields = benchAuth.from({
+const BenchMember: BenchMemberFields = benchActor.from({
   team: Schema.ref((): BenchTeamFields => BenchTeam),
   user: Schema.ref(BenchUser),
 });
-const BenchIssue = benchAuth.from({
+const BenchIssue = benchActor.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
 })
-  .roles({ member: ["team.members.user.auth", "=", "$auth"] })
+  .roles({ member: ["team.members.user.actor", "=", "$actor"] })
   .rules({ read: ["member"], update: ["member"] });
-const accessApp = benchAuth.build({
+const accessApp = benchActor.build({
   user: BenchUser,
   team: BenchTeam,
   member: BenchMember,
@@ -172,12 +172,12 @@ const accessRegistry = defineRegistry({ [teamTitles.hash]: teamTitles });
  * The same app, with the issue's read rule as a function `where`. It only
  * sees the row, so everyone gets the same answer and the run is shared.
  */
-const CallbackIssue = benchAuth.from({
+const CallbackIssue = benchActor.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
 }).rules({ read: [{ where: (row) => row.team !== undefined }], update: [{ where: (row) => row.team !== undefined }] });
-const callbackApp = benchAuth.build({ user: BenchUser, team: BenchTeam, member: BenchMember, issue: CallbackIssue });
+const callbackApp = benchActor.build({ user: BenchUser, team: BenchTeam, member: BenchMember, issue: CallbackIssue });
 const callbackTitles = callbackApp.query(async (db, _ctx, args: { team: Ref }) => {
   const rows = await db.issues.where({ team: args.team });
   return rows.map((issue) => issue.title);
@@ -199,9 +199,9 @@ function seedTeams(server: TripleServer, subscribers: number, issueModel: typeof
   for (let index = 0; index < subscribers; index++) {
     const team = index % OWNERS;
     const user = `user_${index}`;
-    tx.edit(accessApp.$auth, `$auth_${index}`).isAdmin = false;
+    tx.edit(accessApp.$actor, `$actor_${index}`).isAdmin = false;
     tx.edit(BenchUser, user).name = user;
-    tx.edit(BenchUser, user).auth = { _id: `$auth_${index}` };
+    tx.edit(BenchUser, user).actor = { _id: `$actor_${index}` };
     const member = tx.edit(BenchMember, `member_${index}`);
     member.team = { _id: `team_${team}` };
     member.user = { _id: user };
@@ -221,7 +221,7 @@ async function watchTeams(server: TripleServer, subscribers: number, query: { ha
         args: { team: { _id: `team_${team}` } },
         watch: true,
       },
-      `$auth_${index}`,
+      `$actor_${index}`,
     );
   }
 }
@@ -288,18 +288,18 @@ async function benchCoverage(): Promise<void> {
   seed(server);
   const owner = { owner: { _id: "user_0" } };
   let wireBytes = 0;
-  const transportFor = (actor: string): Transport => ({
-    transact: async (message) => server.transact(message, actor),
+  const transportFor = (actorId: string): Transport => ({
+    transact: async (message) => server.transact(message, actorId),
     broadcast: async () => {},
     fn: async (message) => {
       const result = message.watch
-        ? await server.functions.watch(message, actor)
-        : await server.functions.run(message, actor);
-      if (actor === "user_0" && wireBytes === 0) wireBytes = server.functions.stats.bytes;
+        ? await server.functions.watch(message, actorId)
+        : await server.functions.run(message, actorId);
+      if (actorId === "user_0" && wireBytes === 0) wireBytes = server.functions.stats.bytes;
       return result;
     },
     fnUnwatch: async (message) => {
-      server.functions.unwatch(message, actor);
+      server.functions.unwatch(message, actorId);
     },
     stream: () => () => {},
   });
@@ -364,7 +364,7 @@ async function benchMutations(): Promise<void> {
   seed(server);
   const subscribers = 100;
   for (let index = 0; index < subscribers; index++) {
-    const actor = `sub_${index}`;
+    const actorId = `sub_${index}`;
     await server.functions.watch(
       {
         kind: "fn",
@@ -373,9 +373,9 @@ async function benchMutations(): Promise<void> {
         args: { owner: { _id: "user_0" } },
         watch: true,
       },
-      actor,
+      actorId,
     );
-    server.functions.attach(actor, () => {});
+    server.functions.attach(actorId, () => {});
   }
   server.functions.resetStats();
   const commitStart = performance.now();

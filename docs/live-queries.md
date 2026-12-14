@@ -2,7 +2,7 @@
 
 `client.watch(fn, args)` subscribes. The server keeps executions per `(hash, args)`, shared by every caller who would get the same result, not one per connection.
 
-Who would get the same result is decided by what the run asked about its caller. As it runs, every question the rules ask is recorded with its answer: a membership role (`["team.members.user.auth", "=", "$auth"]`) asks "is team_web one of mine?", a direct role (`["owner.auth", "=", "$auth"]`) asks "is this row's owner me?", a flag asks the field's value, and a query that reads `auth` asks "who I am", which nobody else answers the same way. A new watcher answers the questions of the runs already live for that `(hash, args)` and joins the one whose answers are theirs. Ada and Bea on team Web, watching Web's issues, both answer "team_web is mine → yes" and share one run, whatever other teams either is on and whichever issues either owns. A write re-runs it once and the result is delivered to all of them.
+Who would get the same result is decided by what the run asked about its caller. As it runs, every question the rules ask is recorded with its answer: a membership role (`["team.members.user.actor", "=", "$actor"]`) asks "is team_web one of mine?", a direct role (`["owner.actor", "=", "$actor"]`) asks "is this row's owner me?", a flag asks the field's value, and a query that reads `actor` asks "who I am", which nobody else answers the same way. A new watcher answers the questions of the runs already live for that `(hash, args)` and joins the one whose answers are theirs. Ada and Bea on team Web, watching Web's issues, both answer "team_web is mine → yes" and share one run, whatever other teams either is on and whichever issues either owns. A write re-runs it once and the result is delivered to all of them.
 
 A write that changes someone's answers (they leave a team, an issue changes owner) asks them again. Whoever now answers differently moves to a run that matches them, or a new one, and gets its whole result. A re-run that asks something new (a row only its owner may see came into the result) asks every member, and moves those who answer differently. The people who stay do not re-run just because someone moved, unless the write also overlaps the query's own read set.
 
@@ -10,9 +10,9 @@ No rules means one class for everyone: `*`. Same args, one execution.
 
 ## What does not share
 
-A read rule that answers per caller, a direct role like `owner.auth`, makes a query per caller only when the query can reach that model. The class names those models (`per:doc`), and each query is checked against the models its source names and the refs and relations from them. A function `where` is never per caller: it is given the row, not the caller.
+A read rule that answers per caller, a direct role like `owner.actor`, makes a query per caller only when the query can reach that model. The class names those models (`per:doc`), and each query is checked against the models its source names and the refs and relations from them. A function `where` is never per caller: it is given the row, not the caller.
 
-Different args are different executions. A function that may read `auth` is keyed by the caller as well, so Ada and Bea do not share it even when their grants match. The server decides this from the function's parameters before it runs, and errs toward "reads": a function is shared only when it has no context parameter, destructures one without `auth`, or names one (`_ctx`) its body never uses. If a shared run touches `auth` anyway, the run fails instead of answering for everyone.
+Different args are different executions. A function that may read `actor` is keyed by the caller as well, so Ada and Bea do not share it even when their grants match. The server decides this from the function's parameters before it runs, and errs toward "reads": a function is shared only when it has no context parameter, destructures one without `actor`, or names one (`_ctx`) its body never uses. If a shared run touches `actor` anyway, the run fails instead of answering for everyone.
 
 ## Invalidation
 

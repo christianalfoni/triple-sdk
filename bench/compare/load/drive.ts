@@ -896,7 +896,7 @@ if (!docker) {
     rows.push(
       ...claimed.map((row) => ({
         ...row,
-        note: `${tripleNote} Grant is the session team (the connection actor), with no membership read.`,
+        note: `${tripleNote} Grant is the session team (the connection actorId), with no membership read.`,
       })),
     );
   } catch (error) {
@@ -911,7 +911,7 @@ if (!docker) {
     rows.push(
       ...claimed.map((row) => ({
         ...row,
-        note: `${tripleNote} Grant is the session team (the connection actor), with no membership read.`,
+        note: `${tripleNote} Grant is the session team (the connection actorId), with no membership read.`,
       })),
     );
   } catch (error) {

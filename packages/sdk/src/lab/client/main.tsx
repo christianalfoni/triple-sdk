@@ -20,8 +20,8 @@ const PEOPLE = [
 ] as const;
 type Person = (typeof PEOPLE)[number];
 
-const personOf = (actor: string) => PEOPLE.find((each) => `$auth_${each.id}` === actor || `user_${each.id}` === actor || each.name === actor);
-const who = (actor: string) => personOf(actor)?.name ?? (actor === "system" ? "server" : actor);
+const personOf = (actorId: string) => PEOPLE.find((each) => `$actor_${each.id}` === actorId || `user_${each.id}` === actorId || each.name === actorId);
+const who = (actorId: string) => personOf(actorId)?.name ?? (actorId === "system" ? "server" : actorId);
 
 // ---- a live query, as React state ---------------------------------------------
 
@@ -80,8 +80,8 @@ function Initial({ name }: { name: string | undefined }) {
 
 function UserPane({ person }: { person: Person }) {
   const client = useMemo(() => {
-    const transport = new WebSocketTransport(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws?actor=${encodeURIComponent(`$auth_${person.id}`)}`);
-    const made = new TripleClient({ app, transport, auth: `$auth_${person.id}` });
+    const transport = new WebSocketTransport(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws?actorId=${encodeURIComponent(`$actor_${person.id}`)}`);
+    const made = new TripleClient({ app, transport, actor: `$actor_${person.id}` });
     made.connect();
     return made;
   }, [person.id]);
@@ -219,9 +219,9 @@ type Commit = Extract<InspectEvent, { type: "commit" }> & { mutation?: { name: s
 type Deliver = Extract<InspectEvent, { type: "deliver" }>;
 type Tab = "activity" | "queries" | "schema" | "store" | "connections";
 
-function Who({ actor }: { actor: string }) {
-  const person = personOf(actor);
-  return <span className="pill" style={{ ["--c" as string]: person?.color ?? "#8592A8" }}>{who(actor)}</span>;
+function Who({ actorId }: { actorId: string }) {
+  const person = personOf(actorId);
+  return <span className="pill" style={{ ["--c" as string]: person?.color ?? "#8592A8" }}>{who(actorId)}</span>;
 }
 
 function show(v: unknown): string {
@@ -286,7 +286,7 @@ const runNumber = (id: string) => id.split("\u0000")[2] ?? "?";
 
 /** The seed, and the server's own sign-in records: hidden unless asked for. */
 function isSystem(commit: Commit): boolean {
-  return commit.actor === "seed" || commit.actor === "reset" || [...commit.added, ...commit.removed].every((triple) => triple[0].startsWith("$auth"));
+  return commit.actorId === "seed" || commit.actorId === "reset" || [...commit.added, ...commit.removed].every((triple) => triple[0].startsWith("$actor"));
 }
 
 function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
@@ -393,7 +393,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
             ))}
           </nav>
         ) : (
-          <span className="bar-hint">{last?.mutation ? <><Who actor={last.actor} /> {last.mutation.name}</> : null}</span>
+          <span className="bar-hint">{last?.mutation ? <><Who actorId={last.actorId} /> {last.mutation.name}</> : null}</span>
         )}
         <button className="reset" title="put the data back as it was seeded" onClick={(event) => { event.stopPropagation(); void fetch("/inspect/reset", { method: "POST" }); }}>Reset</button>
         <span className="chevron">{open ? <>Close ↓<kbd>esc</kbd></> : <>Open ↑<kbd>S</kbd></>}</span>
@@ -412,10 +412,10 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                 return (
                   <article className="write" key={version}>
                     <div className="write-main">
-                      {isSystem(commit) ? <span className="pill">{commit.actor === "seed" || commit.actor === "reset" ? commit.actor : "server"}</span> : <Who actor={commit.actor} />}
-                      <span className="op">{commit.mutation?.name ?? (commit.actor === "seed" ? "starting data" : commit.actor === "reset" ? "back to the seed" : "sign-in record")}</span>
+                      {isSystem(commit) ? <span className="pill">{commit.actorId === "seed" || commit.actorId === "reset" ? commit.actorId : "server"}</span> : <Who actorId={commit.actorId} />}
+                      <span className="op">{commit.mutation?.name ?? (commit.actorId === "seed" ? "starting data" : commit.actorId === "reset" ? "back to the seed" : "sign-in record")}</span>
                       <span className="diff">
-                        {commit.actor === "seed" ? <span className="quiet">{commit.added.length} triples</span> : changesOf(commit).map((change) => (
+                        {commit.actorId === "seed" ? <span className="quiet">{commit.added.length} triples</span> : changesOf(commit).map((change) => (
                           <span key={change.entity} className="row-change">
                             <span className="entity">{change.entity}</span>
                             {change.created ? <span className="created">new</span> : change.fields.map((field) => (
@@ -436,12 +436,12 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                         <div className="runs">
                           {entry.reruns.length === 0 ? <span className="quiet">none: no one is watching what it changed</span> : null}
                           {entry.reruns.map((rerun, i) => {
-                            const sentTo = [...new Set(entry.delivers.filter((deliver) => deliver.execution === rerun.execution).map((deliver) => deliver.actor))];
+                            const sentTo = [...new Set(entry.delivers.filter((deliver) => deliver.execution === rerun.execution).map((deliver) => deliver.actorId))];
                             const people = sentTo.length > 0 ? sentTo : Object.keys(execs.get(rerun.execution)?.actors ?? {});
                             return (
                               <div key={i} className="run-row">
                                 <code>{runName(rerun.execution, rerun.hash)}</code>
-                                <span className="run-people">{people.map((actor) => <Who key={actor} actor={actor} />)}</span>
+                                <span className="run-people">{people.map((actorId) => <Who key={actorId} actorId={actorId} />)}</span>
                                 {rerun.changed ? null : <span className="tag" title="it re-ran and its result was the same: nothing was sent">same result</span>}
                               </div>
                             );
@@ -449,7 +449,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                           {entry.moves.map((move, i) => (
                             <div key={`m${i}`} className="run-row">
                               <code>{fn(move.hash)}</code>
-                              <span className="run-people"><Who actor={move.actor} /></span>
+                              <span className="run-people"><Who actorId={move.actorId} /></span>
                               <span className="tag warn" title="moved off a shared run: an answer about them changed">moved</span>
                             </div>
                           ))}
@@ -474,7 +474,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                     <div className="card-head">
                       <code className="qname">{fn(query.hash)}<span>({argsText(query.args)})</span></code>
                     </div>
-                    <div className="card-people">{people.map((actor) => <Who key={actor} actor={actor} />)}</div>
+                    <div className="card-people">{people.map((actorId) => <Who key={actorId} actorId={actorId} />)}</div>
                     <Stats items={[
                       { label: query.runs.length === 1 ? "watcher" : "watchers", value: query.runs.length, help: "watchers on the server: each keeps the query's result live for its subscribers, and people the access rules answer alike share one" },
                       { label: "subscribers", value: people.length, help: "people watching it" },
@@ -483,7 +483,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                       <details key={run.id} className="fold">
                         <summary>
                           <span className="run-id">watcher #{runNumber(run.id)}</span>
-                          {Object.keys(run.actors).map((actor) => <Who key={actor} actor={actor} />)}
+                          {Object.keys(run.actors).map((actorId) => <Who key={actorId} actorId={actorId} />)}
                         </summary>
                         <Stats items={[
                           { label: "size", value: `${run.resultBytes} B`, help: "the size of its result" },
@@ -521,7 +521,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
         {tab === "schema" ? (
           <div className="pane-scroll">
             <div className="grid">
-              {(schema?.models ?? []).filter((model) => model.name !== "$auth").map((model) => (
+              {(schema?.models ?? []).filter((model) => model.name !== "$actor").map((model) => (
                 <article className="card" key={model.name}>
                   <div className="card-head"><span className="model">{model.exported ?? model.name}</span></div>
                   <dl className="fields">
@@ -599,9 +599,9 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
             <div className="grid">
               {(state?.connections ?? []).map((connection) => (
                 <article className="card" key={connection.id}>
-                  <div className="card-head"><Who actor={connection.actor} /><span className="quiet">#{connection.id}</span></div>
-                  <code className="auth" title="the $auth record this connection signed in as: what rules read about the caller">
-                    {[connection.actor, ...(state?.triples ?? []).filter((triple) => triple[0] === connection.actor).map((triple) => `${triple[1].slice(triple[1].indexOf("/") + 1)} ${show(triple[2])}`)].join("  ·  ")}
+                  <div className="card-head"><Who actorId={connection.actorId} /><span className="quiet">#{connection.id}</span></div>
+                  <code className="actor" title="the $actor record this connection signed in as: what rules read about the caller">
+                    {[connection.actorId, ...(state?.triples ?? []).filter((triple) => triple[0] === connection.actorId).map((triple) => `${triple[1].slice(triple[1].indexOf("/") + 1)} ${show(triple[2])}`)].join("  ·  ")}
                   </code>
                   <h5>Watching</h5>
                   <ul className="list">

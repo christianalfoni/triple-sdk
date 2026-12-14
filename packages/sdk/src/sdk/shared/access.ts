@@ -1,19 +1,19 @@
 /**
  * Roles and rules.
  *
- * A role is an explicit path that ends on a `$auth` ref (`"author.auth"`,
- * `"team.members.user.auth"`), compared with `auth._id`, or `"$auth.isAdmin"`
- * when that auth field is boolean. There is no search past the last segment.
- * Callers with the same auth fields and the same anchor ids share one
- * execution. A many-hop resolves backwards from $auth through the indexes,
+ * A role is an explicit path that ends on a `$actor` ref (`"author.actor"`,
+ * `"team.members.user.actor"`), compared with `actor._id`, or `"$actor.isAdmin"`
+ * when that actor field is boolean. There is no search past the last segment.
+ * Callers with the same actor fields and the same anchor ids share one
+ * execution. A many-hop resolves backwards from $actor through the indexes,
  * so the anchor is the caller's own rows (every team they belong to, at
- * whatever depth the path names). A direct path adds the caller id only when the auth booleans
+ * whatever depth the path names). A direct path adds the caller id only when the actor booleans
  * alone do not grant the read. A `where` on a rule entry is not part of that
  * key: it filters the real row, and it is never tried against a blank one.
  */
 
 import { writtenBetween } from "./journal.ts";
-import { AUTH_ENTITY, callerAuth, type AuthSnap } from "./auth.ts";
+import { ACTOR_ENTITY, callerActor, type ActorSnap } from "./actor.ts";
 import { keyAV, keyEA } from "./fnquery.ts";
 import {
   FieldBuilder,
@@ -42,10 +42,10 @@ import { encodeValue, isRef } from "./value.ts";
 
 type Step = { kind: "ref"; predicate: string } | { kind: "many"; predicate: string };
 
-type CompiledPath = { kind: "path"; steps: Step[]; authPredicate: string };
+type CompiledPath = { kind: "path"; steps: Step[]; actorPredicate: string };
 
 /**
- * `["$auth.orgId", "=", "project.orgId"]`: the auth field, the hops from the
+ * `["$actor.orgId", "=", "project.orgId"]`: the actor field, the hops from the
  * row to the field compared (`steps`), and that field's predicate (`end`).
  */
 type CompiledCompare = { kind: "compare"; field: string; op: CompareOp; steps: Step[]; end: string; ref: boolean };
@@ -73,7 +73,7 @@ export type CallerFact = {
    */
   readonly subject?: Id;
   /** The same question, asked of another caller. */
-  ask(store: Readable, actor: Id): string;
+  ask(store: Readable, actorId: Id): string;
 };
 
 /** The questions one run asked about its caller, in the order it first asked them. */
@@ -93,12 +93,12 @@ const YES = "yes";
 const NO = "no";
 const yesNo = (held: boolean) => (held ? YES : NO);
 
-/** `$auth.<field>`: a flag, or a field a comparison role compares. */
-function noteField(facts: CallerFacts, entities: Record<string, EntityDef>, auth: AuthSnap, field: string): void {
+/** `$actor.<field>`: a flag, or a field a comparison role compares. */
+function noteField(facts: CallerFacts, entities: Record<string, EntityDef>, actor: ActorSnap, field: string): void {
   const key = `f\u0000${field}`;
   if (facts.has(key)) return;
-  const text = (snap: AuthSnap) => JSON.stringify(snap?.[field] ?? null);
-  facts.add({ key, question: `my ${field}`, answer: text(auth), ask: (store, actor) => text(callerAuth(store, entities, actor)) });
+  const text = (snap: ActorSnap) => JSON.stringify(snap?.[field] ?? null);
+  facts.add({ key, question: `my ${field}`, answer: text(actor), ask: (store, actorId) => text(callerActor(store, entities, actorId)) });
 }
 
 /** A membership role: is this anchor (a team) one of mine? */
@@ -111,11 +111,11 @@ function noteAnchor(facts: CallerFacts, path: CompiledPath, label: string, ancho
     answer: yesNo(held),
     // Through the cache of the asking view: one walk of the caller's
     // memberships for every team asked about in one round.
-    ask: (store, actor) => yesNo(actor !== "" && cachedAnchors(store, path, actor).has(anchor)),
+    ask: (store, actorId) => yesNo(actorId !== "" && cachedAnchors(store, path, actorId).has(anchor)),
   });
 }
 
-/** A direct role (`owner.auth`): does this row's path lead to me? */
+/** A direct role (`owner.actor`): does this row's path lead to me? */
 function noteDirect(facts: CallerFacts, path: CompiledPath, label: string, subject: Id, held: boolean): void {
   const key = `d\u0000${pathKey(path)}\u0000${subject}`;
   if (facts.has(key)) return;
@@ -124,7 +124,7 @@ function noteDirect(facts: CallerFacts, path: CompiledPath, label: string, subje
     question: `${label}: ${subject} is mine`,
     answer: yesNo(held),
     subject,
-    ask: (store, actor) => yesNo(actor !== "" && directHolds(store, path, actor, subject)),
+    ask: (store, actorId) => yesNo(actorId !== "" && directHolds(store, path, actorId, subject)),
   });
 }
 
@@ -137,8 +137,8 @@ export function callerFactData(fact: CallerFact): CallerFactData {
 
 /**
  * A fact made on another thread, with its `ask` again. Every kind is named by
- * its key: `f` an auth field, `a` an anchor on a role path, `d` a row's direct
- * path, `s` an auth row, `me` the caller. A role path is written out whole in
+ * its key: `f` an actor field, `a` an anchor on a role path, `d` a row's direct
+ * path, `s` an actor row, `me` the caller. A role path is written out whole in
  * the key (`pathKey`), so it is rebuilt from it.
  */
 export function callerFactFrom(data: CallerFactData, entities: Record<string, EntityDef>): CallerFact {
@@ -169,26 +169,26 @@ function factAsk(key: string, entities: Record<string, EntityDef>): CallerFact["
   }
   if (kind === "f") {
     const field = parts.slice(1).join("\u0000");
-    return (store, actor) => JSON.stringify(callerAuth(store, entities, actor)?.[field] ?? null);
+    return (store, actorId) => JSON.stringify(callerActor(store, entities, actorId)?.[field] ?? null);
   }
   if (kind === "a" || kind === "d") {
-    // [kind, authPredicate, ...steps, id]
+    // [kind, actorPredicate, ...steps, id]
     const id = parts[parts.length - 1]!;
     const path = pathFromKey(parts.slice(1, -1));
-    if (kind === "a") return (store, actor) => yesNo(actor !== "" && cachedAnchors(store, path, actor).has(id));
-    return (store, actor) => yesNo(actor !== "" && directHolds(store, path, actor, id));
+    if (kind === "a") return (store, actorId) => yesNo(actorId !== "" && cachedAnchors(store, path, actorId).has(id));
+    return (store, actorId) => yesNo(actorId !== "" && directHolds(store, path, actorId, id));
   }
   throw new Error(`Unknown caller fact "${data.key}".`);
 }
 
-/** The inverse of `pathKey`, from its parts: the auth predicate, then each step. */
+/** The inverse of `pathKey`, from its parts: the actor predicate, then each step. */
 function pathFromKey(parts: string[]): CompiledPath {
-  const [authPredicate, ...steps] = parts;
+  const [actorPredicate, ...steps] = parts;
   const path: CompiledPath = {
     kind: "path",
-    authPredicate: authPredicate!,
-    // A path with no steps left (the rest after a first hop, `owner.auth`
-    // from the owner) is written as the auth predicate and an empty part.
+    actorPredicate: actorPredicate!,
+    // A path with no steps left (the rest after a first hop, `owner.actor`
+    // from the owner) is written as the actor predicate and an empty part.
     steps: steps.filter((step) => step !== "").map((step) => {
       const colon = step.indexOf(":");
       return { kind: step.slice(0, colon) as "ref" | "many", predicate: step.slice(colon + 1) };
@@ -198,24 +198,24 @@ function pathFromKey(parts: string[]): CompiledPath {
   return path;
 }
 
-/** Who the caller is. Asked by a rule written as a callback, or by a query that reads `auth`. */
-export function noteMe(facts: CallerFacts, actor: Id): void {
-  facts.add({ key: "me", question: "who I am", answer: actor, ask: (_store, other) => other });
+/** Who the caller is. Asked by a rule written as a callback, or by a query that reads `actor`. */
+export function noteMe(facts: CallerFacts, actorId: Id): void {
+  facts.add({ key: "me", question: "who I am", answer: actorId, ask: (_store, other) => other });
 }
 
-/** The auth model's own rule: is this auth row mine? */
-function noteSelf(facts: CallerFacts, subject: Id, actor: Id): void {
+/** The actor model's own rule: is this actor row mine? */
+function noteSelf(facts: CallerFacts, subject: Id, actorId: Id): void {
   const key = `s\u0000${subject}`;
   if (facts.has(key)) return;
-  facts.add({ key, question: `${subject} is me`, answer: yesNo(subject === actor), subject, ask: (_store, other) => yesNo(subject === other) });
+  facts.add({ key, question: `${subject} is me`, answer: yesNo(subject === actorId), subject, ask: (_store, other) => yesNo(subject === other) });
 }
 
 /**
  * No rules means the model is public. A rule function that omits `read` denies.
  * With `facts`, every question the rules ask about the caller is recorded.
  */
-export function accessAllows(store: Readable, entity: EntityDef, actor: Id, subject: Id, facts?: CallerFacts): boolean {
-  const decision = decide(store, entity, actor, subject, undefined, facts);
+export function accessAllows(store: Readable, entity: EntityDef, actorId: Id, subject: Id, facts?: CallerFacts): boolean {
+  const decision = decide(store, entity, actorId, subject, undefined, facts);
   if (!decision) return true;
   return decision.read === true;
 }
@@ -241,18 +241,18 @@ export function rowWriteAllowed(
   before: Readable,
   after: Readable,
   entity: EntityDef,
-  actor: Id,
+  actorId: Id,
   subject: Id,
   verb: WriteVerb,
   fields: readonly string[],
 ): boolean {
   if (!modelRules(entity)) return true;
   if (verb === "delete") {
-    const decision = decide(before, entity, actor, subject);
+    const decision = decide(before, entity, actorId, subject);
     return decision ? (decision.delete ?? decision.update ?? false) : true;
   }
   const judge = (store: Readable): boolean => {
-    const decision = decide(store, entity, actor, subject, after);
+    const decision = decide(store, entity, actorId, subject, after);
     if (!decision) return true;
     const fallback = (verb === "create" ? (decision.create ?? decision.update) : decision.update) ?? false;
     for (const field of fields) {
@@ -274,7 +274,7 @@ export function rowWriteAllowed(
 export function checkRoleWrite(
   before: Readable,
   entities: Record<string, EntityDef>,
-  actor: Id,
+  actorId: Id,
   delta: Delta,
   deleted: ReadonlySet<Id> = new Set(),
 ): string | null {
@@ -296,7 +296,7 @@ export function checkRoleWrite(
       : before.match([subject, undefined, undefined]).length > 0
         ? "update"
         : "create";
-    if (!rowWriteAllowed(before, after, entity, actor, subject, verb, [...fields])) {
+    if (!rowWriteAllowed(before, after, entity, actorId, subject, verb, [...fields])) {
       return `Not allowed to ${verb} ${name} ${subject}.`;
     }
   }
@@ -311,28 +311,28 @@ export function checkRoleWrite(
 export function roleReadFilter(
   store: Readable,
   entities: Record<string, EntityDef>,
-  actor: Id,
+  actorId: Id,
 ): (triple: Triple) => boolean {
   return ([subject, predicate]) => {
     const slash = predicate.indexOf("/");
     if (slash === -1) return false;
     const entity = entities[predicate.slice(0, slash)];
     if (!entity) return false;
-    if (!accessAllows(store, entity, actor, subject)) return false;
-    return fieldReadable(store, entity, actor, subject, predicate.slice(slash + 1));
+    if (!accessAllows(store, entity, actorId, subject)) return false;
+    return fieldReadable(store, entity, actorId, subject, predicate.slice(slash + 1));
   };
 }
 
 /**
  * Which rows' visibility may this delta have changed? A row's own triples can
  * (a `where` on a rule reads its fields). So can any triple along one of its
- * role paths: for `team.members.user.auth` on Issue, a changed `member/team`
+ * role paths: for `team.members.user.actor` on Issue, a changed `member/team`
  * moves the issues of the old and the new team. Each such triple is walked
  * back to the rows it can affect, in both states, since the delta may add or
  * remove the links themselves.
  *
  * A `where` that follows a ref (`{ owner: { name } }`) or a reverse relation
- * is walked the same way. A change to a caller's own `$auth` flags is not a
+ * is walked the same way. A change to a caller's own `$actor` flags is not a
  * row's: the server resyncs that caller's stream instead.
  */
 export function visibilityRoots(
@@ -349,7 +349,7 @@ export function visibilityRoots(
     if (entity && modelRules(entity)) roots.add(subject);
   }
   for (const [name, entity] of Object.entries(entities)) {
-    if (name === "$auth" || !modelRules(entity)) continue;
+    if (name === "$actor" || !modelRules(entity)) continue;
     for (const path of visibilityPaths(entity)) rootsAlong(path, triples, pre, post, roots);
   }
   return roots;
@@ -362,7 +362,7 @@ const dependencyPaths = new WeakMap<EntityDef, DependencyPath[]>();
 
 /**
  * Every path a row's visibility depends on beyond its own triples: each role
- * path down to its `$auth` ref, and each `where` in a read list that follows
+ * path down to its `$actor` ref, and each `where` in a read list that follows
  * a ref or a reverse relation, down to the field it compares.
  */
 function visibilityPaths(entity: EntityDef): DependencyPath[] {
@@ -371,7 +371,7 @@ function visibilityPaths(entity: EntityDef): DependencyPath[] {
   const paths: DependencyPath[] = [];
   for (const role of Object.values(modelRoles(entity) ?? {})) {
     const compiled = compileRole(entity, role);
-    if (compiled.kind === "path") paths.push({ steps: compiled.steps, end: compiled.authPredicate });
+    if (compiled.kind === "path") paths.push({ steps: compiled.steps, end: compiled.actorPredicate });
     else if (compiled.kind === "compare") paths.push({ steps: compiled.steps, end: compiled.end });
   }
   const list = ruleList(modelRules(entity)!);
@@ -449,7 +449,7 @@ function rootsAlong(path: DependencyPath, triples: readonly Triple[], pre: Reada
 export function fieldReadable(
   store: Readable,
   entity: EntityDef,
-  actor: Id,
+  actorId: Id,
   subject: Id,
   field: string,
   facts?: CallerFacts,
@@ -461,7 +461,7 @@ export function fieldReadable(
   if (!fn) return true;
   const list = ruleList(fn);
   if (list && list.fields?.[field]?.read === undefined) return true;
-  const decision = decide(store, entity, actor, subject, undefined, facts);
+  const decision = decide(store, entity, actorId, subject, undefined, facts);
   if (!decision) return true;
   const bit = decision.fields?.[field]?.read;
   if (bit === undefined) return true;
@@ -475,7 +475,7 @@ export function fieldReadable(
 export function uniformAccess(
   store: Readable,
   entity: EntityDef,
-  actor: Id,
+  actorId: Id,
   equalities: readonly { predicate: string; encoded: string }[],
   facts?: CallerFacts,
 ): boolean | undefined {
@@ -486,41 +486,41 @@ export function uniformAccess(
   // An omitted read denies every row.
   if (!list.read) return false;
   const entities = entityModels(entity) ?? {};
-  const auth = callerAuth(store, entities, actor);
+  const actor = callerActor(store, entities, actorId);
   const roles = modelRoles(entity) ?? {};
   // A role that holds for every row this find can return, without looking at
   // any one of them:
-  //  - a flag (`$auth.isAdmin`): the same for every row, and part of the
+  //  - a flag (`$actor.isAdmin`): the same for every row, and part of the
   //    caller's access class;
   //  - a membership role whose first hop is the equality being found, as in
-  //    `where({ team })` under `team.members.user.auth`: every row has that
+  //    `where({ team })` under `team.members.user.actor`: every row has that
   //    team, so the answer is whether it is one of the caller's teams, which
   //    the access class already tracks.
   //  - a direct role whose first hop is the equality being found, as in
-  //    `where({ owner: user_7 })` under `owner.auth`: every row has that
+  //    `where({ owner: user_7 })` under `owner.actor`: every row has that
   //    owner, so the answer is whether user_7 is the caller, one question.
   //    Only where questions are recorded: its answer rides on a read
-  //    (`user/auth`) that is the question's, not the run's.
+  //    (`user/actor`) that is the question's, not the run's.
   const holdsForAll = (name: string): boolean => {
     const path = roles[name];
     if (path === undefined) return false;
     const compiled = compileRole(entity, path);
     if (compiled.kind === "flag") {
-      if (facts) noteField(facts, entities, auth, compiled.field);
-      return auth?.[compiled.field] === true;
+      if (facts) noteField(facts, entities, actor, compiled.field);
+      return actor?.[compiled.field] === true;
     }
     if (compiled.kind === "compare") {
-      if (facts) noteField(facts, entities, auth, compiled.field);
-      // `where({ orgId })` under ["$auth.orgId", "=", "orgId"]: every row found
+      if (facts) noteField(facts, entities, actor, compiled.field);
+      // `where({ orgId })` under ["$actor.orgId", "=", "orgId"]: every row found
       // has the caller's orgId, or none does. Other operators are asked per row.
       if (compiled.steps.length > 0 || compiled.op !== "=") return false;
-      const value = auth?.[compiled.field];
+      const value = actor?.[compiled.field];
       if (value === undefined || value === null) return false;
       const equality = equalities.find((entry) => entry.predicate === compiled.end);
       const expected = compiled.ref ? encodeValue({ _id: String(value) }) : encodeValue(value as Value);
       return equality !== undefined && equality.encoded === expected;
     }
-    if (!auth?._id) return false;
+    if (!actor?._id) return false;
     const manyAt = compiled.steps.findIndex((step) => step.kind === "many");
     const first = compiled.steps[0];
     if (manyAt === -1 && facts && first && first.kind === "ref") {
@@ -529,7 +529,7 @@ export function uniformAccess(
       const target = equality.encoded.slice(2);
       const rest: CompiledPath = { ...compiled, steps: compiled.steps.slice(1) };
       const base = (store as Readable & { base?: Readable }).base ?? store;
-      const held = holdsForward(base, rest, auth._id, target);
+      const held = holdsForward(base, rest, actor._id, target);
       noteDirect(facts, rest, `${entityName(entity)}.${name}`, target, held);
       return held;
     }
@@ -537,7 +537,7 @@ export function uniformAccess(
     const equality = equalities.find((entry) => entry.predicate === first.predicate);
     if (!equality || !equality.encoded.startsWith("r:")) return false;
     const anchor = equality.encoded.slice(2);
-    const held = cachedAnchors(store, compiled, auth._id).has(anchor);
+    const held = cachedAnchors(store, compiled, actor._id).has(anchor);
     if (facts) noteAnchor(facts, compiled, `${entityName(entity)}.${name}`, anchor, held);
     return held;
   };
@@ -555,7 +555,7 @@ export function uniformAccess(
  * it can often be narrowed to one field. `where({ team })` under
  * `["owner", "teammate"]`, for a caller who is not on that team: "teammate"
  * is false for every row (one question, "is team_7 mine?"), and what is left,
- * `owner.auth`, holds for exactly the rows whose `owner` is one of the
+ * `owner.actor`, holds for exactly the rows whose `owner` is one of the
  * caller's users. Asked row by row, a non-member's board of a 2,000-row team
  * evaluated the rule 2,000 times per re-run to fill a page of 50 it never
  * filled. Narrowed, it reads one field of each row.
@@ -570,17 +570,17 @@ export function uniformAccess(
 export function narrowAccess(
   store: Readable,
   entity: EntityDef,
-  actor: Id,
+  actorId: Id,
   equalities: readonly { predicate: string; encoded: string }[],
   facts?: CallerFacts,
-): { predicate: string; targets: Set<string>; authPredicate: string; authId: Id } | undefined {
+): { predicate: string; targets: Set<string>; actorPredicate: string; actorId: Id } | undefined {
   const fn = modelRules(entity);
   if (!fn) return undefined;
   const list = ruleList(fn);
   if (!list?.read) return undefined;
   const entities = entityModels(entity) ?? {};
-  const auth = callerAuth(store, entities, actor);
-  if (!auth?._id) return undefined;
+  const actor = callerActor(store, entities, actorId);
+  if (!actor?._id) return undefined;
   const roles = modelRoles(entity) ?? {};
   // False for every row of this find, for certain; otherwise undefined.
   const falseForAll = (name: string): boolean => {
@@ -588,8 +588,8 @@ export function narrowAccess(
     if (path === undefined) return false;
     const compiled = compileRole(entity, path);
     if (compiled.kind === "flag") {
-      if (facts) noteField(facts, entities, auth, compiled.field);
-      return auth[compiled.field] !== true;
+      if (facts) noteField(facts, entities, actor, compiled.field);
+      return actor[compiled.field] !== true;
     }
     if (compiled.kind !== "path") return false;
     const manyAt = compiled.steps.findIndex((step) => step.kind === "many");
@@ -598,11 +598,11 @@ export function narrowAccess(
     const equality = equalities.find((entry) => entry.predicate === first.predicate);
     if (!equality || !equality.encoded.startsWith("r:")) return false;
     const anchor = equality.encoded.slice(2);
-    const held = cachedAnchors(store, compiled, auth._id as Id).has(anchor);
+    const held = cachedAnchors(store, compiled, actor._id as Id).has(anchor);
     if (facts) noteAnchor(facts, compiled, `${entityName(entity)}.${name}`, anchor, held);
     return !held;
   };
-  let narrowed: { predicate: string; authPredicate: string } | undefined;
+  let narrowed: { predicate: string; actorPredicate: string } | undefined;
   for (const term of list.read) {
     if (typeof term === "object" && (term.where || term.after)) return undefined;
     const names = typeof term === "string" ? [term] : (term.roles ?? []);
@@ -613,21 +613,21 @@ export function narrowAccess(
     if (path === undefined) return undefined;
     const compiled = compileRole(entity, path);
     if (compiled.kind !== "path" || compiled.steps.length !== 1 || compiled.steps[0]!.kind !== "ref") return undefined;
-    const field = { predicate: compiled.steps[0]!.predicate, authPredicate: compiled.authPredicate };
-    if (narrowed && (narrowed.predicate !== field.predicate || narrowed.authPredicate !== field.authPredicate)) return undefined;
+    const field = { predicate: compiled.steps[0]!.predicate, actorPredicate: compiled.actorPredicate };
+    if (narrowed && (narrowed.predicate !== field.predicate || narrowed.actorPredicate !== field.actorPredicate)) return undefined;
     narrowed = field;
   }
   if (!narrowed) return undefined;
-  if (facts) noteMe(facts, actor);
-  // The rows the field may point at: whoever's `auth` is the caller.
+  if (facts) noteMe(facts, actorId);
+  // The rows the field may point at: whoever's `actor` is the caller.
   const targets = new Set<string>();
-  for (const [id] of store.match([undefined, narrowed.authPredicate, { _id: auth._id as Id }])) targets.add(id);
-  return { predicate: narrowed.predicate, targets, authPredicate: narrowed.authPredicate, authId: auth._id as Id };
+  for (const [id] of store.match([undefined, narrowed.actorPredicate, { _id: actor._id as Id }])) targets.add(id);
+  return { predicate: narrowed.predicate, targets, actorPredicate: narrowed.actorPredicate, actorId: actor._id as Id };
 }
 
 /**
- * The auth fields a rule can read: the `"$auth.<field>"` roles. `.rules()`
- * only takes role lists, so nothing else reaches the auth row. A field no role
+ * The actor fields a rule can read: the `"$actor.<field>"` roles. `.rules()`
+ * only takes role lists, so nothing else reaches the actor row. A field no role
  * names (an email, a display name) cannot change what a caller may see.
  */
 export function flagFields(entities: Record<string, EntityDef>): ReadonlySet<string> {
@@ -636,10 +636,10 @@ export function flagFields(entities: Record<string, EntityDef>): ReadonlySet<str
   const fields = new Set<string>();
   for (const entity of Object.values(entities)) {
     for (const path of Object.values(modelRoles(entity) ?? {})) {
-      // Flags, and the auth side of a comparison: both are values on the auth
+      // Flags, and the actor side of a comparison: both are values on the actor
       // row that decide what a caller may see.
-      const auth = typeof path === "string" ? path : path[0];
-      if (auth.startsWith("$auth.")) fields.add(auth.slice("$auth.".length));
+      const actor = typeof path === "string" ? path : path[0];
+      if (actor.startsWith("$actor.")) fields.add(actor.slice("$actor.".length));
     }
   }
   flagFieldCache.set(entities, fields);
@@ -648,23 +648,23 @@ export function flagFields(entities: Record<string, EntityDef>): ReadonlySet<str
 
 const flagFieldCache = new WeakMap<object, ReadonlySet<string>>();
 
-const authFieldText = new WeakMap<object, string>();
+const actorFieldText = new WeakMap<object, string>();
 
-function authFields(auth: AuthSnap, only?: ReadonlySet<string>): string {
-  if (!auth) return "auth:none";
+function actorFields(actor: ActorSnap, only?: ReadonlySet<string>): string {
+  if (!actor) return "actor:none";
   if (!only) {
-    // An auth row is replaced, not edited, so its text can be kept with it.
-    const known = authFieldText.get(auth);
+    // An actor row is replaced, not edited, so its text can be kept with it.
+    const known = actorFieldText.get(actor);
     if (known !== undefined) return known;
-    const text = authFields(auth, new Set(Object.keys(auth)));
-    authFieldText.set(auth, text);
+    const text = actorFields(actor, new Set(Object.keys(actor)));
+    actorFieldText.set(actor, text);
     return text;
   }
-  const fields = Object.keys(auth)
+  const fields = Object.keys(actor)
     .filter((key) => key !== "_id" && (!only || only.has(key)))
     .sort()
-    .map((key) => `${key}=${JSON.stringify(auth[key])}`);
-  return `auth:${fields.join(",")}`;
+    .map((key) => `${key}=${JSON.stringify(actor[key])}`);
+  return `actor:${fields.join(",")}`;
 }
 
 /**
@@ -679,8 +679,8 @@ const decisionCache = new WeakMap<object, { generation: number; decisions: Map<s
  * state the write leaves: a clause's `after` part is judged there.
  */
 /**
- * The roles whose answer is the caller's own: a direct path to $auth, like
- * `owner.auth`. The access key carries flags, compared auth fields and the
+ * The roles whose answer is the caller's own: a direct path to $actor, like
+ * `owner.actor`. The access key carries flags, compared actor fields and the
  * caller's memberships, never these.
  */
 function perCallerRoles(entity: EntityDef): ReadonlySet<string> {
@@ -700,7 +700,7 @@ const perCallerCache = new WeakMap<EntityDef, ReadonlySet<string>>();
 function decide(
   store: Readable,
   entity: EntityDef,
-  actor: Id,
+  actorId: Id,
   subject: Id,
   after?: Readable,
   facts?: CallerFacts,
@@ -708,7 +708,7 @@ function decide(
   const fn = modelRules(entity);
   if (!fn) return undefined;
   const entities = entityModels(entity) ?? {};
-  const auth = callerAuth(store, entities, actor);
+  const actor = callerActor(store, entities, actorId);
   const now = generation(store);
   // A run that records its questions keeps its own decisions: one cached by
   // another run would skip the questions, and this run would not know it
@@ -717,7 +717,7 @@ function decide(
   let cache = decisionCache.get(owner);
   if (!cache || cache.generation !== now) decisionCache.set(owner, (cache = { generation: now, decisions: new Map() }));
   const decisions = cache.decisions;
-  const key = `${authFields(auth)}\u0000${actor}\u0000${subject}\u0000${entityName(entity)}${after ? `\u0000after:${viewId(after)}` : ""}`;
+  const key = `${actorFields(actor)}\u0000${actorId}\u0000${subject}\u0000${entityName(entity)}${after ? `\u0000after:${viewId(after)}` : ""}`;
   const hit = decisions.get(key);
   if (hit) return hit;
   // Roles resolve when a rule first asks for one. A read check names the read
@@ -728,36 +728,36 @@ function decide(
   const role = lazyRecord(roles, () => Object.keys(roles), (name) => {
     const compiled = compileRole(entity, roles[name]!);
     if (compiled.kind === "flag") {
-      if (facts) noteField(facts, entities, auth, compiled.field);
-      return auth?.[compiled.field] === true;
+      if (facts) noteField(facts, entities, actor, compiled.field);
+      return actor?.[compiled.field] === true;
     }
     if (compiled.kind === "compare") {
-      if (facts) noteField(facts, entities, auth, compiled.field);
-      return compareHolds(store, compiled, auth, subject);
+      if (facts) noteField(facts, entities, actor, compiled.field);
+      return compareHolds(store, compiled, actor, subject);
     }
-    if (!auth?._id) return false;
+    if (!actor?._id) return false;
     return facts
-      ? holdsNoted(store, compiled, auth._id, subject, facts, `${entityName(entity)}.${name}`)
-      : holds(store, compiled, auth._id, subject);
+      ? holdsNoted(store, compiled, actor._id, subject, facts, `${entityName(entity)}.${name}`)
+      : holds(store, compiled, actor._id, subject);
   });
   const afterRole = after
     ? lazyRecord(roles, () => Object.keys(roles), (name) => {
         const compiled = compileRole(entity, roles[name]!);
-        if (compiled.kind === "flag") return auth?.[compiled.field] === true;
-        if (compiled.kind === "compare") return compareHolds(after, compiled, auth, subject);
-        return auth?._id ? holds(after, compiled, auth._id, subject) : false;
+        if (compiled.kind === "flag") return actor?.[compiled.field] === true;
+        if (compiled.kind === "compare") return compareHolds(after, compiled, actor, subject);
+        return actor?._id ? holds(after, compiled, actor._id, subject) : false;
       })
     : undefined;
   const list = ruleList(fn);
-  // A callback reads the caller as it likes. The auth model's own rule asks
+  // A callback reads the caller as it likes. The actor model's own rule asks
   // one thing: is this row the caller's own.
   if (!list && facts) {
-    if (entityName(entity) === AUTH_ENTITY) noteSelf(facts, subject, actor);
-    else noteMe(facts, actor);
+    if (entityName(entity) === ACTOR_ENTITY) noteSelf(facts, subject, actorId);
+    else noteMe(facts, actorId);
   }
   const decision = list
     ? decideList(store, entity, list, role, subject, after && afterRole ? { store: after, role: afterRole } : undefined)
-    : fn({ auth, role, row: rowOf(store, entity, subject) }) ?? {};
+    : fn({ actor, role, row: rowOf(store, entity, subject) }) ?? {};
   if (decisions.size > 50_000) decisions.clear();
   decisions.set(key, decision);
   return decision;
@@ -776,14 +776,14 @@ function rowOf(store: Readable, entity: EntityDef, subject: Id): { _id: string; 
   });
 }
 
-function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): boolean {
+function holds(store: Readable, path: CompiledPath, actorId: Id, subject: Id): boolean {
   const manyAt = path.steps.findIndex((step) => step.kind === "many");
-  // No many-hop: one forward walk from this row to $auth. A many-hop is the
-  // caller's own rows, found by walking the path backwards from $auth through
+  // No many-hop: one forward walk from this row to $actor. A many-hop is the
+  // caller's own rows, found by walking the path backwards from $actor through
   // the indexes. The row holds the role when its walk down to that hop lands
   // in the set. The set is per caller, so every row of the query reuses it.
-  if (manyAt === -1) return holdsForward(store, path, authId, subject);
-  const anchors = cachedAnchors(store, path, authId);
+  if (manyAt === -1) return holdsForward(store, path, actorId, subject);
+  const anchors = cachedAnchors(store, path, actorId);
   if (anchors.size === 0) return false;
   for (const id of forwardToMany(store, path, subject, manyAt)) {
     if (anchors.has(id)) return true;
@@ -797,7 +797,7 @@ function holds(store: Readable, path: CompiledPath, authId: Id, subject: Id): bo
  * row leads to, asked in order until one is the caller's: every row of a
  * team asks the same question, so a run over a team asks it once.
  */
-function holdsNoted(store: Readable, path: CompiledPath, authId: Id, subject: Id, facts: CallerFacts, label: string): boolean {
+function holdsNoted(store: Readable, path: CompiledPath, actorId: Id, subject: Id, facts: CallerFacts, label: string): boolean {
   const manyAt = path.steps.findIndex((step) => step.kind === "many");
   if (manyAt === -1) {
     // Not part of what the run read: whose the row is decides only who it is
@@ -805,11 +805,11 @@ function holdsNoted(store: Readable, path: CompiledPath, authId: Id, subject: Id
     // when the row is written. In the read set it re-ran every caller's run
     // when an issue none of them could see changed owner.
     const base = (store as Readable & { base?: Readable }).base ?? store;
-    const held = holdsForward(base, path, authId, subject);
+    const held = holdsForward(base, path, actorId, subject);
     noteDirect(facts, path, label, subject, held);
     return held;
   }
-  const anchors = cachedAnchors(store, path, authId);
+  const anchors = cachedAnchors(store, path, actorId);
   for (const id of forwardToMany(store, path, subject, manyAt)) {
     const held = anchors.has(id);
     noteAnchor(facts, path, label, id, held);
@@ -833,24 +833,24 @@ function generation(store: Readable): number {
   return known.version ?? known.revision ?? 0;
 }
 
-function cachedAnchors(store: Readable, path: CompiledPath, authId: Id): Set<string> {
-  return cachedReverse(store, path, authId, "a");
+function cachedAnchors(store: Readable, path: CompiledPath, actorId: Id): Set<string> {
+  return cachedReverse(store, path, actorId, "a");
 }
 
 /**
- * The rows whose path (refs only, `owner.auth`) leads to the caller: the
- * issues owned by users whose auth is them. "Is issue_X's owner me?" is a
+ * The rows whose path (refs only, `owner.actor`) leads to the caller: the
+ * issues owned by users whose actor is them. "Is issue_X's owner me?" is a
  * lookup in it. Asked one by one, a forward walk per row, finding a
  * reconnecting caller's urgent list asked hundreds (19% of the main thread
  * in the reconnect storm).
  */
-function cachedOwned(store: Readable, path: CompiledPath, authId: Id): Set<string> {
-  return cachedReverse(store, path, authId, "o");
+function cachedOwned(store: Readable, path: CompiledPath, actorId: Id): Set<string> {
+  return cachedReverse(store, path, actorId, "o");
 }
 
-function ownedIds(store: Readable, path: CompiledPath, authId: Id): Set<string> {
+function ownedIds(store: Readable, path: CompiledPath, actorId: Id): Set<string> {
   let ids = new Set<string>();
-  for (const [subject] of store.match([undefined, path.authPredicate, { _id: authId }])) ids.add(subject);
+  for (const [subject] of store.match([undefined, path.actorPredicate, { _id: actorId }])) ids.add(subject);
   for (let index = path.steps.length - 1; index >= 0 && ids.size > 0; index--) {
     const step = path.steps[index]!;
     const next = new Set<string>();
@@ -860,7 +860,7 @@ function ownedIds(store: Readable, path: CompiledPath, authId: Id): Set<string> 
   return ids;
 }
 
-function cachedReverse(store: Readable, path: CompiledPath, authId: Id, kind: "a" | "o"): Set<string> {
+function cachedReverse(store: Readable, path: CompiledPath, actorId: Id, kind: "a" | "o"): Set<string> {
   // Kept per version of the underlying store, across runs and across writes
   // that do not touch what a membership walk reads: one write anywhere threw
   // every caller's team set away, and asking callers again after each write
@@ -883,7 +883,7 @@ function cachedReverse(store: Readable, path: CompiledPath, authId: Id, kind: "a
     }
     cache.generation = now;
   }
-  const key = `${kind}\u0000${authId}\u0000${pathKey(path)}`;
+  const key = `${kind}\u0000${actorId}\u0000${pathKey(path)}`;
   const hit = cache.sets.get(key);
   if (hit) {
     if (view.note) for (const pattern of hit.reads) view.note(pattern);
@@ -905,13 +905,13 @@ function cachedReverse(store: Readable, path: CompiledPath, authId: Id, kind: "a
       },
     },
   });
-  const ids = kind === "a" ? anchorIds(recorded, path, authId) : ownedIds(recorded, path, authId);
+  const ids = kind === "a" ? anchorIds(recorded, path, actorId) : ownedIds(recorded, path, actorId);
   if (cache.sets.size > 100_000) {
     cache.sets.clear();
     cache.predicates.clear();
   }
   cache.sets.set(key, { ids, reads });
-  cache.predicates.add(path.authPredicate);
+  cache.predicates.add(path.actorPredicate);
   for (const step of path.steps) cache.predicates.add(step.predicate);
   return ids;
 }
@@ -921,7 +921,7 @@ const pathKeys = new WeakMap<CompiledPath, string>();
 function pathKey(path: CompiledPath): string {
   let key = pathKeys.get(path);
   if (key === undefined) {
-    key = `${path.authPredicate}\u0000${path.steps.map((step) => `${step.kind}:${step.predicate}`).join("\u0000")}`;
+    key = `${path.actorPredicate}\u0000${path.steps.map((step) => `${step.kind}:${step.predicate}`).join("\u0000")}`;
     pathKeys.set(path, key);
   }
   return key;
@@ -944,12 +944,12 @@ function forwardToMany(store: Readable, path: CompiledPath, subject: Id, manyAt:
 }
 
 /** Does this row's path (refs only) lead to the caller: from the caller's set when the path has no many-hop. */
-function directHolds(store: Readable, path: CompiledPath, authId: Id, subject: Id): boolean {
-  if (path.steps.some((step) => step.kind !== "ref")) return holdsForward(store, path, authId, subject);
-  return cachedOwned(store, path, authId).has(subject);
+function directHolds(store: Readable, path: CompiledPath, actorId: Id, subject: Id): boolean {
+  if (path.steps.some((step) => step.kind !== "ref")) return holdsForward(store, path, actorId, subject);
+  return cachedOwned(store, path, actorId).has(subject);
 }
 
-function holdsForward(store: Readable, path: CompiledPath, authId: Id, subject: Id): boolean {
+function holdsForward(store: Readable, path: CompiledPath, actorId: Id, subject: Id): boolean {
   let ids = new Set<string>([subject]);
   for (const step of path.steps) {
     const next = new Set<string>();
@@ -966,26 +966,26 @@ function holdsForward(store: Readable, path: CompiledPath, authId: Id, subject: 
     if (ids.size === 0) return false;
   }
   for (const id of ids) {
-    if (refIds(store, id, path.authPredicate).includes(authId)) return true;
+    if (refIds(store, id, path.actorPredicate).includes(actorId)) return true;
   }
   return false;
 }
 
 /**
- * Walk the path backwards from $auth to the first many-hop.
+ * Walk the path backwards from $actor to the first many-hop.
  *
- * `team.members.user.auth` is: users whose `auth` is the caller, members whose
+ * `team.members.user.actor` is: users whose `actor` is the caller, members whose
  * `user` is one of those, then each member's team. The issue holds the role
  * when its `team` is in that set. A longer path, or a second many-hop, is the
  * same walk: a ref is an index lookup of who points here, a many-hop reads the
  * ref stored on the child. Callers in several teams get every team.
  */
-function anchorIds(store: Readable, path: CompiledPath, authId: Id, deps?: Set<string>): Set<string> {
+function anchorIds(store: Readable, path: CompiledPath, actorId: Id, deps?: Set<string>): Set<string> {
   const manyAt = path.steps.findIndex((step) => step.kind === "many");
   if (manyAt === -1) return new Set();
-  deps?.add(keyAV(path.authPredicate, encodeValue({ _id: authId })));
+  deps?.add(keyAV(path.actorPredicate, encodeValue({ _id: actorId })));
   let ids = new Set<string>();
-  for (const [subject] of store.match([undefined, path.authPredicate, { _id: authId }])) ids.add(subject);
+  for (const [subject] of store.match([undefined, path.actorPredicate, { _id: actorId }])) ids.add(subject);
   for (let index = path.steps.length - 1; index >= manyAt && ids.size > 0; index--) {
     const step = path.steps[index]!;
     const next = new Set<string>();
@@ -1014,21 +1014,21 @@ function compileRole(root: EntityDef, spec: RoleSpec): CompiledRole {
   const compiled =
     typeof spec !== "string"
       ? compileCompare(root, spec)
-      : spec.startsWith("$auth.")
+      : spec.startsWith("$actor.")
         ? compileFlag(root, spec)
         : compilePath(root, spec);
   cache.set(key, compiled);
   return compiled;
 }
 
-/** `["$auth.orgId", "=", "project.orgId"]`: a plain auth field, then a path to a plain row field. */
+/** `["$actor.orgId", "=", "project.orgId"]`: a plain actor field, then a path to a plain row field. */
 function compileCompare(root: EntityDef, spec: readonly [string, CompareOp, string]): CompiledCompare {
   const [left, op, right] = spec;
-  const field = left.slice("$auth.".length);
-  const auth = entityModels(root)?.["$auth"];
-  const builder = auth?.[field];
+  const field = left.slice("$actor.".length);
+  const actor = entityModels(root)?.["$actor"];
+  const builder = actor?.[field];
   if (!(builder instanceof FieldBuilder) || typesOf(builder).some((type) => type === "ref" || type === "object" || type === "collab")) {
-    throw new Error(`Role ${JSON.stringify(spec)}: "${left}" is not a plain field on $auth.`);
+    throw new Error(`Role ${JSON.stringify(spec)}: "${left}" is not a plain field on $actor.`);
   }
   const parts = right.split(".");
   let cursor: EntityDef = root;
@@ -1053,9 +1053,9 @@ function compileCompare(root: EntityDef, spec: readonly [string, CompareOp, stri
   return { kind: "compare", field, op, steps, end: predicateOf(cursor, last), ref };
 }
 
-/** The caller's auth value equals the row's field, or one item of it when it is a list. */
-function compareHolds(store: Readable, role: CompiledCompare, auth: AuthSnap, subject: Id): boolean {
-  const value = auth?.[role.field];
+/** The caller's actor value equals the row's field, or one item of it when it is a list. */
+function compareHolds(store: Readable, role: CompiledCompare, actor: ActorSnap, subject: Id): boolean {
+  const value = actor?.[role.field];
   if (value === undefined || value === null) return false;
   let ids = [subject];
   for (const step of role.steps) {
@@ -1082,27 +1082,27 @@ function compareHolds(store: Readable, role: CompiledCompare, auth: AuthSnap, su
   return role.op === "!=" && any;
 }
 
-/** `auth op row`, for two numbers or two strings. Anything else does not hold. */
-function ordered(auth: unknown, op: CompareOp, held: Value): boolean {
-  const same = (typeof auth === "number" && typeof held === "number") || (typeof auth === "string" && typeof held === "string");
+/** `actor op row`, for two numbers or two strings. Anything else does not hold. */
+function ordered(actor: unknown, op: CompareOp, held: Value): boolean {
+  const same = (typeof actor === "number" && typeof held === "number") || (typeof actor === "string" && typeof held === "string");
   if (!same) return false;
-  const a = auth as number | string;
+  const a = actor as number | string;
   const b = held as number | string;
   return op === ">" ? a > b : op === ">=" ? a >= b : op === "<" ? a < b : op === "<=" ? a <= b : false;
 }
 
 function compileFlag(root: EntityDef, path: string): CompiledRole {
-  const field = path.slice("$auth.".length);
-  const auth = entityModels(root)?.["$auth"];
-  const builder = auth?.[field];
+  const field = path.slice("$actor.".length);
+  const actor = entityModels(root)?.["$actor"];
+  const builder = actor?.[field];
   const types = builder instanceof FieldBuilder ? typesOf(builder) : [];
-  if (!/^\$auth\.[A-Za-z_][A-Za-z0-9_]*$/.test(path) || types.length !== 1 || types[0] !== "boolean") {
-    throw new Error(`Role "${path}" is not a boolean on $auth.`);
+  if (!/^\$actor\.[A-Za-z_][A-Za-z0-9_]*$/.test(path) || types.length !== 1 || types[0] !== "boolean") {
+    throw new Error(`Role "${path}" is not a boolean on $actor.`);
   }
   return { kind: "flag", field };
 }
 
-/** The path is taken literally. The last segment must be a ref to `$auth`. */
+/** The path is taken literally. The last segment must be a ref to `$actor`. */
 function compilePath(root: EntityDef, path: string): CompiledPath {
   const parts = path.split(".");
   let cursor: EntityDef = root;
@@ -1123,12 +1123,12 @@ function compilePath(root: EntityDef, path: string): CompiledPath {
     steps.push({ kind: "ref", predicate: predicateOf(cursor, part) });
     cursor = target;
   }
-  if (safeName(cursor) !== "$auth") {
-    throw new Error(`Role path "${path}" must end on a $auth ref.`);
+  if (safeName(cursor) !== "$actor") {
+    throw new Error(`Role path "${path}" must end on a $actor ref.`);
   }
   const last = steps.pop();
-  if (!last || last.kind !== "ref") throw new Error(`Role path "${path}" must end on a $auth ref.`);
-  return { kind: "path", steps, authPredicate: last.predicate };
+  if (!last || last.kind !== "ref") throw new Error(`Role path "${path}" must end on a $actor ref.`);
+  return { kind: "path", steps, actorPredicate: last.predicate };
 }
 
 /**
@@ -1137,7 +1137,7 @@ function compilePath(root: EntityDef, path: string): CompiledPath {
  */
 function refIds(store: Readable, subject: Id, predicate: string): string[] {
   // One write wakes many runs at the same version of the store, and their
-  // rules walk the same refs (each issue's owner, each owner's auth): one
+  // rules walk the same refs (each issue's owner, each owner's actor): one
   // store read per hop per row per run was the server's largest cost. Kept
   // per version of the underlying store; a hit through a recording view is
   // recorded there as the read it stands for.

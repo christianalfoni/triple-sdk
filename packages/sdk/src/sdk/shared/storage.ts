@@ -29,13 +29,13 @@ export interface StorageAdapter {
 
   match(pattern: Pattern): Triple[];
   /** Commit a delta. Returns the log entry, or null if nothing actually changed. */
-  apply(delta: Delta, actor: Id): LogEntry | null;
+  apply(delta: Delta, actorId: Id): LogEntry | null;
   /**
    * Commit several deltas in order, in one storage transaction when the adapter
    * can. Each entry is still its own log version. Null means that delta changed
    * nothing. Absent adapters fall back to `apply` once per delta.
    */
-  applyMany?(items: readonly { delta: Delta; actor: Id }[], options?: { defer?: boolean }): (LogEntry | null)[];
+  applyMany?(items: readonly { delta: Delta; actorId: Id }[], options?: { defer?: boolean }): (LogEntry | null)[];
   /**
    * Make every commit so far durable. An adapter that has it commits with
    * `applyMany(items, { defer: true })` without waiting for the disk, and this
@@ -144,11 +144,11 @@ export class MemoryStorage implements StorageAdapter {
     return top.map((entry) => entry.triple);
   }
 
-  applyMany(items: readonly { delta: Delta; actor: Id }[]): (LogEntry | null)[] {
-    return items.map((item) => this.apply(item.delta, item.actor));
+  applyMany(items: readonly { delta: Delta; actorId: Id }[]): (LogEntry | null)[] {
+    return items.map((item) => this.apply(item.delta, item.actorId));
   }
 
-  apply(delta: Delta, actor: Id): LogEntry | null {
+  apply(delta: Delta, actorId: Id): LogEntry | null {
     // The store tells us what ACTUALLY changed — re-adding an existing triple is a
     // no-op (SPEC §1.1), and a no-op must not consume a version number, or clients
     // would see phantom deltas.
@@ -158,7 +158,7 @@ export class MemoryStorage implements StorageAdapter {
     const entry: LogEntry = {
       version: this.version + 1,
       delta: effective,
-      actor,
+      actorId,
       at: Date.now(),
     };
     this.#log.push(entry);

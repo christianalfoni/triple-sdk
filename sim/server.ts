@@ -29,7 +29,7 @@ import {
   teamId,
   teamMembers,
   userId,
-  authId,
+  actorOf,
 } from "./model.ts";
 import { getJson, postJson, waitUntil } from "./net.ts";
 
@@ -109,50 +109,50 @@ let pushedTotal = 0;
 let lastPushed = 0;
 const history = new Map<string, string[]>();
 let historyFrom = Date.now();
-const remember = (actor: string, line: string) => {
-  let list = history.get(actor);
-  if (!list) history.set(actor, (list = []));
+const remember = (actorId: string, line: string) => {
+  let list = history.get(actorId);
+  if (!list) history.set(actorId, (list = []));
   list.push(`${((Date.now() - historyFrom) / 1000).toFixed(2)} ${line}`);
   if (list.length > 600) list.shift();
 };
 {
   // A watch's reply counts as sent, as an update does.
   const watch = server.functions.watch.bind(server.functions);
-  server.functions.watch = async (message, actor, via) => {
-    const reply = await watch(message, actor, via);
+  server.functions.watch = async (message, actorId, via) => {
+    const reply = await watch(message, actorId, via);
     const name = names.get(message.hash.split("@")[0]!) ?? message.hash.slice(0, 8);
-    const key = `${actor}\u0000${name}\u0000${reply.argsKey}`;
+    const key = `${actorId}\u0000${name}\u0000${reply.argsKey}`;
     if ((lastSent.get(key) ?? -1) < reply.version) lastSent.set(key, reply.version);
-    remember(actor, `watch ${name} ${reply.argsKey} resume=${message.resume === true} since=${message.since} -> run ${reply.run} v${reply.version}`);
+    remember(actorId, `watch ${name} ${reply.argsKey} resume=${message.resume === true} since=${message.since} -> run ${reply.run} v${reply.version}`);
     return reply;
   };
 }
-// SIM_TRACE_ACTOR=$auth_u292: log what happens to one person's watches.
+// SIM_TRACE_ACTOR=$actor_u292: log what happens to one person's watches.
 const TRACE = process.env.SIM_TRACE_ACTOR;
 let traceStart = 0;
 const t = () => (traceStart ? ((Date.now() - traceStart) / 1000).toFixed(2) : "-");
 if (TRACE) {
   const watch = server.functions.watch.bind(server.functions);
-  server.functions.watch = async (message, actor, via) => {
-    const reply = await watch(message, actor, via);
-    if (actor === TRACE) console.log(`TRACE ${t()} watch ${names.get(message.hash.split("@")[0]!) ?? message.hash.slice(0, 8)} ${JSON.stringify(message.args)} resume=${message.resume} since=${message.since} → run ${reply.run} v${reply.version} reset=${reply.reset} result=${JSON.stringify(reply.result).slice(0, 40)}`);
+  server.functions.watch = async (message, actorId, via) => {
+    const reply = await watch(message, actorId, via);
+    if (actorId === TRACE) console.log(`TRACE ${t()} watch ${names.get(message.hash.split("@")[0]!) ?? message.hash.slice(0, 8)} ${JSON.stringify(message.args)} resume=${message.resume} since=${message.since} → run ${reply.run} v${reply.version} reset=${reply.reset} result=${JSON.stringify(reply.result).slice(0, 40)}`);
     return reply;
   };
 }
 server.functions.inspect = (event) => {
   if (event.type === "fail") console.log(`sim server: re-run failed ${names.get(event.hash) ?? event.hash.slice(0, 8)} at ${((Date.now() - historyFrom) / 1000).toFixed(1)} s: ${event.message.slice(0, 200)}`);
-  if (event.type === "connect" || event.type === "disconnect") remember(event.actor, `${event.type} ${event.connection}`);
-  if (event.type === "watch" || event.type === "unwatch") remember(event.actor, `${event.type} on ${event.connection} ${names.get(event.hash) ?? event.hash.slice(0, 8)} ${event.argsKey}`);
-  if (event.type === "move") remember(event.actor, `move ${names.get(event.hash) ?? event.hash.slice(0, 8)} ${event.from} -> ${event.to} at v${event.version}`);
-  if (TRACE && "actor" in event && event.actor === TRACE && event.type !== "commit") {
-    console.log(`TRACE ${t()} ${event.type} ${JSON.stringify({ ...event, type: undefined, actor: undefined }).slice(0, 220)}`);
+  if (event.type === "connect" || event.type === "disconnect") remember(event.actorId, `${event.type} ${event.connection}`);
+  if (event.type === "watch" || event.type === "unwatch") remember(event.actorId, `${event.type} on ${event.connection} ${names.get(event.hash) ?? event.hash.slice(0, 8)} ${event.argsKey}`);
+  if (event.type === "move") remember(event.actorId, `move ${names.get(event.hash) ?? event.hash.slice(0, 8)} ${event.from} -> ${event.to} at v${event.version}`);
+  if (TRACE && "actorId" in event && event.actorId === TRACE && event.type !== "commit") {
+    console.log(`TRACE ${t()} ${event.type} ${JSON.stringify({ ...event, type: undefined, actorId: undefined }).slice(0, 220)}`);
   }
   if (event.type === "deliver") {
     pushedTotal++;
     const runKey = event.execution;
     if ((newsByRun.get(runKey) ?? -1) < event.version) newsByRun.set(runKey, event.version);
     const argsKey = event.execution.split("\u0000")[1] ?? "";
-    const key = `${event.actor}\u0000${names.get(event.hash) ?? event.hash}\u0000${argsKey}`;
+    const key = `${event.actorId}\u0000${names.get(event.hash) ?? event.hash}\u0000${argsKey}`;
     if ((lastSent.get(key) ?? -1) < event.version) lastSent.set(key, event.version);
     const entry = countsOf(event.hash);
     entry.sent++;
@@ -182,9 +182,9 @@ const members = teamMembers();
   };
   for (let team = 0; team < TEAMS; team++) tx.edit(Team, teamId(team)).name = `Team ${team}`;
   for (let user = 0; user < CLIENTS; user++) {
-    tx.edit(app.$auth, authId(user)).isAdmin = false;
+    tx.edit(app.$actor, actorOf(user)).isAdmin = false;
     tx.edit(User, userId(user)).name = `User ${user}`;
-    tx.edit(User, userId(user)).auth = { _id: authId(user) } as never;
+    tx.edit(User, userId(user)).actor = { _id: actorOf(user) } as never;
     for (const team of membershipsOf(user)) {
       const member = tx.edit(Member, memberId(user, team));
       member.team = { _id: teamId(team) } as never;
@@ -356,7 +356,7 @@ void (async () => {
   // Every watch a connection holds must have a live run with its person on it.
   const state = server.inspectState();
   const onRun = new Set<string>();
-  for (const run of state.executions) for (const actor of Object.keys(run.actors)) onRun.add(`${actor}\u0000${run.hash}\u0000${JSON.stringify(run.args)}`);
+  for (const run of state.executions) for (const actorId of Object.keys(run.actors)) onRun.add(`${actorId}\u0000${run.hash}\u0000${JSON.stringify(run.args)}`);
   const byGroup = new Map<string, string>();
   for (const run of state.executions) byGroup.set(`${run.hash}\u0000${JSON.stringify(run.args)}`, run.hash);
   let orphans = 0;
@@ -364,16 +364,16 @@ void (async () => {
     for (const key of Object.keys(connection.watching)) {
       const [hash, args] = key.split("\u0000");
       // argsKey is canonical JSON of the args; inspect's args are the same object, stringified.
-      const match = state.executions.some((run) => run.hash === hash && run.actors[connection.actor] !== undefined && argsKeyOf(run.args) === args);
+      const match = state.executions.some((run) => run.hash === hash && run.actors[connection.actorId] !== undefined && argsKeyOf(run.args) === args);
       if (!match) {
         orphans++;
         const name = names.get(hash!) ?? hash!;
-        if (finalAudit.orphans.length < 10) finalAudit.orphans.push(`${connection.actor} ${name} ${args}`);
+        if (finalAudit.orphans.length < 10) finalAudit.orphans.push(`${connection.actorId} ${name} ${args}`);
         // Its history, as for a stranded person: the log is all a later
         // reader has when this happens once in a few runs.
         if (orphans <= 3) {
-          console.log(`sim server: ORPHAN ${connection.actor} ${name} ${args} on connection ${connection.id}`);
-          for (const line of history.get(connection.actor) ?? []) {
+          console.log(`sim server: ORPHAN ${connection.actorId} ${name} ${args} on connection ${connection.id}`);
+          for (const line of history.get(connection.actorId) ?? []) {
             if ((line.includes(name) && line.includes(args!)) || line.includes("connect") || line.includes("move")) console.log(`sim server:   ${line}`);
           }
         }
@@ -383,8 +383,8 @@ void (async () => {
   finalAudit.orphanCount = orphans;
   // Each person's run version per view, to set against what was sent them.
   for (const run of state.executions) {
-    for (const actor of Object.keys(run.actors)) {
-      finalAudit.runVersion[`${actor}\u0000${names.get(run.hash) ?? run.hash}\u0000${argsKeyOf(run.args)}`] = run.version;
+    for (const actorId of Object.keys(run.actors)) {
+      finalAudit.runVersion[`${actorId}\u0000${names.get(run.hash) ?? run.hash}\u0000${argsKeyOf(run.args)}`] = run.version;
     }
   }
   console.log(`sim server: ${orphans} watches with no run carrying their person`);
@@ -395,14 +395,14 @@ void (async () => {
   for (const run of state.executions) {
     const name = names.get(run.hash) ?? run.hash;
     const args = argsKeyOf(run.args);
-    for (const actor of Object.keys(run.actors)) {
-      const held = state.connections.some((connection) => connection.actor === actor && (connection.watching[`${run.hash}\u0000${args}`] ?? 0) > 0);
+    for (const actorId of Object.keys(run.actors)) {
+      const held = state.connections.some((connection) => connection.actorId === actorId && (connection.watching[`${run.hash}\u0000${args}`] ?? 0) > 0);
       if (held) continue;
       stranded++;
-      if (finalAudit.stranded.length < 10) finalAudit.stranded.push(`${actor} ${name} ${args}`);
+      if (finalAudit.stranded.length < 10) finalAudit.stranded.push(`${actorId} ${name} ${args}`);
       if (stranded > 2) continue;
-      console.log(`sim server: STRANDED ${actor} ${name} ${args} on run ${JSON.stringify(run.actors[actor])}`);
-      for (const line of history.get(actor) ?? []) {
+      console.log(`sim server: STRANDED ${actorId} ${name} ${args} on run ${JSON.stringify(run.actors[actorId])}`);
+      for (const line of history.get(actorId) ?? []) {
         if ((line.includes(name) && line.includes(args)) || line.includes("connect") || line.includes("move")) console.log(`sim server:   ${line}`);
       }
     }
@@ -415,16 +415,16 @@ void (async () => {
     if (news === undefined) continue;
     const name = names.get(run.hash) ?? run.hash;
     const args = argsKeyOf(run.args);
-    for (const actor of Object.keys(run.actors)) {
-      const sent = lastSent.get(`${actor}\u0000${name}\u0000${args}`) ?? -1;
+    for (const actorId of Object.keys(run.actors)) {
+      const sent = lastSent.get(`${actorId}\u0000${name}\u0000${args}`) ?? -1;
       if (sent >= news) continue;
       missed++;
       if (missed > 2) continue;
-      console.log(`sim server: MISSED ${actor} ${name} ${args}: run ${run.id.slice(-8)} delivered v${news}, they were last sent v${sent}`);
+      console.log(`sim server: MISSED ${actorId} ${name} ${args}: run ${run.id.slice(-8)} delivered v${news}, they were last sent v${sent}`);
       for (const connection of state.connections) {
-        if (connection.actor === actor) console.log(`sim server:   now: connection ${connection.id} holds ${JSON.stringify(connection.watching[`${run.hash}\u0000${args}`] ?? 0)}`);
+        if (connection.actorId === actorId) console.log(`sim server:   now: connection ${connection.id} holds ${JSON.stringify(connection.watching[`${run.hash}\u0000${args}`] ?? 0)}`);
       }
-      for (const line of history.get(actor) ?? []) {
+      for (const line of history.get(actorId) ?? []) {
         if ((line.includes(name) && line.includes(args)) || line.includes("connect") || line.includes("move")) console.log(`sim server:   ${line}`);
       }
     }

@@ -22,8 +22,8 @@ export const teamCount = app.query(async (db, _ctx, { team }: { team: Ref<typeof
 );
 
 /** The caller's own issues, with their notes: one per person. */
-export const myIssues = app.query(async (db, { auth }) =>
-  db.issues.where({ owner: { auth } }).select({ title: true, status: true, notes: true }),
+export const myIssues = app.query(async (db, { actor }) =>
+  db.issues.where({ owner: { actor } }).select({ title: true, status: true, notes: true }),
 );
 
 /** One issue, with notes when it is yours. */

@@ -33,7 +33,7 @@ Each model only takes its own ids: `db.issues.update(userId, …)` is refused.
 A mutation is a transaction: it reads, then writes from what it read, and mutations run one at a time per workspace. So a check like "at most five open issues each" holds:
 
 ```ts
-export const openIssue = app.mutation(async (db, { auth }, args: { owner: string; title: string }) => {
+export const openIssue = app.mutation(async (db, { actor }, args: { owner: string; title: string }) => {
   const mine = await db.issues.where({ owner: args.owner, status: "open" });
   if (mine.length >= 5) throw new Error("At most five open issues each.");
   await db.issues.create({ title: args.title, status: "open", owner: { _id: args.owner } });
@@ -44,7 +44,7 @@ export const openIssue = app.mutation(async (db, { auth }, args: { owner: string
 
 ## Who may write
 
-The rules are checked on the server for every write. The client runs the same function before the optimistic paint when `auth` is set, and a local denial only skips the paint (see Authorization). Each row is judged in the state it exists in:
+The rules are checked on the server for every write. The client runs the same function before the optimistic paint when `actor` is set, and a local denial only skips the paint (see Authorization). Each row is judged in the state it exists in:
 
 - **create**: the row as it lands. The model's `create` list, or `update` when `create` is omitted.
 - **update**: the row as it is before the write. A teammate cannot make themselves an issue's owner, because the issue they edit is not theirs. The owner can still hand it to someone else.
@@ -67,7 +67,7 @@ There is no multi-writer optimistic concurrency control. The server does not com
 `client.transact((tx) => …)` sends raw operations (set, add, remove) instead of calling a registered mutation. It is off by default: the server refuses it, and the client refuses before it paints. Then only registered mutations write, so a check a mutation makes in code, such as "a done issue stays done", cannot be skipped by sending the operations directly. The rules apply on both paths.
 
 ```ts
-const AppSchema = Schema.configure({ auth: { … }, rawWrites: true }); // allow client.transact
+const AppSchema = Schema.configure({ actor: { … }, rawWrites: true }); // allow client.transact
 ```
 
 ## Authorization

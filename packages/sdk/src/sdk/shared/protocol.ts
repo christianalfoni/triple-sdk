@@ -216,7 +216,7 @@ export type HelloMessage = {
  */
 export type EphemeralMessage = {
   kind: "ephemeral";
-  auth: Id;
+  actor: Id;
   payload: unknown;
 };
 
@@ -269,7 +269,7 @@ export type CollabResultMessage = {
 /** S → C: the update, so other editors can merge it. Not logged. */
 export type CollabStreamMessage = {
   kind: "collab";
-  auth: Id;
+  actor: Id;
   subject: Id;
   field: string;
   update: string;
@@ -291,7 +291,7 @@ export type RoomMessage = {
 export type RoomStreamMessage = {
   kind: "room";
   room: string;
-  peers: { auth: Id; state: unknown }[];
+  peers: { actor: Id; state: unknown }[];
 };
 
 export type StreamMessage =
