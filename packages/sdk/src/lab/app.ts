@@ -6,7 +6,7 @@
 
 // Loads the function runtime: `app.query` and `app.mutation` need it.
 import "../sdk/shared/fnquery.ts";
-import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 
 const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
@@ -14,13 +14,10 @@ const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
 export const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
 
 // Team and Member refer to each other, so each side is typed explicitly.
-type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-type MemberFields = {
-  team: FieldBuilder<"ref", false, false, TeamFields>;
-  user: FieldBuilder<"ref", false, false, typeof User>;
-};
+type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+type MemberSchema = { team: Schema.Ref<TeamSchema>; user: Schema.Ref<typeof User> };
 /** A team: its members may see it; only an admin may change it. */
-export const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") })
+export const Team = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberSchema => Member, "team") })
   .roles({ member: ["members.user.actor", "=", "$actor"], admin: ["$actor.isAdmin", "=", true] })
   .rules({
     read: ["member", "admin"],
@@ -29,7 +26,7 @@ export const Team: TeamFields = AppSchema.from({ name: Schema.string(), members:
     delete: ["admin"],
   });
 /** Someone on a team: their teammates may see it; an admin adds people, and anyone may leave. */
-export const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) })
+export const Member = AppSchema.from({ team: Schema.ref((): TeamSchema => Team), user: Schema.ref(User) })
   .roles({ self: ["user.actor", "=", "$actor"], teammate: ["team.members.user.actor", "=", "$actor"], admin: ["$actor.isAdmin", "=", true] })
   .rules({
     read: ["teammate", "admin"],

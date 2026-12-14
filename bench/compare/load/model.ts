@@ -2,7 +2,7 @@
 
 import { defineMutations } from "../../../packages/sdk/src/sdk/shared/fnmutate.ts";
 import { Query, defineRegistry } from "../../../packages/sdk/src/sdk/shared/fnquery.ts";
-import { Schema, type FieldBuilder, type ManyBuilder } from "../../../packages/sdk/src/sdk/shared/schema.ts";
+import { Schema } from "../../../packages/sdk/src/sdk/shared/schema.ts";
 import type { Ref } from "../../../packages/sdk/src/sdk/shared/types.ts";
 
 export const TEAMS = 20;
@@ -18,17 +18,17 @@ export const RUNS = 3;
 const actor = Schema.configure({ actor: { isAdmin: Schema.boolean(), teamId: Schema.string().optional() } });
 const User = actor.from({ name: Schema.string(), actor: Schema.ref("$actor") });
 // Team and Member refer to each other, so each side is typed explicitly.
-type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-type MemberFields = {
-  team: FieldBuilder<"ref", false, false, TeamFields>;
-  user: FieldBuilder<"ref", false, false, typeof User>;
+type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+type MemberSchema = {
+  team: Schema.Ref<TeamSchema>;
+  user: Schema.Ref<typeof User>;
 };
-const Team: TeamFields = actor.from({
+const Team = actor.from({
   name: Schema.string(),
-  members: Schema.many((): MemberFields => Member, "team"),
+  members: Schema.many((): MemberSchema => Member, "team"),
 });
-export const Member: MemberFields = actor.from({
-  team: Schema.ref((): TeamFields => Team),
+export const Member = actor.from({
+  team: Schema.ref((): TeamSchema => Team),
   user: Schema.ref(User),
 });
 export const Issue = actor.from({

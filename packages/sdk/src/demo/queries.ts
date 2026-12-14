@@ -28,7 +28,7 @@ import { join } from "node:path";
 import { listenTripleSockets } from "../sdk/server/ws.ts";
 import { canonicalJson, defineRegistry, executeFunctionQuery, Query } from "../sdk/shared/fnquery.ts";
 import type { StreamMessage } from "../sdk/shared/protocol.ts";
-import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import { compareEncoded, encodeValue } from "../sdk/shared/value.ts";
 import type { Value } from "../sdk/shared/types.ts";
 
@@ -51,17 +51,17 @@ function makeApp(ruled: boolean, teammateFirst = false) {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() }, rawWrites: true });
   const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") });
   // Team and Member refer to each other, so each side is typed explicitly.
-  type TeamFields = {
-    name: FieldBuilder<"string", false, false>;
-    org: FieldBuilder<"string", false, false>;
-    members: ManyBuilder<MemberFields, "team">;
+  type TeamSchema = {
+    name: Schema.String;
+    org: Schema.String;
+    members: Schema.Many<MemberSchema, "team">;
   };
-  type MemberFields = {
-    team: FieldBuilder<"ref", false, false, TeamFields>;
-    user: FieldBuilder<"ref", false, false, typeof User>;
+  type MemberSchema = {
+    team: Schema.Ref<TeamSchema>;
+    user: Schema.Ref<typeof User>;
   };
-  const Team: TeamFields = AppSchema.from({ name: Schema.string(), org: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
-  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  const Team = AppSchema.from({ name: Schema.string(), org: Schema.string(), members: Schema.many((): MemberSchema => Member, "team") });
+  const Member = AppSchema.from({ team: Schema.ref((): TeamSchema => Team), user: Schema.ref(User) });
   const fields = {
     title: Schema.string(),
     status: Schema.oneOf(...STATUSES),

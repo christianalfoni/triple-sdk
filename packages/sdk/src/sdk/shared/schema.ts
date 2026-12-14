@@ -1065,8 +1065,8 @@ export const Schema = {
    * A pointer to another entity. For MUTUAL references, pass a thunk —
    * `Schema.ref(() => B)` — resolved lazily at first use (which is always after
    * both consts exist). The one cost of a cycle: TypeScript cannot INFER
-   * circular types, so each side of the cycle annotates its fields with an
-   * interface (§4.4 shows the pattern; pinned in query.type-test.ts).
+   * circular types, so each side writes its fields out as a type and the thunk
+   * returns it: `Schema.ref((): TeamSchema => Team)`. See `Schema.String`.
    */
   ref: schemaRef,
 
@@ -1258,4 +1258,36 @@ export function schemaHash(entities: Entities): string {
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return hash.toString(16).padStart(8, "0");
+}
+
+/**
+ * The builders as types, for the one place a model is written out by hand:
+ * two models that refer to each other. TypeScript cannot infer a cycle, so
+ * each side's fields are a type, and the thunk that closes the cycle returns it:
+ *
+ *   type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+ *   type MemberSchema = { team: Schema.Ref<TeamSchema>; user: Schema.Ref<typeof User> };
+ *
+ *   const Team = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberSchema => Member, "team") });
+ *   const Member = AppSchema.from({ team: Schema.ref((): TeamSchema => Team), user: Schema.ref(User) });
+ *
+ * A type that disagrees with the model is an error on that thunk.
+ */
+export declare namespace Schema {
+  /** `Schema.string()` */
+  type String = FieldBuilder<"string", false, false>;
+  /** `Schema.number()` */
+  type Number = FieldBuilder<"number", false, false>;
+  /** `Schema.boolean()` */
+  type Boolean = FieldBuilder<"boolean", false, false>;
+  /** `Schema.oneOf("open", "done")` is `Schema.OneOf<"open" | "done">` */
+  type OneOf<V extends string> = FieldBuilder<"string", false, false, never, V>;
+  /** `Schema.ref(Team)` is `Schema.Ref<TeamSchema>` */
+  type Ref<E> = FieldBuilder<"ref", false, false, E>;
+  /** `Schema.many(Member, "team")` is `Schema.Many<MemberSchema, "team">` */
+  type Many<E, FK extends string> = ManyBuilder<E, FK>;
+  /** `.optional()` */
+  type Optional<B> = B extends FieldBuilder<infer T, infer M, boolean, infer R, infer L> ? FieldBuilder<T, M, true, R, L> : never;
+  /** `.multiple()` */
+  type Multiple<B> = B extends FieldBuilder<infer T, boolean, infer O, infer R, infer L> ? FieldBuilder<T, true, O, R, L> : never;
 }

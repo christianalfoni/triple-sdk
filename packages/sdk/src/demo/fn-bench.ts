@@ -13,7 +13,7 @@ import { TripleServer } from "../sdk/server/server.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { Query, defineRegistry } from "../sdk/shared/fnquery.ts";
 import type { FnResultMessage } from "../sdk/shared/protocol.ts";
-import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { Issue, User, app, schema } from "./fn/schema.ts";
 
@@ -130,22 +130,22 @@ async function timed(fn: () => void | Promise<void>, writes: number): Promise<nu
 
 const benchActor = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
 const BenchUser = benchActor.from({ name: Schema.string(), actor: Schema.ref("$actor") });
-type BenchTeamFields = {
-  name: FieldBuilder<"string", false, false>;
-  member: FieldBuilder<"ref", true, false, typeof BenchUser>;
-  members: ManyBuilder<BenchMemberFields, "team">;
+type BenchTeamSchema = {
+  name: Schema.String;
+  member: Schema.Multiple<Schema.Ref<typeof BenchUser>>;
+  members: Schema.Many<BenchMemberSchema, "team">;
 };
-type BenchMemberFields = {
-  team: FieldBuilder<"ref", false, false, BenchTeamFields>;
-  user: FieldBuilder<"ref", false, false, typeof BenchUser>;
+type BenchMemberSchema = {
+  team: Schema.Ref<BenchTeamSchema>;
+  user: Schema.Ref<typeof BenchUser>;
 };
-const BenchTeam: BenchTeamFields = benchActor.from({
+const BenchTeam = benchActor.from({
   name: Schema.string(),
   member: Schema.ref(BenchUser).multiple(),
-  members: Schema.many((): BenchMemberFields => BenchMember, "team"),
+  members: Schema.many((): BenchMemberSchema => BenchMember, "team"),
 });
-const BenchMember: BenchMemberFields = benchActor.from({
-  team: Schema.ref((): BenchTeamFields => BenchTeam),
+const BenchMember = benchActor.from({
+  team: Schema.ref((): BenchTeamSchema => BenchTeam),
   user: Schema.ref(BenchUser),
 });
 const BenchIssue = benchActor.from({

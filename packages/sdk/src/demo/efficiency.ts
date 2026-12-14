@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { TripleClient, type Transport } from "../sdk/client/index.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { defineRegistry } from "../sdk/shared/fnquery.ts";
-import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 
 function check(label: string, ok: boolean, detail?: string): void {
@@ -24,17 +24,17 @@ function check(label: string, ok: boolean, detail?: string): void {
 function teamApp() {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean(), email: Schema.string().optional() } });
   const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") });
-  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-  type MemberFields = {
-    team: FieldBuilder<"ref", false, false, TeamFields>;
-    user: FieldBuilder<"ref", false, false, typeof User>;
+  type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+  type MemberSchema = {
+    team: Schema.Ref<TeamSchema>;
+    user: Schema.Ref<typeof User>;
   };
-  const Team: TeamFields = AppSchema.from({
+  const Team = AppSchema.from({
     name: Schema.string(),
-    members: Schema.many((): MemberFields => Member, "team"),
+    members: Schema.many((): MemberSchema => Member, "team"),
   });
-  const Member: MemberFields = AppSchema.from({
-    team: Schema.ref((): TeamFields => Team),
+  const Member = AppSchema.from({
+    team: Schema.ref((): TeamSchema => Team),
     user: Schema.ref(User),
   });
   const Issue = AppSchema.from({ title: Schema.string(), owner: Schema.ref(User), team: Schema.ref(Team) })

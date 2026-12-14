@@ -11,7 +11,7 @@
 // every write — types that cannot lie. Cost of it all: ~500 bytes per triple in
 // memory, ~35 bytes serialized.
 
-import { Schema, type FieldBuilder, type ManyBuilder } from "../../sdk/shared/schema.ts";
+import { Schema } from "../../sdk/shared/schema.ts";
 
 // The caller is a `$actor` row (`$actor_christian`); each User points at one.
 // The demo writes with client.transact (raw operations), so it opts in.
@@ -28,20 +28,20 @@ export const User = AppSchema.from({
 
 // Team ↔ Member is a cycle, so each side gets a type alias: TypeScript cannot
 // infer it (the same constraint a mutual Schema.ref has).
-type TeamFields = {
-  name: FieldBuilder<"string", false, false>;
-  members: ManyBuilder<MemberFields, "team">;
+type TeamSchema = {
+  name: Schema.String;
+  members: Schema.Many<MemberSchema, "team">;
 };
-type MemberFields = {
-  team: FieldBuilder<"ref", false, false, TeamFields>;
-  user: FieldBuilder<"ref", false, false, typeof User>;
+type MemberSchema = {
+  team: Schema.Ref<TeamSchema>;
+  user: Schema.Ref<typeof User>;
 };
 
 // A team is visible to and editable by its members. Teams are made by the
 // server (seed), so create and delete are listed empty: denied.
-export const Team: TeamFields = AppSchema.from({
+export const Team = AppSchema.from({
   name: Schema.string(),
-  members: Schema.many((): MemberFields => Member, "team"), // reverse relation: Member where team = this
+  members: Schema.many((): MemberSchema => Member, "team"), // reverse relation: Member where team = this
 })
   .roles({ member: ["members.user.actor", "=", "$actor"] })
   .rules({ read: ["member"], update: ["member"], create: [], delete: [] });
@@ -51,8 +51,8 @@ export const Team: TeamFields = AppSchema.from({
 // server-only, like teams: a create is judged on the row as it lands, and a new
 // row naming you would make you its own teammate, so `create` is listed empty.
 // `update` is empty too: repointing a row's team would grant the same way.
-export const Member: MemberFields = AppSchema.from({
-  team: Schema.ref((): TeamFields => Team),
+export const Member = AppSchema.from({
+  team: Schema.ref((): TeamSchema => Team),
   user: Schema.ref(User),
 })
   .roles({ teammate: ["team.members.user.actor", "=", "$actor"] })

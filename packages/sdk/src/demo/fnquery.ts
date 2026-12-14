@@ -27,7 +27,7 @@ import {
 import { SchemaMismatchError, type FnResultMessage } from "../sdk/shared/protocol.ts";
 import { hashQueryAst } from "../sdk/fn/extract.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
-import { Schema, modelRules, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
+import { Schema, modelRules } from "../sdk/shared/schema.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import { tripleKey } from "../sdk/shared/value.ts";
 import type { Ref } from "../sdk/shared/types.ts";
@@ -735,20 +735,20 @@ async function testHashAndSchema(): Promise<void> {
 async function testAccessClass(): Promise<void> {
   const actor = Schema.configure({ actor: { isAdmin: Schema.boolean() }, rawWrites: true });
   const AUser = actor.from({ name: Schema.string(), actor: Schema.ref("$actor") });
-  type ATeamFields = {
-    name: FieldBuilder<"string", false, false>;
-    members: ManyBuilder<AMemberFields, "team">;
+  type ATeamSchema = {
+    name: Schema.String;
+    members: Schema.Many<AMemberSchema, "team">;
   };
-  type AMemberFields = {
-    team: FieldBuilder<"ref", false, false, ATeamFields>;
-    user: FieldBuilder<"ref", false, false, typeof AUser>;
+  type AMemberSchema = {
+    team: Schema.Ref<ATeamSchema>;
+    user: Schema.Ref<typeof AUser>;
   };
-  const ATeam: ATeamFields = actor.from({
+  const ATeam = actor.from({
     name: Schema.string(),
-    members: Schema.many((): AMemberFields => AMember, "team"),
+    members: Schema.many((): AMemberSchema => AMember, "team"),
   });
-  const AMember: AMemberFields = actor.from({
-    team: Schema.ref((): ATeamFields => ATeam),
+  const AMember = actor.from({
+    team: Schema.ref((): ATeamSchema => ATeam),
     user: Schema.ref(AUser),
   });
   const AIssue = actor.from({
@@ -910,21 +910,21 @@ async function testAccessClass(): Promise<void> {
 
 async function testFieldRules(): Promise<void> {
   const actor = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
-  type TeamFields = {
-    name: FieldBuilder<"string", false, false>;
-    members: ManyBuilder<MemberFields, "team">;
+  type TeamSchema = {
+    name: Schema.String;
+    members: Schema.Many<MemberSchema, "team">;
   };
-  type MemberFields = {
-    team: FieldBuilder<"ref", false, false, TeamFields>;
-    user: FieldBuilder<"ref", false, false, typeof Owner>;
+  type MemberSchema = {
+    team: Schema.Ref<TeamSchema>;
+    user: Schema.Ref<typeof Owner>;
   };
   const Owner = actor.from({ name: Schema.string(), actor: Schema.ref("$actor") });
-  const Team: TeamFields = actor.from({
+  const Team = actor.from({
     name: Schema.string(),
-    members: Schema.many((): MemberFields => Mate, "team"),
+    members: Schema.many((): MemberSchema => Mate, "team"),
   });
-  const Mate: MemberFields = actor.from({
-    team: Schema.ref((): TeamFields => Team),
+  const Mate = actor.from({
+    team: Schema.ref((): TeamSchema => Team),
     user: Schema.ref(Owner),
   });
   const Item = actor.from({
@@ -1258,20 +1258,20 @@ async function testActor(): Promise<void> {
 async function testRowCondition(): Promise<void> {
   const actor = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
   const User = actor.from({ name: Schema.string(), actor: Schema.ref("$actor") });
-  type TeamFields = {
-    name: FieldBuilder<"string", false, false>;
-    members: ManyBuilder<MemberFields, "team">;
+  type TeamSchema = {
+    name: Schema.String;
+    members: Schema.Many<MemberSchema, "team">;
   };
-  type MemberFields = {
-    team: FieldBuilder<"ref", false, false, TeamFields>;
-    user: FieldBuilder<"ref", false, false, typeof User>;
+  type MemberSchema = {
+    team: Schema.Ref<TeamSchema>;
+    user: Schema.Ref<typeof User>;
   };
-  const Team: TeamFields = actor.from({
+  const Team = actor.from({
     name: Schema.string(),
-    members: Schema.many((): MemberFields => Member, "team"),
+    members: Schema.many((): MemberSchema => Member, "team"),
   });
-  const Member: MemberFields = actor.from({
-    team: Schema.ref((): TeamFields => Team),
+  const Member = actor.from({
+    team: Schema.ref((): TeamSchema => Team),
     user: Schema.ref(User),
   });
   const Post = actor
@@ -1382,20 +1382,20 @@ async function testRowCondition(): Promise<void> {
 
   const cards = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
   const CardUser = cards.from({ name: Schema.string(), actor: Schema.ref("$actor") });
-  type CardTeamFields = {
-    name: FieldBuilder<"string", false, false>;
-    members: ManyBuilder<CardMemberFields, "team">;
+  type CardTeamSchema = {
+    name: Schema.String;
+    members: Schema.Many<CardMemberSchema, "team">;
   };
-  type CardMemberFields = {
-    team: FieldBuilder<"ref", false, false, CardTeamFields>;
-    user: FieldBuilder<"ref", false, false, typeof CardUser>;
+  type CardMemberSchema = {
+    team: Schema.Ref<CardTeamSchema>;
+    user: Schema.Ref<typeof CardUser>;
   };
-  const CardTeam: CardTeamFields = cards.from({
+  const CardTeam = cards.from({
     name: Schema.string(),
-    members: Schema.many((): CardMemberFields => CardMember, "team"),
+    members: Schema.many((): CardMemberSchema => CardMember, "team"),
   });
-  const CardMember: CardMemberFields = cards.from({
-    team: Schema.ref((): CardTeamFields => CardTeam),
+  const CardMember = cards.from({
+    team: Schema.ref((): CardTeamSchema => CardTeam),
     user: Schema.ref(CardUser),
   });
   const Card = cards
@@ -1704,20 +1704,20 @@ async function testCoverage(): Promise<void> {
 async function testLargeMembership(): Promise<void> {
   const actor = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
   const User = actor.from({ name: Schema.string(), actor: Schema.ref("$actor") });
-  type TeamFields = {
-    name: FieldBuilder<"string", false, false>;
-    members: ManyBuilder<MemberFields, "team">;
+  type TeamSchema = {
+    name: Schema.String;
+    members: Schema.Many<MemberSchema, "team">;
   };
-  type MemberFields = {
-    team: FieldBuilder<"ref", false, false, TeamFields>;
-    user: FieldBuilder<"ref", false, false, typeof User>;
+  type MemberSchema = {
+    team: Schema.Ref<TeamSchema>;
+    user: Schema.Ref<typeof User>;
   };
-  const Team: TeamFields = actor.from({
+  const Team = actor.from({
     name: Schema.string(),
-    members: Schema.many((): MemberFields => Member, "team"),
+    members: Schema.many((): MemberSchema => Member, "team"),
   });
-  const Member: MemberFields = actor.from({
-    team: Schema.ref((): TeamFields => Team),
+  const Member = actor.from({
+    team: Schema.ref((): TeamSchema => Team),
     user: Schema.ref(User),
   });
   const Issue = actor.from({
@@ -1777,39 +1777,35 @@ async function testLargeMembership(): Promise<void> {
 async function testRolePaths(): Promise<void> {
   const actor = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
   const User = actor.from({ name: Schema.string(), actor: Schema.ref("$actor") });
-  type OrgFields = {
-    name: FieldBuilder<"string", false, false>;
-    teams: ManyBuilder<TeamFields, "org">;
+  type OrgSchema = {
+    name: Schema.String;
+    teams: Schema.Many<TeamSchema, "org">;
   };
-  type TeamFields = {
-    name: FieldBuilder<"string", false, false>;
-    org: FieldBuilder<"ref", false, false, OrgFields>;
-    members: ManyBuilder<MemberFields, "team">;
+  type TeamSchema = {
+    name: Schema.String;
+    org: Schema.Ref<OrgSchema>;
+    members: Schema.Many<MemberSchema, "team">;
   };
-  type MemberFields = {
-    team: FieldBuilder<"ref", false, false, TeamFields>;
-    user: FieldBuilder<"ref", false, false, typeof User>;
+  type MemberSchema = {
+    team: Schema.Ref<TeamSchema>;
+    user: Schema.Ref<typeof User>;
   };
-  type ProjectFields = {
-    name: FieldBuilder<"string", false, false>;
-    team: FieldBuilder<"ref", false, false, TeamFields>;
-  };
-  const Org: OrgFields = actor.from({
+  const Org = actor.from({
     name: Schema.string(),
-    teams: Schema.many((): TeamFields => Team, "org"),
+    teams: Schema.many((): TeamSchema => Team, "org"),
   });
-  const Team: TeamFields = actor.from({
+  const Team = actor.from({
     name: Schema.string(),
-    org: Schema.ref((): OrgFields => Org),
-    members: Schema.many((): MemberFields => Member, "team"),
+    org: Schema.ref((): OrgSchema => Org),
+    members: Schema.many((): MemberSchema => Member, "team"),
   });
-  const Member: MemberFields = actor.from({
-    team: Schema.ref((): TeamFields => Team),
+  const Member = actor.from({
+    team: Schema.ref((): TeamSchema => Team),
     user: Schema.ref(User),
   });
-  const Project: ProjectFields = actor.from({
+  const Project = actor.from({
     name: Schema.string(),
-    team: Schema.ref((): TeamFields => Team),
+    team: Schema.ref((): TeamSchema => Team),
   });
   const Issue = actor.from({
     title: Schema.string(),

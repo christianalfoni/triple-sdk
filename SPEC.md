@@ -258,30 +258,34 @@ An entity must exist before it is referenced — unless the reference is a THUNK
 resolved lazily at first use (always after both consts exist):
 
 ```ts
-// type aliases break the TYPE cycle (TypeScript cannot infer circular types);
-// thunks break the VALUE cycle. Aliases, not interfaces — only aliases carry
-// the implicit index signature EntityDef requires.
-type PersonFields = {
-  name: FieldBuilder<"string", false, false>;
-  dog: FieldBuilder<"ref", false, true, DogFields>;
+// A type per side breaks the TYPE cycle (TypeScript cannot infer circular
+// types); the thunk breaks the VALUE cycle and returns that type. The types
+// mirror the builders: Schema.String for Schema.string(), Schema.Ref<T> for
+// Schema.ref(…), Schema.Many<T, "field"> for Schema.many(…), wrapped in
+// Schema.Optional / Schema.Multiple. Aliases, not interfaces: only aliases
+// carry the implicit index signature EntityDef requires.
+type PersonSchema = {
+  name: Schema.String;
+  dog: Schema.Optional<Schema.Ref<DogSchema>>;
 };
-type DogFields = {
-  called: FieldBuilder<"string", false, false>;
-  human: FieldBuilder<"ref", false, false, PersonFields>;
+type DogSchema = {
+  called: Schema.String;
+  human: Schema.Ref<PersonSchema>;
 };
-const Person: PersonFields = AppSchema.from({
+const Person = AppSchema.from({
   name: Schema.string(),
-  dog: Schema.ref((): DogFields => Dog).optional(),
+  dog: Schema.ref((): DogSchema => Dog).optional(),
 });
-const Dog: DogFields = AppSchema.from({
+const Dog = AppSchema.from({
   called: Schema.string(),
-  human: Schema.ref((): PersonFields => Person),
+  human: Schema.ref((): PersonSchema => Person),
 });
 ```
 
 Traversal then works through the cycle in both directions — selections, policy
 fields, subqueries alike. Acyclic schemas keep the plain form and full inference;
-the annotations are the cycle's one honest cost. Proven at runtime in
+the two types are the cycle's one honest cost. The models themselves stay
+inferred, and a type that disagrees with its model is an error on the thunk. Proven at runtime in
 `invariant.ts` (the person↔dog round trip) and at the type level in
 `query.type-test.ts`.
 

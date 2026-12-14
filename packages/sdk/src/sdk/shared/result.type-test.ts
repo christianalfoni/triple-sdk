@@ -3,7 +3,7 @@
  */
 
 import type { EntityResult } from "./result.ts";
-import { Schema, type FieldBuilder } from "./schema.ts";
+import { Schema } from "./schema.ts";
 import type { Ref } from "./types.ts";
 
 const AppSchema = Schema.configure();
@@ -60,21 +60,21 @@ export type {
 
 // type aliases, not interfaces: only aliases carry the implicit index
 // signature that EntityDef (a Record) requires.
-type PersonFields = {
-  name: FieldBuilder<"string", false, false>;
-  dog: FieldBuilder<"ref", false, true, DogFields>;
+type PersonSchema = {
+  name: Schema.String;
+  dog: Schema.Optional<Schema.Ref<DogSchema>>;
 };
-type DogFields = {
-  called: FieldBuilder<"string", false, false>;
-  human: FieldBuilder<"ref", false, false, PersonFields>;
+type DogSchema = {
+  called: Schema.String;
+  human: Schema.Ref<PersonSchema>;
 };
-const Person: PersonFields = AppSchema.from({
+const Person = AppSchema.from({
   name: Schema.string(),
-  dog: Schema.ref((): DogFields => Dog).optional(),
+  dog: Schema.ref((): DogSchema => Dog).optional(),
 });
-const Dog: DogFields = AppSchema.from({
+const Dog = AppSchema.from({
   called: Schema.string(),
-  human: Schema.ref((): PersonFields => Person),
+  human: Schema.ref((): PersonSchema => Person),
 });
 export const cyclic = AppSchema.build({ person: Person, dog: Dog }).schema;
 
@@ -84,3 +84,9 @@ type CycleDog = Flat<NonNullable<CycleRow["dog"]>>;
 type _ccalled = Expect<Equal<CycleDog["called"], string>>;
 type _chuman = Expect<Equal<Flat<CycleDog["human"]>, { readonly _id: string; name: string }>>;
 export type _cycleAssertions = [_ccalled, _chuman];
+
+// A type that disagrees with its model is an error on the thunk: here the type
+// says `called` is optional, the model says it is required.
+type LooseDogSchema = { called: Schema.Optional<Schema.String>; human: Schema.Ref<PersonSchema> };
+// @ts-expect-error the model's `called` is required, not optional
+AppSchema.from({ dog: Schema.ref((): LooseDogSchema => Dog) });

@@ -4,18 +4,18 @@
  * a module of its own; the tests import the same one.
  */
 
-import { Schema, type FieldBuilder, type ManyBuilder } from "../../sdk/shared/schema.ts";
+import { Schema } from "../../sdk/shared/schema.ts";
 import { defineRegistry } from "../../sdk/shared/fnquery.ts";
 
 const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
 export const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") });
-type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-type MemberFields = {
-  team: FieldBuilder<"ref", false, false, TeamFields>;
-  user: FieldBuilder<"ref", false, false, typeof User>;
+type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+type MemberSchema = {
+  team: Schema.Ref<TeamSchema>;
+  user: Schema.Ref<typeof User>;
 };
-export const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
-export const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+export const Team = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberSchema => Member, "team") });
+export const Member = AppSchema.from({ team: Schema.ref((): TeamSchema => Team), user: Schema.ref(User) });
 export const Issue = AppSchema.from({ title: Schema.string(), urgent: Schema.boolean(), team: Schema.ref(Team), owner: Schema.ref(User).optional() })
   .roles({ owner: ["owner.actor", "=", "$actor"], teammate: ["team.members.user.actor", "=", "$actor"] })
   .rules({ read: ["owner", "teammate"], update: ["owner", "teammate"] });

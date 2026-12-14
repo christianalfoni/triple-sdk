@@ -3,7 +3,7 @@
  */
 
 import { Query, type Selected } from "./fnquery.ts";
-import { Schema, type FieldBuilder, type FieldReads, type ManyBuilder } from "./schema.ts";
+import { Schema, type FieldReads } from "./schema.ts";
 import type { Ref } from "./types.ts";
 import type { TripleServer } from "../server/server.ts";
 
@@ -20,47 +20,47 @@ const User = AppSchema.from({
 });
 
 // Cycles need a type alias, the same constraint mutual refs already have.
-type TeamFields = {
-  name: FieldBuilder<"string", false, false>;
-  members: ManyBuilder<MemberFields, "team">;
-  issues: ManyBuilder<IssueFields, "team">;
+type TeamSchema = {
+  name: Schema.String;
+  members: Schema.Many<MemberSchema, "team">;
+  issues: Schema.Many<IssueSchema, "team">;
 };
-type MemberFields = {
-  team: FieldBuilder<"ref", false, false, TeamFields>;
-  user: FieldBuilder<"ref", false, false, typeof User>;
+type MemberSchema = {
+  team: Schema.Ref<TeamSchema>;
+  user: Schema.Ref<typeof User>;
 };
-type IssueFields = FieldReads<"notes"> & {
-  title: FieldBuilder<"string", false, false>;
-  status: FieldBuilder<"string", false, false, never, "draft" | "open" | "done">;
-  notes: FieldBuilder<"string", false, false>;
-  owner: FieldBuilder<"ref", false, false, typeof User>;
-  team: FieldBuilder<"ref", false, false, TeamFields>;
-  comments: ManyBuilder<CommentFields, "issue">;
+type IssueSchema = FieldReads<"notes"> & {
+  title: Schema.String;
+  status: Schema.OneOf<"draft" | "open" | "done">;
+  notes: Schema.String;
+  owner: Schema.Ref<typeof User>;
+  team: Schema.Ref<TeamSchema>;
+  comments: Schema.Many<CommentSchema, "issue">;
 };
-type CommentFields = {
-  body: FieldBuilder<"string", false, false>;
-  author: FieldBuilder<"ref", false, false, typeof User>;
-  issue: FieldBuilder<"ref", false, false, IssueFields>;
+type CommentSchema = {
+  body: Schema.String;
+  author: Schema.Ref<typeof User>;
+  issue: Schema.Ref<IssueSchema>;
 };
 
-const Team: TeamFields = AppSchema.from({
+const Team = AppSchema.from({
   name: Schema.string(),
-  members: Schema.many((): MemberFields => Member, "team"),
-  issues: Schema.many((): IssueFields => Issue, "team"),
+  members: Schema.many((): MemberSchema => Member, "team"),
+  issues: Schema.many((): IssueSchema => Issue, "team"),
 });
 
-const Member: MemberFields = AppSchema.from({
-  team: Schema.ref((): TeamFields => Team),
+const Member = AppSchema.from({
+  team: Schema.ref((): TeamSchema => Team),
   user: Schema.ref(User),
 });
 
-const Issue: IssueFields = AppSchema.from({
+const Issue = AppSchema.from({
   title: Schema.string(),
   status: Schema.oneOf("draft", "open", "done"),
   notes: Schema.string(),
   owner: Schema.ref(User),
-  team: Schema.ref((): TeamFields => Team),
-  comments: Schema.many((): CommentFields => Comment, "issue"),
+  team: Schema.ref((): TeamSchema => Team),
+  comments: Schema.many((): CommentSchema => Comment, "issue"),
 })
   .roles({ owner: ["owner.actor", "=", "$actor"], teammate: ["team.members.user.actor", "=", "$actor"], admin: ["$actor.isAdmin", "=", true] })
   .rules({
@@ -72,10 +72,10 @@ const Issue: IssueFields = AppSchema.from({
     },
   });
 
-const Comment: CommentFields = AppSchema.from({
+const Comment = AppSchema.from({
   body: Schema.string(),
   author: Schema.ref(User),
-  issue: Schema.ref((): IssueFields => Issue),
+  issue: Schema.ref((): IssueSchema => Issue),
 })
   .roles({ author: ["author.actor", "=", "$actor"], reader: ["issue.team.members.user.actor", "=", "$actor"] })
   .rules({ read: ["author", "reader"], update: ["author"] });
@@ -151,7 +151,7 @@ export type _anchors = [
   _listedTitle,
   _conditionedNotes,
   _conditionedTitle,
-  Selected<IssueFields, { title: true }>,
+  Selected<IssueSchema, { title: true }>,
 ];
 
 const seesAdmin = app.query(async (_db, { actor }) => actor?.isAdmin === true);

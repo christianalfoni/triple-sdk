@@ -13,7 +13,7 @@ import { CallerFacts, accessAllows, rowWriteAllowed } from "../sdk/shared/access
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { FunctionQuery, Query as Fn, defineRegistry, executeFunctionQuery, readsCaller } from "../sdk/shared/fnquery.ts";
 import { SchemaMismatchError, type StreamMessage } from "../sdk/shared/protocol.ts";
-import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import { withDelta } from "../sdk/shared/store.ts";
 import type { Delta, Id, Ref, Triple } from "../sdk/shared/types.ts";
 
@@ -26,17 +26,17 @@ function check(label: string, ok: boolean, detail?: string): void {
 function teamApp() {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
   const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") });
-  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-  type MemberFields = {
-    team: FieldBuilder<"ref", false, false, TeamFields>;
-    user: FieldBuilder<"ref", false, false, typeof User>;
+  type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+  type MemberSchema = {
+    team: Schema.Ref<TeamSchema>;
+    user: Schema.Ref<typeof User>;
   };
-  const Team: TeamFields = AppSchema.from({
+  const Team = AppSchema.from({
     name: Schema.string(),
-    members: Schema.many((): MemberFields => Member, "team"),
+    members: Schema.many((): MemberSchema => Member, "team"),
   });
-  const Member: MemberFields = AppSchema.from({
-    team: Schema.ref((): TeamFields => Team),
+  const Member = AppSchema.from({
+    team: Schema.ref((): TeamSchema => Team),
     user: Schema.ref(User),
   });
   const Issue = AppSchema.from({ title: Schema.string(), body: Schema.collabText(), team: Schema.ref(Team) })
@@ -105,17 +105,17 @@ async function testRemovedTeammate(): Promise<void> {
 function issueApp() {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() }, rawWrites: true });
   const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") });
-  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-  type MemberFields = {
-    team: FieldBuilder<"ref", false, false, TeamFields>;
-    user: FieldBuilder<"ref", false, false, typeof User>;
+  type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+  type MemberSchema = {
+    team: Schema.Ref<TeamSchema>;
+    user: Schema.Ref<typeof User>;
   };
-  const Team: TeamFields = AppSchema.from({
+  const Team = AppSchema.from({
     name: Schema.string(),
-    members: Schema.many((): MemberFields => Member, "team"),
+    members: Schema.many((): MemberSchema => Member, "team"),
   });
-  const Member: MemberFields = AppSchema.from({
-    team: Schema.ref((): TeamFields => Team),
+  const Member = AppSchema.from({
+    team: Schema.ref((): TeamSchema => Team),
     user: Schema.ref(User),
   });
   const Issue = AppSchema.from({
@@ -1209,10 +1209,10 @@ async function testSharingDecidedByRun(): Promise<void> {
   const { TripleServer: Server } = await import("../sdk/server/server.ts");
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
   const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
-  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-  type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
-  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
-  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+  type MemberSchema = { team: Schema.Ref<TeamSchema>; user: Schema.Ref<typeof User> };
+  const Team = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberSchema => Member, "team") });
+  const Member = AppSchema.from({ team: Schema.ref((): TeamSchema => Team), user: Schema.ref(User) });
   const Issue = AppSchema.from({
     title: Schema.string(),
     status: Schema.string(),
@@ -1773,10 +1773,10 @@ async function testResultPatches(): Promise<void> {
 async function testMovedToAnOlderRun(): Promise<void> {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
   const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
-  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-  type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
-  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
-  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+  type MemberSchema = { team: Schema.Ref<TeamSchema>; user: Schema.Ref<typeof User> };
+  const Team = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberSchema => Member, "team") });
+  const Member = AppSchema.from({ team: Schema.ref((): TeamSchema => Team), user: Schema.ref(User) });
   const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) }).roles({ teammate: ["team.members.user.actor", "=", "$actor"] }).rules({ read: ["teammate"] });
   const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
   const titles = app.query(async (db, _ctx, { team }: { team: string }) =>
@@ -1870,10 +1870,10 @@ async function testRunKeptForReturn(): Promise<void> {
 async function testNarrowedToOwner(): Promise<void> {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
   const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
-  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-  type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
-  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
-  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+  type MemberSchema = { team: Schema.Ref<TeamSchema>; user: Schema.Ref<typeof User> };
+  const Team = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberSchema => Member, "team") });
+  const Member = AppSchema.from({ team: Schema.ref((): TeamSchema => Team), user: Schema.ref(User) });
   const Issue = AppSchema.from({ title: Schema.string(), priority: Schema.number(), team: Schema.ref(Team), owner: Schema.ref(User) })
     .roles({ owner: ["owner.actor", "=", "$actor"], teammate: ["team.members.user.actor", "=", "$actor"] })
     .rules({ read: ["owner", "teammate"] });
@@ -1946,10 +1946,10 @@ async function testNarrowedToOwner(): Promise<void> {
 async function testCursorFromAnotherRun(): Promise<void> {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
   const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
-  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-  type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
-  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
-  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+  type MemberSchema = { team: Schema.Ref<TeamSchema>; user: Schema.Ref<typeof User> };
+  const Team = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberSchema => Member, "team") });
+  const Member = AppSchema.from({ team: Schema.ref((): TeamSchema => Team), user: Schema.ref(User) });
   const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) }).roles({ teammate: ["team.members.user.actor", "=", "$actor"] }).rules({ read: ["teammate"] });
   const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
   const titles = app.query(async (db) => (await db.issues.where({ title: Fn.not("") }).select({ title: true })).map((row) => row.title).sort());
@@ -1999,10 +1999,10 @@ async function testCursorFromAnotherRun(): Promise<void> {
 async function testUnwatchedWhileMoving(): Promise<void> {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
   const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
-  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-  type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
-  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
-  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+  type MemberSchema = { team: Schema.Ref<TeamSchema>; user: Schema.Ref<typeof User> };
+  const Team = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberSchema => Member, "team") });
+  const Member = AppSchema.from({ team: Schema.ref((): TeamSchema => Team), user: Schema.ref(User) });
   const Issue = AppSchema.from({ title: Schema.string(), team: Schema.ref(Team) }).roles({ teammate: ["team.members.user.actor", "=", "$actor"] }).rules({ read: ["teammate"] });
   const app = AppSchema.build({ user: User, team: Team, member: Member, issue: Issue });
   // Held while `gate` is set: the run a move awaits is still starting.
@@ -2277,10 +2277,10 @@ async function testUnseenWrites(): Promise<void> {
 async function testHiddenRowsDoNotWake(): Promise<void> {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
   const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
-  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-  type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
-  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
-  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+  type MemberSchema = { team: Schema.Ref<TeamSchema>; user: Schema.Ref<typeof User> };
+  const Team = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberSchema => Member, "team") });
+  const Member = AppSchema.from({ team: Schema.ref((): TeamSchema => Team), user: Schema.ref(User) });
   const Issue = AppSchema.from({ title: Schema.string(), status: Schema.string(), priority: Schema.number(), team: Schema.ref(Team) })
     .roles({ teammate: ["team.members.user.actor", "=", "$actor"] })
     .rules({ read: ["teammate"] });
@@ -2954,13 +2954,13 @@ async function testRuleCallbacks(): Promise<void> {
 async function testAfterConditions(): Promise<void> {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
   const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") });
-  type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-  type MemberFields = {
-    team: FieldBuilder<"ref", false, false, TeamFields>;
-    user: FieldBuilder<"ref", false, false, typeof User>;
+  type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+  type MemberSchema = {
+    team: Schema.Ref<TeamSchema>;
+    user: Schema.Ref<typeof User>;
   };
-  const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
-  const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+  const Team = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberSchema => Member, "team") });
+  const Member = AppSchema.from({ team: Schema.ref((): TeamSchema => Team), user: Schema.ref(User) });
   const Issue = AppSchema.from({ title: Schema.string(), status: Schema.oneOf("open", "done"), owner: Schema.ref(User), team: Schema.ref(Team) })
     .roles({ owner: ["owner.actor", "=", "$actor"], teammate: ["team.members.user.actor", "=", "$actor"] })
     .rules({

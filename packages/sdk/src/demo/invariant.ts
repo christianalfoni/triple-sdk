@@ -14,7 +14,7 @@ import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import { Store } from "../sdk/shared/store.ts";
 import { Transaction } from "../sdk/shared/transaction.ts";
-import { Schema, type FieldBuilder } from "../sdk/shared/schema.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import { defineRegistry, executeFunctionQuery } from "../sdk/shared/fnquery.ts";
 import { tripleKey } from "../sdk/shared/value.ts";
 import { Member, Team, Todo, User, app as demoApp, memberId } from "./shared/schema.ts";
@@ -144,21 +144,21 @@ for (const ext of ["", "-wal", "-shm"]) rmSync(dbPath + ext, { force: true });
   // Interfaces break the TYPE cycle; thunks break the VALUE cycle (§4.4).
   // type aliases, not interfaces: only aliases carry the implicit index
   // signature that EntityDef (a Record) requires.
-  type PersonFields = {
-    name: FieldBuilder<"string", false, false>;
-    dog: FieldBuilder<"ref", false, true, DogFields>;
+  type PersonSchema = {
+    name: Schema.String;
+    dog: Schema.Optional<Schema.Ref<DogSchema>>;
   };
-  type DogFields = {
-    called: FieldBuilder<"string", false, false>;
-    human: FieldBuilder<"ref", false, false, PersonFields>;
+  type DogSchema = {
+    called: Schema.String;
+    human: Schema.Ref<PersonSchema>;
   };
-  const Person: PersonFields = AppSchema.from({
+  const Person = AppSchema.from({
     name: Schema.string(),
-    dog: Schema.ref((): DogFields => Dog).optional(),
+    dog: Schema.ref((): DogSchema => Dog).optional(),
   });
-  const Dog: DogFields = AppSchema.from({
+  const Dog = AppSchema.from({
     called: Schema.string(),
-    human: Schema.ref((): PersonFields => Person),
+    human: Schema.ref((): PersonSchema => Person),
   });
   const cyclic = AppSchema.build({ person: Person, dog: Dog });
   const server = new TripleServer({ app: cyclic });

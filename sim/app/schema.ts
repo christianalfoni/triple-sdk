@@ -5,20 +5,20 @@
 
 // Loads the function runtime: `app.query` and `app.mutation` need it.
 import "../../packages/sdk/src/sdk/shared/fnquery.ts";
-import { Schema, type FieldBuilder, type ManyBuilder } from "../../packages/sdk/src/sdk/shared/schema.ts";
+import { Schema } from "../../packages/sdk/src/sdk/shared/schema.ts";
 
 const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
 
 export const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
 
 // Team and Member refer to each other, so each side is typed explicitly.
-type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-type MemberFields = {
-  team: FieldBuilder<"ref", false, false, TeamFields>;
-  user: FieldBuilder<"ref", false, false, typeof User>;
+type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+type MemberSchema = {
+  team: Schema.Ref<TeamSchema>;
+  user: Schema.Ref<typeof User>;
 };
-export const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
-export const Member: MemberFields = AppSchema.from({ team: Schema.ref((): TeamFields => Team), user: Schema.ref(User) });
+export const Team = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberSchema => Member, "team") });
+export const Member = AppSchema.from({ team: Schema.ref((): TeamSchema => Team), user: Schema.ref(User) });
 
 export const Issue = AppSchema.from({
   title: Schema.string(),
