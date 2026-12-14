@@ -115,20 +115,16 @@ What neither gives you is the part in the example above. Convex checks actor in 
 
 ## Benchmark
 
-Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. The median of three runs, [run 47392000601](https://github.com/christianalfoni/triple-sdk/actions/runs/47392000601).
+Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. InstantDB was run too. Each server runs in its own container, reached and measured the same way. The median of three runs, [run 49290578573](https://github.com/christianalfoni/triple-sdk/actions/runs/49290578573) on one GitHub runner (4 vCPU): 20 teams × 500 issues, 200 subscribers in 4 processes, four writers once every 500 ms. Visible is when another subscriber sees a write. Every read rule checks team membership, except Triplit's, which reads a team claim on the token.
 
-| | Typical update | Slowest 1% | With 15 ms delay each way | Burst writes kept up | Server memory |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| triple-sdk, membership | 26.41 ms | 44.17 ms | 56.82 ms | 807 / 807 | 350 MB |
-| triple-sdk, team from the sign-in | 26.36 ms | 39.25 ms | 57.09 ms | 806 / 806 | 346 MB |
-| Convex | 142.19 ms | 217.41 ms | 171.88 ms | 597 / 807 | 1,403 MB |
-| Triplit | 93.48 ms | 112.43 ms | 108.14 ms | 806 / 806 | 185 MB |
+| system | visible p50 | visible p99 | p50, ~30 ms network | writes confirmed, unpaced | server CPU peak | server memory peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| triple-sdk | 14.48 ms | 124.64 ms | 38.74 ms | 808 / 808 | 17% of a core | 292 MB |
+| Convex | 181.25 ms | 389.2 ms | 192.5 ms | 501 / 804 | 200% | 1,477 MB |
+| Triplit | 73.02 ms | 88.39 ms | 84.99 ms | 808 / 808 (local return) | 102% | 193 MB |
+| InstantDB | did not become ready | | | | | |
 
-Steady load is a write every 500 ms. Typical update and the slowest 1% are how long until another screen shows it. The delay column is that typical time when each message waits about 15 ms going out and again coming back. The slowest 1% on that delay was 154.15 ms (membership), 150.71 ms (sign-in), 246.76 ms (Convex), and 140.28 ms (Triplit). Membership compares with Convex, which checks membership the same way. The sign-in row is Triplit's rule, `team = $session.team`. The delay should add about 30 ms to any system, and now adds 30 to 31 ms to both of ours; it added 89 ms to the sign-in setup before updates went only to the connections that watch them.
-
-Burst is 4 users writing every 50 ms without waiting. Kept up is how many of those writes the server finished, out of how many were sent.
-
-Server memory is the peak during the steady test on this same run: for triple-sdk, the server process's own RSS sampled every 500 ms; for Convex and Triplit, the container's peak, which also counts the OS page cache. Triplit uses less memory than triple-sdk: it keeps one result per query and updates it in place on a write, where we re-run the query. Our live data after a garbage collection is about 45 MB; most of the peak is garbage not collected yet. The SQLite checkpoint runs on a worker thread, which adds about 10 to 15 MB: the first run of each setup, on a fresh process, peaked at 314 MB, against 299 to 305 MB before the worker.
+InstantDB's 500-row queries under its membership rule timed out while the 200 users subscribed on the 4-core runner. The run before this one had the same order with different p99s (triple-sdk 17.74 ms, Triplit 78.26 ms, Convex 164.51 ms), so read the p99 column as one run on a shared runner. Durability differs: triple-sdk acks after its WAL is fsynced.
 
 Triplit's SQLite adapter uses `synchronous=NORMAL`, which fsyncs at checkpoint. Triplit's confirm is a local return. Details are in [Performance](docs/performance.md#sustained-load).
 

@@ -82,8 +82,8 @@ export function benchmarks(): BenchGroup[] {
     groups.push({
       title: "Head to head",
       source: "docs/performance.md",
-      link: "https://github.com/christianalfoni/triple-sdk/actions/runs/47392000601",
-      note: "GitHub ubuntu-latest runner, run 47392000601. 20 teams × 500 issues, 200 subscribers in 4 processes, 4 writers, one write every 500 ms. Median of 3 runs, through a proxy that adds about 30 ms round trip, like a real network.",
+      link: "https://github.com/christianalfoni/triple-sdk/actions/runs/49290578573",
+      note: "GitHub ubuntu-latest runner (4 vCPU), run 49290578573. Every server in its own container, measured the same way. 20 teams × 500 issues, 200 subscribers in 4 processes, 4 writers, one write every 500 ms. Median of 3 runs, through a proxy that adds about 30 ms round trip, like a real network. InstantDB did not become ready on this runner.",
       sections: [
         ...section(perf, "Sustained load", "Write to visible, sustained", "How long until another subscriber sees a write. Every read checks that the subscriber is on the issue's team.", "triple-sdk"),
         ...section(perf, "Open-loop probe", "Writes without waiting", "Every 50 ms per writer for 8 s, not waiting for the previous call. Confirmed is the server's ack; Triplit's call returns locally. This probe ran on one machine, without the network proxy.", "triple-sdk"),
