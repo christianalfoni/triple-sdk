@@ -488,9 +488,11 @@ function memoryStore() {
 
 /**
  * Instant's client sets itself up only where it finds `window`. Each simulated
- * user is a browser tab, so the worker defines it. Storage and the network
- * listener are `init`'s own arguments (as Instant's React Native package passes
- * them): memory, and always online. No `BroadcastChannel`: separate users are
+ * user is a browser tab, so the worker defines it. Storage, the network
+ * listener and EventSource are `init`'s own arguments (as Instant's React
+ * Native package passes them): memory, always online, and the `eventsource`
+ * package, because a browser falls back to Server-Sent Events when a WebSocket
+ * handshake fails and Node has no EventSource of its own. No `BroadcastChannel`: separate users are
  * separate browsers, and one shared channel would have every client re-read
  * its sign-in each time another one signs in.
  */
@@ -507,18 +509,49 @@ const alwaysOnline = {
 
 async function instant(watches: Watch[], closes: (() => void)[]): Promise<void> {
   browserForInstant();
+  const { EventSource } = await import("eventsource");
   const { init, lookup } = await import("@instantdb/core");
   const setup = JSON.parse(readFileSync(process.env.INSTANT_SETUP ?? "", "utf8")) as { appId: string; tokens: string[] };
   const websocketURI = `${base.replace(/^http/, "ws")}/runtime/session`;
   const errors: string[] = [];
+  let reloads = 0;
   const open = async (key: string, token: string) => {
+    // A client left "connecting" with no socket and no reconnect scheduled
+    // (seen when 50 clients connect at once in one process) is replaced, as a
+    // user would reload the page after 30 s. Reloads are counted.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const db = await connectOnce(`${key}:${attempt}`, token);
+      if (db) return db;
+      reloads++;
+    }
+    throw new Error(`instant client ${key} did not authenticate after 5 attempts`);
+  };
+  const connectOnce = async (key: string, token: string) => {
     const db = init(
       { appId: setup.appId, apiURI: base, websocketURI, schema: instantSchema, __extraDedupeKey: key } as Parameters<typeof init<typeof instantSchema>>[0],
       memoryStore() as never,
       alwaysOnline as never,
+      undefined,
+      EventSource as never,
     );
     await db.auth.signInWithToken(token);
-    return db;
+    // Signing in replaces the anonymous socket; subscribe once the user's own
+    // is authenticated, as a page does for a user who is already signed in.
+    const ok = await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), 30_000);
+      const stop = db.subscribeConnectionStatus((status) => {
+        if (status !== "authenticated") return;
+        void db.getAuth().then((user) => {
+          if (!user) return;
+          clearTimeout(timer);
+          stop();
+          resolve(true);
+        });
+      });
+    });
+    if (ok) return db;
+    db.shutdown();
+    return undefined;
   };
   const clients: { shutdown(): void }[] = [];
   for (const index of mine) {
@@ -556,11 +589,14 @@ async function instant(watches: Watch[], closes: (() => void)[]): Promise<void> 
   });
   const deadline = Date.now() + READY_MS;
   while (Date.now() < deadline) {
-    if (watches.every((watch) => populated(watch.kind, watch.read()))) return;
+    if (watches.every((watch) => populated(watch.kind, watch.read()))) {
+      if (reloads > 0) process.stderr.write(`instant worker ${worker}: ${reloads} client reloads\n`);
+      return;
+    }
     await sleep(50);
   }
   const stuck = watches.filter((watch) => !populated(watch.kind, watch.read())).map((watch) => `${watch.kind}:${watch.read().slice(0, 24)}`);
-  throw new Error(`worker ${worker} instant watches not ready (${stuck.length} of ${watches.length}: ${stuck.join(", ")}${errors[0] ? `, ${errors[0]}` : ""})`);
+  throw new Error(`worker ${worker} instant watches not ready (${stuck.length} of ${watches.length}: ${stuck.join(", ")}, ${reloads} reloads${errors[0] ? `, ${errors[0]}` : ""})`);
 }
 
 void TEAMS;

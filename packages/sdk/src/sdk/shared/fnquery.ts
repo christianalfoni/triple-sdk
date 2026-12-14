@@ -555,6 +555,7 @@ export class ReadCapture {
 
   charge(count: number): void {
     this.reads += count;
+    triplesRead.count += count;
     if (this.reads > this.limits.maxReads) {
       throw new FnQueryError(
         "read_limit",
@@ -2606,6 +2607,9 @@ export function defineRegistry(
     },
   };
 }
+
+/** Triples every function-query run in this process has read, for benches. */
+export const triplesRead = { count: 0 };
 
 export type ExecutedQuery = {
   /**

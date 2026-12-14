@@ -442,6 +442,7 @@ async function seedInstant(): Promise<void> {
   if (!response.ok) throw new Error(`instant app: ${response.status} ${(await response.text()).slice(0, 400)}`);
   const { app } = (await response.json()) as { app: { id: string; "admin-token": string } };
   const { init, id, lookup } = await import("@instantdb/admin");
+  await instantFlags(app.id);
   const db = init({ appId: app.id, adminToken: app["admin-token"], apiURI: "http://127.0.0.1:8888", schema: instantSchema });
   await deadline(
     "instant seed teams",
@@ -473,6 +474,32 @@ async function seedInstant(): Promise<void> {
     await db.transact(db.tx.teams[lookup("key", `team_${index % TEAMS}`)]!.link({ members: user.id }));
   }
   writeFileSync(instantSetup, JSON.stringify({ appId: app.id, tokens }));
+}
+
+/**
+ * Instant's per-app settings are data in the server's own "Instant Config"
+ * app, which a self-hosted server creates empty. The bench sets one: a
+ * message's handling time cap, raised from 5 s to 60 s for the bench's app,
+ * so the 200 subscriptions that arrive together while clients connect (before
+ * the measured window) are not cancelled; Instant's client does not resend a
+ * cancelled subscription. `INSTANT_RULE_WHERES=1` also lists the app in
+ * `rule-wheres` (rules evaluated in the query); it made no difference here.
+ */
+async function instantFlags(appId: string): Promise<void> {
+  const CONFIG_APP = "24a4d71b-7bb2-4630-9aee-01146af26239";
+  const out = await runKill(
+    "docker",
+    ["compose", "-f", composeFile, "--profile", "instant", "exec", "-T", "instant-postgres", "psql", "-U", "instant", "-d", "instant", "-tA", "-c", `select token from app_admin_tokens where app_id = '${CONFIG_APP}'`],
+    30_000,
+  );
+  const token = out.trim().split("\n").at(-1)?.trim();
+  if (!token) throw new Error("no admin token for Instant's config app");
+  const { init, id } = await import("@instantdb/admin");
+  const config = init({ appId: CONFIG_APP, adminToken: token, apiURI: "http://127.0.0.1:8888" });
+  await config.transact(config.tx["handle-receive-timeout"]![id()]!.update({ appId, timeoutMs: 60_000 }));
+  if (process.env.INSTANT_RULE_WHERES === "1") await config.transact(config.tx["rule-wheres"]![id()]!.update({ "app-ids": [appId] }));
+  // The server reads the flag through a live query on that app.
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
 }
 
 /** Seeds a freshly started service. triple-sdk seeds itself before it opens its port. */
@@ -763,7 +790,7 @@ const NOTE: Record<System, string> = {
   triplit:
     "aspencloud/triplit-server:1.0.50, LOCAL_DATABASE_URL=/tmp/triplit.db. No extra durability flags. Clients use user tokens whose team claim is their membership. The issues rule is team = $session.team. Seed is batches of 100 inserts with a service token.",
   instant:
-    "Server image pinned to that digest (the latest tag on 2026-12-14), with Instant's Postgres image; both containers are measured. No MinIO: file storage is not on this path. CONNECTION_POOL_SIZE=100 (self-hosting default 20) with Postgres max_connections=200. The app, its schema and its rules are created through the temporary-app endpoint. Each client is a signed-in user (an admin-created token, `@instantdb/core` 1.0.67). The issues rule is `auth.id in data.ref('team.members.id')`: the user must be linked to the issue's team.",
+    "Server image pinned to that digest (the latest tag on 2026-12-14), with Instant's Postgres image; both containers are measured. No MinIO: file storage is not on this path. CONNECTION_POOL_SIZE=100 (self-hosting default 20) with Postgres max_connections=200. Its per-app message time cap is raised from 5 s to 60 s through its own settings app, for the subscriptions that arrive together at connect. Workers give each client `window`, in-memory storage, an `eventsource` for its Server-Sent Events fallback, and subscribe once the signed-in socket is authenticated; a client that does not authenticate within 30 s is replaced (counted). The app, its schema and its rules are created through the temporary-app endpoint. Each client is a signed-in user (an admin-created token, `@instantdb/core` 1.0.67). The issues rule is `auth.id in data.ref('team.members.id')`: the user must be linked to the issue's team.",
 };
 
 async function proxy(port: number): Promise<void> {

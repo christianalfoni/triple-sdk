@@ -11,7 +11,7 @@
 import { TripleClient, type Transport } from "../sdk/client/index.ts";
 import { TripleServer } from "../sdk/server/server.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
-import { Query, defineRegistry } from "../sdk/shared/fnquery.ts";
+import { Query, defineRegistry, triplesRead } from "../sdk/shared/fnquery.ts";
 import type { FnResultMessage } from "../sdk/shared/protocol.ts";
 import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
@@ -437,3 +437,103 @@ async function benchMutations(): Promise<void> {
   console.log(`| server commit + function fan-out | ${fanoutMs.toFixed(2)} |`);
   console.log(`function re-runs for that commit: ${reruns}`);
 }
+
+/**
+ * What a woken execution costs today, as the baseline for folding writes into
+ * results instead of re-running (see docs/future-optimizations.md, option 2).
+ * One owner with N issues, every subscriber watching that owner, so one shared
+ * execution wakes per write. Each write flips one issue's status (it leaves or
+ * enters the open set) or its title (it stays, its row changes).
+ */
+const openListOf = app.query(async (db, _ctx, args: { owner: Ref }) =>
+  db.issues.where({ owner: args.owner, status: Query.not("done") }).select({ title: true, status: true }),
+);
+const openCountOf = app.query(async (db, _ctx, args: { owner: Ref }) => {
+  const open = await db.issues.where({ owner: args.owner, status: Query.not("done") });
+  return open.length;
+});
+const costRegistry = defineRegistry({ [openListOf.hash]: openListOf, [openCountOf.hash]: openCountOf });
+
+async function rerunCost(rowsPerOwner: number, subscribers: number, query: { hash: string }, write: "status" | "title") {
+  let rerunMs = 0;
+  let reruns = 0;
+  const server = new TripleServer({
+    app,
+    queries: costRegistry,
+    inspect: (event) => {
+      if (event.type === "rerun") {
+        rerunMs += event.ms;
+        reruns++;
+      }
+    },
+  });
+  const tx = server.transaction();
+  tx.edit(User, "user_0").name = "Owner";
+  for (let index = 0; index < rowsPerOwner; index++) {
+    const issue = tx.edit(Issue, `issue_0_${index}`);
+    issue.title = `Issue ${index}`;
+    issue.status = index % 10 === 0 ? "done" : "open";
+    issue.owner = { _id: "user_0" };
+    issue.updatedAt = index;
+  }
+  server.commit(tx);
+  for (let index = 0; index < subscribers; index++) {
+    const actorId = `sub_${index}`;
+    await server.functions.watch({ kind: "fn", schema: schema.hash, hash: query.hash, args: { owner: { _id: "user_0" } }, watch: true }, actorId);
+    server.functions.attach(actorId, () => {});
+  }
+  const writeOnce = (tick: number) => {
+    const edit = server.transaction();
+    if (write === "status") edit.edit(Issue, "issue_0_1").status = tick % 2 === 0 ? "done" : "open";
+    else edit.edit(Issue, "issue_0_1").title = `renamed ${tick}`;
+    server.commit(edit);
+  };
+  // Warm: the first writes build the execution's caches.
+  for (let tick = 0; tick < 4; tick++) {
+    writeOnce(tick);
+    await server.functions.idle();
+  }
+  const WRITES = 40;
+  rerunMs = 0;
+  reruns = 0;
+  const readBefore = triplesRead.count;
+  let tick = 4;
+  const ms = await timed(async () => {
+    writeOnce(tick++);
+    await server.functions.idle();
+  }, WRITES);
+  return {
+    ms,
+    rerunMs: reruns ? rerunMs / reruns : 0,
+    reruns: reruns / WRITES,
+    reads: (triplesRead.count - readBefore) / WRITES,
+  };
+}
+
+async function benchRerunCost(): Promise<void> {
+  console.log("\nre-run cost — one owner, every subscriber on it (one shared execution), in-memory storage");
+  console.log("| rows | subscribers | query | write | re-runs / write | triples read / write | re-run ms | ms / write |");
+  console.log("| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: |");
+  for (const size of [500, 5000]) {
+    for (const subscribers of [100, 1000]) {
+      for (const [name, query] of [["open count", openCountOf], ["open list", openListOf]] as const) {
+        for (const write of ["status", "title"] as const) {
+          if (name === "open count" && write === "title") continue;
+          const label = write === "status" ? "status (leaves / enters)" : "title (stays, row changes)";
+          let r: Awaited<ReturnType<typeof rerunCost>>;
+          try {
+            r = await rerunCost(size, subscribers, query, write);
+          } catch (error) {
+            const reason = error instanceof Error && /over the limit/.test(error.message) ? error.message.replace(/^Function query "[^"]+" /, "") : String(error);
+            console.log(`| ${size.toLocaleString("en")} | ${subscribers.toLocaleString("en")} | ${name} | ${label} | fails: ${reason} | | | |`);
+            continue;
+          }
+          console.log(`| ${size.toLocaleString("en")} | ${subscribers.toLocaleString("en")} | ${name} | ${label} | ${r.reruns.toFixed(2)} | ${Math.round(r.reads).toLocaleString("en")} | ${r.rerunMs.toFixed(2)} | ${r.ms.toFixed(2)} |`);
+        }
+      }
+    }
+  }
+  console.log("\nA title write does not wake the count: it read only status. Storage is in memory, so ms / write has no fsync in it.");
+}
+
+await benchRerunCost();
