@@ -275,3 +275,16 @@ input { font: inherit; color: inherit; }
 .dlabels .label { cursor: pointer; }
 .dlabels .label.off { background: transparent; color: var(--faint); border: 1px dashed var(--rule); }
 .dlabels .label:hover { filter: brightness(0.96); }
+
+/* benchmarks */
+.bench .bench-group { display: flex; flex-direction: column; gap: 12px; }
+.bench .bench-group + .bench-group { margin-top: 12px; }
+.bench-source { color: var(--faint-d); }
+.bench-source a { color: var(--accent); }
+.bench-table { overflow-x: auto; }
+.bench-table table { width: 100%; border-collapse: collapse; font: 12.5px var(--mono); font-variant-numeric: tabular-nums; }
+.bench-table th { text-align: left; font: 600 11px var(--display); text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint-d); padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.bench-table td { padding: 7px 10px; border-bottom: 1px solid var(--line); color: var(--dim); white-space: nowrap; }
+.bench-table .right { text-align: right; }
+.bench-table tr.ours td { color: var(--text); }
+.bench-table tr.ours td:first-child { color: var(--accent); font-weight: 600; }

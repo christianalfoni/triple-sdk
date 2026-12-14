@@ -19,6 +19,7 @@ import { defineRegistry } from "../sdk/shared/fnquery.ts";
 import { decodeValue } from "../sdk/shared/value.ts";
 import { FieldBuilder, entityName, isMany, manyTarget, modelRoleSource, modelRules, refTarget, ruleSource, type EntityDef, type RuleTermInput } from "../sdk/shared/schema.ts";
 import * as lab from "./app.ts";
+import { benchmarks } from "./bench.ts";
 
 const SOCKETS = 3001;
 const INSPECTOR = 3002;
@@ -276,6 +277,11 @@ createServer((request, response) => {
   if (request.url === "/inspect/reset" && request.method === "POST") {
     reset();
     response.writeHead(204).end();
+    return;
+  }
+  if (request.url === "/inspect/bench") {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify(benchmarks()));
     return;
   }
   if (request.url === "/inspect/schema") {

@@ -245,7 +245,8 @@ type Schema = {
 };
 type Commit = Extract<InspectEvent, { type: "commit" }> & { mutation?: { name: string; args: unknown }; created?: string[] };
 type Deliver = Extract<InspectEvent, { type: "deliver" }>;
-type Tab = "activity" | "queries" | "schema" | "store" | "connections";
+type Tab = "activity" | "queries" | "schema" | "store" | "connections" | "bench";
+type BenchGroup = import("../bench.ts").BenchGroup;
 
 function Who({ actorId }: { actorId: string }) {
   const person = personOf(actorId);
@@ -401,6 +402,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
     ["schema", "Schema"],
     ["store", "Store"],
     ["connections", "Connections"],
+    ["bench", "Benchmarks"],
   ];
   const last = shown[0]?.[1].commit;
 
@@ -622,6 +624,8 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
           </div>
         ) : null}
 
+        {tab === "bench" ? <Benchmarks /> : null}
+
         {tab === "connections" ? (
           <div className="pane-scroll">
             <div className="grid">
@@ -644,6 +648,46 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
           </div>
         ) : null}
       </div>
+    </div>
+  );
+}
+
+/** The benchmark tables, read by the server from docs/performance.md and the last simulation report. */
+function Benchmarks() {
+  const [groups, setGroups] = useState<BenchGroup[] | undefined>();
+  useEffect(() => {
+    void fetch("/inspect/bench").then((response) => response.json()).then(setGroups);
+  }, []);
+  if (!groups) return <div className="pane-scroll"><p className="quiet">Loading…</p></div>;
+  return (
+    <div className="pane-scroll bench">
+      {groups.map((group) => (
+        <section key={group.title} className="bench-group">
+          <h3 className="section">{group.title}</h3>
+          <p className="quiet">
+            {group.note} <span className="bench-source">From <code>{group.source}</code>{group.link ? <> · <a href={group.link} target="_blank" rel="noreferrer">the run</a></> : null}</span>
+          </p>
+          {group.sections.map((section) => (
+            <article key={section.title} className="card">
+              <div className="card-head"><span className="model">{section.title}</span></div>
+              <p className="quiet">{section.about}</p>
+              <div className="bench-table">
+                <table>
+                  <thead><tr>{section.table.header.map((cell, i) => <th key={i} className={section.table.align[i]}>{cell}</th>)}</tr></thead>
+                  <tbody>
+                    {section.table.rows.map((row, r) => (
+                      <tr key={r} className={section.highlight && row[0]?.startsWith(section.highlight) ? "ours" : ""}>
+                        {row.map((cell, i) => <td key={i} className={section.table.align[i]}>{cell}</td>)}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </article>
+          ))}
+        </section>
+      ))}
+      {groups.length === 0 ? <p className="quiet">No benchmark files found.</p> : null}
     </div>
   );
 }
