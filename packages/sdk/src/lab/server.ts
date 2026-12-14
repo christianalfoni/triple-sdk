@@ -45,6 +45,16 @@ const recent: InspectEvent[] = [];
 /** The mutation each person last sent: its commit is labelled with it. */
 const sent = new Map<string, { name: string; args: unknown }>();
 function broadcast(event: InspectEvent): void {
+  if (event.type === "commit") {
+    // A row is new when every triple it has now came from this write. A write
+    // that only adds (a label, a first note) leaves the row's other triples
+    // in place, so it is not new.
+    const added = new Set(event.added.map(tripleId));
+    const created = [...new Set(event.added.map((triple) => triple[0]))].filter((subject) =>
+      server.storage.match([subject, undefined, undefined]).every((triple) => added.has(tripleId(triple))),
+    );
+    event = { ...event, created } as InspectEvent;
+  }
   if (event.type === "commit" && sent.has(event.actorId)) {
     const actorId = event.actorId;
     event = { ...event, mutation: sent.get(actorId) } as InspectEvent;
@@ -89,10 +99,10 @@ for (const person of PEOPLE) {
   seed.edit(lab.Member, `member_${person.id}`).user = { _id: `user_${person.id}` };
 }
 const ISSUES = [
-  { id: "issue_17", title: "Fix login", owner: "ada", team: "web", notes: "Fails on Safari" },
-  { id: "issue_18", title: "Dark mode", owner: "bea", team: "web" },
-  { id: "issue_19", title: "Slow search", owner: "ada", team: "web" },
-  { id: "issue_40", title: "Push alerts", owner: "cal", team: "ios", notes: "Needs a new certificate" },
+  { id: "issue_17", title: "Fix login", owner: "ada", team: "web", notes: "Fails on Safari", labels: ["bug", "urgent"] },
+  { id: "issue_18", title: "Dark mode", owner: "bea", team: "web", labels: ["design"] },
+  { id: "issue_19", title: "Slow search", owner: "ada", team: "web", labels: [] },
+  { id: "issue_40", title: "Push alerts", owner: "cal", team: "ios", notes: "Needs a new certificate", labels: ["bug"] },
 ];
 for (const issue of ISSUES) {
   const row = seed.edit(lab.Issue, issue.id);
@@ -101,6 +111,7 @@ for (const issue of ISSUES) {
   row.owner = { _id: `user_${issue.owner}` };
   row.team = { _id: `team_${issue.team}` };
   if (issue.notes) row.notes = issue.notes;
+  for (const label of issue.labels) row.labels.push(label as "bug" | "design" | "urgent");
 }
 server.commit(seed, "seed");
 
@@ -108,7 +119,9 @@ server.commit(seed, "seed");
 
 /** The store right after seeding: what a reset goes back to. */
 const seeded = server.storage.match([undefined, undefined, undefined]);
-const tripleId = (triple: readonly unknown[]) => JSON.stringify(triple);
+function tripleId(triple: readonly unknown[]): string {
+  return JSON.stringify(triple);
+}
 
 /**
  * Everything written since the seed taken out and the seed put back, as one
@@ -211,7 +224,7 @@ function schema() {
       const spec = builder.field as { type: string; optional?: boolean; multiple?: boolean; values?: readonly string[] };
       const target = spec.type === "ref" ? refTarget(builder) : undefined;
       const type = target ? `ref ${entityName(target)}` : spec.values ? spec.values.map((value) => JSON.stringify(value)).join(" | ") : spec.type;
-      return [{ name: field, type: `${type}${spec.multiple ? "[]" : ""}`, optional: spec.optional === true }];
+      return [{ name: field, type: spec.multiple ? (spec.values ? `(${type})[]` : `${type}[]`) : type, optional: spec.optional === true }];
     });
     // As written in `.roles()`: `["owner.actor", "=", "$actor"]`.
     const roles = Object.entries(modelRoleSource(entity) ?? {}).map(([role, written]) => ({ name: role, definition: written.map((part) => JSON.stringify(part)) }));

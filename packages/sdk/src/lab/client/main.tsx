@@ -12,7 +12,9 @@ import { WebSocketTransport } from "../../sdk/client/transport.ts";
 import type { InspectEvent, InspectState } from "../../sdk/server/inspect.ts";
 import type { Triple } from "../../sdk/shared/types.ts";
 import { Code } from "./highlight.tsx";
-import { addIssue, app, closeIssue, issueDetail, myIssues, renameIssue, reopenIssue, teamIssues } from "../app.ts";
+import { addIssue, app, closeIssue, issueDetail, myIssues, renameIssue, reopenIssue, teamIssues, toggleLabel } from "../app.ts";
+
+const LABELS = ["bug", "design", "urgent"] as const;
 
 const PEOPLE = [
   { id: "ada", name: "Ada", team: "team_web", teamName: "Web", color: "#2F5BD3" },
@@ -95,12 +97,12 @@ function UserPane({ person }: { person: Person }) {
 
   // Both lists are watched here, above the tabs, whichever tab is showing:
   // switching tabs shows a result the client already has, so it is instant.
-  const team = useLive<{ _id: string; title: string; owner: { name: string } | null }[]>(
+  const team = useLive<{ _id: string; title: string; labels: string[]; owner: { name: string } | null }[]>(
     () => client.watch(teamIssues, { team: { _id: person.team } }) as never,
     [client],
   );
   const mine = useLive<{ _id: string; title: string; status: string; notes?: string }[]>(() => client.watch(myIssues, {}) as never, [client]);
-  const detail = useLive<{ title: string; status: string; owner: string } | null>(
+  const detail = useLive<{ title: string; status: string; labels: string[]; owner: string } | null>(
     () => (selected ? (client.watch(issueDetail, { id: selected }) as never) : null),
     [client, selected],
   );
@@ -164,6 +166,7 @@ function UserPane({ person }: { person: Person }) {
               ) : (
                 <span className="title" onDoubleClick={() => setRenaming({ id: issue._id, title: issue.title })} title="double-click to rename">{issue.title}</span>
               )}
+              <span className="labels">{issue.labels.map((label) => <span key={label} className={`label l-${label}`}>{label}</span>)}</span>
               <Initial name={issue.owner?.name} />
               <button className="act" title="close issue" onClick={(event) => { event.stopPropagation(); void run(client.mutate(closeIssue, { id: issue._id })); }}>✓</button>
             </li>
@@ -204,6 +207,16 @@ function UserPane({ person }: { person: Person }) {
             <div className="detail-card">
               <div className="dtitle">{detail.data.title}</div>
               <div className="dmeta"><Initial name={who(detail.data.owner)} /> {detail.data.status}</div>
+              <div className="dlabels">
+                {LABELS.map((label) => {
+                  const on = detail.data!.labels.includes(label);
+                  return (
+                    <button key={label} className={`label l-${label} ${on ? "" : "off"}`} title={on ? "remove label" : "add label"} onClick={() => void run(client.mutate(toggleLabel, { id: selected, label }))}>
+                      {on ? "" : "+ "}{label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           ) : <p className="quiet">Not visible to {person.name}.</p>}
         </section>
@@ -230,7 +243,7 @@ type Schema = {
   }[];
   functions: { name: string; kind: string; hash: string; source?: string }[];
 };
-type Commit = Extract<InspectEvent, { type: "commit" }> & { mutation?: { name: string; args: unknown } };
+type Commit = Extract<InspectEvent, { type: "commit" }> & { mutation?: { name: string; args: unknown }; created?: string[] };
 type Deliver = Extract<InspectEvent, { type: "deliver" }>;
 type Tab = "activity" | "queries" | "schema" | "store" | "connections";
 
@@ -259,7 +272,7 @@ function changesOf(commit: Commit): { entity: string; created: boolean; fields: 
   for (const triple of commit.added) slot(triple).to.push(show(triple[2]));
   return [...rows].map(([entity, fields]) => ({
     entity,
-    created: [...fields.values()].every((entry) => entry.from.length === 0),
+    created: commit.created?.includes(entity) ?? false,
     fields: [...fields].map(([field, entry]) => ({ field, from: entry.from.join(", ") || undefined, to: entry.to.join(", ") || undefined })),
   }));
 }

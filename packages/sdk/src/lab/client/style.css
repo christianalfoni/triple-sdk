@@ -264,3 +264,14 @@ input { font: inherit; color: inherit; }
 .readkey .k-field { color: #9CC3FF; }
 .readkey .k-word { color: var(--faint-d); }
 .readkey .k-value { color: #B8E3A1; }
+
+/* labels: a multiple field, one triple per value */
+.labels { display: inline-flex; gap: 4px; margin-left: auto; margin-right: 8px; }
+.label { font: 500 11px var(--mono); padding: 1px 7px; border-radius: 999px; border: 1px solid transparent; line-height: 1.5; }
+.l-bug { background: #FBE7E4; color: #9E2F22; }
+.l-design { background: #E6EDFB; color: #2B4FB5; }
+.l-urgent { background: #FCEFD9; color: #9A5A12; }
+.dlabels { display: flex; gap: 6px; margin-top: 8px; }
+.dlabels .label { cursor: pointer; }
+.dlabels .label.off { background: transparent; color: var(--faint); border: 1px dashed var(--rule); }
+.dlabels .label:hover { filter: brightness(0.96); }

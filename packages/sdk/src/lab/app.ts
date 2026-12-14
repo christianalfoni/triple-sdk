@@ -39,6 +39,9 @@ export const Issue = AppSchema.from({
   status: Schema.oneOf("open", "done"),
   notes: Schema.string().optional(),
   closedAt: Schema.number().optional(),
+  // A field with several values: each label is its own triple, so adding one
+  // never overwrites another, and an issue with none has an empty list.
+  labels: Schema.oneOf("bug", "design", "urgent").multiple(),
   owner: Schema.ref(User),
   team: Schema.ref(Team),
 })
@@ -55,7 +58,7 @@ export const app = AppSchema.build({ user: User, team: Team, member: Member, iss
 
 /** The open issues of one team: the same answer for everyone on it. */
 export const teamIssues = app.query(async (db, _ctx, { team }: { team: Ref<typeof Team> }) =>
-  db.issues.where({ team, status: "open" }).select({ title: true, owner: { name: true } }),
+  db.issues.where({ team, status: "open" }).select({ title: true, labels: true, owner: { name: true } }),
 );
 
 /** The caller's own issues, with their notes, which only the owner may read: an answer per person. */
@@ -66,7 +69,7 @@ export const myIssues = app.query(async (db, { actor }) =>
 /** One issue. Teammates looking at the same issue share one run. */
 export const issueDetail = app.query(async (db, _ctx, { id }: { id: string }) => {
   const issue = await db.issues.get(id);
-  return issue ? { title: issue.title, status: issue.status, owner: issue.owner._id } : null;
+  return issue ? { title: issue.title, status: issue.status, labels: issue.labels, owner: issue.owner._id } : null;
 });
 
 // ---- mutations ------------------------------------------------------------
@@ -82,6 +85,16 @@ export const reopenIssue = app.mutation(async (db, _ctx, { id }: { id: string })
 export const renameIssue = app.mutation(async (db, _ctx, { id, title }: { id: string; title: string }) => {
   await db.issues.update(id, { title });
 });
+
+/** Puts a label on an issue, or takes it off: one value of the list, the others untouched. */
+export const toggleLabel = app.mutation(
+  async (db, _ctx, { id, label }: { id: string; label: "bug" | "design" | "urgent" }) => {
+    const issue = await db.issues.get(id);
+    if (!issue) return;
+    const labels = issue.labels.includes(label) ? issue.labels.filter((each) => each !== label) : [...issue.labels, label];
+    await db.issues.update(id, { labels });
+  },
+);
 
 export const addIssue = app.mutation(
   async (db, _ctx, { team, owner, title }: { team: Ref<typeof Team>; owner: Ref<typeof User>; title: string }) => {
