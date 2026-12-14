@@ -17,7 +17,7 @@ import type { InspectEvent } from "../sdk/server/inspect.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
 import { defineRegistry } from "../sdk/shared/fnquery.ts";
 import { decodeValue } from "../sdk/shared/value.ts";
-import { FieldBuilder, entityName, isMany, manyTarget, modelRoleSource, modelRules, refTarget, ruleList, type EntityDef, type RuleTermInput } from "../sdk/shared/schema.ts";
+import { FieldBuilder, entityName, isMany, manyTarget, modelRoleSource, modelRules, refTarget, ruleSource, type EntityDef, type RuleTermInput } from "../sdk/shared/schema.ts";
 import * as lab from "./app.ts";
 
 const SOCKETS = 3001;
@@ -216,7 +216,7 @@ function schema() {
     // As written in `.roles()`: `["owner.actor", "=", "$actor"]`.
     const roles = Object.entries(modelRoleSource(entity) ?? {}).map(([role, written]) => ({ name: role, definition: written.map((part) => JSON.stringify(part)) }));
     const fn = modelRules(entity);
-    const list = fn ? ruleList(fn) : undefined;
+    const list = fn ? ruleSource(fn) : undefined;
     const verbs = (["read", "create", "update", "delete"] as const).flatMap((verb) => (list?.[verb] ? [{ verb, terms: list[verb]!.map(term) }] : []));
     const fieldRules = Object.entries(list?.fields ?? {}).map(([field, bits]) => ({
       field,

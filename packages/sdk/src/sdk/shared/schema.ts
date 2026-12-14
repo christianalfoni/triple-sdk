@@ -406,7 +406,13 @@ export type RuleRow<E> = { readonly _id: string } & {
  */
 export type RuleWhereFn<E> = (row: RuleRow<E>) => boolean;
 
-export type RuleTerm<R, E extends EntityDef> = RoleNames<R> | RuleClause<R, E>;
+/**
+ * `"anyone"`: every caller holds it, signed in or not. `read: ["anyone"]` is a
+ * public read. An empty list is the opposite: nobody (`create: []`).
+ */
+export const ANYONE = "anyone";
+
+export type RuleTerm<R, E extends EntityDef> = RoleNames<R> | typeof ANYONE | RuleClause<R, E>;
 
 /**
  * A write entry. `roles` and `where` are judged on the row before the write
@@ -414,7 +420,7 @@ export type RuleTerm<R, E extends EntityDef> = RoleNames<R> | RuleClause<R, E>;
  * an issue only to a team you are in: `{ roles: ["owner"], after: { roles: ["teammate"] } }`.
  * A status that only moves forward: `{ where: { status: "open" }, after: { where: { status: ["open", "done"] } } }`.
  */
-export type WriteTerm<R, E extends EntityDef> = RoleNames<R> | (ClauseBase<R, E> & { readonly after?: ClauseBase<R, E> });
+export type WriteTerm<R, E extends EntityDef> = RoleNames<R> | typeof ANYONE | (ClauseBase<R, E> & { readonly after?: ClauseBase<R, E> });
 
 /** Each verb is a list of role names, row clauses and callbacks. Any entry allows. */
 export type RuleList<R extends Record<string, unknown>, E extends EntityDef> = {
@@ -464,7 +470,7 @@ type Ruled<F extends EntityDef, R extends Record<string, unknown>> = F & {
 };
 
 export type ActorModel<F extends EntityDef, A> = F & {
-  roles<const R extends Record<string, RoleValue<F, A>>>(spec: R): Ruled<F, R>;
+  roles<const R extends Record<string, RoleValue<F, A>> & { readonly anyone?: never }>(spec: R): Ruled<F, R>;
   rules<const Spec extends RuleList<Record<string, never>, F>>(spec: Spec): F & ListMarks<Spec>;
 };
 
@@ -676,6 +682,25 @@ export type RuleListInput = {
   fields?: Record<string, { read?: readonly RuleTermInput[]; write?: readonly RuleTermInput[] } | undefined>;
 };
 
+/** The list as it was written in `.rules()`, for showing it: `"anyone"` stays `"anyone"`. */
+export function ruleSource(fn: RuleFn): RuleListInput | undefined {
+  return (fn as { written?: RuleListInput }).written ?? ruleList(fn);
+}
+
+const EVERY_ROW = { where: {} } as const;
+
+function withAnyone(spec: RuleListInput): RuleListInput {
+  const map = (terms: readonly RuleTermInput[] | undefined) => terms?.map((term) => (term === ANYONE ? EVERY_ROW : term));
+  const out: { -readonly [K in keyof RuleListInput]: RuleListInput[K] } = {};
+  for (const verb of ["read", "create", "update", "delete"] as const) if (spec[verb] !== undefined) out[verb] = map(spec[verb]);
+  if (spec.fields) {
+    out.fields = Object.fromEntries(
+      Object.entries(spec.fields).map(([field, bits]) => [field, bits && { ...(bits.read && { read: map(bits.read) }), ...(bits.write && { write: map(bits.write) }) }]),
+    );
+  }
+  return out;
+}
+
 /** The list a compiled rule closes over. Absent on the built-in `$actor` self-read. */
 export function ruleList(fn: RuleFn): RuleListInput | undefined {
   return (fn as { list?: RuleListInput }).list;
@@ -727,6 +752,7 @@ function assertTerm(term: unknown, known: Readonly<Record<string, unknown>>, whe
     throw new Error(`rules().${where} takes a function as a where: { where: (row) => … }, so it combines with the clause's roles.`);
   }
   if (typeof term === "string") {
+    if (term === ANYONE) return;
     if (!(term in known)) throw new Error(`rules().${where} names an unknown role "${term}".`);
     return;
   }
@@ -777,7 +803,11 @@ function compileRuleList(spec: RuleListInput): RuleFn {
   const fn: RuleFn = () => {
     throw new Error("A rule list is evaluated by the engine, against the row.");
   };
-  Object.defineProperty(fn, "list", { value: spec });
+  // The engine reads `"anyone"` as the clause every row matches, so it shares
+  // like one: it adds nothing to who shares a watcher. The written list is kept
+  // for showing it.
+  Object.defineProperty(fn, "list", { value: withAnyone(spec) });
+  Object.defineProperty(fn, "written", { value: spec });
   // A callback is part of the schema's fingerprint by its source text: two
   // builds that differ in a rule body are different generations.
   const text = JSON.stringify(spec, (_key, value: unknown) => (typeof value === "function" ? `fn:${String(value)}` : value));
@@ -875,6 +905,7 @@ function configureSchema(actor: ActorShape | undefined, rawWrites: boolean) {
     const roles = (spec: Record<string, RoleInput>) => {
       const compiled: Record<string, RoleSpec> = {};
       for (const [name, written] of Object.entries(spec)) {
+        if (name === ANYONE) throw new Error(`Role "${ANYONE}" is built in: every caller holds it. Name the role something else.`);
         const role = roleSpecOf(written);
         if (role === undefined) {
           const hint = typeof written === "string" ? ` A role is written out: ${JSON.stringify(written).startsWith('"$actor.') ? `[${JSON.stringify(written)}, "=", true]` : `[${JSON.stringify(written)}, "=", "$actor"]`}.` : "";

@@ -235,6 +235,19 @@ AppSchema
   // @ts-expect-error unknown role
   .rules({ read: ["nope"] });
 
+// `"anyone"` is built in: usable with or without `.roles()`, and not a name an app can take.
+AppSchema
+  .from({ title: Schema.string(), owner: Schema.ref(User) })
+  .roles({ owner: ["owner.actor", "=", "$actor"] })
+  .rules({ read: ["anyone"], update: ["owner"], create: [] });
+
+AppSchema.from({ title: Schema.string() }).rules({ read: ["anyone"] });
+
+AppSchema
+  .from({ title: Schema.string(), owner: Schema.ref(User) })
+  // @ts-expect-error "anyone" is built in
+  .roles({ anyone: ["owner.actor", "=", "$actor"] });
+
 app.query(async (db, { actor }) =>
   db.issues.where({
     owner: {

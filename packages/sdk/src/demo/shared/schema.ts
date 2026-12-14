@@ -18,13 +18,13 @@ import { Schema, type FieldBuilder, type ManyBuilder } from "../../sdk/shared/sc
 const AppSchema = Schema.configure({ actor: { email: Schema.string() }, rawWrites: true });
 
 // Names are public; only you may create, change or delete your own user.
-// `{ where: {} }` is a clause with no roles that every row matches: anyone.
+// `"anyone"` is the built-in role every caller holds. `[]` is the opposite: nobody.
 export const User = AppSchema.from({
   name: Schema.string(),
   actor: Schema.ref("$actor"),
 })
   .roles({ self: ["actor", "=", "$actor"] })
-  .rules({ read: [{ where: {} }], update: ["self"] });
+  .rules({ read: ["anyone"], update: ["self"] });
 
 // Team ↔ Member is a cycle, so each side gets a type alias: TypeScript cannot
 // infer it (the same constraint a mutual Schema.ref has).

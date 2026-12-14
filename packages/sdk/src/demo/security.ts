@@ -1208,7 +1208,7 @@ async function testDeferredFlush(): Promise<void> {
 async function testSharingDecidedByRun(): Promise<void> {
   const { TripleServer: Server } = await import("../sdk/server/server.ts");
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: [{ where: {} }] });
+  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
@@ -1419,13 +1419,46 @@ async function testFailedRerunKeepsServing(): Promise<void> {
 async function testSchemaHashIgnoresCompiler(): Promise<void> {
   const { modelRules } = await import("../sdk/shared/schema.ts");
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
-  const Doc = AppSchema.from({ title: Schema.string() }).rules({ read: [{ where: {} }] });
+  const Doc = AppSchema.from({ title: Schema.string() }).rules({ read: ["anyone"] });
   const app = AppSchema.build({ doc: Doc });
   const bySource = Object.entries(app.schema.entities).filter(([, entity]) => {
     const rule = modelRules(entity);
     return rule !== undefined && String(rule) === Function.prototype.toString.call(rule);
   });
   check("no rule is hashed by its compiled source", bySource.length === 0, bySource.map(([name]) => name).join(", "));
+}
+
+/**
+ * `"anyone"` is the built-in role every caller holds: a signed-out caller and
+ * a stranger both read the row. `[]` stays nobody, even with `update` listed,
+ * and an app cannot name its own role "anyone".
+ */
+async function testAnyone(): Promise<void> {
+  const { TripleServer: Server } = await import("../sdk/server/server.ts");
+  const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() }, rawWrites: true });
+  const Note = AppSchema.from({ title: Schema.string() }).rules({ read: ["anyone"], update: ["anyone"], create: [] });
+  const app = AppSchema.build({ note: Note });
+  const titles = app.query(async (db) => (await db.notes.where({}).select({ title: true })).map((row) => row.title));
+  const server = new Server({ app, queries: defineRegistry({ [titles.hash]: titles }) });
+  const seed = server.transaction();
+  seed.edit(Note, "note_1").title = "Hello";
+  server.commit(seed);
+  const read = async (actorId: string) =>
+    (await server.functions.run({ kind: "fn", schema: app.schema.hash, hash: titles.hash, args: {} }, actorId)).result as string[];
+  check("anyone: a signed-out caller reads the row", (await read("")).join() === "Hello");
+  check("anyone: a caller with no role reads the row", (await read("$actor_cy")).join() === "Hello");
+  const set = (subject: string, id: string) =>
+    server.transact({ kind: "transact", schema: app.schema.hash, mutationId: id, operations: [{ op: "set", subject, predicate: "note/title", value: "Hi" }] }, "$actor_cy");
+  const edit = set("note_1", "a1");
+  check("anyone: update listed with anyone allows the edit", edit.kind === "ack", JSON.stringify(edit));
+  check("[] is nobody: create stays denied even though update is anyone", set("note_2", "a2").kind === "reject");
+  let threw = "";
+  try {
+    (AppSchema.from({ title: Schema.string(), owner: Schema.ref("$actor") }) as any).roles({ anyone: ["owner", "=", "$actor"] });
+  } catch (error) {
+    threw = (error as Error).message;
+  }
+  check("an app cannot name a role anyone", threw.includes("built in"), threw);
 }
 
 /**
@@ -1739,7 +1772,7 @@ async function testResultPatches(): Promise<void> {
  */
 async function testMovedToAnOlderRun(): Promise<void> {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: [{ where: {} }] });
+  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
@@ -1836,7 +1869,7 @@ async function testRunKeptForReturn(): Promise<void> {
  */
 async function testNarrowedToOwner(): Promise<void> {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: [{ where: {} }] });
+  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
@@ -1912,7 +1945,7 @@ async function testNarrowedToOwner(): Promise<void> {
  */
 async function testCursorFromAnotherRun(): Promise<void> {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: [{ where: {} }] });
+  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
@@ -1965,7 +1998,7 @@ async function testCursorFromAnotherRun(): Promise<void> {
  */
 async function testUnwatchedWhileMoving(): Promise<void> {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: [{ where: {} }] });
+  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
@@ -2243,7 +2276,7 @@ async function testUnseenWrites(): Promise<void> {
  */
 async function testHiddenRowsDoNotWake(): Promise<void> {
   const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
-  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: [{ where: {} }] });
+  const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
   type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
   type MemberFields = { team: FieldBuilder<"ref", false, false, TeamFields>; user: FieldBuilder<"ref", false, false, typeof User> };
   const Team: TeamFields = AppSchema.from({ name: Schema.string(), members: Schema.many((): MemberFields => Member, "team") });
@@ -3101,6 +3134,7 @@ export async function testSecurity(): Promise<void> {
   await testSharingDecidedByRun();
   await testFailedRerunKeepsServing();
   await testSchemaHashIgnoresCompiler();
+  await testAnyone();
   await testInspect();
   await testDisconnectReleases();
   await testHalfOpenSocketReleases();

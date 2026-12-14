@@ -11,6 +11,7 @@ import { TripleClient } from "../../sdk/client/index.ts";
 import { WebSocketTransport } from "../../sdk/client/transport.ts";
 import type { InspectEvent, InspectState } from "../../sdk/server/inspect.ts";
 import type { Triple } from "../../sdk/shared/types.ts";
+import { Code } from "./highlight.tsx";
 import { addIssue, app, closeIssue, issueDetail, myIssues, renameIssue, reopenIssue, teamIssues } from "../app.ts";
 
 const PEOPLE = [
@@ -509,7 +510,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                       </details>
                     ))}
                     {sourceOf(fn(query.hash)) ? (
-                      <details className="fold"><summary>Source</summary><pre className="code">{sourceOf(fn(query.hash))}</pre></details>
+                      <details className="fold"><summary>Source</summary><pre className="code"><Code source={sourceOf(fn(query.hash))!} /></pre></details>
                     ) : null}
                   </article>
                 );
@@ -554,7 +555,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
                       ] : []))}
                     </div>
                   )}
-                  <details className="fold"><summary>Source</summary><pre className="code">{model.source}</pre></details>
+                  <details className="fold"><summary>Source</summary><pre className="code">{model.source ? <Code source={model.source} /> : null}</pre></details>
                 </article>
               ))}
             </div>
@@ -563,7 +564,7 @@ function Server({ open, onToggle }: { open: boolean; onToggle: () => void }) {
               {(schema?.functions ?? []).map((each) => (
                 <article className="card" key={each.name}>
                   <div className="card-head"><code className="qname">{each.name}</code><span className={`kind ${each.kind}`}>{each.kind}</span></div>
-                  <pre className="code">{each.source}</pre>
+                  <pre className="code">{each.source ? <Code source={each.source} /> : null}</pre>
                 </article>
               ))}
             </div>

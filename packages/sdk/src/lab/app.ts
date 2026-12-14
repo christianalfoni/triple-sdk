@@ -11,7 +11,7 @@ import type { Ref } from "../sdk/shared/types.ts";
 
 const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
 
-export const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: [{ where: {} }] });
+export const User = AppSchema.from({ name: Schema.string(), actor: Schema.ref("$actor") }).rules({ read: ["anyone"] });
 
 // Team and Member refer to each other, so each side is typed explicitly.
 type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
