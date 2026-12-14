@@ -45,7 +45,19 @@ function read(path: string): string[] | undefined {
 
 function section(lines: string[], heading: string, title: string, about: string, highlight?: string): BenchSection[] {
   const table = tableAfter(lines, heading);
-  return table ? [{ title, about, table, highlight }] : [];
+  return table ? [{ title, about, table: oneTriple(table), highlight }] : [];
+}
+
+/**
+ * The docs measure two access setups: membership (the team through member
+ * rows) and claim (the team from the sign-in). They come out the same, so the
+ * tab shows membership, the stricter of the two, as plain "triple-sdk".
+ */
+function oneTriple(table: Table): Table {
+  const rows = table.rows
+    .filter((row) => !/^triple-sdk, claim/.test(row[0] ?? ""))
+    .map((row) => [row[0]!.replace(/^triple-sdk, membership/, "triple-sdk"), ...row.slice(1)]);
+  return { ...table, rows };
 }
 
 export function benchmarks(): BenchGroup[] {
@@ -58,7 +70,7 @@ export function benchmarks(): BenchGroup[] {
       link: "https://github.com/christianalfoni/triple-sdk/actions/runs/47392000601",
       note: "GitHub ubuntu-latest runner, run 47392000601. 20 teams × 500 issues, 200 subscribers in 4 processes, 4 writers, one write every 500 ms. Median of 3 runs. netem adds about 30 ms round trip.",
       sections: [
-        ...section(perf, "Sustained load", "Write to visible, sustained", "How long until another subscriber sees a write. Membership checks the team through member rows; claim takes the team from the sign-in.", "triple-sdk"),
+        ...section(perf, "Sustained load", "Write to visible, sustained", "How long until another subscriber sees a write. Every read checks that the subscriber is on the issue's team.", "triple-sdk"),
         ...section(perf, "Open-loop probe", "Writes without waiting", "Every 50 ms per writer for 8 s, not waiting for the previous call. Confirmed is the server's ack; Triplit's call returns locally.", "triple-sdk"),
       ],
     });
