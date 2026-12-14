@@ -45,7 +45,23 @@ function read(path: string): string[] | undefined {
 
 function section(lines: string[], heading: string, title: string, about: string, highlight?: string): BenchSection[] {
   const table = tableAfter(lines, heading);
-  return table ? [{ title, about, table: oneTriple(table), highlight }] : [];
+  return table ? [{ title, about, table: overNetwork(oneTriple(table)), highlight }] : [];
+}
+
+/**
+ * The docs run the head-to-head twice: on one machine (loopback) and through a
+ * proxy that adds about 30 ms round trip (netem). The tab shows the second, a
+ * real network, and drops the column that tells them apart.
+ */
+function overNetwork(table: Table): Table {
+  const column = table.header.findIndex((cell) => cell.toLowerCase() === "profile");
+  if (column === -1) return table;
+  const drop = <T,>(row: T[]) => row.filter((_, index) => index !== column);
+  return {
+    header: drop(table.header),
+    align: drop(table.align),
+    rows: table.rows.filter((row) => row[column] === "netem").map(drop),
+  };
 }
 
 /**
@@ -68,10 +84,10 @@ export function benchmarks(): BenchGroup[] {
       title: "Head to head",
       source: "docs/performance.md",
       link: "https://github.com/christianalfoni/triple-sdk/actions/runs/47392000601",
-      note: "GitHub ubuntu-latest runner, run 47392000601. 20 teams × 500 issues, 200 subscribers in 4 processes, 4 writers, one write every 500 ms. Median of 3 runs. netem adds about 30 ms round trip.",
+      note: "GitHub ubuntu-latest runner, run 47392000601. 20 teams × 500 issues, 200 subscribers in 4 processes, 4 writers, one write every 500 ms. Median of 3 runs, through a proxy that adds about 30 ms round trip, like a real network.",
       sections: [
         ...section(perf, "Sustained load", "Write to visible, sustained", "How long until another subscriber sees a write. Every read checks that the subscriber is on the issue's team.", "triple-sdk"),
-        ...section(perf, "Open-loop probe", "Writes without waiting", "Every 50 ms per writer for 8 s, not waiting for the previous call. Confirmed is the server's ack; Triplit's call returns locally.", "triple-sdk"),
+        ...section(perf, "Open-loop probe", "Writes without waiting", "Every 50 ms per writer for 8 s, not waiting for the previous call. Confirmed is the server's ack; Triplit's call returns locally. This probe ran on one machine, without the network proxy.", "triple-sdk"),
       ],
     });
     groups.push({
