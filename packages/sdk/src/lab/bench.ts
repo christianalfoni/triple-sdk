@@ -1,10 +1,9 @@
 /**
- * The benchmark numbers, for the lab's Benchmarks tab. They are read from the
- * files that already hold them, not copied: the published head-to-head in
- * docs/performance.md, and the last simulation run on this machine in
- * sim/results/report.md (not committed; absent until `pnpm sim` has run).
+ * The benchmark numbers, for the lab's Benchmarks tab: only what is measured
+ * against the other systems, read from the published head-to-head in
+ * docs/performance.md rather than copied.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -88,29 +87,6 @@ export function benchmarks(): BenchGroup[] {
       sections: [
         ...section(perf, "Sustained load", "Write to visible, sustained", "How long until another subscriber sees a write. Every read checks that the subscriber is on the issue's team.", "triple-sdk"),
         ...section(perf, "Open-loop probe", "Writes without waiting", "Every 50 ms per writer for 8 s, not waiting for the previous call. Confirmed is the server's ack; Triplit's call returns locally. This probe ran on one machine, without the network proxy.", "triple-sdk"),
-      ],
-    });
-    groups.push({
-      title: "One server, many watchers",
-      source: "docs/performance.md",
-      note: "In-process, Node v22.23.5, median of 3 runs, one process per size.",
-      sections: [
-        ...section(perf, "What the server spends", "Subscribing a herd", "Time on the server for every subscriber to get its first frame, all watching their team's open count. One query run per team; the rest join it."),
-      ],
-    });
-  }
-  const sim = read("sim/results/report.md");
-  if (sim) {
-    const when = statSync(ROOT + "sim/results/report.md").mtime.toISOString().slice(0, 16).replace("T", " ");
-    const headline = sim.find((line) => /clients in/.test(line))?.replace(/^[^·]*·\s*/, "") ?? "";
-    groups.push({
-      title: "Simulation",
-      source: "sim/results/report.md",
-      note: `The last \`pnpm sim\` on this machine (${when}): ${headline}. Real WebSocket clients in Docker, reading and writing like people.`,
-      sections: [
-        ...section(sim, "Pass", "Checks", "What the run had to hold to pass."),
-        ...section(sim, "Activity", "Load", "What the server handled while it ran."),
-        ...section(sim, "Write to visible", "Write to visible", "From a client sending a write to another client's watch showing it, by the kind of watch."),
       ],
     });
   }

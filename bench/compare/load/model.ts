@@ -15,7 +15,7 @@ export const DURATION_MS = 12_000;
 export const WRITE_EVERY_MS = 500;
 export const RUNS = 3;
 
-const actor = Schema.configure({ actor: { isAdmin: Schema.boolean(), teamId: Schema.string().optional() } });
+const actor = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
 const User = actor.from({ name: Schema.string(), actor: Schema.ref("$actor") });
 // Team and Member refer to each other, so each side is typed explicitly.
 type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
@@ -38,24 +38,11 @@ export const Issue = actor.from({
 })
   .roles({ member: ["team.members.user.actor", "=", "$actor"] })
   .rules({ read: ["member"], update: ["member"] });
-/**
- * The claim model is Triplit's rule, `team = $session.team`: the team comes
- * from the sign-in (`$actor.teamId`), with no membership rows read.
- */
-export const IssueClaim = actor.from({
-  title: Schema.string(),
-  status: Schema.string(),
-  team: Schema.ref(Team),
-})
-  .roles({ onTeam: ["$actor.teamId", "=", "team"] })
-  .rules({ read: ["onTeam"], update: ["onTeam"] });
 export const app = actor.build({ user: User, team: Team, member: Member, issue: Issue });
-export const claimApp = actor.build({ user: User, team: Team, member: Member, issue: IssueClaim });
 export const Actor = app.$actor;
 export const TeamModel = Team;
 export const UserModel = User;
 export const schema = app.schema;
-export const claimSchema = claimApp.schema;
 
 export const openCount = app.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
   const open = await db.issues.where({ team: args.team, status: Query.not("done") });
@@ -77,28 +64,6 @@ export const registry = defineRegistry({
   [openCount.hash]: openCount,
   [openList.hash]: openList,
   [issueDetail.hash]: issueDetail,
-});
-
-export const claimCount = claimApp.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
-  const open = await db.issues.where({ team: args.team, status: Query.not("done") });
-  return open.length;
-});
-
-export const claimList = claimApp.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
-  const open = await db.issues.where({ team: args.team, status: Query.not("done") }).select({ title: true, status: true });
-  return open.map((row) => ({ title: row.title, status: row.status }));
-});
-
-export const claimDetail = claimApp.query(async (db, _ctx, args: { id: string }) => {
-  const row = await db.issues.get(args.id);
-  if (!row) return null;
-  return { id: row._id, title: row.title, status: row.status };
-});
-
-export const claimRegistry = defineRegistry({
-  [claimCount.hash]: claimCount,
-  [claimList.hash]: claimList,
-  [claimDetail.hash]: claimDetail,
 });
 
 export const setIssue = app.mutation(

@@ -15,4 +15,5 @@ echo "$(cat /tmp/netem-status)" >&2
 socat TCP-LISTEN:8790,fork,reuseaddr TCP:host.docker.internal:8788 &
 socat TCP-LISTEN:3212,fork,reuseaddr TCP:host.docker.internal:3210 &
 socat TCP-LISTEN:6544,fork,reuseaddr TCP:host.docker.internal:6543 &
+socat TCP-LISTEN:8889,fork,reuseaddr TCP:host.docker.internal:8888 &
 wait

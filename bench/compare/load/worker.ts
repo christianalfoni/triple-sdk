@@ -13,11 +13,7 @@ import {
   WORKERS,
   WRITE_EVERY_MS,
   WRITER_TEAMS,
-  claimDetail,
-  claimList,
-  claimCount,
   app,
-  claimApp,
   issueDetail,
   openCount,
   openList,
@@ -27,6 +23,7 @@ import {
 } from "./model.ts";
 import { convexToken, triplitUserToken } from "./bench-jwt.ts";
 import { triplitSchema } from "./triplit-schema.ts";
+import { instantSchema } from "./instant-schema.ts";
 
 const READY_MS = 180_000;
 
@@ -88,6 +85,7 @@ async function main(): Promise<void> {
   const closes: (() => void)[] = [];
   if (system === "triple") await triple(watches, closes);
   else if (system === "convex") await convex(watches, closes);
+  else if (system === "instant") await instant(watches, closes);
   else await triplit(watches, closes);
   process.stdout.write(`${JSON.stringify({ ready: true, worker, clients: mine.length })}\n`);
   await waitGo();
@@ -214,14 +212,13 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
   const clients: TripleClient[] = [];
   for (const index of mine) {
     const team = teamOf(index);
-    const claim = process.env.GRANT === "claim";
-    const actorId = claim ? `$actor_team_${team}` : `$actor_${index}`;
+    const actorId = `$actor_${index}`;
     const transport = new WebSocketTransport(`${base}?actorId=${encodeURIComponent(actorId)}`);
-    const client = new TripleClient({ app: claim ? claimApp : app, transport });
+    const client = new TripleClient({ app, transport });
     client.connect();
     const kind = shapeOf(index);
     if (kind === "count") {
-      const live = client.watch(claim ? claimCount : openCount, { team: { _id: `team_${team}` } });
+      const live = client.watch(openCount, { team: { _id: `team_${team}` } });
       let ready = false;
       void live.ready.then(() => {
         ready = true;
@@ -237,7 +234,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
       const entry = watches[watches.length - 1]!;
       live.subscribe(() => entry.notify?.());
     } else if (kind === "list") {
-      const live = client.watch(claim ? claimList : openList, { team: { _id: `team_${team}` } });
+      const live = client.watch(openList, { team: { _id: `team_${team}` } });
       let ready = false;
       void live.ready.then(() => {
         ready = true;
@@ -262,7 +259,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
       const entry = watches[watches.length - 1]!;
       live.subscribe(() => entry.notify?.());
     } else {
-      const live = client.watch(claim ? claimDetail : issueDetail, { id: `issue_${team}_0` });
+      const live = client.watch(issueDetail, { id: `issue_${team}_0` });
       let ready = false;
       void live.ready.then(() => {
         ready = true;
@@ -462,6 +459,108 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
   throw new Error(
     `worker ${worker} triplit watches not ready (${stuck.length} of ${watches.length}: ${stuck.join(", ")}, ${clients[0]?.connectionStatus ?? "no connection"}${syncErrors[0] ? `, ${syncErrors[0]}` : ""})`,
   );
+}
+
+/**
+ * An in-memory store per client. Instant persists to IndexedDB by default,
+ * and keys both the store and the client by app id, so 50 users in one
+ * process would share one sign-in; each user gets its own store and its own
+ * client (`__extraDedupeKey`), the way each user here has their own browser.
+ */
+function memoryStore() {
+  return class {
+    #items = new Map<string, unknown>();
+    constructor(_appId: string, _storeName: string) {}
+    async getItem(key: string) {
+      return this.#items.get(key);
+    }
+    async removeItem(key: string) {
+      this.#items.delete(key);
+    }
+    async multiSet(pairs: [string, unknown][]) {
+      for (const [key, value] of pairs) this.#items.set(key, value);
+    }
+    async getAllKeys() {
+      return [...this.#items.keys()];
+    }
+  };
+}
+
+/**
+ * Instant's client sets itself up only where it finds `window`. Each simulated
+ * user is a browser tab, so the worker defines it. Storage and the network
+ * listener are `init`'s own arguments (as Instant's React Native package passes
+ * them): memory, and always online. No `BroadcastChannel`: separate users are
+ * separate browsers, and one shared channel would have every client re-read
+ * its sign-in each time another one signs in.
+ */
+function browserForInstant(): void {
+  const scope = globalThis as unknown as Record<string, unknown>;
+  scope.window = globalThis;
+  delete scope.BroadcastChannel;
+}
+
+const alwaysOnline = {
+  getIsOnline: async () => true,
+  listen: () => () => {},
+};
+
+async function instant(watches: Watch[], closes: (() => void)[]): Promise<void> {
+  browserForInstant();
+  const { init, lookup } = await import("@instantdb/core");
+  const setup = JSON.parse(readFileSync(process.env.INSTANT_SETUP ?? "", "utf8")) as { appId: string; tokens: string[] };
+  const websocketURI = `${base.replace(/^http/, "ws")}/runtime/session`;
+  const errors: string[] = [];
+  const open = async (key: string, token: string) => {
+    const db = init(
+      { appId: setup.appId, apiURI: base, websocketURI, schema: instantSchema, __extraDedupeKey: key } as Parameters<typeof init<typeof instantSchema>>[0],
+      memoryStore() as never,
+      alwaysOnline as never,
+    );
+    await db.auth.signInWithToken(token);
+    return db;
+  };
+  const clients: { shutdown(): void }[] = [];
+  for (const index of mine) {
+    const team = `team_${teamOf(index)}`;
+    const db = await open(`user_${index}`, setup.tokens[index]!);
+    const kind = shapeOf(index);
+    let text = "";
+    const entry: Watch = { kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => text };
+    const where = kind === "detail" ? { key: `issue_${teamOf(index)}_0` } : { "team.key": team };
+    // One query shape for the three watches: by key for the detail, by the team's key for count and list.
+    db.subscribeQuery({ issues: { $: { where: where as { key: string } } } }, (response) => {
+      if (response.error) {
+        errors.push(`user_${index} ${response.error.message}`);
+        return;
+      }
+      const rows = (response.data?.issues ?? []) as { key: string; title: string; status: string }[];
+      if (kind === "count") text = String(rows.filter((row) => row.status !== "done").length);
+      else if (kind === "detail") text = rows[0] ? JSON.stringify(rows[0]) : "";
+      else text = rows.map((row) => `${row.key}|${row.title}|${row.status}`).join("\n");
+      entry.notify?.();
+    });
+    watches.push(entry);
+    clients.push(db);
+  }
+  const writer = await open(`writer_${worker}`, setup.tokens[writerTeam]!);
+  write = async (key, token, counterKey, counterStatus) => {
+    await writer.transact([
+      writer.tx.issues[lookup("key", key)]!.update({ status: "open", title: token }),
+      writer.tx.issues[lookup("key", counterKey)]!.update({ status: counterStatus }),
+    ]);
+  };
+  closes.push(() => {
+    for (const client of clients) client.shutdown();
+    writer.shutdown();
+  });
+  const deadline = Date.now() + READY_MS;
+  while (Date.now() < deadline) {
+    if (watches.every((watch) => populated(watch.kind, watch.read()))) return;
+    await sleep(50);
+  }
+  const stuck = watches.filter((watch) => !populated(watch.kind, watch.read())).map((watch) => `${watch.kind}:${watch.read().slice(0, 24)}`);
+  throw new Error(`worker ${worker} instant watches not ready (${stuck.length} of ${watches.length}: ${stuck.join(", ")}${errors[0] ? `, ${errors[0]}` : ""})`);
 }
 
 void TEAMS;

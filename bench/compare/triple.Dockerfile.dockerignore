@@ -1,0 +1,10 @@
+**/node_modules
+.git
+.claude
+presentation
+docs
+sim
+bench
+!bench/compare/load/model.ts
+!bench/compare/load/triple-serve.ts
+packages/sdk/dist
