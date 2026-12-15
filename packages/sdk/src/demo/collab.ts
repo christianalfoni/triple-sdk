@@ -53,23 +53,19 @@ function seed(server: TripleServer): void {
   server.commit(tx);
 }
 
-function clientFor(server: TripleServer, actor: string): TripleClient {
+function clientFor(server: TripleServer, actorId: string): TripleClient {
   const transport: Transport = {
-    query: async (message) => server.query(message, actor),
-    transact: async (message) => server.transact(message, actor),
+    transact: async (message) => server.transact(message, actorId),
     broadcast: async () => {},
     fn: async (message) =>
-      message.watch ? server.functions.watch(message, actor) : server.functions.run(message, actor),
+      message.watch ? server.functions.watch(message, actorId) : server.functions.run(message, actorId),
     fnUnwatch: async (message) => {
-      server.functions.unwatch(message, actor);
+      server.functions.unwatch(message, actorId);
     },
-    mutate: async (message) => server.mutations.run(message, actor),
-    collab: async (message) => server.collab(message, actor),
-    presence: async (message) => ({ peers: server.presence(actor, message) }),
-    deltas: (getSince, onMessage) => {
-      const since = getSince();
-      return server.subscribe(actor, onMessage, since > 0 ? since : undefined);
-    },
+    mutate: async (message) => server.mutations.run(message, actorId),
+    collab: async (message) => server.collab(message, actorId),
+    presence: async (message) => ({ peers: server.presence(actorId, message) }),
+    stream: (onMessage) => server.subscribe(actorId, onMessage),
   };
   const client = new TripleClient({ app, transport });
   client.connect();
@@ -116,14 +112,14 @@ export async function testCollab(): Promise<void> {
   const versionBefore = server.storage.version;
   const adaRoom = ada.presence<{ cursor: number }>("doc_1");
   const beaRoom = bea.presence<{ cursor: number }>("doc_1");
-  let seen: { auth: string; state: { cursor: number } }[] = [];
+  let seen: { actor: string; state: { cursor: number } }[] = [];
   beaRoom.watch((peers) => {
     seen = peers;
   });
   await flush();
   adaRoom.set({ cursor: 4 });
   await flush();
-  check("presence is visible to the room", seen.some((peer) => peer.auth === "user_a" && peer.state.cursor === 4), JSON.stringify(seen));
+  check("presence is visible to the room", seen.some((peer) => peer.actor === "user_a" && peer.state.cursor === 4), JSON.stringify(seen));
   check("presence is not written to the log", server.storage.version === versionBefore);
 
   const adaText = ada.collabText(Doc, "doc_1", "body");
@@ -140,7 +136,7 @@ export async function testCollab(): Promise<void> {
 
   ada.disconnect();
   await flush();
-  check("a disconnect drops presence", !seen.some((peer) => peer.auth === "user_a"), JSON.stringify(seen));
+  check("a disconnect drops presence", !seen.some((peer) => peer.actor === "user_a"), JSON.stringify(seen));
 
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => {
@@ -149,7 +145,6 @@ export async function testCollab(): Promise<void> {
   const waiting = new TripleClient({
     app,
     transport: {
-      query: async (message) => server.query(message, "user_a"),
       transact: async (message) => server.transact(message, "user_a"),
       broadcast: async () => {},
       fn: async (message) =>
@@ -159,7 +154,7 @@ export async function testCollab(): Promise<void> {
         await held;
         return server.mutations.run(message, "user_a");
       },
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   const pending = waiting.mutate(bump, { id: { _id: "doc_1" } });

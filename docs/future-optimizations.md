@@ -23,7 +23,7 @@ Team_web has 500 issues and someone closes issue_17.
 4. The server runs the function again. It goes through the team's issues (a cached id list saves some reading), filters, and counts: 499.
 5. 499 differs from 500, so the update is sent.
 
-A re-run costs about what the query reads (500 rows), not what changed (one row). A first run is the same full computation. Many first runs back to back were the connect-time stalls in [Server pauses](performance.md#server-pauses).
+A re-run costs about what the query reads (500 rows), not what changed (one row). A first run is the same full computation. Many first runs back to back were the connect-time stalls earlier runs of the bench recorded while clients connected.
 
 **What incremental view maintenance does instead.** Zero's server works this way. The query is a pipeline of operators that the engine understands, and each operator keeps state between writes.
 

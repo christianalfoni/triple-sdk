@@ -14,23 +14,22 @@ import { SqliteStorage } from "../sdk/server/sqlite.ts";
 import { MemoryStorage, type StorageAdapter } from "../sdk/shared/storage.ts";
 import { Store } from "../sdk/shared/store.ts";
 import { Transaction } from "../sdk/shared/transaction.ts";
-import { Schema, type FieldBuilder } from "../sdk/shared/schema.ts";
-import { Query, runQuery } from "../sdk/shared/query.ts";
+import { Schema } from "../sdk/shared/schema.ts";
+import { defineRegistry, executeFunctionQuery } from "../sdk/shared/fnquery.ts";
 import { tripleKey } from "../sdk/shared/value.ts";
 import { Member, Team, Todo, User, app as demoApp, memberId } from "./shared/schema.ts";
 import { TripleClient } from "../sdk/client/client.ts";
 import type { Transport } from "../sdk/client/transport.ts";
-import type { DeltaMessage } from "../sdk/shared/protocol.ts";
 
 const AppSchema = Schema.configure();
 
-/** A demo user and the `$Auth` row it signs in as. The caller is `$Auth_<name>`. */
+/** A demo user and the `$actor` row it signs in as. The caller is `$actor_<name>`. */
 function seedUser(tx: Transaction, name: string, display: string): string {
-  const auth = `$Auth_${name}`;
-  tx.edit(demoApp.$Auth, auth).email = `${name}@demo.test`;
+  const actor = `$actor_${name}`;
+  tx.edit(demoApp.$actor, actor).email = `${name}@demo.test`;
   tx.edit(User, `user_${name}`).name = display;
-  tx.edit(User, `user_${name}`).auth = { _id: auth };
-  return auth;
+  tx.edit(User, `user_${name}`).actor = { _id: actor };
+  return actor;
 }
 
 function seedMember(tx: Transaction, team: string, user: string): void {
@@ -51,7 +50,7 @@ function run(label: string, storage: StorageAdapter, retainLog?: number): void {
   });
   const user = "user_inv";
   const boot = new Transaction(server.schema, server.storage);
-  const actor = seedUser(boot, "inv", "Invariant");
+  const actorId = seedUser(boot, "inv", "Invariant");
   server.commit(boot);
 
   const alive: string[] = [];
@@ -83,7 +82,7 @@ function run(label: string, storage: StorageAdapter, retainLog?: number): void {
     }
     const res = server.transact(
       { kind: "transact", schema: server.schemaHash, mutationId: `m${i}`, operations: tx.build().operations },
-      actor,
+      actorId,
     );
     if (res.kind === "ack") accepted++;
   }
@@ -104,7 +103,7 @@ function run(label: string, storage: StorageAdapter, retainLog?: number): void {
       process.exit(1);
     }
     console.log(
-      `  ${label.padEnd(8)} retainLog=${retainLog}: entriesSince(0)=null (resync) · ` +
+      `  ${label.padEnd(8)} retainLog=${retainLog}: entriesSince(0)=null (compacted) · ` +
         `${tail.length} entries retained above v${floor} · ${server.storage.snapshot().triples.length} triples intact ✓`,
     );
     return;
@@ -145,21 +144,21 @@ for (const ext of ["", "-wal", "-shm"]) rmSync(dbPath + ext, { force: true });
   // Interfaces break the TYPE cycle; thunks break the VALUE cycle (§4.4).
   // type aliases, not interfaces: only aliases carry the implicit index
   // signature that EntityDef (a Record) requires.
-  type PersonFields = {
-    name: FieldBuilder<"string", false, false>;
-    dog: FieldBuilder<"ref", false, true, DogFields>;
+  type PersonSchema = {
+    name: Schema.String;
+    dog: Schema.Optional<Schema.Ref<DogSchema>>;
   };
-  type DogFields = {
-    called: FieldBuilder<"string", false, false>;
-    human: FieldBuilder<"ref", false, false, PersonFields>;
+  type DogSchema = {
+    called: Schema.String;
+    human: Schema.Ref<PersonSchema>;
   };
-  const Person: PersonFields = AppSchema.from({
+  const Person = AppSchema.from({
     name: Schema.string(),
-    dog: Schema.ref((): DogFields => Dog).optional(),
+    dog: Schema.ref((): DogSchema => Dog).optional(),
   });
-  const Dog: DogFields = AppSchema.from({
+  const Dog = AppSchema.from({
     called: Schema.string(),
-    human: Schema.ref((): PersonFields => Person),
+    human: Schema.ref((): PersonSchema => Person),
   });
   const cyclic = AppSchema.build({ person: Person, dog: Dog });
   const server = new TripleServer({ app: cyclic });
@@ -169,66 +168,19 @@ for (const ext of ["", "-wal", "-shm"]) rmSync(dbPath + ext, { force: true });
   tx.edit(Dog, "dog_rex").human = { _id: "person_ada" };
   tx.edit(Person, "person_ada").dog = { _id: "dog_rex" };
   server.commit(tx);
-  const [row] = runQuery(
-    server.storage,
-    server.schema,
-    Query.from(Person).whereId("person_ada").select({ name: true, dog: { called: true, human: { name: true } } }),
-  );
-  const round = row?.dog?.human.name;
+  // person → dog → human, each hop a read through the ref.
+  const roundTrip = cyclic.query(async (db) => {
+    const person = await db.persons.get("person_ada");
+    const dog = person?.dog ? await db.dogs.get(person.dog._id) : undefined;
+    const human = dog ? await db.persons.get(dog.human._id) : undefined;
+    return human?.name;
+  });
+  const { result: round } = await executeFunctionQuery({ query: roundTrip, args: {}, store: server.storage, schema: cyclic.schema });
   if (round !== "Ada") {
     console.error(`  lazy refs: cycle traversal broke (${JSON.stringify(round)})`);
     process.exit(1);
   }
   console.log(`  lazy    person↔dog cycle: hash ${cyclic.schema.hash} · person→dog→human→"${round}" ✓`);
-}
-
-// §7.7 — an invisible commit still moves every subscriber's cursor, as an
-// empty envelope — but the envelope names no author: who wrote something you
-// cannot see is not yours to know either. The push is the turn after the commit.
-await new Promise<void>((resolve) => {
-  const server = new TripleServer({ app: demoApp });
-  const received: DeltaMessage[] = [];
-  server.subscribe("$Auth_outsider", (message) => {
-    if (message.kind === "delta") received.push(message);
-  });
-  const secret = server.transaction();
-  secret.edit(Todo, "todo_secret").text = "mine alone";
-  secret.edit(Todo, "todo_secret").completed = false;
-  secret.edit(Todo, "todo_secret").owner = { _id: "user_owner" };
-  server.commit(secret, "$Auth_owner");
-  setImmediate(() => {
-    const envelope = received[0];
-    const versionOnly =
-      envelope !== undefined &&
-      envelope.version === server.storage.version &&
-      envelope.auth === undefined &&
-      envelope.delta.added.length === 0 &&
-      envelope.delta.removed.length === 0;
-    if (!versionOnly) {
-      console.error(`  envelope: expected version-only, got ${JSON.stringify(envelope)}`);
-      process.exit(1);
-    }
-    console.log(`  envelope an invisible commit arrives as v${envelope.version} with no triples and no author ✓`);
-    resolve();
-  });
-});
-
-// §7.6 — a root must be WHOLE for what the query reads. A partial cache holding
-// one stray triple of a todo (a pushed `completed` for an entity never queried)
-// must not seed a row missing the required `text` the query selects; once `text`
-// arrives the row appears — and `owner`, required but unread here, is not needed.
-{
-  const cache = new Store();
-  cache.apply({ added: [["todo_stray", "todo/completed", true]], removed: [] });
-  const completedTodos = Query.from(Todo).where("completed", true).select({ text: true });
-  const partial = runQuery(cache, demoApp.schema.flat, completedTodos);
-  cache.apply({ added: [["todo_stray", "todo/text", "now whole"]], removed: [] });
-  const whole = runQuery(cache, demoApp.schema.flat, completedTodos);
-  if (partial.length !== 0 || whole.length !== 1 || whole[0]!.text !== "now whole") {
-    console.error(`  whole roots: partial=${JSON.stringify(partial)} whole=${JSON.stringify(whole)}`);
-    process.exit(1);
-  }
-  console.log("  whole   a stray triple seeds no row · the row appears once the required field it reads is present ✓");
 }
 
 // §10.4 — per-field write overrides: a team MATE may toggle `completed` on the
@@ -265,13 +217,20 @@ await new Promise<void>((resolve) => {
   console.log(`  fields  mate toggles completed: ack · mate renames text: reject ✓`);
 }
 
-// §10.6 — visibility repair on CATCH-UP: a revocation that happens while a
-// client is OFFLINE reaches it at reconnect — evicted by id, never by value.
+// §10.6 — a revocation that happens while a client is OFFLINE reaches it at
+// reconnect: its watch resumes from its cursor and the row leaves the result.
 await (async () => {
-  const server = new TripleServer({ app: demoApp, storage: new MemoryStorage() });
+  const teamTodos = demoApp.query(async (db, _ctx, args: { team: string }) =>
+    db.todos.where({ team: args.team }).select({ text: true }),
+  );
+  const server = new TripleServer({
+    app: demoApp,
+    storage: new MemoryStorage(),
+    queries: defineRegistry({ [teamTodos.hash]: teamTodos }),
+  });
   const seedTx = new Transaction(server.schema, server.storage);
   const owner = seedUser(seedTx, "owner2", "Owner");
-  const mateAuth = seedUser(seedTx, "mate2", "Mate");
+  const mateActor = seedUser(seedTx, "mate2", "Mate");
   seedTx.edit(Team, "team_r").name = "R";
   seedMember(seedTx, "team_r", "user_owner2");
   seedMember(seedTx, "team_r", "user_mate2");
@@ -281,22 +240,22 @@ await (async () => {
   seedTx.edit(Todo, "todo_secret").team = { _id: "team_r" };
   server.commit(seedTx);
 
-  const inProcess = (actor: string): Transport => ({
-    query: async (message) => server.query(message, actor),
-    transact: async (message) => server.transact(message, actor),
+  const inProcess = (actorId: string): Transport => ({
+    transact: async (message) => server.transact(message, actorId),
     broadcast: async () => {},
-    deltas: (getSince, onMessage) =>
-      server.subscribe(actor, onMessage, getSince() > 0 ? getSince() : undefined),
+    fn: async (message) =>
+      message.watch ? server.functions.watch(message, actorId) : server.functions.run(message, actorId),
+    fnUnwatch: async (message) => server.functions.unwatch(message, actorId),
+    stream: (onMessage) => server.subscribe(actorId, onMessage),
   });
 
-  const mate = new TripleClient({ app: demoApp, transport: inProcess(mateAuth) });
+  const mate = new TripleClient({ app: demoApp, transport: inProcess(mateActor), actor: mateActor });
   mate.connect();
-  const live = mate.watch(
-    Query.from(Todo).where("team", { _id: "team_r" }).select({ text: true }),
-  );
+  const live = mate.watch(teamTodos, { team: "team_r" });
   await live.ready;
-  if (live.data.length !== 1) {
-    console.error(`  repair: mate should see 1 team todo, saw ${live.data.length}`);
+  const rows = (): number => live.data?.length ?? 0;
+  if (rows() !== 1) {
+    console.error(`  repair: mate should see 1 team todo, saw ${rows()}`);
     process.exit(1);
   }
 
@@ -306,7 +265,6 @@ await (async () => {
   server.commit(revoke, owner);
   mate.connect(); // …and back, with a cursor from before the revocation
 
-  const rows = (): number => live.data.length;
   const deadline = Date.now() + 2000;
   while (rows() > 0 && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 20));

@@ -13,11 +13,7 @@ import {
   WORKERS,
   WRITE_EVERY_MS,
   WRITER_TEAMS,
-  claimDetail,
-  claimList,
-  claimCount,
   app,
-  claimApp,
   issueDetail,
   openCount,
   openList,
@@ -214,14 +210,13 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
   const clients: TripleClient[] = [];
   for (const index of mine) {
     const team = teamOf(index);
-    const claim = process.env.GRANT === "claim";
-    const actor = claim ? `$Auth_team_${team}` : `$Auth_${index}`;
-    const transport = new WebSocketTransport(`${base}?actor=${encodeURIComponent(actor)}`);
-    const client = new TripleClient({ app: claim ? claimApp : app, transport });
+    const actorId = `$actor_${index}`;
+    const transport = new WebSocketTransport(`${base}?actorId=${encodeURIComponent(actorId)}`);
+    const client = new TripleClient({ app, transport });
     client.connect();
     const kind = shapeOf(index);
     if (kind === "count") {
-      const live = client.watch(claim ? claimCount : openCount, { team: { _id: `team_${team}` } });
+      const live = client.watch(openCount, { team: { _id: `team_${team}` } });
       let ready = false;
       void live.ready.then(() => {
         ready = true;
@@ -237,7 +232,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
       const entry = watches[watches.length - 1]!;
       live.subscribe(() => entry.notify?.());
     } else if (kind === "list") {
-      const live = client.watch(claim ? claimList : openList, { team: { _id: `team_${team}` } });
+      const live = client.watch(openList, { team: { _id: `team_${team}` } });
       let ready = false;
       void live.ready.then(() => {
         ready = true;
@@ -262,7 +257,7 @@ async function triple(watches: Watch[], closes: (() => void)[]): Promise<void> {
       const entry = watches[watches.length - 1]!;
       live.subscribe(() => entry.notify?.());
     } else {
-      const live = client.watch(claim ? claimDetail : issueDetail, { id: `issue_${team}_0` });
+      const live = client.watch(issueDetail, { id: `issue_${team}_0` });
       let ready = false;
       void live.ready.then(() => {
         ready = true;

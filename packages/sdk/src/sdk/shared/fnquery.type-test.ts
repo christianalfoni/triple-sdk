@@ -2,7 +2,7 @@
  * Type-level tests for SPEC §6.11 — `npm run typecheck` IS the assertion.
  */
 
-import { Query, type EntityRow, type FunctionQueryResult } from "./fnquery.ts";
+import { Query, type EntityRow, type FunctionQueryResult, type Selected } from "./fnquery.ts";
 import { Schema, type FieldBuilder } from "./schema.ts";
 import type { Ref } from "./types.ts";
 
@@ -23,8 +23,8 @@ const Issue = AppSchema.from({
 
 const app = AppSchema.build({ user: User, issue: Issue });
 
-const openForMe = app.query(async (db, { auth }) => {
-  const open = await db.issues.where({ owner: auth?._id, status: Query.not("done") }).select({ title: true });
+const openForMe = app.query(async (db, { actor }) => {
+  const open = await db.issues.where({ owner: actor?._id, status: Query.not("done") }).select({ title: true });
   return open.map((issue) => ({ title: issue.title }));
 });
 
@@ -37,8 +37,15 @@ type _result = Expect<Equal<FunctionQueryResult<typeof openForMe>, { title: stri
 
 export type _anchors = [_title, _note, _owner, _updated, _result, FieldBuilder<"string", false, false>];
 
+// `select` types a multiple field as an array and an optional one as `| undefined`.
+const Labelled = AppSchema.from({ labels: Schema.string().multiple(), note: Schema.string().optional() });
+type Picked = Selected<typeof Labelled, { labels: true; note: true }>;
+type _labels = Expect<Equal<Picked["labels"], string[]>>;
+type _pickedNote = Expect<Equal<Picked["note"], string | undefined>>;
+export type _selectAnchors = [_labels, _pickedNote];
+
 // A caller id is a string. The read coerces it to `{ id }` on a ref field.
-app.query(async (db, { auth }) => db.issues.where({ owner: auth?._id }));
+app.query(async (db, { actor }) => db.issues.where({ owner: actor?._id }));
 
 // A nested object walks the ref and filters the target by its fields.
 app.query(async (db) => db.issues.where({ owner: { name: "Ada" } }));

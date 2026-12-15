@@ -17,7 +17,7 @@
 <h3>Presence</h3>
 <p class="code"><span class="kw">const</span> room = client.<span class="fn">presence</span>(<span class="st">"doc:"</span> + id);<br>room.<span class="fn">set</span>({ cursor: <span class="st">12</span>, name: <span class="st">"Ada"</span> });<br>room.<span class="fn">watch</span>((peers) =&gt; render(peers));<br>room.<span class="fn">leave</span>();</p>
 <ul class="list">
-<li>Cursors and who is viewing are not facts. The roster is in memory, per room; each peer is <span class="c">{ auth, state }</span>.</li>
+<li>Cursors and who is viewing are not facts. The roster is in memory, per room; each peer is <span class="c">{ actor, state }</span>.</li>
 <li>Never written to the log; the storage version does not move.</li>
 <li>Gone when you leave or your last stream closes. A lost update is simply lost.</li>
 </ul>

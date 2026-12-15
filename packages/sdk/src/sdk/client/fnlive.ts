@@ -7,6 +7,7 @@
  * than flash an empty one. Local writes re-run immediately; ack and reject rebase.
  */
 
+import { ConnectionLost } from "./transport.ts";
 import {
   argsKey,
   applyResultPatch,
@@ -38,10 +39,13 @@ export type FnSyncPatch = {
   exact?: string[];
 };
 
+/** How soon a watch whose request a dropped connection cut off asks again, when already reconnected. */
+const RETRY_MS = 50;
+
 export type FnLiveHost = {
   schema: BuiltSchema;
   schemaHash: string;
-  actor?: string;
+  actorId?: string;
   /** False until the persisted cache has been read. */
   booted(): boolean;
   whenReady(): Promise<void>;
@@ -52,6 +56,10 @@ export type FnLiveHost = {
   /** A pending optimistic delta touches this read set. */
   pendingOverlaps(read: SealedReadSet): boolean;
   connect(): void;
+  /** Connected now: a request sent now goes out on a live connection. */
+  connected(): boolean;
+  /** Which connection is open now (see `Transport.connection`). */
+  connection(): number;
   request(message: FnRequestMessage): Promise<FnResultMessage>;
   unwatch(message: FnUnwatchMessage): Promise<void>;
   applySync(live: FunctionLive<any>, patch: FnSyncPatch): void;
@@ -62,6 +70,8 @@ export type FnLiveHost = {
   unconfirmed(): boolean;
   noteCovered(): void;
   cursorFor(hash: string, argsKey: string): number | undefined;
+  /** The facts a closed watch on this query and args left, now held for this one; with them its cursor still holds. */
+  adoptParked(hash: string, argsKey: string): { facts: Triple[]; run?: number } | undefined;
   rememberCursor(hash: string, argsKey: string, cursor: number): void;
   reindex(live: FunctionLive<any>, read: SealedReadSet | undefined): void;
   release(live: FunctionLive<any>): void;
@@ -74,8 +84,22 @@ export class FunctionLive<Result> {
   readonly args: object;
   /** Triples this watch is holding. Refcounted by the client. */
   facts: Triple[] = [];
+  /**
+   * The server run this watch follows (`FnUpdateMessage.run`). Versions are
+   * a run's own; one from another run (the caller was moved, their answers
+   * changed) replaces what this shows, whatever its version.
+   */
+  #run: number | undefined;
+
+  /** Older than what this watch shows, from the run it follows: a late message, to skip. */
+  #stale(message: { run?: number; cursor: number }): boolean {
+    const sameRun = message.run === undefined || this.#run === undefined || message.run === this.#run;
+    return sameRun && this.cursor !== undefined && message.cursor < this.cursor;
+  }
   /** Keys the server said this sync covers. */
   syncedKeys: string[] = [];
+  /** The read set the server last sent; an update without one keeps it. */
+  #cover: { covered: string[]; exact: boolean } | undefined;
   /** Point keys currently indexed for local invalidation. */
   indexedKeys: string[] = [];
   cursor: number | undefined;
@@ -89,9 +113,13 @@ export class FunctionLive<Result> {
   #read: SealedReadSet | undefined;
   #json = "";
   #serverJson: string | undefined;
+  /** `hashResult(#serverJson)`, once worked out: the base a patch names. */
+  #serverHash: string | undefined;
   #serverResult: Result | undefined;
   #listeners = new Set<(data: Result | undefined) => void>();
   #registered = false;
+  /** The connection the server holds this watch on. */
+  #registeredOn = -1;
   #closed = false;
   #settled = false;
   #generation = 0;
@@ -121,8 +149,14 @@ export class FunctionLive<Result> {
     if (this.#closed) return;
     this.#closed = true;
     this.#listeners.clear();
-    if (this.#registered) {
-      this.#registered = false;
+    // Only on the connection the watch was made on. That connection's close
+    // already let go of it otherwise, and sent over the next one, the unwatch
+    // took away another view's watch of the same query: in the 1000-user
+    // simulator a person's board stopped updating after a reconnect storm
+    // while it showed live.
+    const here = this.#registered && this.#registeredOn === this.#host.connection();
+    this.#registered = false;
+    if (here) {
       void this.#host.unwatch({
         kind: "fnUnwatch",
         schema: this.#host.schemaHash,
@@ -140,16 +174,21 @@ export class FunctionLive<Result> {
   }
 
   /** Re-ask with the cursor. The server diffs, or resets if the cursor aged out. */
+  /** The server run its triples came from, once it has answered. */
+  get run(): number | undefined {
+    return this.#run;
+  }
+
+  /** Its last request was cut off by the connection: ask again when it is back. */
+  awaitingConnection = false;
+
   async refresh(): Promise<void> {
     if (this.#closed || this.status === "outdated") return;
     await this.#load();
   }
 
-  onLocal(delta: { added: Triple[]; removed: Triple[] }, remote = false): void {
+  onLocal(delta: { added: Triple[]; removed: Triple[] }): void {
     if (this.#closed || !this.#read) return;
-    // A remote commit is followed by the function result. Re-running here walks
-    // the whole read set on the subscriber's event loop, ahead of that result.
-    if (remote) return;
     if (
       !overlapsReadSet(this.#read, delta, (entity, predicate) =>
         this.#host.view().match([entity, predicate, undefined]).map((triple) => encodeValue(triple[2])),
@@ -162,14 +201,26 @@ export class FunctionLive<Result> {
 
   onServer(message: FnUpdateMessage): void {
     if (this.#closed) return;
-    if (message.hash !== this.query.hash || message.argsKey !== this.#argsKey) return;
-    if (this.cursor !== undefined && message.cursor < this.cursor) return;
+    // Before the first reply the server's key for these args is not known
+    // yet; an update can arrive first, and is this watch's all the same.
+    if (message.hash !== this.query.hash || message.argsKey !== (this.#argsKey ?? argsKey(this.args))) return;
+    if (this.#stale(message)) return;
+    if (message.run !== undefined) this.#run = message.run;
+    if (message.serverOnly) {
+      this.#takeServerOnly(message);
+      return;
+    }
+    let json: string | undefined;
     if (message.patch && message.result === undefined) {
       // The rows that changed, against the last server result. Applied and
       // checked against the result's hash; anything off, and the watch reloads
       // for the whole result.
-      const next = this.#serverJson !== undefined && hashResult(this.#serverJson) === message.patch.base
-        ? applyResultPatch(this.#serverResult, message.patch)
+      // The JSON and hash checked here are the ones kept: each update used to
+      // write out the whole result three times and hash it twice, most of
+      // what a client spent on a busy board.
+      if (this.#serverJson !== undefined && this.#serverHash === undefined) this.#serverHash = hashResult(this.#serverJson);
+      const next = this.#serverJson !== undefined && this.#serverHash === message.patch.base
+        ? applyResultPatch(this.#serverResult, message.patch.splices)
         : undefined;
       let nextJson: string | undefined;
       try {
@@ -183,16 +234,15 @@ export class FunctionLive<Result> {
         return;
       }
       message = { ...message, result: next };
+      json = nextJson;
     }
     const coveredBefore = this.syncedKeys;
     this.#takeSync(message);
     if (message.result !== undefined) {
       this.#serverResult = message.result as Result;
-      try {
-        this.#serverJson = canonicalJson(message.result);
-      } catch {
-        this.#serverJson = undefined;
-      }
+      if (json === undefined) json = this.#canonical(message.result);
+      this.#serverJson = json;
+      this.#serverHash = message.patch ? message.resultHash : undefined;
     }
     // Same read set and no optimistic write: the server already computed the
     // result. Painting it skips another walk of every row in the list.
@@ -205,9 +255,26 @@ export class FunctionLive<Result> {
       if (message.result !== undefined) {
         this.status = "confirmed";
         this.error = undefined;
-        this.#assign(message.result as Result, true);
+        this.#assign(message.result as Result, true, json);
       }
       return;
+    }
+    // A new read set: the server sent it with the result, as it does on the
+    // first answer. Take it, rather than re-running the query here just to
+    // find it out: on a large list that re-run, on every update, was most of
+    // what a client spent. Only an optimistic write it overlaps needs the
+    // local run, to keep that write applied.
+    const cover = message.covered !== undefined ? { covered: message.covered, exact: message.exact !== undefined } : this.#cover;
+    if (message.result !== undefined && cover !== undefined) {
+      const read = readSetFromCovered(cover.covered, cover.exact);
+      if (!this.#host.pendingOverlaps(read)) {
+        this.#read = read;
+        this.#host.reindex(this, read);
+        this.status = "confirmed";
+        this.error = undefined;
+        this.#assign(message.result as Result, true, json);
+        return;
+      }
     }
     void this.#rerun("server");
   }
@@ -230,7 +297,30 @@ export class FunctionLive<Result> {
     } else if (!this.#serverJson) {
       this.status = "provisional";
     }
-    const since = this.cursor ?? this.#host.cursorFor(this.query.hash, argsKey(this.args));
+    let since = this.cursor;
+    // Which run `since` is a version of, when known: the server answers a
+    // cursor from another run with everything.
+    let sinceRun = this.#run;
+    if (since === undefined) {
+      // A cursor left by a closed watch: take over its facts first, so a reply
+      // of "nothing changed since" has them to stand on.
+      sinceRun = undefined;
+      if (this.facts.length === 0) {
+        const parked = this.#host.adoptParked(this.query.hash, argsKey(this.args));
+        if (parked) {
+          this.facts = parked.facts;
+          sinceRun = parked.run;
+        }
+      }
+      since = this.#host.cursorFor(this.query.hash, argsKey(this.args));
+    }
+    this.awaitingConnection = false;
+    // A resume on the connection that holds the watch adds no watch on the
+    // server; any other request adds one. Each watch the server holds gets one
+    // unwatch: `close` sends the one for the watch already held, and a reply
+    // that arrives after `close` the one for the watch it added.
+    const resumed = this.#registered;
+    const resumedOn = this.#registeredOn;
     try {
       const response = await this.#host.request({
         kind: "fn",
@@ -239,11 +329,16 @@ export class FunctionLive<Result> {
         args: this.args as Record<string, unknown>,
         watch: true,
         ...(since !== undefined ? { since } : {}),
+        ...(since !== undefined && sinceRun !== undefined ? { run: sinceRun } : {}),
         ...(this.#registered ? { resume: true } : {}),
         patches: true,
       });
+      // The reply came over the connection open now: a socket that closed
+      // after replying is followed by a new one only turns of the loop later.
+      const on = this.#host.connection();
       if (this.#closed) {
-        if (!this.#registered) {
+        const added = !(resumed && resumedOn === on);
+        if (added) {
           await this.#host.unwatch({
             kind: "fnUnwatch",
             schema: this.#host.schemaHash,
@@ -254,10 +349,25 @@ export class FunctionLive<Result> {
         return;
       }
       this.#registered = true;
+      this.#registeredOn = on;
       this.#argsKey = response.argsKey;
+      // An update newer than this reply arrived while it was in flight: the
+      // server re-ran between answering and the reply being handled here.
+      // Applying the reply would put the older result back, for good.
+      if (this.#stale(response)) {
+        this.#settle();
+        return;
+      }
+      if (response.run !== undefined) this.#run = response.run;
+      if (response.serverOnly) {
+        this.#takeServerOnly(response);
+        this.#settle();
+        return;
+      }
       this.#takeSync(response);
       this.#serverResult = response.result as Result;
       this.#serverJson = canonicalJson(response.result);
+      this.#serverHash = undefined;
       // The triples are stored either way. With nothing pending that touches
       // this read set, the server result is already the answer: index the
       // covered keys and paint it. A later update does the same when the cover
@@ -284,6 +394,21 @@ export class FunctionLive<Result> {
       }
     } catch (cause) {
       if (this.#closed) return;
+      if (cause instanceof ConnectionLost) {
+        // Not an answer: the client asks again when it reconnects. What it
+        // shows meanwhile (a local run, or an earlier result) stays.
+        this.awaitingConnection = true;
+        // The old connection's close can come after the new one is up and
+        // its greeting handled, which asked every waiting watch again; this
+        // one was not waiting yet, and would have stayed provisional.
+        if (this.#host.connected()) {
+          setTimeout(() => {
+            if (!this.#closed && this.awaitingConnection && this.#host.connected()) void this.#load();
+          }, RETRY_MS);
+        }
+        this.#settle();
+        return;
+      }
       this.status = cause instanceof SchemaMismatchError ? "outdated" : "error";
       this.error = cause instanceof Error ? cause : new Error(String(cause));
     }
@@ -301,7 +426,13 @@ export class FunctionLive<Result> {
     const pending = this.#host.pendingCount() > 0;
     const matchesServer = this.#serverJson !== undefined && out.resultJson === this.#serverJson;
     if (!covered) {
-      if (reason === "server" && this.#serverResult !== undefined) {
+      // Nothing of this client's own is pending: the store holds only what
+      // the server sent, and the server's result for this watch is the
+      // answer, sent again when it changes. A local run it does not cover
+      // (a rule asked whose an issue is, which the server asks of its
+      // callers rather than keeping as a key) made the watch provisional,
+      // and with nothing changed on the server, nothing confirmed it again.
+      if (this.#serverResult !== undefined && (reason === "server" || this.#host.pendingCount() === 0)) {
         this.status = "confirmed";
         this.error = undefined;
         this.#assign(this.#serverResult as Result, true);
@@ -328,7 +459,7 @@ export class FunctionLive<Result> {
         args: this.args,
         store: this.#host.view(),
         schema: this.#host.schema,
-        actor: this.#host.actor,
+        actorId: this.#host.actorId,
         limits: resolveFnLimits({ maxKeys: Number.MAX_SAFE_INTEGER }),
         widen: false,
         knows: (key) => this.#host.knows(key),
@@ -346,6 +477,7 @@ export class FunctionLive<Result> {
     this.#host.applySync(this, message);
     this.cursor = message.cursor;
     if (message.covered) {
+      this.#cover = { covered: message.covered, exact: message.exact !== undefined };
       // A widened read set wakes on whole attributes, which says nothing about
       // which rows are here. The exact keys, when sent, are what is held.
       this.syncedKeys = message.exact ?? message.covered;
@@ -354,13 +486,44 @@ export class FunctionLive<Result> {
     this.#host.rememberCursor(this.query.hash, argsKey(this.args), message.cursor);
   }
 
-  #assign(result: Result, emit: boolean): void {
-    let json: string;
-    try {
-      json = canonicalJson(result);
-    } catch {
-      json = "";
+  /**
+   * A result the server sends without its triples (`serverOnly`): shown as
+   * is. This watch holds no triples, indexes no read set, and claims no keys
+   * as covered, so no local write re-runs it here; the server's next result
+   * is the next answer.
+   */
+  #takeServerOnly(message: FnSyncPatch & { result?: unknown; resultHash?: string }): void {
+    this.#host.applySync(this, message);
+    this.cursor = message.cursor;
+    if (this.syncedKeys.length > 0) {
+      this.syncedKeys = [];
+      this.#host.noteCovered();
     }
+    this.#host.rememberCursor(this.query.hash, argsKey(this.args), message.cursor);
+    this.#read = undefined;
+    this.#host.reindex(this, undefined);
+    this.#serverResult = message.result as Result;
+    const json = message.result === undefined ? undefined : this.#canonical(message.result);
+    this.#serverJson = json;
+    this.#serverHash = undefined;
+    this.status = "confirmed";
+    this.error = undefined;
+    this.#assign(message.result as Result, false, json);
+    this.#emit();
+  }
+
+  /** `canonicalJson`, or undefined for a result it cannot write out. */
+  #canonical(value: unknown): string | undefined {
+    try {
+      return canonicalJson(value);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** `known`: the result's `canonicalJson`, when the caller already has it. */
+  #assign(result: Result, emit: boolean, known?: string): void {
+    const json = known ?? this.#canonical(result) ?? "";
     const changed = json !== this.#json;
     this.data = result;
     this.#json = json;

@@ -33,7 +33,7 @@ export class DurableStorage implements StorageAdapter {
       CREATE INDEX IF NOT EXISTS idx_po ON triples (predicate, object);
       DROP INDEX IF EXISTS idx_o;
       CREATE TABLE IF NOT EXISTS log (
-        version INTEGER PRIMARY KEY, actor TEXT NOT NULL,
+        version INTEGER PRIMARY KEY, actorId TEXT NOT NULL,
         at INTEGER NOT NULL, delta TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -142,7 +142,7 @@ export class DurableStorage implements StorageAdapter {
     return rows.map((r) => [r.subject, r.predicate, decodeValue(r.object)]);
   }
 
-  apply(delta: Delta, actor: Id): LogEntry | null {
+  apply(delta: Delta, actorId: Id): LogEntry | null {
     return this.#storage.transactionSync(() => {
       const applied: { added: Triple[]; removed: Triple[] } = { added: [], removed: [] };
       for (const [s, p, o] of delta.removed) {
@@ -168,13 +168,13 @@ export class DurableStorage implements StorageAdapter {
       if (isEmptyDelta(applied)) return null;
       const entry: LogEntry = {
         version: this.version + 1,
-        actor,
+        actorId,
         at: Date.now(),
         delta: applied,
       };
       this.#sql.exec(
-        "INSERT INTO log (version, actor, at, delta) VALUES (?, ?, ?, ?)",
-        entry.version, actor, entry.at, JSON.stringify(applied),
+        "INSERT INTO log (version, actorId, at, delta) VALUES (?, ?, ?, ?)",
+        entry.version, actorId, entry.at, JSON.stringify(applied),
       );
       return entry;
     });
@@ -183,10 +183,10 @@ export class DurableStorage implements StorageAdapter {
   entriesSince(since: number): LogEntry[] | null {
     if (since < this.#floor) return null;
     const rows = this.#sql.exec(
-      "SELECT version, actor, at, delta FROM log WHERE version > ? ORDER BY version ASC", since,
-    ).toArray() as unknown as { version: number; actor: string; at: number; delta: string }[];
+      "SELECT version, actorId, at, delta FROM log WHERE version > ? ORDER BY version ASC", since,
+    ).toArray() as unknown as { version: number; actorId: string; at: number; delta: string }[];
     return rows.map((r) => ({
-      version: r.version, actor: r.actor, at: r.at,
+      version: r.version, actorId: r.actorId, at: r.at,
       delta: JSON.parse(r.delta) as Delta,
     }));
   }

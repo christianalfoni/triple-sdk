@@ -2,7 +2,7 @@
 
 import { defineMutations } from "../../../packages/sdk/src/sdk/shared/fnmutate.ts";
 import { Query, defineRegistry } from "../../../packages/sdk/src/sdk/shared/fnquery.ts";
-import { Schema, type FieldBuilder, type ManyBuilder } from "../../../packages/sdk/src/sdk/shared/schema.ts";
+import { Schema } from "../../../packages/sdk/src/sdk/shared/schema.ts";
 import type { Ref } from "../../../packages/sdk/src/sdk/shared/types.ts";
 
 export const TEAMS = 20;
@@ -15,47 +15,34 @@ export const DURATION_MS = 12_000;
 export const WRITE_EVERY_MS = 500;
 export const RUNS = 3;
 
-const auth = Schema.configure({ auth: { isAdmin: Schema.boolean(), teamId: Schema.string().optional() } });
-const User = auth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
+const actor = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
+const User = actor.from({ name: Schema.string(), actor: Schema.ref("$actor") });
 // Team and Member refer to each other, so each side is typed explicitly.
-type TeamFields = { name: FieldBuilder<"string", false, false>; members: ManyBuilder<MemberFields, "team"> };
-type MemberFields = {
-  team: FieldBuilder<"ref", false, false, TeamFields>;
-  user: FieldBuilder<"ref", false, false, typeof User>;
+type TeamSchema = { name: Schema.String; members: Schema.Many<MemberSchema, "team"> };
+type MemberSchema = {
+  team: Schema.Ref<TeamSchema>;
+  user: Schema.Ref<typeof User>;
 };
-const Team: TeamFields = auth.from({
+const Team = actor.from({
   name: Schema.string(),
-  members: Schema.many((): MemberFields => Member, "team"),
+  members: Schema.many((): MemberSchema => Member, "team"),
 });
-export const Member: MemberFields = auth.from({
-  team: Schema.ref((): TeamFields => Team),
+export const Member = actor.from({
+  team: Schema.ref((): TeamSchema => Team),
   user: Schema.ref(User),
 });
-export const Issue = auth.from({
+export const Issue = actor.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(Team),
 })
-  .roles({ member: "team.members.user.auth" })
+  .roles({ member: ["team.members.user.actor", "=", "$actor"] })
   .rules({ read: ["member"], update: ["member"] });
-/**
- * The claim model is Triplit's rule, `team = $session.team`: the team comes
- * from the sign-in (`$auth.teamId`), with no membership rows read.
- */
-export const IssueClaim = auth.from({
-  title: Schema.string(),
-  status: Schema.string(),
-  team: Schema.ref(Team),
-})
-  .roles({ onTeam: ["$auth.teamId", "=", "team"] })
-  .rules({ read: ["onTeam"], update: ["onTeam"] });
-export const app = auth.build({ user: User, team: Team, member: Member, issue: Issue });
-export const claimApp = auth.build({ user: User, team: Team, member: Member, issue: IssueClaim });
-export const Auth = app.$Auth;
+export const app = actor.build({ user: User, team: Team, member: Member, issue: Issue });
+export const Actor = app.$actor;
 export const TeamModel = Team;
 export const UserModel = User;
 export const schema = app.schema;
-export const claimSchema = claimApp.schema;
 
 export const openCount = app.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
   const open = await db.issues.where({ team: args.team, status: Query.not("done") });
@@ -77,28 +64,6 @@ export const registry = defineRegistry({
   [openCount.hash]: openCount,
   [openList.hash]: openList,
   [issueDetail.hash]: issueDetail,
-});
-
-export const claimCount = claimApp.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
-  const open = await db.issues.where({ team: args.team, status: Query.not("done") });
-  return open.length;
-});
-
-export const claimList = claimApp.query(async (db, _ctx, args: { team: Ref<typeof Team> }) => {
-  const open = await db.issues.where({ team: args.team, status: Query.not("done") }).select({ title: true, status: true });
-  return open.map((row) => ({ title: row.title, status: row.status }));
-});
-
-export const claimDetail = claimApp.query(async (db, _ctx, args: { id: string }) => {
-  const row = await db.issues.get(args.id);
-  if (!row) return null;
-  return { id: row._id, title: row.title, status: row.status };
-});
-
-export const claimRegistry = defineRegistry({
-  [claimCount.hash]: claimCount,
-  [claimList.hash]: claimList,
-  [claimDetail.hash]: claimDetail,
 });
 
 export const setIssue = app.mutation(

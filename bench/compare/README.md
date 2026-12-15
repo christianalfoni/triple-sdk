@@ -6,7 +6,7 @@ One issue tracker under steady writes, run against triple-sdk, Convex (self-host
 pnpm bench:compare
 ```
 
-That runs `load/drive.ts`. Convex and Triplit start from `docker-compose.yml` when `docker info` succeeds. Without Docker, only triple-sdk runs.
+That runs `load/drive.ts`. Every server starts from `docker-compose.yml`, each in its own container, so all of them are reached through the same port forwarding and measured by the same `docker stats`. Without Docker nothing runs. `BENCH_SYSTEMS=triple,triplit` runs a subset locally.
 
 ## The workload
 
@@ -24,21 +24,18 @@ That runs `load/drive.ts`. Convex and Triplit start from `docker-compose.yml` wh
 
 ## Systems
 
-- **triple-sdk**: `load/triple-serve.ts`, SQLite with WAL. A write is acked and shown only after its WAL is fsynced; the fsync runs off the main thread. Run twice: the read rule checks team membership rows (`triple-sdk`), or the team comes from the sign-in (`triple-sdk claim`), as Triplit's rule does.
+- **triple-sdk**: `load/triple-serve.ts` in the `triple` container, built from the working tree by `triple.Dockerfile`. SQLite with WAL. A write is acked and shown only after its WAL is fsynced; the fsync runs off the main thread. The read rule checks the user's members row for the issue's team, as Convex's functions do.
 - **Convex**: the self-hosted image. The functions are `convex/issues.ts`, and each client presents an RS256 JWT.
 - **Triplit**: the server image pinned by digest in `docker-compose.yml`, with `@triplit/client` 1.0.50. The schema and permissions are `load/triplit-schema.ts`, and each client presents a user token.
 
-The summary's "Still not the same" section lists what differs between the three, such as durability settings and concurrency caps.
+The summary's "What is the same, and what is not" section lists what differs between the three: durability settings, Triplit's read rule (a team claim on the token, not a members lookup) and Convex's concurrency caps.
 
 ## Output
 
 `results/` holds:
 
-- `summary.md`: the tables, a write breakdown, and a "Server pauses" table.
+- `summary.md`: the sustained-load table, the open-loop probe, latency by watch shape, and failures. Only what every system is measured on.
 - `results.json`: one row per run.
-- `stalls-*.log`: each triple-sdk event-loop stall over 50 ms, with markers for when a run's clients connected and when the measured run started.
-
-"Server pauses" lists, for each triple-sdk run, its longest garbage-collection pause, its longest event-loop stall, and how many stalls over 50 ms fell while clients connected, in the warmup, in the measured window, and after it.
 
 ## CI
 

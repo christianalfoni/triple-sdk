@@ -1,5 +1,6 @@
-# Convex and Triplit only. Electric, Zero, and Instant are not started.
-# triple-sdk's server is a Node process on the host (SQLite on disk).
+# Every server under comparison runs here, each in its own container, so all of
+# them sit behind the same port forwarding, write to a container filesystem,
+# and are measured by the same `docker stats`.
 # The delay service is the ~30ms RTT profile: tc netem on its egress, then socat.
 
 name: triple-compare
@@ -19,6 +20,15 @@ services:
     volumes:
       - ./delay.sh:/delay.sh:ro
     command: ["sh", "/delay.sh"]
+
+  triple:
+    build:
+      context: ../..
+      dockerfile: bench/compare/triple.Dockerfile
+    image: triple-compare-server
+    profiles: ["triple"]
+    ports:
+      - "8788:8788"
 
   convex:
     image: ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4

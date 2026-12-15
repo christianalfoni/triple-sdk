@@ -4,7 +4,7 @@
  * `idFromName(workspaceId)` replaces createCellHost — routing, placement,
  * elasticity and the single-writer invariant are the PLATFORM's job now. The
  * object builds the same TripleServer as the node demo, over the DurableStorage
- * adapter; the fetch binding serves the same four routes; the demo seed runs on
+ * adapter; the fetch binding serves the same routes; the demo seed runs on
  * first touch of a fresh workspace. Everything above §5 is byte-identical.
  */
 
@@ -12,14 +12,15 @@ import type { DurableObjectState, DurableObjectNamespace } from "@cloudflare/wor
 import { TripleServer } from "../sdk/server/server.ts";
 import { DurableStorage } from "../sdk/server/durable.ts";
 import { createFetchHandler } from "../sdk/server/fetch.ts";
-import { app, DEMO_AUTH } from "../demo/shared/schema.ts";
+import { app, DEMO_ACTOR } from "../demo/shared/schema.ts";
 import { seed } from "../demo/server/seed.ts";
+import { queryRegistry } from "../demo/server/queries.registry.ts";
 
 type Env = { CELL: DurableObjectNamespace };
 
 // The demo trusts a header for identity; production would verify a token here.
-const resolveAuth = (request: Request): string =>
-  request.headers.get("x-actor") ?? DEMO_AUTH;
+const resolveActor = (request: Request): string =>
+  request.headers.get("x-actorId") ?? DEMO_ACTOR;
 
 export class WorkspaceCell {
   readonly #handle: (request: Request) => Promise<Response>;
@@ -27,11 +28,12 @@ export class WorkspaceCell {
   constructor(state: DurableObjectState) {
     const server = new TripleServer({
       app,
+      queries: queryRegistry,
       storage: new DurableStorage(state.storage),
       retainLog: 10_000,
     });
     if (server.storage.version === 0) seed(server);
-    this.#handle = createFetchHandler(server, resolveAuth);
+    this.#handle = createFetchHandler(server, resolveActor);
   }
 
   fetch(request: Request): Promise<Response> {

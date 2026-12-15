@@ -29,8 +29,8 @@ type SocketSend = (
  * updates for it are held, and only the newest per query is kept (as a whole
  * result, so no patch chain breaks); they go out when the socket drains. Past
  * `closeBytes` the connection is closed: its client reconnects with backoff
- * and catches up from its cursor, instead of the server buffering for it
- * without end.
+ * and its watches resume from their cursors, instead of the server buffering
+ * for it without end.
  */
 export type SocketLimits = { holdBytes: number; closeBytes: number };
 const defaultLimits: SocketLimits = { holdBytes: 256 * 1024, closeBytes: 8 * 1024 * 1024 };
@@ -39,13 +39,19 @@ const defaultLimits: SocketLimits = { holdBytes: 256 * 1024, closeBytes: 8 * 102
 export type SocketStats = { held: number; replaced: number; closed: number };
 
 export type TripleSocket = {
-  actor: Id;
+  actorId: Id;
   send: SocketSend;
   close: () => void;
 };
 
 function acceptKey(key: string): string {
   return createHash("sha1").update(key + GUID).digest("base64");
+}
+
+/** A server-to-client control frame (close, pong): unmasked, at most 125 bytes. */
+function controlFrame(first: number, payload: Buffer): Buffer {
+  const body = payload.subarray(0, 125);
+  return Buffer.concat([Buffer.from([first, body.length]), body]);
 }
 
 /** One server-to-client text frame. The buffer is safe to write to many sockets. */
@@ -72,14 +78,14 @@ export function encodeServerText(text: string): Buffer {
 }
 
 /**
- * Listen on `port`. Each connection is `GET /api/ws?actor=...` upgraded to a
+ * Listen on `port`. Each connection is `GET /api/ws?actorId=...` upgraded to a
  * WebSocket. The actor query is the bench's stand-in for the header the HTTP
  * binding uses: the transport authenticated the socket. After that check,
- * `server.auth.upsert(actor, fields)` writes the auth row from the verified
- * token. A client transact or mutate that touches `$Auth` is rejected.
+ * `server.actor.upsert(actorId, fields)` writes the actor row from the verified
+ * token. A client transact or mutate that touches `$actor` is rejected.
  *
  * Client text frames:
- *   {"op":"subscribe","since"?:number}
+ *   {"op":"subscribe"}
  *   {"op":"fn","id":number,"body":FnRequestMessage}
  *   {"op":"unwatch","body":FnUnwatchMessage}
  *   {"op":"transact","id":number,"body":TransactMessage}
@@ -95,6 +101,8 @@ export function listenTripleSockets(
   const stats: SocketStats = { held: 0, replaced: 0, closed: 0 };
   /** Updates waiting for a slow socket to drain, newest per query. */
   const backlog = new WeakMap<Duplex, Map<string, { message: StreamMessage; encoded?: string }>>();
+  /** Sockets corked this turn, uncorked on the next tick. */
+  const corked = new WeakSet<Duplex>();
   const sockets = new Set<Duplex>();
   let sharedJson: string | undefined;
   let sharedFrame: Buffer | undefined;
@@ -131,9 +139,9 @@ export function listenTripleSockets(
       socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
       return;
     }
-    const actor = url.searchParams.get("actor");
+    const actorId = url.searchParams.get("actorId");
     const key = req.headers["sec-websocket-key"];
-    if (!actor || typeof key !== "string") {
+    if (!actorId || typeof key !== "string") {
       socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
       return;
     }
@@ -145,11 +153,22 @@ export function listenTripleSockets(
     // One send per connection: it is how the server tells this connection's
     // watches from the actor's other connections.
     const send: SocketSend = (message, encoded, whole) => write(socket, message, encoded, whole);
-    const parser = createParser((text) => {
-      void onClient(server, actor, text, send, (stop) => {
-        unsubscribe = stop;
-      });
-    });
+    const parser = createParser(
+      (text) => {
+        void onClient(server, actorId, text, send, (stop) => {
+          unsubscribe = stop;
+        });
+      },
+      (opcode, payload) => {
+        if (socket.destroyed) return;
+        if (opcode === 0x9) {
+          socket.write(controlFrame(0x8a, payload));
+          return;
+        }
+        // Echo the status code and end: `close` then releases the watches.
+        socket.end(controlFrame(0x88, payload.subarray(0, 2)));
+      },
+    );
     if (head.length > 0) parser(head);
     socket.on("data", (chunk: Buffer) => {
       // The synchronous part of every message in this chunk: parsing, and
@@ -227,6 +246,17 @@ export function listenTripleSockets(
   }
 
   function put(socket: Duplex, message: StreamMessage, encoded?: string): void {
+    // One system call per socket per turn: a write's updates for one client
+    // leave together. At 1500 simulated users, a call per message was 9% of
+    // the server's time.
+    if (!corked.has(socket)) {
+      corked.add(socket);
+      socket.cork();
+      process.nextTick(() => {
+        corked.delete(socket);
+        socket.uncork();
+      });
+    }
     if (encoded) {
       if (sharedJson !== encoded) {
         sharedJson = encoded;
@@ -255,12 +285,12 @@ export function listenTripleSockets(
 
 async function onClient(
   server: TripleServer,
-  actor: Id,
+  actorId: Id,
   text: string,
   send: SocketSend,
   setStop: (stop: () => void) => void,
 ): Promise<void> {
-  let message: { op?: string; id?: number; since?: number; body?: unknown };
+  let message: { op?: string; id?: number; body?: unknown };
   try {
     message = JSON.parse(text) as typeof message;
   } catch {
@@ -268,27 +298,27 @@ async function onClient(
   }
   try {
     if (message.op === "subscribe") {
-      const stop = server.subscribe(actor, send, message.since);
+      const stop = server.subscribe(actorId, send);
       setStop(stop);
       return;
     }
     if (message.op === "fn") {
       const body = message.body as FnRequestMessage;
-      const result = body.watch ? await server.functions.watch(body, actor, send) : await server.functions.run(body, actor);
+      const result = body.watch ? await server.functions.watch(body, actorId, send) : await server.functions.run(body, actorId);
       send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
       return;
     }
     if (message.op === "unwatch") {
-      server.functions.unwatch(message.body as FnUnwatchMessage, actor, send);
+      server.functions.unwatch(message.body as FnUnwatchMessage, actorId, send);
       return;
     }
     if (message.op === "transact") {
-      const result = await server.transactJoined(message.body as TransactMessage, actor);
+      const result = await server.transactJoined(message.body as TransactMessage, actorId);
       send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
       return;
     }
     if (message.op === "mutate") {
-      const result = await server.mutations.run(message.body as MutateMessage, actor);
+      const result = await server.mutations.run(message.body as MutateMessage, actorId);
       send({ op: "reply", id: message.id, body: result } as unknown as StreamMessage);
     }
   } catch (cause) {
@@ -302,7 +332,7 @@ async function onClient(
   }
 }
 
-function createParser(onText: (text: string) => void): (chunk: Buffer) => void {
+function createParser(onText: (text: string) => void, onControl: (opcode: number, payload: Buffer) => void): (chunk: Buffer) => void {
   let buffer = Buffer.alloc(0);
   let fragments = "";
   return (chunk) => {
@@ -332,8 +362,17 @@ function createParser(onText: (text: string) => void): (chunk: Buffer) => void {
       if (mask) {
         for (let i = 0; i < payload.length; i++) payload[i] = (payload[i] ?? 0) ^ (mask[i % 4] ?? 0);
       }
-      if (opcode === 0x8) return;
-      if (opcode === 0x9) continue;
+      // Close, and ping: answered, as the protocol requires. A close went
+      // unanswered, so the client waited out its own timeout while the server
+      // kept the connection, and every watch on it, live.
+      if (opcode === 0x8) {
+        onControl(opcode, payload);
+        return;
+      }
+      if (opcode === 0x9) {
+        onControl(opcode, payload);
+        continue;
+      }
       if (opcode === 0x1 || opcode === 0x0) {
         fragments += payload.toString("utf8");
         if (fin) {

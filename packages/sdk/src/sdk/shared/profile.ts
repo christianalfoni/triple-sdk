@@ -6,7 +6,8 @@
 let enabled: boolean | undefined;
 
 export function profileOn(): boolean {
-  if (enabled === undefined) enabled = process.env.PROFILE === "1";
+  // Shared code runs in browsers too, where there is no `process`.
+  if (enabled === undefined) enabled = typeof process !== "undefined" && process.env?.PROFILE === "1";
   return enabled;
 }
 

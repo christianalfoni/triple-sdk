@@ -41,12 +41,13 @@ import {
   type AnyFieldBuilder,
   type Collection,
   type EntityDef,
+  type FieldType,
   type ReadGuarded,
 } from "./schema.ts";
-import { fieldReadable, uniformAccess } from "./access.ts";
-import { callerAuth } from "./auth.ts";
+import { fieldReadable, narrowAccess, noteMe, refId, uniformAccess, type CallerFacts } from "./access.ts";
+import { callerActor } from "./actor.ts";
 import { entityName, predicateOf, refTarget, subjectEntityName } from "./schema.ts";
-import type { EntityResult, ValueOfField } from "./query.ts";
+import type { EntityResult, ValueOfField } from "./result.ts";
 import type { Delta, Id, Pattern, Readable, Ref, Triple, Value } from "./types.ts";
 import { compareEncoded, isRef, encodeValue, tripleKey } from "./value.ts";
 
@@ -70,6 +71,9 @@ export class FnQueryError extends Error {
     this.code = code;
   }
 }
+
+/** A nested ref resolving to at most this many rows scopes the find's field reads to them. */
+const NEST_SCOPES = 4;
 
 /** Per-run caps. `maxKeys` is the read-set budget; past it, fine keys widen. */
 export type FnLimits = {
@@ -306,7 +310,20 @@ export type WriteChange = {
  * One triple write, grouped by (entity, attribute). A replace whose removed
  * values and added values are the same multiset is dropped — old == new.
  */
-export function writeChanges(delta: Delta): WriteChange[] {
+/**
+ * A write's changes, field by field. One write wakes thousands of runs at
+ * 3000 simulated people, and each worked out the same changes again: kept
+ * per write. Read only; callers iterate it.
+ */
+export function writeChanges(delta: Delta): readonly WriteChange[] {
+  let changes = writeChangeCache.get(delta);
+  if (!changes) writeChangeCache.set(delta, (changes = computeWriteChanges(delta)));
+  return changes;
+}
+
+const writeChangeCache = new WeakMap<Delta, readonly WriteChange[]>();
+
+function computeWriteChanges(delta: Delta): WriteChange[] {
   const grouped = new Map<string, { entity: string; attribute: string; removed: string[]; added: string[] }>();
   const slot = (entity: string, attribute: string) => {
     const id = `${entity}\u0000${attribute}`;
@@ -538,6 +555,7 @@ export class ReadCapture {
 
   charge(count: number): void {
     this.reads += count;
+    triplesRead.count += count;
     if (this.reads > this.limits.maxReads) {
       throw new FnQueryError(
         "read_limit",
@@ -550,6 +568,18 @@ export class ReadCapture {
   record(pattern: Pattern): void {
     const [subject, predicate, object] = pattern;
     if (subject !== undefined && predicate !== undefined) {
+      // A row a scoped find reached (`team` of an issue in my list, read by a
+      // rule): one key per field for the find, like a field read. Per row,
+      // they piled up past the key budget and widened to every row.
+      // Decided when the run is sealed: a row its caller may not see keeps
+      // its own key, since what it reads (the row's team) decides whether it
+      // shows, and a write to a hidden row wakes a run only that way.
+      if (object === undefined && this.scoped.has(subject)) {
+        let predicates = this.#rowReads.get(subject);
+        if (!predicates) this.#rowReads.set(subject, (predicates = new Set()));
+        predicates.add(predicate);
+        return;
+      }
       this.#ea(subject, predicate);
       if (object !== undefined) this.#av(predicate, encodeValue(object));
       return;
@@ -574,26 +604,32 @@ export class ReadCapture {
     this.ranges.push({ predicate, ...range, ...(scope ? { scope } : {}) });
   }
 
+  /** One key per field for a find's scope: `title` on the rows of team_7. */
+  #scopedField(scope: { predicate: string; encoded: string }[], predicate: string): boolean {
+    let noted = this.#noted.get(scope);
+    if (!noted) this.#noted.set(scope, (noted = new Set()));
+    if (noted.has(predicate)) return false;
+    noted.add(predicate);
+    for (const equality of scope) {
+      this.points.set(keyAVA(equality.predicate, equality.encoded, predicate), {
+        kind: "ava",
+        filter: equality.predicate,
+        value: equality.encoded,
+        predicate,
+      });
+    }
+    return true;
+  }
+
   noteField(id: string, predicate: string, triples: Triple[]): void {
     this.touched.add(id);
     const scope = this.scoped.get(id);
     if (scope && scope.length > 0) {
       // Every row of one find shares its scope list: record each field once
       // for it, not once per row.
-      let noted = this.#noted.get(scope);
-      if (!noted) this.#noted.set(scope, (noted = new Set()));
-      if (noted.has(predicate)) {
+      if (!this.#scopedField(scope, predicate)) {
         for (const triple of triples) this.#ship(triple);
         return;
-      }
-      noted.add(predicate);
-      for (const equality of scope) {
-        this.points.set(keyAVA(equality.predicate, equality.encoded, predicate), {
-          kind: "ava",
-          filter: equality.predicate,
-          value: equality.encoded,
-          predicate,
-        });
       }
     } else if (!this.fullEntities.has(id) && !this.#covered(predicate)) {
       this.#ea(id, predicate);
@@ -646,7 +682,20 @@ export class ReadCapture {
     }
   }
 
+  /** Rows a find reached and their callers may not see; set by the run. */
+  readonly hidden = new Set<string>();
+  /** Reads of rows a scoped find reached, kept until `seal` knows which were hidden. */
+  readonly #rowReads = new Map<string, Set<string>>();
+
   seal(schema: BuiltSchema, widen: boolean): SealedReadSet {
+    for (const [subject, predicates] of this.#rowReads) {
+      const scope = this.hidden.has(subject) ? undefined : this.scoped.get(subject);
+      for (const predicate of predicates) {
+        if (scope && scope.length > 0) this.#scopedField(scope, predicate);
+        else this.#ea(subject, predicate);
+      }
+    }
+    this.#rowReads.clear();
     for (const id of this.pointReads) {
       if (!this.touched.has(id) && !this.fullEntities.has(id)) {
         this.#e(id);
@@ -775,7 +824,13 @@ export class ReadCapture {
 
 /** A store view that records every pattern it is asked for. Policy reads go through this. */
 export function recordingReadable(base: Readable, log: ReadCapture): Readable {
-  const view: Readable & { version: number } = {
+  const view: Readable & { version: number; base: Readable; note(pattern: Pattern): void } = {
+    // For caches keyed by the underlying store: a hit is recorded here as the
+    // read it stands for, so the read set is the same either way.
+    base,
+    note(pattern: Pattern): void {
+      log.record(pattern);
+    },
     get version(): number {
       const version = (base as { version?: number }).version;
       return typeof version === "number" ? version : 0;
@@ -855,14 +910,14 @@ export type FollowOne<E extends EntityDef, K extends RefKeys<E>> = E[K] extends 
 
 /**
  * The caller, supplied by the server from the connection (and by the client
- * for a local run). It is not a query argument. Reading `auth` puts the
+ * for a local run). It is not a query argument. Reading `actor` puts the
  * caller in the sharing key, so two people do not share that execution.
- * With `Schema.configure({ auth })`, `auth` is the auth row, or null when it has not
+ * With `Schema.configure({ actor })`, `actor` is the actor row, or null when it has not
  * been upserted. Without one, it is `{ _id }` of the connection.
  * `_id` is assigned by the system and is not writable.
  */
 export type QueryCtx = {
-  readonly auth: { readonly _id: string; readonly [field: string]: unknown } | null;
+  readonly actor: { readonly _id: string; readonly [field: string]: unknown } | null;
 };
 
 type NotOf<V> = { readonly not: V | readonly V[] };
@@ -884,7 +939,7 @@ type QueryCmp<B> = B extends AnyFieldBuilder
 /**
  * Equalities, `Query.not`, an indexed range, a many-relation used as a
  * semi-join (`where({ members: { user: me } })`), or a ref followed by a
- * where on the target (`where({ owner: { auth } })`). An object with `_id`
+ * where on the target (`where({ owner: { actor } })`). An object with `_id`
  * compares as that ref.
  */
 export type QueryWhere<E extends EntityDef> = {
@@ -921,9 +976,9 @@ type SelectedValue<E, K extends keyof E, Spec> = ManyOf<E[K]> extends never
       ? Selected<ManyOf<E[K]>, Spec>[]
       : never;
 
-type StoredValue<B> = B extends FieldBuilder<never, true, boolean, unknown>
+type StoredValue<B> = B extends FieldBuilder<FieldType, true, boolean, unknown>
   ? ValueOfField<B>[]
-  : B extends FieldBuilder<never, false, true, unknown>
+  : B extends FieldBuilder<FieldType, false, true, unknown>
     ? ValueOfField<B> | undefined
     : ValueOfField<B>;
 
@@ -996,15 +1051,22 @@ export interface Db {
 
 export type FnAccess = {
   canSee?(subject: Id): boolean;
+  /** Every question the rules ask about the caller in this run, recorded (`CallerFacts`). */
+  facts?: CallerFacts;
   allow?(triple: Triple): boolean;
   /** Set on the server, where the store still holds every row. */
-  actor?: Id;
+  actorId?: Id;
 };
 
 const fullScans = new Set<string>();
 
 /** Rows the prefetch loaded for some fields only, and which predicates those were. */
 const PARTIAL = new WeakMap<Map<string, Triple[]>, Set<string>>();
+/**
+ * The rows one find prefetched together: a field first read on one of them
+ * loads for all of them in one batch, as the prefetch would have.
+ */
+const BATCH = new WeakMap<Map<string, Triple[]>, { ids: string[]; rows: Map<string, Map<string, Triple[]>>; loaded: Set<string> }>();
 
 /** A find with no equality reads every row of the model. Say so, once. */
 function warnFullScan(entity: EntityDef): void {
@@ -1034,6 +1096,13 @@ class QueryDb {
     private readonly written?: ReadonlyMap<string, ReadonlySet<string>>,
     private readonly knows?: (key: string) => boolean,
   ) {}
+
+  /** The store as access checks see it: every read lands in this run's read set. */
+  get #recording(): Readable {
+    return (this.#recordingView ??= recordingReadable(this.base, this.log));
+  }
+
+  #recordingView: Readable | undefined;
 
   async get<E extends EntityDef>(entity: E, id: Id | Ref): Promise<EntityRow<E> | null> {
     return this.#timed(() => this.#get(entity, typeof id === "string" ? id : id._id, true));
@@ -1141,7 +1210,26 @@ class QueryDb {
     return this.#proxy(entity, subject, grouped);
   }
 
+  /** Rows a find reached that the caller may not see (`ExecutedQuery.hidden`). */
+  readonly hiddenRows = new Set<string>();
+
+  /**
+   * Rows loaded in this run, by id. A run reads one version of the store (the
+   * host runs it again if a write lands meanwhile), so a row read twice is
+   * the same row: a board of 1,300 issues read each one's owner, the same few
+   * hundred people, one SQLite read per issue.
+   */
+  readonly #loaded = new Map<string, Map<string, Triple[]>>();
+
   #load(subject: string): Map<string, Triple[]> {
+    const known = this.#loaded.get(subject);
+    if (known) return known;
+    const grouped = this.#loadFresh(subject);
+    this.#loaded.set(subject, grouped);
+    return grouped;
+  }
+
+  #loadFresh(subject: string): Map<string, Triple[]> {
     const triples = this.base.match([subject, undefined, undefined]);
     this.log.charge(triples.length);
     const grouped = new Map<string, Triple[]>();
@@ -1242,16 +1330,27 @@ class QueryDb {
     }
     if (order.field) {
       const values = read(predicateOf(entity, order.field));
-      const keys = new Map(kept.map((id) => [id, values.has(id) ? encodeValue(values.get(id)!) : undefined]));
       const sign = order.direction === "desc" ? -1 : 1;
+      // Two numbers, or two strings, order as their encodings do: compared
+      // as they are, not encoded again for every row of every re-run. The
+      // encoding's own order is kept exactly: -0 before 0, NaN where it
+      // sorts, strings by code point (`compareEncoded`), not UTF-16 unit.
+      const compareValues = (left: Value, right: Value): number => {
+        if (typeof left === "number" && typeof right === "number" && !Number.isNaN(left) && !Number.isNaN(right) && !(left === 0 && right === 0)) {
+          return left < right ? -1 : left > right ? 1 : 0;
+        }
+        if (typeof left === "string" && typeof right === "string") return compareEncoded(left, right);
+        return compareEncoded(encodeValue(left), encodeValue(right));
+      };
       kept = [...kept].sort((a, b) => {
-        const left = keys.get(a);
-        const right = keys.get(b);
+        const left = values.get(a);
+        const right = values.get(b);
         if (left === undefined || right === undefined) {
           if (left !== right) return left === undefined ? 1 : -1;
           return a < b ? -1 : a > b ? 1 : 0;
         }
-        if (left !== right) return compareEncoded(left, right) * sign;
+        const compared = compareValues(left, right);
+        if (compared !== 0) return compared * sign;
         return a < b ? -1 : a > b ? 1 : 0;
       });
     }
@@ -1263,6 +1362,8 @@ class QueryDb {
     const uniform = this.#uniformGrant(entity, equalities, kept);
     if (uniform === false) return [];
     if (uniform === true || !this.access.canSee) return kept.slice(0, order.limit);
+    const granted = this.#narrowGrant(entity, equalities, keyEqualities, kept);
+    if (granted) return kept.filter((id) => granted.has(id)).slice(0, order.limit);
     const cut: string[] = [];
     for (const id of kept) {
       if (cut.length >= order.limit) break;
@@ -1409,15 +1510,32 @@ class QueryDb {
         const matched = this.#semi(entity, field, nested);
         ids = ids === undefined ? matched : intersect(ids, matched);
       }
+      const nestScopes: { predicate: string; encoded: string }[] = [];
       for (const [field, nested] of nestsLeft) {
-        const matched = this.#refNest(entity, field, nested);
+        const targets: string[] = [];
+        const matched = this.#refNest(entity, field, nested, targets);
         ids = ids === undefined ? matched : intersect(ids, matched);
+        for (const id of targets) nestScopes.push({ predicate: predicateOf(entity, field), encoded: encodeValue({ _id: id }) });
       }
+      // `where({ owner: { actor } })` alone: the rows are those whose owner is
+      // the one user it resolved to, so field reads are scoped to that, like a
+      // plain equality. Unscoped, each row's fields were their own keys, and
+      // past the key budget they widened to every row's title, which woke
+      // every person's list on any rename anywhere.
+      if (keyEqualities.length === 0 && nestScopes.length > 0 && nestScopes.length <= NEST_SCOPES) keyEqualities = nestScopes;
     }
     const idList = [...(ids ?? [])].sort();
     // The fields the where matched on prove each row exists, so they load
     // even when the selection does not name them.
-    const wanted = fields ? [...new Set([...fields, ...positive.map(([field]) => field)])] : undefined;
+    // No selection: only what the where tests, which proves each row is
+    // there; any other field loads for every row of the find when first read
+    // (`#complete`). Counting a big team's open issues loaded every field of
+    // each, over the read budget. With nothing plain to test, everything.
+    const wanted = fields
+      ? [...new Set([...fields, ...positive.map(([field]) => field)])]
+      : positive.length > 0
+        ? [...new Set(positive.map(([field]) => field))]
+        : undefined;
     // An ordered or limited find loads its rows after the cut, not here.
     const prefetched = deferLoad ? undefined : this.#prefetch(entity, idList, wanted);
     if (this.cache && equalities.length > 0) {
@@ -1620,7 +1738,7 @@ class QueryDb {
   }
 
   /**
-   * `where({ owner: { auth: me } })` — ids whose ref points at a target row
+   * `where({ owner: { actor: me } })` — ids whose ref points at a target row
    * matching the nested where. The target where is an index lookup, then the
    * ref predicate is an index lookup on those ids.
    */
@@ -1750,22 +1868,43 @@ class QueryDb {
     for (const equality of keyEqualities) this.log.noteEquality(equality.predicate, equality.encoded);
     const rows: EntityRow<E>[] = [];
     const returned: string[] = [];
-    const uniform = this.#uniformGrant(entity, equalities, idList);
+    // A nested ref resolved to its row (`owner: { actor }` → user_7) is an
+    // equality for this too.
+    const known = new Set(equalities.map((equality) => `${equality.predicate}\u0000${equality.encoded}`));
+    const allEqualities = [...equalities, ...keyEqualities.filter((equality) => !known.has(`${equality.predicate}\u0000${equality.encoded}`))];
+    const uniform = this.#uniformGrant(entity, allEqualities, idList);
     if (uniform === false) return [];
+    // Not one answer for every row, but one field that decides each.
+    const granted = uniform === undefined ? this.#narrowGrant(entity, allEqualities, keyEqualities, idList) : undefined;
     // A row field read is scoped by the keys: `title` on the rows of team_7.
     for (const id of idList) this.log.scoped.set(id, keyEqualities);
+    let hidden = false;
     for (const id of idList) {
+      // Narrowed: a row whose field is not the caller's is not in the find,
+      // as if a where left it out. Not hidden: a hidden row's writes do not
+      // wake the run, and the field that decides is read here, so a row
+      // that becomes the caller's must.
+      if (granted && !granted.has(id)) continue;
       const grouped = fromCache ? this.cache?.rows.get(id) : prefetched?.get(id);
       // A team-scoped find has one grant answer for every row. Otherwise each
       // row is asked — a cached one too: the write that caused this re-run may
       // have changed what the rule reads (an issue turned into a draft) without
       // touching the fields that found it.
-      const row = grouped
-        ? uniform === true
+      const row = granted
+        ? grouped
           ? this.#proxy(entity, id, grouped)
-          : this.#fromGrouped(entity, id, grouped)
-        : this.#get(entity, id, false);
-      if (!row) continue;
+          : this.#get(entity, id, false)
+        : grouped
+          ? uniform === true
+            ? this.#proxy(entity, id, grouped)
+            : this.#fromGrouped(entity, id, grouped)
+          : this.#get(entity, id, false);
+      if (!row) {
+        hidden = true;
+        this.hiddenRows.add(id);
+        this.log.hidden.add(id);
+        continue;
+      }
       rows.push(row);
       if (fromCache && this.cache) {
         const stored = this.cache.rows.get(id);
@@ -1775,6 +1914,11 @@ class QueryDb {
       }
       returned.push(id);
     }
+    // Some rows of this find are not the caller's to see. One key for the
+    // whole find (`title` on every row with priority 4) would wake this run
+    // for rows it never read: per-row keys for the rows it shows instead.
+    // Rows entering the find still wake it through the find's own keys.
+    if (hidden) for (const id of idList) this.log.scoped.delete(id);
     this.log.shipCandidates(returned);
     return rows;
   }
@@ -1784,15 +1928,45 @@ class QueryDb {
    * and undefined when each row still has to be asked. A team membership
    * policy with `find({ team })` is one answer, not one per row.
    */
+  /**
+   * The rows of an equality find this caller may see, decided by one field
+   * when the rule narrows to it (`narrowAccess`): the ids whose field points
+   * at one of the caller's users. Undefined when it does not narrow, or off
+   * the server. The field's reads are recorded as the find's, scoped like
+   * its other fields: a row coming to be the caller's wakes the run.
+   */
+  #narrowGrant<E extends EntityDef>(
+    entity: E,
+    equalities: { predicate: string; encoded: string }[],
+    keyEqualities: { predicate: string; encoded: string }[],
+    ids: string[],
+  ): Set<string> | undefined {
+    const actorId = this.access.actorId;
+    if (!this.access.canSee || !actorId || ids.length === 0 || equalities.length === 0) return undefined;
+    const narrow = narrowAccess(this.base, entity, actorId, equalities, this.access.facts);
+    if (!narrow) return undefined;
+    this.log.noteEquality(narrow.actorPredicate, encodeValue({ _id: narrow.actorId }));
+    if (keyEqualities.length === 0) this.log.noteAttribute(narrow.predicate);
+    else for (const equality of keyEqualities) this.log.noteScoped(equality.predicate, equality.encoded, narrow.predicate);
+    const triples = this.base.matchSubjects ? this.base.matchSubjects(ids, narrow.predicate) : ids.flatMap((id) => this.base.match([id, narrow.predicate, undefined]));
+    this.log.charge(triples.length);
+    const granted = new Set<string>();
+    for (const [id, , value] of triples) {
+      const target = refId(value);
+      if (target !== undefined && narrow.targets.has(target)) granted.add(id);
+    }
+    return granted;
+  }
+
   #uniformGrant<E extends EntityDef>(
     entity: E,
     equalities: { predicate: string; encoded: string }[],
     ids: string[],
   ): boolean | undefined {
     if (!this.access.canSee) return ids.length > 0 && equalities.length > 0 ? true : undefined;
-    const actor = this.access.actor;
-    if (!actor || ids.length === 0 || equalities.length === 0) return undefined;
-    return uniformAccess(this.base, entity, actor, equalities);
+    const actorId = this.access.actorId;
+    if (!actorId || ids.length === 0 || equalities.length === 0) return undefined;
+    return uniformAccess(this.base, entity, actorId, equalities, this.access.facts);
   }
 
   /** One query per attribute for the whole id list, instead of one query per row. */
@@ -1820,8 +1994,14 @@ class QueryDb {
       }
     }
     // A row loaded for some fields only remembers which, so a read of any
-    // other loads it then (see `#complete`).
-    if (loaded) for (const row of grouped.values()) PARTIAL.set(row, new Set(loaded));
+    // other loads it then, for every row of this find (see `#complete`).
+    if (loaded) {
+      const batch = { ids, rows: grouped, loaded: new Set(loaded) };
+      for (const row of grouped.values()) {
+        PARTIAL.set(row, new Set(loaded));
+        BATCH.set(row, batch);
+      }
+    }
     return grouped;
   }
 
@@ -1903,6 +2083,28 @@ class QueryDb {
   #complete(subject: string, grouped: Map<string, Triple[]>, predicate: string): void {
     const loaded = PARTIAL.get(grouped);
     if (!loaded || loaded.has(predicate)) return;
+    const batch = BATCH.get(grouped);
+    if (batch && !batch.loaded.has(predicate) && this.base.matchSubjects) {
+      batch.loaded.add(predicate);
+      const triples = this.base.matchSubjects(batch.ids, predicate);
+      this.log.charge(triples.length);
+      const allow = this.access.allow;
+      const found = new Map<string, Triple[]>();
+      for (const triple of triples) {
+        if (allow && !allow(triple)) continue;
+        const list = found.get(triple[0]);
+        if (list) list.push(triple);
+        else found.set(triple[0], [triple]);
+      }
+      for (const [id, row] of batch.rows) {
+        const marks = PARTIAL.get(row);
+        if (!marks || marks.has(predicate)) continue;
+        marks.add(predicate);
+        const kept = found.get(id);
+        if (kept) row.set(predicate, kept);
+      }
+      return;
+    }
     loaded.add(predicate);
     const triples = this.base.match([subject, predicate, undefined]);
     this.log.charge(triples.length);
@@ -1926,8 +2128,11 @@ class QueryDb {
     read: (entity, subject, grouped, field) => {
       const builder = entity[field];
       if (!(builder instanceof FieldBuilder)) return undefined;
-      const actor = this.access.actor;
-      if (actor && !fieldReadable(this.base, entity, actor, subject, field)) return undefined;
+      const actorId = this.access.actorId;
+      // Through the recording view: what a field rule reads (the owner, for
+      // an owner-only field) is part of what this answer depends on. Read
+      // through the plain store, a change of owner left the field as it was.
+      if (actorId && !fieldReadable(this.#recording, entity, actorId, subject, field, this.access.facts)) return undefined;
       const predicate = predicateOf(entity, field);
       this.#complete(subject, grouped, predicate);
       const triples = grouped.get(predicate) ?? [];
@@ -2266,7 +2471,7 @@ export type FunctionQueryResult<Q> = Q extends FunctionQuery<any, infer R> ? R :
 export class FunctionQuery<Args extends object, Result> {
   readonly kind = "function-query" as const;
   readonly fn: (sets: QuerySets<Record<string, EntityDef>>, ctx: QueryCtx, args: Args) => Result | Promise<Result>;
-  /** True when the function reads `auth`. Those executions are not shared across callers. */
+  /** True when the function reads `actor`. Those executions are not shared across callers. */
   readonly readsMe: boolean;
   hash: string;
 
@@ -2296,77 +2501,10 @@ export const Query = {
 };
 
 /**
- * Sharing key. A function that reads `auth` is keyed by the caller as well as
- * the role inputs. So is one that can reach a model whose read rules answer
- * per caller (a direct role like `owner.auth`, or a callback): the access key
- * names those models as `per:<names>`, and only queries that can reach one of
- * them pay for it.
- */
-export function executionKey(
-  query: { hash: string; readsMe: boolean },
-  args: string,
-  accessKey: string,
-  actor: string,
-): string {
-  const base = `${query.hash}\u0000${args}\u0000${accessKey}`;
-  return query.readsMe || reachesPerCaller(query, accessKey) ? `${base}\u0000${actor}` : base;
-}
-
-/** The models an access key says answer per caller. */
-export function perCallerModels(accessKey: string): string[] {
-  const part = accessKey.split("|").find((item) => item.startsWith("per:"));
-  return part ? part.slice("per:".length).split(",") : [];
-}
-
-/** Can this query reach a model this access key answers per caller? Unknown reach counts as yes. */
-export function reachesPerCaller(query: object, accessKey: string): boolean {
-  const per = perCallerModels(accessKey);
-  if (per.length === 0) return false;
-  const reached = reachedModels.get(query);
-  if (reached === undefined || reached === "all") return true;
-  return per.some((name) => reached.has(name));
-}
-
-const reachedModels = new WeakMap<object, ReadonlySet<string> | "all">();
-
-/**
- * Record which models a query can reach, by name. The server does this once
- * per registered query: `modelsNamed` reads the source, and the server adds
- * every model a ref or relation leads to from those, since a `select` or a
- * `follow` can go there.
- */
-export function setReachedModels(query: object, models: ReadonlySet<string> | "all"): void {
-  reachedModels.set(query, models);
-}
-
-/**
- * The collections a query names on its first parameter: `db.issues` → "issues".
- * Any other use of it (`db[key]`, passing `db` along, destructuring) is "all",
- * because the reader cannot see what that reaches.
- */
-export function collectionsNamed(fn: Function): ReadonlySet<string> | "all" {
-  const parsed = parameters(fn.toString());
-  if (!parsed) return "all";
-  const db = parsed.params[0]?.replace(/=[\s\S]*$/, "").trim();
-  if (!db) return new Set();
-  if (!/^[A-Za-z_$][\w$]*$/.test(db)) return "all";
-  const name = db.replace(/\$/g, "\\$");
-  const uses = [...parsed.body.matchAll(new RegExp(`(?<![\\w$.])${name}(?![\\w$])`, "g"))];
-  const out = new Set<string>();
-  for (const use of uses) {
-    const after = parsed.body.slice((use.index ?? 0) + use[0].length);
-    const member = /^\s*\.\s*([A-Za-z_$][\w$]*)/.exec(after);
-    if (!member) return "all";
-    out.add(member[1]!);
-  }
-  return out;
-}
-
-/**
  * May this function read the caller? This decides, before any run, whether
  * callers can share an execution, so it errs toward "yes": a query is shared
- * only when its source shows it cannot reach `auth` — no second parameter, a
- * destructured one that does not name `auth`, or a named one the body never
+ * only when its source shows it cannot reach `actor` — no second parameter, a
+ * destructured one that does not name `actor`, or a named one the body never
  * mentions (`_ctx`). A rest parameter, `arguments`, or anything this reader
  * does not understand counts as reading it. The run itself enforces the
  * answer: see `executeFunctionQuery`'s `shared`.
@@ -2380,7 +2518,7 @@ export function readsCaller(fn: Function): boolean {
   if (/\barguments\b/.test(body)) return true;
   const ctx = params[1]?.replace(/=[\s\S]*$/, "").trim();
   if (!ctx) return false;
-  if (ctx.startsWith("{")) return ctx.includes("...") || /\bauth\b/.test(ctx);
+  if (ctx.startsWith("{")) return ctx.includes("...") || /\bactor\b/.test(ctx);
   if (!/^[A-Za-z_$][\w$]*$/.test(ctx)) return true;
   return new RegExp(`(?<![\\w$.])${ctx.replace(/\$/g, "\\$")}(?![\\w$])`).test(body);
 }
@@ -2470,7 +2608,16 @@ export function defineRegistry(
   };
 }
 
+/** Triples every function-query run in this process has read, for benches. */
+export const triplesRead = { count: 0 };
+
 export type ExecutedQuery = {
+  /**
+   * Rows a find reached that the caller may not see. A write to one wakes
+   * this run only through what decides its visibility (recorded as its own
+   * keys), not through the find's keys: hidden, it cannot change the result.
+   */
+  hidden?: ReadonlySet<string>;
   result: unknown;
   resultJson: string;
   /** When the result is an array: each element's canonical JSON, so a re-run can send only the rows that changed. */
@@ -2504,17 +2651,11 @@ export async function executeFunctionQuery(options: {
   widen?: boolean;
   access?: (log: ReadCapture) => FnAccess;
   /** The connection's caller. Local runs pass the client's actor. Not a query argument. */
-  actor?: Id;
+  actorId?: Id;
   /** Reused across re-runs of the same execution. */
   cache?: FindCache;
   /** Predicates this re-run's write changed, per entity. Absent on the first run. */
   written?: ReadonlyMap<string, ReadonlySet<string>>;
-  /**
-   * This run's result goes to every caller in the access class. Reading
-   * `auth` then fails the run instead of handing one caller's answer to the
-   * rest. The server sets it whenever `readsCaller` said the query is safe to share.
-   */
-  shared?: boolean;
   /**
    * The read-set keys the server recorded for this query, on the client. A
    * find with several equalities then starts from the one the server started
@@ -2528,21 +2669,22 @@ export async function executeFunctionQuery(options: {
   const log = new ReadCapture(options.query.hash, limits, performance.now());
   const access = options.access?.(log) ?? {};
   const db = new QueryDb(options.store, log, access, options.cache, options.written, options.knows);
-  const sets = querySets(db, options.schema, options.actor ?? "");
+  const sets = querySets(db, options.schema, options.actorId ?? "");
   let returned: unknown;
   try {
-    const auth = callerAuth(options.store, options.schema.entities, options.actor);
-    const hash = options.query.hash;
-    const ctx = options.shared
+    const actor = callerActor(options.store, options.schema.entities, options.actorId);
+    // A run that records what it asks about its caller records reading `actor`
+    // as "who I am": nobody else gives that answer, so the run is theirs alone.
+    const facts = access.facts;
+    const actorId = options.actorId ?? "";
+    const ctx = facts
       ? {
-          get auth(): never {
-            throw new FnQueryError(
-              "failed",
-              `Function query "${hash}" read auth in a run shared across callers. Name the context parameter so the build can see it.`,
-            );
+          get actor() {
+            noteMe(facts, actorId);
+            return actor;
           },
         }
-      : { auth };
+      : { actor };
     returned = await options.query.fn(sets, ctx, options.args as never);
   } catch (cause) {
     if (cause instanceof FnQueryError) throw cause;
@@ -2573,32 +2715,118 @@ export async function executeFunctionQuery(options: {
     ...(elements ? { elements } : {}),
     triples: [...log.shipped.values()],
     read,
+    ...(db.hiddenRows.size > 0 ? { hidden: db.hiddenRows } : {}),
   };
 }
 
+/** One change to a list result: at `at` in the previous list, `remove` rows go and `insert` come in. */
+export type ResultSplice = { at: number; remove: number; insert: number };
+
+/** Past this many rows added or removed, a list result is sent whole. */
+const MAX_EDITS = 16;
+
 /**
- * The span of an array result that changed between two runs, from each
- * element's canonical JSON: the rows before the first difference and after the
- * last one stay. `at` is where to splice, `remove` how many old rows go,
- * `insert` how many new rows come in from `next`.
+ * The changes between two list results, from each element's canonical JSON,
+ * as splices on the previous list in order (Myers' diff). One splice covering
+ * everything from the first change to the last made a board whose row left at
+ * the top while another came in at the bottom resend nearly every row.
+ * Undefined past `MAX_EDITS` rows added or removed.
  */
-export function resultSplice(prev: readonly string[], next: readonly string[]): { at: number; remove: number; insert: number } {
-  let at = 0;
-  const shortest = Math.min(prev.length, next.length);
-  while (at < shortest && prev[at] === next[at]) at++;
-  let tail = 0;
-  while (tail < shortest - at && prev[prev.length - 1 - tail] === next[next.length - 1 - tail]) tail++;
-  return { at, remove: prev.length - at - tail, insert: next.length - at - tail };
+export function resultSplices(prev: readonly string[], next: readonly string[]): ResultSplice[] | undefined {
+  const n = prev.length;
+  const m = next.length;
+  const max = Math.min(n + m, MAX_EDITS);
+  const offset = max + 1;
+  const v = new Int32Array(2 * offset + 1);
+  const trace: Int32Array[] = [];
+  let found = -1;
+  for (let d = 0; d <= max && found < 0; d++) {
+    trace.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[offset + k - 1]! < v[offset + k + 1]!) ? v[offset + k + 1]! : v[offset + k - 1]! + 1;
+      let y = x - k;
+      while (x < n && y < m && prev[x] === next[y]) {
+        x++;
+        y++;
+      }
+      v[offset + k] = x;
+      if (x >= n && y >= m) {
+        found = d;
+        break;
+      }
+    }
+  }
+  if (found < 0) return undefined;
+  // Walk back: each step removed a previous row or inserted a next one.
+  const removed: boolean[] = new Array(n).fill(false);
+  const inserted: boolean[] = new Array(m).fill(false);
+  let x = n;
+  let y = m;
+  for (let d = found; d > 0; d--) {
+    const before = trace[d]!;
+    const k = x - y;
+    const down = k === -d || (k !== d && before[offset + k - 1]! < before[offset + k + 1]!);
+    const prevK = down ? k + 1 : k - 1;
+    const prevX = before[offset + prevK]!;
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      x--;
+      y--;
+    }
+    if (down) inserted[prevY] = true;
+    else removed[prevX] = true;
+    x = prevX;
+    y = prevY;
+  }
+  // Runs of removed and inserted rows between kept ones become splices.
+  const splices: ResultSplice[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if ((i < n && removed[i]) || (j < m && inserted[j])) {
+      const at = i;
+      let remove = 0;
+      let insert = 0;
+      while (i < n && removed[i]) {
+        i++;
+        remove++;
+      }
+      while (j < m && inserted[j]) {
+        j++;
+        insert++;
+      }
+      while (i < n && removed[i]) {
+        i++;
+        remove++;
+      }
+      const last = splices[splices.length - 1];
+      if (last && last.at + last.remove === at) {
+        last.remove += remove;
+        last.insert += insert;
+      } else {
+        splices.push({ at, remove, insert });
+      }
+      continue;
+    }
+    i++;
+    j++;
+  }
+  return splices;
 }
 
 /**
  * Apply a row patch to the previous result. The caller checks the hash of
  * what comes out against the message's `resultHash`.
  */
-export function applyResultPatch(prev: unknown, patch: { at: number; remove: number; insert: unknown[] }): unknown[] | undefined {
-  if (!Array.isArray(prev) || patch.at > prev.length || patch.at + patch.remove > prev.length) return undefined;
+export function applyResultPatch(prev: unknown, splices: readonly { at: number; remove: number; insert: unknown[] }[]): unknown[] | undefined {
+  if (!Array.isArray(prev)) return undefined;
   const next = prev.slice();
-  next.splice(patch.at, patch.remove, ...patch.insert);
+  // From the last: each splice's `at` is a position in the previous list.
+  for (let index = splices.length - 1; index >= 0; index--) {
+    const splice = splices[index]!;
+    if (splice.at > prev.length || splice.at + splice.remove > prev.length) return undefined;
+    next.splice(splice.at, splice.remove, ...splice.insert);
+  }
   return next;
 }
 

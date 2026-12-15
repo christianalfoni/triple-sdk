@@ -6,7 +6,7 @@ Cursors and "who's viewing" are not facts. They must not hit the log, and they m
 const room = client.presence<{ cursor: number; name: string }>("doc:" + docId);
 room.set({ cursor: 12, name: "Ada" });
 const stop = room.watch((peers) => {
-  // { auth, state } for everyone currently in the room, including you
+  // { actor, state } for everyone currently in the room, including you
 });
 room.leave();
 ```

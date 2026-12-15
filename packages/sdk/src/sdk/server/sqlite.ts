@@ -29,6 +29,8 @@
  * the log across a server restart instead of resyncing from scratch.
  */
 
+import { journalWrite } from "../shared/journal.ts";
+import { forgetActor, isActorSubject } from "../shared/actor.ts";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { closeSync, fdatasync, fdatasyncSync, openSync } from "node:fs";
 import { Worker } from "node:worker_threads";
@@ -58,6 +60,11 @@ parentPort.on("message", () => {
 });
 `;
 
+/** Entries kept of each cache before starting over. */
+const FIELD_CACHE = 500_000;
+const COUNT_CACHE = 10_000;
+const ROW_CACHE = 100_000;
+
 export class SqliteStorage implements StorageAdapter {
   readonly #db: DatabaseSync;
   readonly epoch: number;
@@ -65,10 +72,18 @@ export class SqliteStorage implements StorageAdapter {
 
   readonly #stmt: Record<string, StatementSync>;
 
-  constructor(path: string) {
-    this.#db = new DatabaseSync(path);
+  /**
+   * `reader`: a second connection to a file another storage writes, for a
+   * worker thread that runs queries. It writes nothing; `beginRead` opens a
+   * snapshot and catches its caches up from the log first.
+   */
+  readonly reader: boolean;
+
+  constructor(path: string, options?: { reader?: boolean }) {
+    this.reader = options?.reader === true;
+    this.#db = this.reader ? new DatabaseSync(path, { readOnly: true }) : new DatabaseSync(path);
     this.#path = path === ":memory:" || path === "" ? undefined : path;
-    this.#db.exec(`
+    if (!this.reader) this.#db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       CREATE TABLE IF NOT EXISTS triples (
@@ -80,13 +95,13 @@ export class SqliteStorage implements StorageAdapter {
       -- predicate. It cost a third of the file and slowed every insert.
       DROP INDEX IF EXISTS idx_o;
       CREATE TABLE IF NOT EXISTS log (
-        version INTEGER PRIMARY KEY, actor TEXT NOT NULL,
+        version INTEGER PRIMARY KEY, actorId TEXT NOT NULL,
         at INTEGER NOT NULL, delta TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
-    // A database in memory has no WAL to checkpoint.
-    if (path !== ":memory:" && path !== "") {
+    // A database in memory has no WAL to checkpoint; a reader leaves it to the writer.
+    if (!this.reader && path !== ":memory:" && path !== "") {
       // SQLite's own checkpoint stays as a backstop, at 10,000 pages (about
       // 40 MB) instead of 1,000, for a burst the worker has not caught up on.
       // A WAL grown by a burst is cut back to 4 MB once it is reused.
@@ -176,9 +191,60 @@ export class SqliteStorage implements StorageAdapter {
     // The epoch is part of the DATA's identity, so it lives with the data (§7.3).
     const stored = this.#meta("epoch");
     this.epoch = stored !== undefined ? Number(stored) : Date.now();
-    if (stored === undefined) {
+    if (stored === undefined && !this.reader) {
       this.#stmt.metaSet!.run("epoch", String(this.epoch));
       this.#syncNow();
+    }
+  }
+
+  /** The database file, for a reader on another thread; undefined in memory. */
+  get path(): string | undefined {
+    return this.#path;
+  }
+
+  /** The last version a reader's caches were caught up to. */
+  #seen: number | undefined;
+
+  /**
+   * A reader opens one snapshot for a whole run: everything it reads is as of
+   * one version, which it reports as `version`. The log since the last
+   * snapshot says which cached rows, fields and counts are now stale.
+   */
+  beginRead(): void {
+    if (!this.reader) throw new Error("beginRead is for a reader.");
+    this.#db.exec("BEGIN");
+    // The first read fixes the snapshot.
+    const row = this.#stmt.maxVersion!.get() as { v: number | null };
+    const version = row.v ?? this.#floor;
+    this.#catchUp(version);
+    this.#version = version;
+  }
+
+  endRead(): void {
+    this.#db.exec("COMMIT");
+    this.#version = undefined;
+  }
+
+  #catchUp(version: number): void {
+    const seen = this.#seen;
+    this.#seen = version;
+    // Nothing cached yet, or nothing new.
+    if (seen === undefined || version <= seen) return;
+    const rows = this.#stmt.logSince!.all(seen) as { version: number; delta: string }[];
+    // Compacted past what this reader saw: start over.
+    if (rows.length === 0 || rows[0]!.version !== seen + 1) {
+      this.#fields.clear();
+      this.#rows.clear();
+      this.#counts.clear();
+    }
+    for (const entry of rows) {
+      if (entry.version > version) break;
+      const delta = JSON.parse(entry.delta) as Delta;
+      for (const triple of [...delta.added, ...delta.removed]) {
+        this.#forget(triple);
+        if (isActorSubject(triple[0])) forgetActor(this, triple[0]);
+      }
+      journalWrite(this, entry.version, delta);
     }
   }
 
@@ -243,7 +309,58 @@ export class SqliteStorage implements StorageAdapter {
     return this.#version;
   }
 
+  /**
+   * Reads of one row's field, and capped counts of one value, kept until a
+   * write changes them. Runs re-read the same rows after every write (each
+   * re-run loads its rows' fields; each find counts its equalities to pick
+   * one): at 1,000 clients those SQLite reads were a fifth of the server's
+   * time. This store makes every write, so it drops exactly what each one
+   * touched.
+   */
+  readonly #fields = new Map<string, Triple[]>();
+  /** By predicate and encoded value, then by cap. */
+  readonly #counts = new Map<string, Map<number, number>>();
+  /** Every triple of a subject: `match([s, _, _])`, a whole row, by subject. */
+  readonly #rows = new Map<Id, Triple[]>();
+
+  #forget(triple: Triple): void {
+    this.#rows.delete(triple[0]);
+    this.#fields.delete(`${triple[0]}\u0000${triple[1]}`);
+    this.#counts.delete(`${triple[1]}\u0000${encodeValue(triple[2])}`);
+  }
+
+  #remember(subject: Id, predicate: Id, triples: Triple[]): void {
+    if (this.#fields.size >= FIELD_CACHE) this.#fields.clear();
+    this.#fields.set(`${subject}\u0000${predicate}`, triples);
+  }
+
   match([s, p, o]: Pattern): Triple[] {
+    if (s !== undefined && p !== undefined) {
+      const key = `${s}\u0000${p}`;
+      let triples = this.#fields.get(key);
+      if (!triples) {
+        triples = (this.#stmt.sp!.all(s, p) as { subject: string; predicate: string; object: string }[]).map(
+          (r): Triple => [r.subject, r.predicate, decodeValue(r.object)],
+        );
+        this.#remember(s, p, triples);
+      }
+      if (o === undefined) return triples.slice();
+      const encoded = encodeValue(o);
+      return triples.filter((triple) => encodeValue(triple[2]) === encoded);
+    }
+    // A whole row: loading a row a query shows, or a rule reads, asked SQLite
+    // dozens of times per write. Cached like a field, dropped when written.
+    if (s !== undefined && p === undefined && o === undefined) {
+      let row = this.#rows.get(s);
+      if (!row) {
+        row = (this.#stmt.s!.all(s) as { subject: string; predicate: string; object: string }[]).map(
+          (r): Triple => [r.subject, r.predicate, decodeValue(r.object)],
+        );
+        if (this.#rows.size >= ROW_CACHE) this.#rows.clear();
+        this.#rows.set(s, row);
+      }
+      return row.slice();
+    }
     const eo = o === undefined ? undefined : encodeValue(o);
     const rows = (
       s !== undefined && p !== undefined && eo !== undefined ? this.#stmt.spo!.all(s, p, eo)
@@ -258,8 +375,8 @@ export class SqliteStorage implements StorageAdapter {
     return rows.map((r) => [r.subject, r.predicate, decodeValue(r.object)]);
   }
 
-  apply(delta: Delta, actor: Id): LogEntry | null {
-    const [entry] = this.applyMany([{ delta, actor }]);
+  apply(delta: Delta, actorId: Id): LogEntry | null {
+    const [entry] = this.applyMany([{ delta, actorId }]);
     return entry ?? null;
   }
 
@@ -267,7 +384,7 @@ export class SqliteStorage implements StorageAdapter {
    * One BEGIN/COMMIT for every delta in the batch, so callers that arrived
    * together share a single WAL flush. Each delta still gets its own version.
    */
-  applyMany(items: readonly { delta: Delta; actor: Id }[], options?: { defer?: boolean }): (LogEntry | null)[] {
+  applyMany(items: readonly { delta: Delta; actorId: Id }[], options?: { defer?: boolean }): (LogEntry | null)[] {
     const began = performance.now();
     let version = this.version;
     this.#db.exec("BEGIN");
@@ -290,15 +407,21 @@ export class SqliteStorage implements StorageAdapter {
         const entry: LogEntry = {
           version: ++version,
           delta: effective,
-          actor: item.actor,
+          actorId: item.actorId,
           at: Date.now(),
         };
-        this.#stmt.appendLog!.run(entry.version, item.actor, entry.at, JSON.stringify(effective));
+        this.#stmt.appendLog!.run(entry.version, item.actorId, entry.at, JSON.stringify(effective));
         out.push(entry);
       }
       const wrote = performance.now();
       this.#db.exec("COMMIT");
       this.#version = version;
+      for (const entry of out) {
+        if (!entry) continue;
+        for (const triple of entry.delta.added) this.#forget(triple);
+        for (const triple of entry.delta.removed) this.#forget(triple);
+      }
+      for (const entry of out) if (entry) journalWrite(this, entry.version, entry.delta);
       if (options?.defer) this.#unsynced = true;
       else this.#syncNow();
       tracePhase("wal", performance.now() - wrote);
@@ -314,10 +437,10 @@ export class SqliteStorage implements StorageAdapter {
   entriesSince(since: number): LogEntry[] | null {
     if (since < this.#floor) return null;
     const rows = this.#stmt.logSince!.all(since) as {
-      version: number; actor: string; at: number; delta: string;
+      version: number; actorId: string; at: number; delta: string;
     }[];
     return rows.map((r) => ({
-      version: r.version, actor: r.actor, at: r.at,
+      version: r.version, actorId: r.actorId, at: r.at,
       delta: JSON.parse(r.delta) as Delta,
     }));
   }
@@ -364,7 +487,17 @@ export class SqliteStorage implements StorageAdapter {
 
   /** Capped: counting a 60,000-row value costs more than the choice it informs. */
   count(predicate: Id, encoded: string, cap: number): number {
-    return (this.#stmt.countPo!.get(predicate, encoded, cap) as { n: number }).n;
+    const key = `${predicate}\u0000${encoded}`;
+    let byCap = this.#counts.get(key);
+    const known = byCap?.get(cap);
+    if (known !== undefined) return known;
+    const n = (this.#stmt.countPo!.get(predicate, encoded, cap) as { n: number }).n;
+    if (!byCap) {
+      if (this.#counts.size >= COUNT_CACHE) this.#counts.clear();
+      this.#counts.set(key, (byCap = new Map()));
+    }
+    byCap.set(cap, n);
+    return n;
   }
 
   matchValueIn(subjects: Id[], predicate: Id, encoded: string): Triple[] {
@@ -375,10 +508,28 @@ export class SqliteStorage implements StorageAdapter {
   }
 
   matchSubjects(subjects: Id[], predicate: Id): Triple[] {
-    const rows = this.#stmt.subjectsIn!.all(JSON.stringify(subjects), predicate) as {
+    const out: Triple[] = [];
+    const missing: Id[] = [];
+    for (const subject of new Set(subjects)) {
+      const known = this.#fields.get(`${subject}\u0000${predicate}`);
+      if (known) for (const triple of known) out.push(triple);
+      else missing.push(subject);
+    }
+    if (missing.length === 0) return out;
+    const rows = this.#stmt.subjectsIn!.all(JSON.stringify(missing), predicate) as {
       subject: string; predicate: string; object: string;
     }[];
-    return rows.map((r) => [r.subject, r.predicate, decodeValue(r.object)]);
+    const found = new Map<Id, Triple[]>();
+    for (const r of rows) {
+      const triple: Triple = [r.subject, r.predicate, decodeValue(r.object)];
+      out.push(triple);
+      const list = found.get(r.subject);
+      if (list) list.push(triple);
+      else found.set(r.subject, [triple]);
+    }
+    // A row without the field is remembered too, as none.
+    for (const subject of missing) this.#remember(subject, predicate, found.get(subject) ?? []);
+    return out;
   }
 
   topSubjects(

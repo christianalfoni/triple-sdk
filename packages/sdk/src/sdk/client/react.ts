@@ -1,41 +1,30 @@
 /**
- * React binding — the ONE hook that hides the watch lifecycle.
+ * React binding — the hook that hides the watch lifecycle.
  *
- * Queries are still BUILT with the chaining API (that part is the language of
- * the system); `useQuery` only owns consumption: create the watch, subscribe,
+ * `useQuery` owns consumption of a query function: create the watch, subscribe,
  * re-render on change, close on unmount — the `watch()/subscribe()/close()`
  * choreography an app would otherwise hand-write per component.
  *
- * Query identity is the REFERENCE, under React's own rule for values used in
- * render: hold it stable, or memoize it with deps. Hence exactly two call
- * shapes, mirroring `useMemo`:
+ * A watch is the query function plus its arguments. The hook compares the
+ * arguments by value (canonical JSON), so an inline `{ team }` literal does
+ * not open a new watch on every render:
  *
- *   const myTodos = Query.from(Todo).where("owner", me).select({ text: true });
- *   function Todos() {
- *     const todos = useQuery(myTodos);            // stable reference
+ *   const teamTodos = app.query(async (db, _ctx, args: { team: string }) => ...);
+ *   function TeamTodos({ team }: { team: string }) {
+ *     const todos = useQuery(teamTodos, { team });   // re-keys when team changes
  *     ...
  *   }
  *
- *   function UserTodos({ userId }: { userId: string }) {
- *     const todos = useQuery(
- *       () => Query.from(Todo).where("owner", { _id: userId }).select({ text: true }),
- *       [userId],                                 // deps decide when it is a NEW query
- *     );
- *     ...
- *   }
- *
- * When the reference changes (deps fired, or a new stable query), the old watch
- * closes — which also lets the cache evict (§7.6) — and the new one attaches.
- * The first render is LOCAL-FIRST like everything else: before the watch
- * attaches (an effect), the hook reads the same rows synchronously from the
- * cache — a hydrated client paints data before (or without) the network.
+ * When the query or its arguments change, the old watch closes and the new one
+ * attaches. The watch runs locally first when the cache already covers what it
+ * reads, so a hydrated client paints before the server answers.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { EntityResult, QueryBuilder } from "../shared/query.ts";
-import type { EntityDef } from "../shared/schema.ts";
+import { canonicalJson, type FunctionQuery } from "../shared/fnquery.ts";
 import type { Id } from "../shared/types.ts";
-import type { LiveQuery, QueryStatus, TripleClient } from "./client.ts";
+import type { TripleClient } from "./client.ts";
+import type { FnStatus, FunctionLive } from "./fnlive.ts";
 import type { Transaction } from "../shared/transaction.ts";
 
 export type TransactionState =
@@ -45,49 +34,23 @@ export type TransactionState =
   | { status: "queued" }
   | { status: "rejected"; error: Error };
 
-export type UseQueryResult<
-  E extends EntityDef,
-  Sel,
-  K extends (keyof E & string) | undefined,
-> = {
-  data: EntityResult<E, Sel>[];
-  status: QueryStatus;
+export type UseQueryResult<Result> = {
+  /** Undefined until the first run (local or server) lands. */
+  data: Result | undefined;
+  status: FnStatus;
   error: Error | undefined;
-  /** §6.6 — ready for `.after(result.cursor)` on ordered queries. */
-  cursor: LiveQuery<E, Sel, K>["cursor"];
 };
 
 /** Bind the hooks to YOUR client once, at module level, next to the client. */
 export function createHooks(client: TripleClient) {
-  function useQuery<
-    E extends EntityDef,
-    Sel,
-    K extends (keyof E & string) | undefined,
-  >(query: QueryBuilder<E, Sel, K>): UseQueryResult<E, Sel, K>;
-  function useQuery<
-    E extends EntityDef,
-    Sel,
-    K extends (keyof E & string) | undefined,
-  >(
-    make: () => QueryBuilder<E, Sel, K>,
-    deps: readonly unknown[],
-  ): UseQueryResult<E, Sel, K>;
-  function useQuery<
-    E extends EntityDef,
-    Sel,
-    K extends (keyof E & string) | undefined,
-  >(
-    queryOrMake: QueryBuilder<E, Sel, K> | (() => QueryBuilder<E, Sel, K>),
-    deps?: readonly unknown[],
-  ): UseQueryResult<E, Sel, K> {
-    // One useMemo serves both shapes so the hook order never varies: the direct
-    // form's "deps" is the query reference itself.
-    const query = useMemo(
-      () => (typeof queryOrMake === "function" ? queryOrMake() : queryOrMake),
-      // eslint-disable-next-line react-hooks/exhaustive-deps -- by design: deps ARE the contract
-      typeof queryOrMake === "function" ? deps! : [queryOrMake],
-    );
-    const cell = useMemo(() => makeCell(client, query), [query]);
+  function useQuery<Args extends object, Result>(
+    query: FunctionQuery<Args, Result>,
+    ...rest: Record<string, never> extends Args ? [args?: Args] : [args: Args]
+  ): UseQueryResult<Result> {
+    const args = (rest[0] ?? {}) as Args;
+    const key = canonicalJson(args);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the arguments' VALUE is the key
+    const cell = useMemo(() => makeCell(client, query, args), [query, key]);
     useEffect(() => cell.attach(), [cell]);
     useSyncExternalStore(cell.subscribe, cell.version, cell.version);
     return cell.read();
@@ -97,9 +60,10 @@ export function createHooks(client: TripleClient) {
    * The write-side hook: `[run, state]`, mirroring React's useActionState. The
    * callback takes the draft-writing tx plus YOUR call-time arguments; `state`
    * follows the §8.2 outcomes — "committed" (acked) or "queued" (durable in the
-   * offline outbox), with "rejected" carrying the server's reason.
+   * offline outbox), with "rejected" carrying the server's reason. Raw writes
+   * need `Schema.configure({ rawWrites: true })`.
    *
-   *   const [toggle, toggling] = useTransaction((tx, todo: MyTodo) => {
+   *   const [toggle, toggling] = useTransaction((tx, todo: { _id: string; completed: boolean }) => {
    *     tx.edit(Todo, todo._id).completed = !todo.completed;
    *   });
    *   …
@@ -141,25 +105,28 @@ export function createHooks(client: TripleClient) {
 /**
  * One watch's bridge to React. `version` is the external-store snapshot — a
  * counter bumped on every emission, so React re-reads `read()` exactly when the
- * live query said something changed (rows, status, or error alike).
+ * watch said something changed.
  */
-function makeCell<
-  E extends EntityDef,
-  Sel,
-  K extends (keyof E & string) | undefined,
->(client: TripleClient, query: QueryBuilder<E, Sel, K>) {
-  let live: LiveQuery<E, Sel, K> | undefined;
+function makeCell<Args extends object, Result>(
+  client: TripleClient,
+  query: FunctionQuery<Args, Result>,
+  args: Args,
+) {
+  let live: FunctionLive<Result> | undefined;
   let bumps = 0;
   const listeners = new Set<() => void>();
+  const bump = () => {
+    bumps++;
+    for (const listener of listeners) listener();
+  };
   return {
-    /** Effect-time: create the watch; the cleanup closes it (and may evict, §7.6). */
+    /** Effect-time: create the watch; the cleanup closes it. */
     attach(): () => void {
-      const watched = client.watch(query);
+      const watched = (client.watch as (q: FunctionQuery<Args, Result>, a: Args) => FunctionLive<Result>)(query, args);
       live = watched;
-      const off = watched.subscribe(() => {
-        bumps++;
-        for (const listener of listeners) listener();
-      });
+      const off = watched.subscribe(bump);
+      // A failed or outdated watch does not call subscribers. Re-read when it settles.
+      void watched.ready.then(bump, bump);
       return () => {
         off();
         watched.close();
@@ -171,17 +138,9 @@ function makeCell<
       return () => listeners.delete(onChange);
     },
     version: (): number => bumps,
-    read(): UseQueryResult<E, Sel, K> {
-      if (live !== undefined) {
-        return { data: live.data, status: live.status, error: live.error, cursor: live.cursor };
-      }
-      // Render-time, pre-attach: the cache answers synchronously (§7.6).
-      return {
-        data: client.run(query),
-        status: "loading",
-        error: undefined,
-        cursor: undefined as UseQueryResult<E, Sel, K>["cursor"],
-      };
+    read(): UseQueryResult<Result> {
+      if (live !== undefined) return { data: live.data, status: live.status, error: live.error };
+      return { data: undefined, status: "loading", error: undefined };
     },
   };
 }

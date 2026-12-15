@@ -43,7 +43,7 @@ import {
   type FieldType,
   type Schema,
 } from "./schema.ts";
-import type { ValueOfField } from "./query.ts";
+import type { ValueOfField } from "./result.ts";
 import type { Operation } from "./protocol.ts";
 import { withDelta } from "./store.ts";
 import type { Delta, Id, Readable, Triple, Value } from "./types.ts";

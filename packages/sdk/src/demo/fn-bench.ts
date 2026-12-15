@@ -1,21 +1,19 @@
 /**
- * Function queries vs main's live queries.
+ * Query functions under load.
  *
  *   pnpm --filter triple-sdk fn:bench
  *
  * 20 owners, 25 issues each. Subscribers are spread evenly, each watching one
- * owner's open issues. No policy, so main pushes every write to every
- * subscriber and each client re-runs; function queries share one execution per
- * (hash, args) and a title write does not wake a function that only read status.
+ * owner's open issues. No policy. A function shares one execution per
+ * (hash, args), and a title write does not wake a function that only read status.
  */
 
-import { TripleClient, takeLiveReruns, type Transport } from "../sdk/client/index.ts";
+import { TripleClient, type Transport } from "../sdk/client/index.ts";
 import { TripleServer } from "../sdk/server/server.ts";
-import { Query as Rows } from "../sdk/shared/query.ts";
 import { defineMutations } from "../sdk/shared/fnmutate.ts";
-import { Query, defineRegistry } from "../sdk/shared/fnquery.ts";
+import { Query, defineRegistry, triplesRead } from "../sdk/shared/fnquery.ts";
 import type { FnResultMessage } from "../sdk/shared/protocol.ts";
-import { Schema, type FieldBuilder, type ManyBuilder } from "../sdk/shared/schema.ts";
+import { Schema } from "../sdk/shared/schema.ts";
 import type { Ref } from "../sdk/shared/types.ts";
 import { Issue, User, app, schema } from "./fn/schema.ts";
 
@@ -67,76 +65,12 @@ type Row = {
 
 const rows: Row[] = [];
 
-function mainTransport(server: TripleServer, actor: string): Transport {
-  return {
-    query: async (message) => server.query(message, actor),
-    transact: async (message) => server.transact(message, actor),
-    broadcast: async () => {},
-    deltas: (getSince, onMessage) => {
-      const since = getSince();
-      return server.subscribe(actor, onMessage, since > 0 ? since : undefined);
-    },
-  };
-}
-
-async function benchMain(subscribers: number): Promise<void> {
-  const server = new TripleServer({ app });
-  seed(server);
-  const clients: TripleClient[] = [];
-  const ready: Promise<void>[] = [];
-  for (let index = 0; index < subscribers; index++) {
-    const owner = `user_${index % OWNERS}`;
-    const client = new TripleClient({ app, transport: mainTransport(server, `sub_${index}`) });
-    client.connect();
-    const live = client.watch(
-      Rows.from(Issue).where("owner", { _id: owner }).select({ title: true, status: true }),
-    );
-    clients.push(client);
-    ready.push(live.ready);
-  }
-  await Promise.all(ready);
-  takeLiveReruns();
-
-  setStatus(server, "done");
-  const statusReruns = takeLiveReruns();
-  setStatus(server, "open");
-  takeLiveReruns();
-
-  let open = true;
-  const statusMs = await timed(() => {
-    open = !open;
-    setStatus(server, open ? "open" : "done");
-  }, 40);
-  takeLiveReruns();
-
-  let titleTick = 0;
-  const titleMs = await timed(() => setTitle(server, `renamed ${titleTick++}`), 10);
-  const titleReruns = Math.round(takeLiveReruns() / 10);
-
-  rows.push({
-    subscribers,
-    system: "main",
-    write: "status",
-    reruns: statusReruns,
-    ms: statusMs.toFixed(2),
-  });
-  rows.push({
-    subscribers,
-    system: "main",
-    write: "title",
-    reruns: titleReruns,
-    ms: titleMs.toFixed(2),
-  });
-
-  for (const client of clients) client.disconnect();
-}
-
 async function benchFn(subscribers: number): Promise<void> {
   const server = new TripleServer({ app, queries: registry });
   seed(server);
   for (let index = 0; index < subscribers; index++) {
     const owner = `user_${index % OWNERS}`;
-    const actor = `sub_${index}`;
+    const actorId = `sub_${index}`;
     await server.functions.watch(
       {
         kind: "fn",
@@ -145,9 +79,9 @@ async function benchFn(subscribers: number): Promise<void> {
         args: { owner: { _id: owner } },
         watch: true,
       },
-      actor,
+      actorId,
     );
-    server.functions.attach(actor, () => {});
+    server.functions.attach(actorId, () => {});
   }
 
   server.functions.resetStats();
@@ -194,34 +128,34 @@ async function timed(fn: () => void | Promise<void>, writes: number): Promise<nu
   return (performance.now() - start) / writes;
 }
 
-const benchAuth = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
-const BenchUser = benchAuth.from({ name: Schema.string(), auth: Schema.ref("$Auth") });
-type BenchTeamFields = {
-  name: FieldBuilder<"string", false, false>;
-  member: FieldBuilder<"ref", true, false, typeof BenchUser>;
-  members: ManyBuilder<BenchMemberFields, "team">;
+const benchActor = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
+const BenchUser = benchActor.from({ name: Schema.string(), actor: Schema.ref("$actor") });
+type BenchTeamSchema = {
+  name: Schema.String;
+  member: Schema.Multiple<Schema.Ref<typeof BenchUser>>;
+  members: Schema.Many<BenchMemberSchema, "team">;
 };
-type BenchMemberFields = {
-  team: FieldBuilder<"ref", false, false, BenchTeamFields>;
-  user: FieldBuilder<"ref", false, false, typeof BenchUser>;
+type BenchMemberSchema = {
+  team: Schema.Ref<BenchTeamSchema>;
+  user: Schema.Ref<typeof BenchUser>;
 };
-const BenchTeam: BenchTeamFields = benchAuth.from({
+const BenchTeam = benchActor.from({
   name: Schema.string(),
   member: Schema.ref(BenchUser).multiple(),
-  members: Schema.many((): BenchMemberFields => BenchMember, "team"),
+  members: Schema.many((): BenchMemberSchema => BenchMember, "team"),
 });
-const BenchMember: BenchMemberFields = benchAuth.from({
-  team: Schema.ref((): BenchTeamFields => BenchTeam),
+const BenchMember = benchActor.from({
+  team: Schema.ref((): BenchTeamSchema => BenchTeam),
   user: Schema.ref(BenchUser),
 });
-const BenchIssue = benchAuth.from({
+const BenchIssue = benchActor.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
 })
-  .roles({ member: "team.members.user.auth" })
+  .roles({ member: ["team.members.user.actor", "=", "$actor"] })
   .rules({ read: ["member"], update: ["member"] });
-const accessApp = benchAuth.build({
+const accessApp = benchActor.build({
   user: BenchUser,
   team: BenchTeam,
   member: BenchMember,
@@ -238,12 +172,12 @@ const accessRegistry = defineRegistry({ [teamTitles.hash]: teamTitles });
  * The same app, with the issue's read rule as a function `where`. It only
  * sees the row, so everyone gets the same answer and the run is shared.
  */
-const CallbackIssue = benchAuth.from({
+const CallbackIssue = benchActor.from({
   title: Schema.string(),
   status: Schema.string(),
   team: Schema.ref(BenchTeam),
 }).rules({ read: [{ where: (row) => row.team !== undefined }], update: [{ where: (row) => row.team !== undefined }] });
-const callbackApp = benchAuth.build({ user: BenchUser, team: BenchTeam, member: BenchMember, issue: CallbackIssue });
+const callbackApp = benchActor.build({ user: BenchUser, team: BenchTeam, member: BenchMember, issue: CallbackIssue });
 const callbackTitles = callbackApp.query(async (db, _ctx, args: { team: Ref }) => {
   const rows = await db.issues.where({ team: args.team });
   return rows.map((issue) => issue.title);
@@ -265,9 +199,9 @@ function seedTeams(server: TripleServer, subscribers: number, issueModel: typeof
   for (let index = 0; index < subscribers; index++) {
     const team = index % OWNERS;
     const user = `user_${index}`;
-    tx.edit(accessApp.$Auth, `$Auth_${index}`).isAdmin = false;
+    tx.edit(accessApp.$actor, `$actor_${index}`).isAdmin = false;
     tx.edit(BenchUser, user).name = user;
-    tx.edit(BenchUser, user).auth = { _id: `$Auth_${index}` };
+    tx.edit(BenchUser, user).actor = { _id: `$actor_${index}` };
     const member = tx.edit(BenchMember, `member_${index}`);
     member.team = { _id: `team_${team}` };
     member.user = { _id: user };
@@ -287,7 +221,7 @@ async function watchTeams(server: TripleServer, subscribers: number, query: { ha
         args: { team: { _id: `team_${team}` } },
         watch: true,
       },
-      `$Auth_${index}`,
+      `$actor_${index}`,
     );
   }
 }
@@ -328,9 +262,8 @@ async function benchPerActor(subscribers: number): Promise<void> {
   rows.push({ subscribers, system: "function, where function", write: "title", reruns, ms: ms.toFixed(2) });
 }
 
-console.log(`\nfunction queries vs main — ${OWNERS} owners × ${PER_OWNER} issues, no policy`);
+console.log(`\nquery functions — ${OWNERS} owners × ${PER_OWNER} issues, no policy`);
 for (const subscribers of SUBSCRIBERS) {
-  await benchMain(subscribers);
   await benchFn(subscribers);
 }
 console.log(`\nteam membership — ${OWNERS} teams, subscribers spread one team each`);
@@ -345,12 +278,8 @@ for (const row of rows) {
     `| ${row.subscribers} | ${row.system} | ${row.write} | ${row.reruns} | ${row.ms || "—"} |`,
   );
 }
-console.log(
-  "\nRe-runs: main counts client rematerialize(); function counts shared server executions.",
-);
-console.log(
-  "A title write re-runs every main query that selects title. The function only read status, so it does not.",
-);
+console.log("\nRe-runs count shared server executions.");
+console.log("The open-count function only read status, so a title write does not re-run it.");
 
 await benchCoverage();
 
@@ -359,21 +288,20 @@ async function benchCoverage(): Promise<void> {
   seed(server);
   const owner = { owner: { _id: "user_0" } };
   let wireBytes = 0;
-  const transportFor = (actor: string): Transport => ({
-    query: async (message) => server.query(message, actor),
-    transact: async (message) => server.transact(message, actor),
+  const transportFor = (actorId: string): Transport => ({
+    transact: async (message) => server.transact(message, actorId),
     broadcast: async () => {},
     fn: async (message) => {
       const result = message.watch
-        ? await server.functions.watch(message, actor)
-        : await server.functions.run(message, actor);
-      if (actor === "user_0" && wireBytes === 0) wireBytes = server.functions.stats.bytes;
+        ? await server.functions.watch(message, actorId)
+        : await server.functions.run(message, actorId);
+      if (actorId === "user_0" && wireBytes === 0) wireBytes = server.functions.stats.bytes;
       return result;
     },
     fnUnwatch: async (message) => {
-      server.functions.unwatch(message, actor);
+      server.functions.unwatch(message, actorId);
     },
-    deltas: () => () => {},
+    stream: () => () => {},
   });
 
   server.functions.resetStats();
@@ -436,7 +364,7 @@ async function benchMutations(): Promise<void> {
   seed(server);
   const subscribers = 100;
   for (let index = 0; index < subscribers; index++) {
-    const actor = `sub_${index}`;
+    const actorId = `sub_${index}`;
     await server.functions.watch(
       {
         kind: "fn",
@@ -445,9 +373,9 @@ async function benchMutations(): Promise<void> {
         args: { owner: { _id: "user_0" } },
         watch: true,
       },
-      actor,
+      actorId,
     );
-    server.functions.attach(actor, () => {});
+    server.functions.attach(actorId, () => {});
   }
   server.functions.resetStats();
   const commitStart = performance.now();
@@ -474,7 +402,6 @@ async function benchMutations(): Promise<void> {
   const client = new TripleClient({
     app,
     transport: {
-      query: async (message) => server.query(message, "user_0"),
       transact: async (message) => server.transact(message, "user_0"),
       broadcast: async () => {},
       fn: async (message) =>
@@ -488,7 +415,7 @@ async function benchMutations(): Promise<void> {
         await held;
         return server.mutations.run(message, "user_0");
       },
-      deltas: () => () => {},
+      stream: () => () => {},
     },
   });
   const live = client.watch(openCount, { owner: { _id: "user_0" } });
@@ -510,3 +437,103 @@ async function benchMutations(): Promise<void> {
   console.log(`| server commit + function fan-out | ${fanoutMs.toFixed(2)} |`);
   console.log(`function re-runs for that commit: ${reruns}`);
 }
+
+/**
+ * What a woken execution costs today, as the baseline for folding writes into
+ * results instead of re-running (see docs/future-optimizations.md, option 2).
+ * One owner with N issues, every subscriber watching that owner, so one shared
+ * execution wakes per write. Each write flips one issue's status (it leaves or
+ * enters the open set) or its title (it stays, its row changes).
+ */
+const openListOf = app.query(async (db, _ctx, args: { owner: Ref }) =>
+  db.issues.where({ owner: args.owner, status: Query.not("done") }).select({ title: true, status: true }),
+);
+const openCountOf = app.query(async (db, _ctx, args: { owner: Ref }) => {
+  const open = await db.issues.where({ owner: args.owner, status: Query.not("done") });
+  return open.length;
+});
+const costRegistry = defineRegistry({ [openListOf.hash]: openListOf, [openCountOf.hash]: openCountOf });
+
+async function rerunCost(rowsPerOwner: number, subscribers: number, query: { hash: string }, write: "status" | "title") {
+  let rerunMs = 0;
+  let reruns = 0;
+  const server = new TripleServer({
+    app,
+    queries: costRegistry,
+    inspect: (event) => {
+      if (event.type === "rerun") {
+        rerunMs += event.ms;
+        reruns++;
+      }
+    },
+  });
+  const tx = server.transaction();
+  tx.edit(User, "user_0").name = "Owner";
+  for (let index = 0; index < rowsPerOwner; index++) {
+    const issue = tx.edit(Issue, `issue_0_${index}`);
+    issue.title = `Issue ${index}`;
+    issue.status = index % 10 === 0 ? "done" : "open";
+    issue.owner = { _id: "user_0" };
+    issue.updatedAt = index;
+  }
+  server.commit(tx);
+  for (let index = 0; index < subscribers; index++) {
+    const actorId = `sub_${index}`;
+    await server.functions.watch({ kind: "fn", schema: schema.hash, hash: query.hash, args: { owner: { _id: "user_0" } }, watch: true }, actorId);
+    server.functions.attach(actorId, () => {});
+  }
+  const writeOnce = (tick: number) => {
+    const edit = server.transaction();
+    if (write === "status") edit.edit(Issue, "issue_0_1").status = tick % 2 === 0 ? "done" : "open";
+    else edit.edit(Issue, "issue_0_1").title = `renamed ${tick}`;
+    server.commit(edit);
+  };
+  // Warm: the first writes build the execution's caches.
+  for (let tick = 0; tick < 4; tick++) {
+    writeOnce(tick);
+    await server.functions.idle();
+  }
+  const WRITES = 40;
+  rerunMs = 0;
+  reruns = 0;
+  const readBefore = triplesRead.count;
+  let tick = 4;
+  const ms = await timed(async () => {
+    writeOnce(tick++);
+    await server.functions.idle();
+  }, WRITES);
+  return {
+    ms,
+    rerunMs: reruns ? rerunMs / reruns : 0,
+    reruns: reruns / WRITES,
+    reads: (triplesRead.count - readBefore) / WRITES,
+  };
+}
+
+async function benchRerunCost(): Promise<void> {
+  console.log("\nre-run cost — one owner, every subscriber on it (one shared execution), in-memory storage");
+  console.log("| rows | subscribers | query | write | re-runs / write | triples read / write | re-run ms | ms / write |");
+  console.log("| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: |");
+  for (const size of [500, 5000]) {
+    for (const subscribers of [100, 1000]) {
+      for (const [name, query] of [["open count", openCountOf], ["open list", openListOf]] as const) {
+        for (const write of ["status", "title"] as const) {
+          if (name === "open count" && write === "title") continue;
+          const label = write === "status" ? "status (leaves / enters)" : "title (stays, row changes)";
+          let r: Awaited<ReturnType<typeof rerunCost>>;
+          try {
+            r = await rerunCost(size, subscribers, query, write);
+          } catch (error) {
+            const reason = error instanceof Error && /over the limit/.test(error.message) ? error.message.replace(/^Function query "[^"]+" /, "") : String(error);
+            console.log(`| ${size.toLocaleString("en")} | ${subscribers.toLocaleString("en")} | ${name} | ${label} | fails: ${reason} | | | |`);
+            continue;
+          }
+          console.log(`| ${size.toLocaleString("en")} | ${subscribers.toLocaleString("en")} | ${name} | ${label} | ${r.reruns.toFixed(2)} | ${Math.round(r.reads).toLocaleString("en")} | ${r.rerunMs.toFixed(2)} | ${r.ms.toFixed(2)} |`);
+        }
+      }
+    }
+  }
+  console.log("\nA title write does not wake the count: it read only status. Storage is in memory, so ms / write has no fsync in it.");
+}
+
+await benchRerunCost();

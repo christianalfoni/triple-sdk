@@ -9,11 +9,11 @@ Configure the schema first, derive the models from it, then build the app from t
 ```ts
 import { Schema } from "triple-sdk/schema";
 
-const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean() } });
+const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean() } });
 
 const User = AppSchema.from({
   name: Schema.string(),
-  auth: Schema.ref("$Auth"),
+  actor: Schema.ref("$actor"),
 });
 
 const Issue = AppSchema.from({
@@ -22,13 +22,13 @@ const Issue = AppSchema.from({
   owner: Schema.ref(User),
   closedAt: Schema.number().optional(),
 })
-  .roles({ owner: "owner.auth", admin: "$auth.isAdmin" })
+  .roles({ owner: ["owner.actor", "=", "$actor"], admin: ["$actor.isAdmin", "=", true] })
   .rules({ read: ["owner", "admin"], update: ["owner", "admin"] });
 
 export const app = AppSchema.build({ User, Issue });
 ```
 
-`.roles()` names a path that ends on a `$Auth` ref, or a boolean on the auth row. `"owner.auth"` holds when that id is `auth._id`. `"$auth.isAdmin"` holds when the boolean is true. `.rules({ read: ["owner", { roles: ["teammate"], where: { status: Query.not("draft") } }] })` allows the verb when any entry holds. A string is one role. A `{ roles, where }` entry requires every named role and a row that matches the where. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
+`.roles()` names each role as a comparison. `["owner.actor", "=", "$actor"]` walks a path that ends on a `$actor` ref, and holds when that id is `actor._id`. `["$actor.isAdmin", "=", true]` holds when that boolean on the actor row is true. `.rules({ read: ["owner", { roles: ["teammate"], where: { status: Query.not("draft") } }] })` allows the verb when any entry holds. A string is one role. A `{ roles, where }` entry requires every named role and a row that matches the where. No `.rules()` means the model is public. See [Schema and access](schema-and-access.md).
 
 ## A query
 
@@ -36,13 +36,13 @@ export const app = AppSchema.build({ User, Issue });
 import { Query } from "triple-sdk/fn";
 import type { Ref } from "triple-sdk/types";
 
-export const openForMe = app.query(async (db, { auth }) => {
-  const open = await db.issues.where({ owner: { auth }, status: Query.not("done") }).select({ title: true, status: true });
+export const openForMe = app.query(async (db, { actor }) => {
+  const open = await db.issues.where({ owner: { actor }, status: Query.not("done") }).select({ title: true, status: true });
   return open.map((row) => ({ title: row.title, status: row.status }));
 });
 ```
 
-`where` is an indexed read. `select` reads only those fields. `auth` is the signed-in caller, taken from the connection, and it is null when the connection has no caller. Passing that object compares `User.auth` by `_id`. A null auth matches nothing. `Query.not("done")` stays on that index. On the server, a row the caller may not see is absent. `_id` is assigned by the system.
+`where` is an indexed read. `select` reads only those fields. `actor` is the signed-in caller, taken from the connection, and it is null when the connection has no caller. Passing that object compares `User.actor` by `_id`. A null actor matches nothing. `Query.not("done")` stays on that index. On the server, a row the caller may not see is absent. `_id` is assigned by the system.
 
 ## A mutation
 
@@ -70,11 +70,11 @@ const server = new TripleServer({
 });
 
 // createHttpHandler(server, (req) => actorIdFrom(req))
-// The verified token writes the auth row. Clients cannot.
-server.auth.upsert(actorId, { isAdmin }); // typed: the fields come from Schema.configure({ auth })
+// The verified token writes the actor row. Clients cannot.
+server.actor.upsert(actorId, { isAdmin }); // typed: the fields come from Schema.configure({ actor })
 ```
 
-Identity comes from the connection. It is not a field of the message. `server.auth.upsert` and `server.auth.delete` commit through the normal path, so a connected caller is refreshed and their queries re-run. An unknown hash is an error. A schema fingerprint the server does not accept is `schema_mismatch`.
+Identity comes from the connection. It is not a field of the message. `server.actor.upsert` and `server.actor.delete` commit through the normal path, so a connected caller is refreshed and their queries re-run. An unknown hash is an error. A schema fingerprint the server does not accept is `schema_mismatch`.
 
 The registry is generated. See [Build step and versioning](build-and-versioning.md).
 
@@ -101,8 +101,6 @@ await client.mutate(closeIssue, { issueId });
 ```
 
 `open` stays open for the life of the app, so the triples are local before a screen asks. `live.status` is `local`, `confirmed`, `provisional`, `loading`, `error`, or `outdated`. See [Local-first and offline](local-first.md).
-
-`client.watch` and `client.run` still accept a declarative `Query.from(...)`. Function queries sit next to that, they do not remove it.
 
 ## Vite
 

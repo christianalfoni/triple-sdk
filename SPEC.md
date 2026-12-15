@@ -173,7 +173,7 @@ the server replies with every entry after it. Versions are assigned by the serve
 Replaces the whole of RDFS for v1. No inference engine.
 
 The unit of declaration is the **entity**: a plain object of fields. A schema is
-configured first (`Schema.configure()`, with `auth` when the app has callers), and
+configured first (`Schema.configure()`, with `actor` when the app has callers), and
 every entity is derived from it with `from`. Its NAME is the key it is registered
 under in that schema's `build` — stated once, nowhere else — and the wire
 predicates (`todo/text`) are generated from it. `build` stamps each
@@ -258,30 +258,34 @@ An entity must exist before it is referenced — unless the reference is a THUNK
 resolved lazily at first use (always after both consts exist):
 
 ```ts
-// type aliases break the TYPE cycle (TypeScript cannot infer circular types);
-// thunks break the VALUE cycle. Aliases, not interfaces — only aliases carry
-// the implicit index signature EntityDef requires.
-type PersonFields = {
-  name: FieldBuilder<"string", false, false>;
-  dog: FieldBuilder<"ref", false, true, DogFields>;
+// A type per side breaks the TYPE cycle (TypeScript cannot infer circular
+// types); the thunk breaks the VALUE cycle and returns that type. The types
+// mirror the builders: Schema.String for Schema.string(), Schema.Ref<T> for
+// Schema.ref(…), Schema.Many<T, "field"> for Schema.many(…), wrapped in
+// Schema.Optional / Schema.Multiple. Aliases, not interfaces: only aliases
+// carry the implicit index signature EntityDef requires.
+type PersonSchema = {
+  name: Schema.String;
+  dog: Schema.Optional<Schema.Ref<DogSchema>>;
 };
-type DogFields = {
-  called: FieldBuilder<"string", false, false>;
-  human: FieldBuilder<"ref", false, false, PersonFields>;
+type DogSchema = {
+  called: Schema.String;
+  human: Schema.Ref<PersonSchema>;
 };
-const Person: PersonFields = AppSchema.from({
+const Person = AppSchema.from({
   name: Schema.string(),
-  dog: Schema.ref((): DogFields => Dog).optional(),
+  dog: Schema.ref((): DogSchema => Dog).optional(),
 });
-const Dog: DogFields = AppSchema.from({
+const Dog = AppSchema.from({
   called: Schema.string(),
-  human: Schema.ref((): PersonFields => Person),
+  human: Schema.ref((): PersonSchema => Person),
 });
 ```
 
 Traversal then works through the cycle in both directions — selections, policy
 fields, subqueries alike. Acyclic schemas keep the plain form and full inference;
-the annotations are the cycle's one honest cost. Proven at runtime in
+the two types are the cycle's one honest cost. The models themselves stay
+inferred, and a type that disagrees with its model is an error on the thunk. Proven at runtime in
 `invariant.ts` (the person↔dog round trip) and at the type level in
 `query.type-test.ts`.
 
@@ -742,8 +746,8 @@ A query may be an ordinary async function instead of a `Query` builder. The
 same function runs on the server and on the client.
 
 ```ts
-export const openForMe = query<typeof schema>()(async (db, { auth }) => {
-  const open = await db.issues.where({ owner: auth?._id, status: not("done") });
+export const openForMe = query<typeof schema>()(async (db, { actor }) => {
+  const open = await db.issues.where({ owner: actor?._id, status: not("done") });
   return open.map(i => ({ id: i.id, title: i.title }));
 });
 
@@ -951,7 +955,7 @@ read one from the message body — it takes the identity the **transport** estab
 when it authenticated the connection:
 
 ```
-createHttpHandler(server, resolveAuth)      // resolveAuth: (req) => Id | null
+createHttpHandler(server, resolveActor)      // resolveActor: (req) => Id | null
                           ^^^^^^^^^^^^^
                           session cookie, verified bearer token, mTLS peer — whatever
                           this deployment authenticates with. null ⇒ 401.
@@ -1202,7 +1206,7 @@ instead of the verb being inferred from what remains.
 ## 10. Permissions
 
 ```ts
-const AppSchema = Schema.configure({ auth: { isAdmin: Schema.boolean(), level: Schema.number() } })
+const AppSchema = Schema.configure({ actor: { isAdmin: Schema.boolean(), level: Schema.number() } })
 
 const Todo = AppSchema.from({
   text: Schema.string(),
@@ -1211,10 +1215,10 @@ const Todo = AppSchema.from({
   team: Schema.ref(Team).optional(),
 })
   .roles({
-    owner: "owner.auth",
-    teammate: "team.members.user.auth",
-    admin: "$auth.isAdmin",
-    cleared: ["$auth.level", ">=", "clearance"],
+    owner: ["owner.actor", "=", "$actor"],
+    teammate: ["team.members.user.actor", "=", "$actor"],
+    admin: ["$actor.isAdmin", "=", true],
+    cleared: ["$actor.level", ">=", "clearance"],
   })
   .rules({
     read: ["owner", "teammate", "admin"],
@@ -1225,9 +1229,11 @@ const Todo = AppSchema.from({
 new TripleServer({ app })
 ```
 
-Rules live on the model, next to its fields. A role is data the engine reads:
-a path that ends on `$Auth`, a boolean on the auth row, or a comparison of an
-auth field with a row field. A verb list is role names and `{ roles, where, after }`
+Rules live on the model, next to its fields. A role is data the engine reads,
+always written as a comparison: a path that ends on `$actor`
+(`["owner.actor", "=", "$actor"]`), a boolean on the actor row
+(`["$actor.isAdmin", "=", true]`), or an actor field with a row field
+(`["$actor.orgId", "=", "orgId"]`). A verb list is role names and `{ roles, where, after }`
 clauses. Any entry allows; an omitted verb denies; no `.rules()`
 is public. Server and client take the same `app`. The client's checks only
 decide what it paints before the server answers.
@@ -1237,7 +1243,7 @@ for what the object shape cannot say; under `after` it gets the row as it lands.
 A list is any-of and a clause is all-of, so a function only narrows the clause
 it sits in. It is not given the caller: what depends on who is asking is a
 role, so the engine can still tell which callers share an answer. A direct role
-like `owner.auth` makes only the queries that can reach its model per caller (§6.11).
+like `owner.actor` makes only the queries that can reach its model per caller (§6.11).
 
 > **History.** Until December 2026 the escape hatch was a separate closure
 > `Policy` (`definePolicy`, `Policy.from`, `Policy.build`, `new TripleServer({ policy })`)
@@ -1452,7 +1458,7 @@ Invariants: workspace↔DB is 1:1 forever; exactly ONE process owns a workspace 
 time (the log's single-writer guarantee). A mega-workspace scales by log-fed read
 processes (§3, §7), never by splitting its DB. Cross-workspace features are built by
 shipping every cell's identical log into one warehouse stream, not by cross-cell
-queries. Membership auth belongs in the host's `resolveAuth(req, workspace)`.
+queries. The membership check belongs in the host's `resolveActor(req, workspace)`.
 
 ---
 

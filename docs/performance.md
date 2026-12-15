@@ -8,7 +8,7 @@ These are the techniques in the code. A number below is from a bench in this fil
 
 **No-op writes.** If the new value of a triple is the value already stored, the commit is not a write. The read-set lookup does not run, and no execution is scheduled. The tests cover this as "old value equals new value does not re-run." There is no separate latency number for it.
 
-**Shared executions.** A watched function is keyed by the query hash, the arguments, and the access class. The class is what the roles resolve for that caller: the actor id for a direct `$Auth` path, and the sorted team ids for `team.members.user.auth`. Everyone with the same key shares one execution. A write that overlaps that execution re-runs it once, and the new result is delivered to every subscriber. The access-class table is 1,000 subscribers, 20 teams: a membership role re-runs once in 2.57 ms, and the same rule written as a closure re-runs 50 times in 24.15 ms. The 50 are the members of the team that was written. The closure cannot share, because the server will not prove two arbitrary functions equivalent.
+**Shared executions.** A watched function is shared by everyone who calls it with the same arguments and gives the same answers to the questions its run asked about the caller: "is team_web one of mine?" for `team.members.user.actor`, "is this row's owner me?" for a direct `$actor` path, only on rows nothing shared already allows. Everyone with the same answers shares one execution. A write that overlaps that execution re-runs it once, and the new result is delivered to every subscriber. The access-class table is 1,000 subscribers, 20 teams: a membership role re-runs once in 2.57 ms, and the same rule written as a closure re-runs 50 times in 24.15 ms. The 50 are the members of the team that was written. The closure cannot share, because the server will not prove two arbitrary functions equivalent.
 
 **Joining does not broadcast.** A new watch looks up that key. If an execution is already there, or one is in flight, the watcher is attached and sent the cached result. No other connection is notified. Presence is separate: `client.presence(room)` tells the members of that room, and it is not written to the log. On the GitHub runner below, commit `2e024c2`, the in-process herd of 1,000 was ready in 246 ms p50, and 5,000 finished. The earlier join path told every existing subscriber about every new connection, and 5,000 did not finish.
 
@@ -24,20 +24,16 @@ The tables under this section are the measurements. In-process rows are a functi
 
 These numbers are from `pnpm --filter triple-sdk fn:bench` in this tree, in one process. The transport is a function call, not a socket. They are a ceiling on CPU, not a prediction of production latency. The machine was otherwise idle and the runs are single-shot, so treat the milliseconds as order of magnitude.
 
-20 owners, 25 issues each. No policy. Main's live query selects `title` and `status`, so either write re-runs every subscriber. The function only reads `status`.
+20 owners, 25 issues each. No policy. The function only reads `status`.
 
 | subscribers | system | write | re-runs | ms / write |
 | --- | --- | ---: | ---: | ---: |
-| 100 | main | status | 100 | 4.57 |
-| 100 | main | title | 100 | 3.66 |
 | 100 | function | status | 1 | 0.53 |
 | 100 | function | title, status-only | 0 | 0.05 |
-| 1,000 | main | status | 1,000 | 67.34 |
-| 1,000 | main | title | 1,000 | 75.43 |
 | 1,000 | function | status | 1 | 0.47 |
 | 1,000 | function | title, status-only | 0 | 0.03 |
 
-The function number is shared server executions, not client renders. Main's number is client `rematerialize` calls. A title write re-runs every main query that selected `title`. The function did not read `title`, so it does not re-run.
+The number is shared server executions, not client renders. The function did not read `title`, so a title write does not re-run it.
 
 **Query runs take turns.** A run never waits on I/O (SQLite here is synchronous), so runs started together would finish as one block. Runs go one at a time, and before each one the server yields a full event-loop turn if it has been busy for more than 8 ms, so timers and sockets get in between. With 200 clients connecting, stalls over 50 ms went from two to six per run, up to 215 ms, to one in twelve runs.
 
@@ -57,10 +53,10 @@ What is not built yet, and why it might be, is in [Future optimizations](future-
 
 | system | re-runs | ms / write |
 | --- | ---: | ---: |
-| membership role `team.members.user.auth` | 1 | 2.57 |
+| membership role `team.members.user.actor` | 1 | 2.57 |
 | closure policy, per caller (since removed) | 50 | 24.15 |
 
-The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. The access class turns those 50 into one execution. The closure could not, because the server will not guess that two functions agree. Closure policies have since been replaced by a function `where`, which is given the row and not the caller, so it shares: `pnpm fn:bench` on this machine in December 2026 gave 1 re-run in 1.18 ms for the role and 1 re-run in 1.17 ms for a function `where`.
+The 50 are the members of the team that was written. The other 950 do not re-run in either mode, because their `where` cannot see that team. Sharing by answers turns those 50 into one execution. The closure could not, because the server will not guess that two functions agree. Closure policies have since been replaced by a function `where`, which is given the row and not the caller, so it shares: `pnpm fn:bench` on this machine in December 2026 gave 1 re-run in 1.18 ms for the role and 1 re-run in 1.17 ms for a function `where`.
 
 ## Time to first result
 
@@ -90,7 +86,7 @@ The optimistic number is the local function plus the watch re-run, with the serv
 
 `bench/compare/triple.ts` is the shared issue tracker: 20 teams, 25 issues, N subscribers spread one team each, each watching that team's open-issue count through a membership query grant. One warmup write, then five measured writes. Time to first result is the herd: every subscriber's watch is ready before any write. Write latency is when that subscriber's watch shows the new count. The transport is an in-process function call. There is no socket and no Postgres. Each size below is its own process, so the heap is not leftover from the previous size.
 
-Joining a stream does not message the other streams. Presence notifies only the members of its room. A second subscriber of a query attaches to the execution that is already running, or to the one already in flight, and is handed the cached result. One status update is encoded once and reused. The commit ack returns before that push. Commits that land in the same turn share one frame per subscriber, at the latest version, still filtered to what that actor may read. The 100ms cap counts time inside `db` calls. Time spent waiting behind another query is not counted, so the cold herd is not failed by the cap. The default cap was not raised for these numbers. Write latency below is when the watched count changes, which is the shared execution and its subscribers, not the later push of the raw delta to every connection.
+Joining a stream does not message the other streams. Presence notifies only the members of its room. A second subscriber of a query attaches to the execution that is already running, or to the one already in flight, and is handed the cached result. One status update is encoded once and reused. The commit ack returns before that push. The 100ms cap counts time inside `db` calls. Time spent waiting behind another query is not counted, so the cold herd is not failed by the cap. The default cap was not raised for these numbers. Write latency below is when the watched count changes, which is the shared execution and its subscribers.
 
 | subscribers | TTFR p50 | TTFR p99 | write p50 | write p99 | re-runs / write | CPU ms / write | heap | RSS | samples |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -120,7 +116,7 @@ At 100, 1,000, and 5,000 every watch confirmed with the right count. The query r
 
 A CPU profile of 1,000 subscribers (about 4.6 s) put roughly 3 s in `#moveClasses`. The seed commit's follow-up yields once, and by then every subscriber has registered a grant. For each of those actors, `overlapsReadSet` grouped the entire seed delta again. That is one walk of every seeded triple per connected actor. The same profile's client apply path was a few tens of milliseconds.
 
-The membership role did the other half. `team.members.user.auth` answered "is this caller a member?" by reading every member of the team, once per issue. The read set gained one key per teammate (40 keys at 200 subscribers, 80 at 1,000). At 10,000 subscribers each team has 500 members and 25 issues, and 25 × 500 member reads crosses the 20,000 cap. The cap is a real guard. Hitting it here was the check, amplified by a bench that makes every subscriber a member. A 500-person team is a fair herd, so the bench stays. The check now walks the path backwards from `$Auth` through the indexes: the users with that auth, the members whose user is one of those, then each member's team. The issue holds the role when its team is in that set. A longer path and a second many-hop are the same walk, and the set is reused for every row of the query. A 500-member watch returns the open count, and the covered-key list stays at 31.
+The membership role did the other half. `team.members.user.actor` answered "is this caller a member?" by reading every member of the team, once per issue. The read set gained one key per teammate (40 keys at 200 subscribers, 80 at 1,000). At 10,000 subscribers each team has 500 members and 25 issues, and 25 × 500 member reads crosses the 20,000 cap. The cap is a real guard. Hitting it here was the check, amplified by a bench that makes every subscriber a member. A 500-person team is a fair herd, so the bench stays. The check now walks the path backwards from `$actor` through the indexes: the users with that actor, the members whose user is one of those, then each member's team. The issue holds the role when its team is in that set. A longer path and a second many-hop are the same walk, and the set is reused for every row of the query. A 500-member watch returns the open count, and the covered-key list stays at 31.
 
 After that, a profile of 2,000 subscribers shows `#moveClasses` at about 6 ms and the ready path in client triple apply and subscribe. Covered keys stay 31 at every size. Executions stay 20. The seed, which sits outside the ready clock, was still the large bucket: each `tx.edit` field write scanned every triple already staged in that transaction. At 10,000 subscribers that scan was 17.8 s. Staged adds are now indexed by subject and predicate, and the same seed is 173 ms. That is the harness building one transaction, and it is what any bulk `commit` paid.
 
@@ -148,13 +144,13 @@ The number on the slide is server-side. Stubs call `functions.watch` and keep th
 
 Accept is the synchronous part of each subscribe: parse the request, resolve the sharing key, register the grant. After the last subscribe is in, the remaining time is the 20 query executions and handing each stub its frame. That tail stays near 16 ms through 5,000 subscribers and is 26 ms at 10,000. From 5,000 to 10,000 the span grows by 56.8 ms, about 12 µs for each subscriber added. At 100 the average is 208 µs because those 20 queries sit inside a span shared by only 100 callers.
 
-The query runs once per team. At 10,000, all 9,980 followers received their team's frame object. A CPU profile of that run samples about 96 ms inside `watch` (the clean wall above is 144 ms; the rest is garbage collection and delivering the promises). Of the sampled 96 ms, parsing and the sharing key are 71 ms. The reverse membership walk is 21 ms of that, reading each caller's auth row is 7 ms, and indexing the grant is 10 ms. Canonicalizing the args is 8 ms. Joining the in-flight execution is 9 ms. The 20 query bodies are 2 ms. Returning the cached frame is 1 ms.
+The query runs once per team. At 10,000, all 9,980 followers received their team's frame object. A CPU profile of that run samples about 96 ms inside `watch` (the clean wall above is 144 ms; the rest is garbage collection and delivering the promises). Of the sampled 96 ms, parsing and the sharing key are 71 ms. The reverse membership walk is 21 ms of that, reading each caller's actor row is 7 ms, and indexing the grant is 10 ms. Canonicalizing the args is 8 ms. Joining the in-flight execution is 9 ms. The 20 query bodies are 2 ms. Returning the cached frame is 1 ms.
 
 Two pieces of per-subscriber work were doing the same thing repeatedly. A follower rebuilt the covered-key list and rehashed the result, then threw that away because the snapshot was already current. The reply now returns that snapshot immediately. The args were also canonicalized again inside `#ensure` after `#parse` had just done it. The key is computed once and passed through. `connect()` was arming an outbox-drain timer even when the outbox was empty, one timer per client; an empty outbox no longer arms it. The slide shows this server span.
 
 ### Same runner, one-write herd
 
-This table is the earlier herd: one warmup write, then five writes, clients in one process, loopback, 25 issues per team. It is not the sustained comparison. The harness that measured it (`bench/compare/run.ts`) has since been removed; it is in the history at commit `d322f7c`. [Run 47054344072](https://github.com/christianalfoni/triple-sdk/actions/runs/47054344072) on `ubuntu-latest`, commit `2e024c2`, Node v22.23.5. The job succeeded. Systems ran one after another. The in-process row is a function call. The websocket row is a second Node process on `127.0.0.1`, and the write is a `transact` frame from a member of the team. Convex, Electric, Triplit, Zero, and Instant are containers. Electric and the Zero attempt also commit through Postgres. Heap is the client process after subscribe. Service is the server container, or the WebSocket server process RSS. A blank latency cell was not measured. Every measured row had all of its samples update. Electric, Zero, and Instant are no longer in the harness.
+This table is the earlier herd: one warmup write, then five writes, clients in one process, loopback, 25 issues per team. It is not the sustained comparison. The harness that measured it (`bench/compare/run.ts`) has since been removed; it is in the history at commit `d322f7c`. [Run 47054344072](https://github.com/christianalfoni/triple-sdk/actions/runs/47054344072) on `ubuntu-latest`, commit `2e024c2`, Node v22.23.5. The job succeeded. Systems ran one after another. The in-process row is a function call. The websocket row is a second Node process on `127.0.0.1`, and the write is a `transact` frame from a member of the team. Convex, Electric, Triplit, and Zero are containers. Electric and the Zero attempt also commit through Postgres. Heap is the client process after subscribe. Service is the server container, or the WebSocket server process RSS. A blank latency cell was not measured. Every measured row had all of its samples update. Electric and Zero are no longer in the harness.
 
 | system | subscribers | started | TTFR p50 | TTFR p99 | write p50 | write p99 | heap | service | samples |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -175,8 +171,6 @@ This table is the earlier herd: one warmup write, then five writes, clients in o
 | Triplit 1.0.50 | 5,000 | yes | 5,649.88 ms | 6,838.53 ms | 58.93 ms | 67.57 ms | 75.5 MB (RSS 468.3) | 262.5 MB | 1,250 / 1,250 |
 | Zero 1.12.0 | 100 | no | | | | | | | |
 | Zero 1.12.0 | 1,000 | no | | | | | | | |
-| InstantDB | 100 | no | | | | | | | |
-| InstantDB | 1,000 | no | | | | | | | |
 
 Encode-once against per-subscriber `JSON.stringify`, same in-process herd, same runner. Both paths still `JSON.parse` once per subscriber, so this is the server encode, not the whole fan-out. Encode-once was not faster here.
 
@@ -189,59 +183,41 @@ Encode-once against per-subscriber `JSON.stringify`, same in-process herd, same 
 - **Convex.** The backend started after `INSTANCE_SECRET` was set to 64 hex digits. The artifact names `ghcr.io/convex/convex-backend:latest` and does not record a digest. `APPLICATION_MAX_CONCURRENT_QUERIES` was 2048. The image default is 16. At 1,000 subscribers its write p50 was 11.06 ms, faster than the WebSocket row. At 5,000 the service was 2,676.7 MB and the write p99 was 1,485.32 ms.
 - **ElectricSQL.** `ELECTRIC_MAX_CONCURRENT_REQUESTS` was `{"initial":8000,"existing":20000}`. The image default initial cap is 300. 100 and 1,000 completed. 5,000 failed with `fetch failed` and no latency. Postgres stayed near 108 MB.
 - **Zero.** `rocicorp/zero:1.12.0` started. The query host reported no error, and one probe subscriber stayed at count 0 with connection state `error`. zero-cache logged `ProtocolError: shut down before initialization completed`. No latency at 100 or 1,000.
-- **InstantDB.** The official compose was requested (`ghcr.io/instantdb/server`, `ghcr.io/instantdb/postgresql`, MinIO). The pull stopped on `minio/minio:latest`: `pull access denied for minio/minio, repository does not exist or may require docker login`. The server image was interrupted with it. No container finished starting, and no latency was measured. [Self-hosting](https://www.instantdb.com/docs/self-hosting) is documented upstream.
 
 The workflow is `.github/workflows/bench-compare.yml`. `workflow_dispatch` is refused until that file is on the default branch. This run was the `bench-compare` label on pull request 5. The artifact is `bench-compare` on the run. `pnpm bench:compare` is the same harness locally when Docker is available. An earlier runner table, from [run 46977195967](https://github.com/christianalfoni/triple-sdk/actions/runs/46977195967), is superseded by this one.
 
 ### Sustained load
 
-[Run 47392000601](https://github.com/christianalfoni/triple-sdk/actions/runs/47392000601) on `ubuntu-latest`, commit `1200adb`: updates sent only to the connections that watch them, row patches, closed connections releasing their watches, and the WAL checkpoint moved off the main thread. The run before this work, [47373228804](https://github.com/christianalfoni/triple-sdk/actions/runs/47373228804) at `8909fa3`, had membership at 26.24 ms typical and 41.18 ms for the slowest 1%, and the sign-in setup at 115.30 ms with delay. 20 teams × 500 issues. 200 subscribers in 4 processes, one connection each. Each subscriber watches an open count, a filtered open list, or one issue. Four writers, one write every 500 ms, for 12 s after 4 s of warmup. Three runs. The median below is the middle of the three runs' own percentiles. Spread is the lowest and highest of those three. The delayed profile is a new database for each system, then the same proxy.
+[Run 49290578573](https://github.com/christianalfoni/triple-sdk/actions/runs/49290578573) on `ubuntu-latest` (4 vCPU), commit `1dbc0f2`. Every server runs in its own container from `bench/compare/docker-compose.yml`, triple-sdk included (`triple.Dockerfile`, built from that commit). All of them are reached through the same Docker port forwarding, write to a container filesystem, have no CPU or memory limit, and are measured by the same `docker stats` samples, once a second. 20 teams × 500 issues. 200 subscribers in 4 processes, one connection each. Each subscriber watches its team's open count, its open list, or one issue. Four writers, one write every 500 ms, for 12 s after 4 s of warmup. Three runs. The median is the middle of the three runs' own percentiles; spread is the lowest and highest p50 of the three. The delayed profile starts a new container and database for each system, then goes through a proxy that adds about 15 ms ± 5 ms each way.
 
-Two triple-sdk grants ran in this same job. **Membership** is the headline: an issue is visible when its team is in the teams of `members` rows whose user is the caller, one check for a `find({ team })`. **Claim** is the team from the sign-in, the same rule as Triplit's token: the role `["$auth.teamId", "=", "team"]`, with no membership read.
+The read rule is the same fact for triple-sdk and Convex: the user must be a member of the issue's team. triple-sdk checks the user's members row (the role `["team.members.user.actor", "=", "$actor"]`). Convex's functions look up `(user, team)` on `members.by_user_team` after verifying the RS256 JWT. Triplit's rule compares the issue's team with a team claim on the user's token, because its exists-join against members never finished the list subscription on a written team.
 
-Convex verifies an RS256 JWT when the connection authenticates. `ctx.auth.getUserIdentity()` reads that identity. The queries and `setStatus` look up `(user, team)` on `members.by_user_team`. Triplit's user token carries `sub` and `team`, and the issues rule is `team = $session.team`. Triplit's seed still uses a service token. The clients do not.
+| system | profile | runs | median p50 | p50 spread | median p95 | median p99 | median samples | server CPU peak | server memory peak |
+| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| triple-sdk | loopback | 3 | 14.48 ms | 11.71–16.81 | 100.2 ms | 124.64 ms | 674 | 17.11% | 292.1 MB |
+| triple-sdk | netem | 3 | 38.74 ms | 36.83–43.27 | 74.45 ms | 102.61 ms | 662 | 23.75% | 199.9 MB |
+| Convex | loopback | 3 | 181.25 ms | 174.92–195.16 | 302.63 ms | 389.2 ms | 668 | 200.15% | 1476.61 MB |
+| Convex | netem | 3 | 192.5 ms | 192.12–199.85 | 282.79 ms | 332.33 ms | 662 | 176.3% | 1143.81 MB |
+| Triplit | loopback | 3 | 73.02 ms | 68.53–76.98 | 85.38 ms | 88.39 ms | 680 | 101.65% | 192.7 MB |
+| Triplit | netem | 3 | 84.99 ms | 84.37–95.11 | 112.2 ms | 121.23 ms | 686 | 97.73% | 179.1 MB |
 
-| system | profile | runs | median p50 | p50 spread | median p95 | median p99 | median samples | server CPU | server RSS |
-| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: |
-| triple-sdk, membership | loopback | 3 | 26.41 ms | 24.05–27.16 | 39.51 ms | 44.17 ms | 662 | 2092.23 ms | 349.66 MB |
-| triple-sdk, membership | netem | 3 | 56.82 ms | 54.65–65.06 | 129.26 ms | 154.15 ms | 656 | 2318.41 ms | 331.9 MB |
-| triple-sdk, claim | loopback | 3 | 26.36 ms | 25.49–27.45 | 36.78 ms | 39.25 ms | 656 | 1989.54 ms | 345.54 MB |
-| triple-sdk, claim | netem | 3 | 57.09 ms | 54.04–63.65 | 131.06 ms | 150.71 ms | 662 | 2277.54 ms | 341.03 MB |
-| Convex, pinned digest | loopback | 3 | 142.19 ms | 137.18–166.09 | 194.2 ms | 217.41 ms | 662 | 144.92% peak | 1402.88 MB |
-| Convex, pinned digest | netem | 3 | 171.88 ms | 163.58–179.17 | 231.76 ms | 246.76 ms | 662 | 145.79% peak | 1299.46 MB |
-| Triplit 1.0.50, pinned digest | loopback | 3 | 93.48 ms | 91.31–95.31 | 105.76 ms | 112.43 ms | 680 | 90.63% peak | 185.1 MB |
-| Triplit 1.0.50, pinned digest | netem | 3 | 108.14 ms | 108.06–110.24 | 130.46 ms | 140.28 ms | 674 | 100.65% peak | 174.1 MB |
+CPU is the peak of `docker stats` as a percentage of one core: 100% is one core busy. Memory is the container's own figure, which includes its page cache.
 
-Convex's digest is `sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4`. Triplit's is `sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992`. Every steady run confirmed all its writes with 0 rejections, so all four kept the 500 ms schedule. The proxy should add about 30 ms to any system. It added 29.69 ms to Convex, 14.66 ms to Triplit, 30.41 ms to membership, and 30.73 ms to claim. Claim's extra 89 ms in the run before was per-user delivery. In the sign-in setup a team's 10 subscribers connect as one sign-in, `$Auth_team_N`, and every update for that sign-in went to all 10 connections, including whole lists that most of them did not watch. Memory is now a peak for every system. Ours is the server's own RSS sampled every 500 ms (the sampler used to read the pnpm wrapper process, so earlier triple-sdk figures were the end-of-run reading); Convex and Triplit are their containers' peaks, which also count the OS page cache. With 200 watches our live data after a garbage collection is about 45 MB; the rest of the peak is garbage not yet collected. The checkpoint worker adds about 10 to 15 MB: the first run of each setup, on a fresh process, peaked at 314 MB here, against 299 to 305 MB in the three runs before it. The three runs share one server process, so later runs' peaks include earlier runs' garbage.
-
-Confirm time is how long the writer's call waited for the server ack. Visible time is when another subscriber saw the write. On membership loopback the middle run's confirm p50 was 22.08 ms, against a visible p50 of 26.41 ms. Triplit's writer call returned in 0.18–0.21 ms. That is a local return, not a server ack.
-
-triple-sdk's CPU column is `process.cpuUsage` over that run. Convex and Triplit are peak `docker stats` percent. Convex's loopback RSS is 1,403 MB because each signed-in subscriber runs their own copy of the team query.
+**Runner noise.** The run before this one, [49280285249](https://github.com/christianalfoni/triple-sdk/actions/runs/49280285249) at the same setup, had triple-sdk at 6.44 ms p50 and 17.74 ms p99 on loopback, Convex at 108.05 and 164.51 ms, Triplit at 60.79 and 78.26 ms. Through the proxy: 35.68, 145.68 and 87.04 ms p50. The order is the same in both runs; a single run's p99 on a shared runner is not.
 
 #### Open-loop probe
 
-One loopback probe, 4 writers issuing a write every 50 ms for 8 s after 2 s of warmup, without waiting for the previous call. About 800 writes. triple-sdk uses `client.mutate`, which applies locally and confirms when the server acks. Convex fires `mutation` the same way. Triplit's `transact` returns locally. Rejections were 0 on every row.
+One loopback probe, 4 writers issuing a write every 50 ms for 8 s after 2 s of warmup, without waiting for the previous call. About 800 writes. triple-sdk uses `client.mutate`, which applies locally and confirms when the server acks. Convex fires `mutation` the same way. Triplit's `transact` returns locally, so its confirm column is not a server ack.
 
 | system | issued | confirmed | confirm p50 | confirm p99 | visible p50 | visible p99 | samples |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| triple-sdk, membership | 807 | 807 | 13.28 ms | 15.41 ms | 20.44 ms | 29.63 ms | 4,400 |
-| triple-sdk, claim | 806 | 806 | 13.33 ms | 17.63 ms | 23.34 ms | 36.94 ms | 4,374 |
-| Convex | 807 | 597 | 12,256.78 ms | 19,415.6 ms | 12,345.91 ms | 19,469.55 ms | 2,912 |
-| Triplit | 806 | 806 | 0.12 ms | 0.2 ms | 168.78 ms | 235.42 ms | 4,384 |
+| triple-sdk | 808 | 808 | 7.83 ms | 91.34 ms | 7.36 ms | 85.68 ms | 4,396 |
+| Convex | 804 | 501 | 14,121.57 ms | 20,747.84 ms | 14,122.74 ms | 20,692.03 ms | 2,250 |
+| Triplit | 808 | 808 | 0.15 ms | 0.25 ms | 127.92 ms | 182.3 ms | 4,386 |
 
-Membership queue wait p50 was 10.12 ms and p99 10.95 ms, so confirms stayed in the 10 ms flush window. Visible p99 is 29.63 ms, under Triplit's 235.42 ms. Convex issued 807 and confirmed 597 before the drain ended; its visible p50 was 12.3 s, the same shape as the earlier runs.
+Convex confirmed 501 of 804 before the drain ended, with visible p50 at 14.1 s: its writes queue behind its mutation concurrency. Every steady run of every system confirmed all its writes with no rejections.
 
-On the membership probe the server recorded 403 flushes, batch p50 of 2 (max 3), WAL commit p50 0.27 ms and p99 2.7 ms, prepare p50 0.77 ms, 1,778 query re-runs at p50 1.42 ms and p99 3.89 ms (5 queries in a typical walk), and socket send p50 1.02 ms to 200 subscribers. Before the re-run work the same probe had re-runs at p50 5.58 ms and p99 15.24 ms. The claim probe was the same shape: re-runs p50 1.41 ms, visible p99 36.94 ms.
-
-#### Server pauses
-
-The bench records, for each run, the server's longest garbage-collection pause, the longest event-loop stall (how late a 10 ms timer fired), and when each stall over 50 ms happened: while the clients connected, in the warmup, in the measured window, or after it.
-
-Two runs before this one ([47389106523](https://github.com/christianalfoni/triple-sdk/actions/runs/47389106523), `c3da211`), the event loop stalled for 94 to 291 ms, 0 to 6 times inside each measured window, and the slowest 1% was 128 to 345 ms. Garbage collection never paused longer than 37 ms. The longest SQLite COMMIT matched the longest stall (103 against 121 ms, and 366 against 376 ms in the probes), while every other write phase stayed under 10 ms. SQLite's default checkpoints inside the commit that takes the WAL past 1,000 pages, on the main thread, and fsyncs the database file there.
-
-A worker thread now runs that checkpoint. In this run no measured window had a stall over 50 ms, the longest commit was 2.97 ms, and the longest checkpoint, on the worker, 30.23 ms. Each setup still stalls 2 to 6 times, up to 215 ms, while its 200 clients connect and register their 600 watches. That is before the measured window, so it is not in these numbers, and it is open.
-
-Durability: triple-sdk uses SQLite with WAL, and acks or shows a write only after its WAL is fsynced. SQLite runs at `synchronous=NORMAL` and the server fdatasyncs the WAL itself after each batch, off the main thread; that is the flush `synchronous=FULL` does on each commit. Triplit's server adapter sets WAL and `synchronous=NORMAL`, which fsyncs at checkpoint; a power loss can roll back recent commits. Convex's `SqlitePersistence::new` sets neither pragma, so the connection keeps SQLite's default rollback journal and `synchronous=FULL`, which fsyncs the journal on commit. This harness does not change their pragmas. The query cap was the library default, 100 ms. Convex's query cap was 2048 (image default 16) and its mutation cap was 128. The delayed profile is a proxy, about 15 ms ± 5 ms each way. The CPU instruments still differ, and Triplit's seed still uses a service token.
+Durability is not the same. triple-sdk acks or shows a write only after its WAL is fsynced: SQLite runs at `synchronous=NORMAL` and the server fdatasyncs the WAL itself after each batch, off the main thread, which is the flush `synchronous=FULL` does on each commit. Triplit's server adapter sets WAL and `synchronous=NORMAL`, which fsyncs at checkpoint, so a power loss can roll back recent commits. Convex's `SqlitePersistence::new` sets neither pragma, so it keeps SQLite's rollback journal and `synchronous=FULL`. The harness does not change their pragmas. Convex's query concurrency cap is raised from 16 to 2048, and mutations to 128. triple-sdk's function-query time cap is the library default, 100 ms.
 
 ## Two equalities in one find (December 2026)
 
@@ -270,11 +246,10 @@ Before, each equality was its own read-set key, so `(issue/status, "open")` matc
 
 ## Access control on every path, and what it cost (December 2026)
 
-The roles used to be checked only by function queries and mutations. Raw transacts, declarative queries, the delta stream, catch-up and collaborative-text broadcasts went to every connection unfiltered. They are now all filtered by the same rules (`src/demo/security.ts`). The rows below are from this machine, in one process, median of several runs. They are not comparable with the GitHub runner tables above.
+The roles used to be checked only by function queries and mutations. Raw transacts and collaborative-text broadcasts went to every connection unfiltered. They are now filtered by the same rules (`src/demo/security.ts`). The rows below are from this machine, in one process, median of several runs. They are not comparable with the GitHub runner tables above.
 
 | Case | Before | After | Change |
 | --- | ---: | ---: | --- |
-| Title write, 1,000 stream subscribers, membership role | 0.27 ms, sent to all 1,000 | 0.78 ms, sent to the 50 members | Correct now. Filtering each subscriber separately took 11.2 ms; finding the changed row's role holders once, 4.9 ms; one filtered delta per access signature (here two: the 50 members, everyone else), 0.78 ms |
 | Commit of 20,000 triples with one watch | 2,102 ms | 56 ms | Affected runs found in one pass per written entity |
 | Title write, 1,000 subscribers, closure policy per caller | 4.3 ms | 5.4 ms | A reused row is checked again on every re-run, so a row turned into a draft leaves the result |
 | Title write, 1,000 subscribers, access class | 1.3 ms | 1.3–1.5 ms | Within run-to-run noise |
@@ -284,9 +259,13 @@ The roles used to be checked only by function queries and mutations. Raw transac
 Work that is no longer done at all (`src/demo/efficiency.ts`):
 
 - A write that only an `update` rule reads (handing an issue to another owner) re-ran a title list. It does not: a read check resolves only the roles its read lists name.
-- An auth field no role reads (`email`) split two teammates into two executions. The sharing key now holds only the `$auth.<field>` flags roles use.
+- An actor field no role reads (`email`) split two teammates into two executions. The sharing key now holds only the `$actor.<field>` flags roles use.
 - A run widened past `maxKeys` never painted locally again. The server now also sends the keys as read (up to 2,048), and the client records those as what it holds.
+
+## One kind of query
+
+Query functions are the only queries. There used to be a second kind, a query described as data, and for it the server pushed every committed row change to every connection, filtered per connection by the read rules, and replayed the log to a client that reconnected. In a simulator run of 1,000 clients that used only query functions, that push was about 70% of server CPU. It is gone. A write now re-runs the executions whose keys it touches, and only their subscribers hear about it. The writer's own ack still carries what it changed, filtered to what the writer may read.
 
 ## What this does not show
 
-No network on the in-process tables. No SQLite fsync on the mutation bench (the function bench's server is in-memory). No contended cell. The older `pnpm --filter triple-sdk bench` numbers for the declarative query path and the fan-out of a plain transact are a different harness; don't add them to these tables. The 1,000-subscriber time-to-first-result is the whole herd becoming ready, not one client connecting to a warm server. One client against a warm store is the 0.35–6.98 ms table higher up. The GitHub runner table is a separate measurement. Its in-process rows have no socket. Its WebSocket row and every container do.
+No network on the in-process tables. No SQLite fsync on the mutation bench (the function bench's server is in-memory). No contended cell. The 1,000-subscriber time-to-first-result is the whole herd becoming ready, not one client connecting to a warm server. One client against a warm store is the 0.35–6.98 ms table higher up. The GitHub runner table is a separate measurement. Its in-process rows have no socket. Its WebSocket row and every container do.

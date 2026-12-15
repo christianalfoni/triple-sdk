@@ -1,0 +1,9 @@
+**/node_modules
+.git
+presentation
+bench
+docs
+sim/results
+sim/dist
+sim/app/registry.ts
+packages/sdk/dist

@@ -7,7 +7,6 @@
     "typecheck:bench": "pnpm --filter triple-sdk exec tsc -p ../../bench/compare/tsconfig.json",
     "smoke": "pnpm --filter triple-sdk smoke",
     "invariant": "pnpm --filter triple-sdk invariant",
-    "bench": "pnpm --filter triple-sdk bench",
     "hooks": "pnpm --filter triple-sdk hooks",
     "fn": "pnpm --filter triple-sdk fn",
     "security": "pnpm --filter triple-sdk security",
@@ -17,7 +16,8 @@
     "bench:compare": "pnpm --filter triple-sdk exec tsx ../../bench/compare/load/drive.ts",
     "dev": "pnpm --filter triple-sdk dev",
     "presentation:dev": "pnpm --filter presentation dev",
-    "presentation:build": "pnpm --filter presentation build"
+    "presentation:build": "pnpm --filter presentation build",
+    "sim": "sh sim/run.sh"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

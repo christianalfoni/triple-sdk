@@ -1,11 +1,11 @@
 /**
- * SPEC §7 — the fetch-native transport binding: the same four routes http.ts
+ * SPEC §7 — the fetch-native transport binding: the same routes http.ts
  * serves with node:http, spoken in Request/Response — which is what a
  * Cloudflare Worker (or any WinterCG runtime) hands us. `TripleServer` stays
  * transport-agnostic; this file, like http.ts, only translates.
  *
- * The delta stream stays SSE (a streamed Response): it keeps the CLIENT
- * identical across node and workers — HttpTransport already speaks it.
+ * The stream stays SSE (a streamed Response): it keeps the CLIENT identical
+ * across node and workers — HttpTransport already speaks it.
  */
 
 import type { TripleServer } from "./server.ts";
@@ -16,25 +16,24 @@ import type {
   FnRequestMessage,
   FnUnwatchMessage,
   MutateMessage,
-  QueryMessage,
   RoomMessage,
   TransactMessage,
 } from "../shared/protocol.ts";
 import { FnQueryError } from "../shared/fnquery.ts";
 import type { Id } from "../shared/types.ts";
 
-export type ResolveFetchAuth = (request: Request) => Id | null;
+export type ResolveFetchActor = (request: Request) => Id | null;
 
-export function createFetchHandler(server: TripleServer, resolveAuth: ResolveFetchAuth) {
+export function createFetchHandler(server: TripleServer, resolveActor: ResolveFetchActor) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const route = url.pathname.slice(url.pathname.lastIndexOf("/api/") + 4);
-    const actor = resolveAuth(request);
-    if (actor === null) return json(401, { error: "Who are you?" });
+    const actorId = resolveActor(request);
+    if (actorId === null) return json(401, { error: "Who are you?" });
 
     try {
       if (request.method === "POST" && route === "/fn/unwatch") {
-        server.functions.unwatch((await request.json()) as FnUnwatchMessage, actor);
+        server.functions.unwatch((await request.json()) as FnUnwatchMessage, actorId);
         return json(200, { ok: true });
       }
       if (request.method === "POST" && route === "/fn") {
@@ -42,35 +41,32 @@ export function createFetchHandler(server: TripleServer, resolveAuth: ResolveFet
         return json(
           200,
           message.watch
-            ? await server.functions.watch(message, actor)
-            : await server.functions.run(message, actor),
+            ? await server.functions.watch(message, actorId)
+            : await server.functions.run(message, actorId),
         );
       }
       if (request.method === "POST" && route === "/collab") {
-        return json(200, server.collab((await request.json()) as CollabMessage, actor));
+        return json(200, server.collab((await request.json()) as CollabMessage, actorId));
       }
       if (request.method === "POST" && route === "/presence") {
         const message = (await request.json()) as RoomMessage;
-        return json(200, { peers: server.presence(actor, message) });
+        return json(200, { peers: server.presence(actorId, message) });
       }
       if (request.method === "POST" && route === "/mutate") {
-        return json(200, await server.mutations.run((await request.json()) as MutateMessage, actor));
-      }
-      if (request.method === "POST" && route === "/query") {
-        return json(200, server.query((await request.json()) as QueryMessage, actor));
+        return json(200, await server.mutations.run((await request.json()) as MutateMessage, actorId));
       }
       if (request.method === "POST" && route === "/transact") {
-        return json(200, server.transact((await request.json()) as TransactMessage, actor));
+        return json(200, server.transact((await request.json()) as TransactMessage, actorId));
       }
       if (request.method === "POST" && route === "/broadcast") {
         const body = await request.text();
         if (body.length > 16_384) return json(413, { error: "Ephemeral payloads are capped at 16KB" });
-        server.broadcast(actor, (JSON.parse(body) as BroadcastMessage).payload,
+        server.broadcast(actorId, (JSON.parse(body) as BroadcastMessage).payload,
           (JSON.parse(body) as BroadcastMessage).about);
         return json(200, { ok: true });
       }
       if (request.method === "GET" && route === "/subscribe") {
-        return subscribe(server, actor, url);
+        return subscribe(server, actorId);
       }
     } catch (cause) {
       if (cause instanceof SchemaMismatchError) {
@@ -86,9 +82,7 @@ export function createFetchHandler(server: TripleServer, resolveAuth: ResolveFet
 }
 
 /** SSE over a streamed Response. The DO stays pinned while the stream is open. */
-function subscribe(server: TripleServer, actor: Id, url: URL): Response {
-  const sinceParam = url.searchParams.get("since");
-  const since = sinceParam === null ? undefined : Number(sinceParam);
+function subscribe(server: TripleServer, actorId: Id): Response {
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | undefined;
   let ping: ReturnType<typeof setInterval> | undefined;
@@ -103,7 +97,7 @@ function subscribe(server: TripleServer, actor: Id, url: URL): Response {
           clearInterval(ping);
         }
       };
-      unsubscribe = server.subscribe(actor, send, since);
+      unsubscribe = server.subscribe(actorId, send);
       ping = setInterval(() => {
         try {
           controller.enqueue(encoder.encode(": ping\n\n"));
