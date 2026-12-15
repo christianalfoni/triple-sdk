@@ -17,7 +17,6 @@ services:
       - "8790:8790"
       - "3212:3212"
       - "6544:6544"
-      - "8889:8889"
     volumes:
       - ./delay.sh:/delay.sh:ro
     command: ["sh", "/delay.sh"]
@@ -65,41 +64,3 @@ services:
       LOCAL_DATABASE_URL: /tmp/triplit.db
     ports:
       - "6543:8080"
-
-  # InstantDB, self-hosted as its own compose file runs it, without MinIO:
-  # file storage is not on this path, and MinIO no longer publishes images.
-  # Postgres is part of Instant's backend, so its container is measured with it.
-  instant-postgres:
-    image: ghcr.io/instantdb/postgresql@sha256:45916a14c2312decb54881a054b346f3a088c5a0ade13089716c970da70572a5
-    profiles: ["instant"]
-    environment:
-      POSTGRES_PASSWORD: pass
-      POSTGRES_USER: instant
-      POSTGRES_DB: instant
-    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10", "-c", "shared_preload_libraries=pg_hint_plan", "-c", "random_page_cost=1.1", "-c", "max_connections=200"]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U instant"]
-      interval: 2s
-      timeout: 5s
-      retries: 30
-
-  instant:
-    image: ghcr.io/instantdb/server@sha256:214bd0859834fd18242b9440f81969b81c9a6596a13c9af9036de16209563bc2
-    profiles: ["instant"]
-    depends_on:
-      instant-postgres:
-        condition: service_healthy
-    ports:
-      - "8888:8888"
-    environment:
-      WAL_HISTORY_STORAGE: pg
-      DATABASE_URL: postgresql://instant:pass@instant-postgres:5432/instant?sslmode=disable
-      # Raised from the self-hosting default of 20, as Convex's caps are: with
-      # 20, 200 users subscribing at once queued past Instant's 5 s message timeout.
-      CONNECTION_POOL_SIZE: "100"
-      INSTANT_BACKEND_URL: http://localhost:8888
-      INSTANT_DASHBOARD_URL: http://localhost:3000
-      AWS_ACCESS_KEY_ID: unused
-      AWS_SECRET_ACCESS_KEY: unused
-      AWS_REGION: us-east-1
-      S3_BUCKET: unused

@@ -3,10 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@instantdb/admin": "1.0.67",
-    "@instantdb/core": "1.0.67",
     "@triplit/client": "1.0.50",
-    "convex": "1.51.0",
-    "eventsource": "5.1.7"
+    "convex": "1.51.0"
   }
 }

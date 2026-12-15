@@ -15,20 +15,17 @@ import { createServer } from "node:http";
 import { DURATION_MS, RUNS, SUBSCRIBERS, TEAMS, WARMUP_MS, WORKERS, WRITE_EVERY_MS, PER_TEAM } from "./model.ts";
 import { convexPublicJwk, triplitServiceToken } from "./bench-jwt.ts";
 import { triplitSchema } from "./triplit-schema.ts";
-import { instantRules, instantSchema } from "./instant-schema.ts";
 import { percentile, round } from "../stats.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const compare = resolve(here, "..");
 const repo = resolve(compare, "../..");
 /** The systems, in the order they run. Each is a compose service of that name. */
-type System = "triple" | "convex" | "triplit" | "instant";
-const LABEL: Record<System, string> = { triple: "triple-sdk", convex: "convex", triplit: "triplit", instant: "instantdb" };
+type System = "triple" | "convex" | "triplit";
+const LABEL: Record<System, string> = { triple: "triple-sdk", convex: "convex", triplit: "triplit" };
 
 const composeFile = resolve(compare, "docker-compose.yml");
 const outDir = resolve(compare, "results");
-/** Instant's app id and each user's sign-in token, written by the seed and read by the workers. */
-const instantSetup = resolve(outDir, "instant-app.json");
 
 type Sample = {
   latencies: number[];
@@ -185,8 +182,7 @@ function waitPort(port: number, ms: number): Promise<void> {
 
 /**
  * One `docker stats` sample of a system: memory and CPU as `docker stats`
- * reports them, summed over the system's containers (Instant's backend is its
- * server and its Postgres; the others are one container).
+ * reports them for the system's container.
  */
 async function dockerSample(system: System): Promise<{ rssMb: number; cpuPct: number }> {
   const { execFile } = await import("node:child_process");
@@ -260,7 +256,6 @@ async function workers(system: string, baseUrl: string, goFile: string, extra: R
       SYSTEM: system,
       BASE: baseUrl,
       GO_FILE: goFile,
-      INSTANT_SETUP: instantSetup,
       ...extra,
     });
     return { child, bag: linesOf(child) };
@@ -427,86 +422,10 @@ async function seedTriplit(): Promise<void> {
   );
 }
 
-/**
- * A new Instant app with the schema and rules, through the backend's
- * temporary-app endpoint (open to anyone who can reach a self-hosted backend),
- * then the seed through the admin SDK: teams, issues, and one user per
- * subscriber with a sign-in token, linked to their team.
- */
-async function seedInstant(): Promise<void> {
-  const response = await fetch("http://127.0.0.1:8888/dash/apps/ephemeral", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ title: "bench-compare", schema: instantSchema, rules: { code: instantRules } }),
-  });
-  if (!response.ok) throw new Error(`instant app: ${response.status} ${(await response.text()).slice(0, 400)}`);
-  const { app } = (await response.json()) as { app: { id: string; "admin-token": string } };
-  const { init, id, lookup } = await import("@instantdb/admin");
-  await instantFlags(app.id);
-  const db = init({ appId: app.id, adminToken: app["admin-token"], apiURI: "http://127.0.0.1:8888", schema: instantSchema });
-  await deadline(
-    "instant seed teams",
-    30_000,
-    db.transact(Array.from({ length: TEAMS }, (_, team) => db.tx.teams[id()]!.update({ key: `team_${team}`, name: `Team ${team}` }))),
-  );
-  for (let team = 0; team < TEAMS; team++) {
-    for (let start = 0; start < PER_TEAM; start += 100) {
-      const end = Math.min(start + 100, PER_TEAM);
-      await deadline(
-        `instant seed team ${team} at ${start}`,
-        30_000,
-        db.transact(
-          Array.from({ length: end - start }, (_, offset) =>
-            db.tx.issues[id()]!
-              .update({ key: `issue_${team}_${start + offset}`, title: `Issue ${team}.${start + offset}`, status: "open" })
-              .link({ team: lookup("key", `team_${team}`) }),
-          ),
-        ),
-      );
-    }
-  }
-  const tokens: string[] = [];
-  for (let index = 0; index < SUBSCRIBERS; index++) {
-    const email = `user_${index}@bench.invalid`;
-    tokens.push(await deadline(`instant token ${index}`, 20_000, db.auth.createToken({ email })));
-    const user = await db.auth.getUser({ email });
-    if (!user) throw new Error(`instant user ${email} was not created`);
-    await db.transact(db.tx.teams[lookup("key", `team_${index % TEAMS}`)]!.link({ members: user.id }));
-  }
-  writeFileSync(instantSetup, JSON.stringify({ appId: app.id, tokens }));
-}
-
-/**
- * Instant's per-app settings are data in the server's own "Instant Config"
- * app, which a self-hosted server creates empty. The bench sets one: a
- * message's handling time cap, raised from 5 s to 60 s for the bench's app,
- * so the 200 subscriptions that arrive together while clients connect (before
- * the measured window) are not cancelled; Instant's client does not resend a
- * cancelled subscription. `INSTANT_RULE_WHERES=1` also lists the app in
- * `rule-wheres` (rules evaluated in the query); it made no difference here.
- */
-async function instantFlags(appId: string): Promise<void> {
-  const CONFIG_APP = "24a4d71b-7bb2-4630-9aee-01146af26239";
-  const out = await runKill(
-    "docker",
-    ["compose", "-f", composeFile, "--profile", "instant", "exec", "-T", "instant-postgres", "psql", "-U", "instant", "-d", "instant", "-tA", "-c", `select token from app_admin_tokens where app_id = '${CONFIG_APP}'`],
-    30_000,
-  );
-  const token = out.trim().split("\n").at(-1)?.trim();
-  if (!token) throw new Error("no admin token for Instant's config app");
-  const { init, id } = await import("@instantdb/admin");
-  const config = init({ appId: CONFIG_APP, adminToken: token, apiURI: "http://127.0.0.1:8888" });
-  await config.transact(config.tx["handle-receive-timeout"]![id()]!.update({ appId, timeoutMs: 60_000 }));
-  if (process.env.INSTANT_RULE_WHERES === "1") await config.transact(config.tx["rule-wheres"]![id()]!.update({ "app-ids": [appId] }));
-  // The server reads the flag through a live query on that app.
-  await new Promise((resolve) => setTimeout(resolve, 2_000));
-}
-
 /** Seeds a freshly started service. triple-sdk seeds itself before it opens its port. */
 async function seed(system: System): Promise<void> {
   if (system === "convex") await deployConvex();
   else if (system === "triplit") await seedTriplit();
-  else if (system === "instant") await seedInstant();
 }
 
 /** Waits until a freshly started service answers. */
@@ -515,7 +434,6 @@ async function healthy(system: System): Promise<void> {
   // listens, so an open port says nothing; the server prints `ready` once it
   // has committed its seed and is listening.
   if (system === "triple") await waitLog("triple", "ready 8788", 120_000);
-  else if (system === "instant") await waitHttp("http://127.0.0.1:8888/health/system", 180_000);
   else await waitHttp(system === "convex" ? "http://127.0.0.1:3210/version" : "http://127.0.0.1:6543/", 90_000);
 }
 
@@ -530,9 +448,9 @@ async function waitLog(service: string, needle: string, ms: number): Promise<voi
   throw new Error(`${service} did not print "${needle}" within ${Math.round(ms / 1000)}s`);
 }
 
-/** A system's compose services: Instant's backend is its server and its Postgres. */
+/** A system's compose services: one container each. */
 function services(system: System): string[] {
-  return system === "instant" ? ["instant-postgres", "instant"] : [system];
+  return [system];
 }
 
 async function serviceRuns(
@@ -712,8 +630,8 @@ function markdown(rows: RunRow[]): string {
 const SAME_AND_NOT =
   "The same for every system: the runner, the four client processes, the dataset and the write schedule; a container per server with no CPU or memory limit, reached through Docker's port forwarding, and the netem proxy for the delayed profile; CPU and memory read by `docker stats` once a second, the peak of those samples reported (CPU as a percentage of one core; memory as the container reports it, which includes its page cache). Each delayed profile starts a new container with a new database. " +
   "Not the same: durability. triple-sdk acks and shows a write only after its WAL is fsynced (`journal_mode=WAL`, `synchronous=NORMAL`, and the server fdatasyncs the WAL itself after each batch, off the main thread, which is what `synchronous=FULL` does on each commit). Triplit's server SQLite adapter sets `journal_mode=WAL` and `synchronous=NORMAL`, which fsyncs at checkpoint, so a power loss can roll back recent commits. Convex's self-hosted `SqlitePersistence::new` sets neither pragma, so it keeps SQLite's rollback journal and `synchronous=FULL`. This harness does not change their pragmas. " +
-  "Not the same: the read rule. triple-sdk and Convex check that the user has a members row for the issue's team, and InstantDB that the user is linked to it. Triplit's rule compares the issue's team with a team claim on the user's token, because its exists-join against members never finished the list subscription on a written team. " +
-  "Convex's query concurrency cap is raised from 16 to 2048, and mutations to 128. Every client presents a signed-in user: an RS256 JWT for Convex, a user token for Triplit, an admin-created token for InstantDB, an actor id on the socket for triple-sdk. Seeds bypass the rules (Convex's seed mutations, Triplit's service token, InstantDB's admin SDK, triple-sdk's server-side commit). InstantDB stores its data in Postgres, not SQLite, and its CPU and memory are its server and its Postgres together.";
+  "Not the same: the read rule. triple-sdk and Convex check that the user has a members row for the issue's team. Triplit's rule compares the issue's team with a team claim on the user's token, because its exists-join against members never finished the list subscription on a written team. " +
+  "Convex's query concurrency cap is raised from 16 to 2048, and mutations to 128. Every client presents a signed-in user: an RS256 JWT for Convex, a user token for Triplit and an actor id on the socket for triple-sdk. Seeds bypass the rules (Convex's seed mutations, Triplit's service token, triple-sdk's server-side commit).";
 
 async function netemStatus(): Promise<string> {
   const deadline = Date.now() + 60_000;
@@ -774,13 +692,11 @@ const PORTS: Record<System, { direct: string; delayed: string; delayedPort: numb
   triple: { direct: "ws://127.0.0.1:8788/api/ws", delayed: "ws://127.0.0.1:8790/api/ws", delayedPort: 8790 },
   convex: { direct: "http://127.0.0.1:3210", delayed: "http://127.0.0.1:3212", delayedPort: 3212 },
   triplit: { direct: "http://127.0.0.1:6543", delayed: "http://127.0.0.1:6544", delayedPort: 6544 },
-  instant: { direct: "http://127.0.0.1:8888", delayed: "http://127.0.0.1:8889", delayedPort: 8889 },
 };
 const VERSION: Record<System, string> = {
   triple: `triple-sdk ${process.env.GITHUB_SHA?.slice(0, 7) ?? "working tree"}, node:22.22.2-slim`,
   convex: "ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4",
   triplit: "aspencloud/triplit-server@sha256:31c94fbfb274e2155595f6ede77adfc1506779f5716518f29a585c08154dd992",
-  instant: "ghcr.io/instantdb/server@sha256:214bd0859834fd18242b9440f81969b81c9a6596a13c9af9036de16209563bc2",
 };
 const NOTE: Record<System, string> = {
   triple:
@@ -789,8 +705,6 @@ const NOTE: Record<System, string> = {
     "Image pinned to that digest (the latest tag on 2026-12-03). SQLite inside the container, Convex's own default pragmas. APPLICATION_MAX_CONCURRENT_QUERIES=2048, image default 16. APPLICATION_MAX_CONCURRENT_MUTATIONS=128. Each client is a signed-in user (RS256 JWT). Queries and setStatus require a members row for that user and team.",
   triplit:
     "aspencloud/triplit-server:1.0.50, LOCAL_DATABASE_URL=/tmp/triplit.db. No extra durability flags. Clients use user tokens whose team claim is their membership. The issues rule is team = $session.team. Seed is batches of 100 inserts with a service token.",
-  instant:
-    "Server image pinned to that digest (the latest tag on 2026-12-14), with Instant's Postgres image; both containers are measured. No MinIO: file storage is not on this path. CONNECTION_POOL_SIZE=100 (self-hosting default 20) with Postgres max_connections=200. Its per-app message time cap is raised from 5 s to 60 s through its own settings app, for the subscriptions that arrive together at connect. Workers give each client `window`, in-memory storage, an `eventsource` for its Server-Sent Events fallback, and subscribe once the signed-in socket is authenticated; a client that does not authenticate within 30 s is replaced (counted). The app, its schema and its rules are created through the temporary-app endpoint. Each client is a signed-in user (an admin-created token, `@instantdb/core` 1.0.67). The issues rule is `auth.id in data.ref('team.members.id')`: the user must be linked to the issue's team.",
 };
 
 async function proxy(port: number): Promise<void> {
@@ -842,7 +756,7 @@ if (!(await dockerOk())) {
 } else {
   // BENCH_SYSTEMS=triple,triplit runs a subset, for local iterations. CI runs all of them.
   const only = process.env.BENCH_SYSTEMS?.split(",");
-  for (const system of ["triple", "convex", "triplit", "instant"] as const) {
+  for (const system of ["triple", "convex", "triplit"] as const) {
     if (!only || only.includes(system)) await measure(system);
   }
   await compose(composeFile, ["down"], 60_000).catch(() => undefined);

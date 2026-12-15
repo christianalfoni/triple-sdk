@@ -23,7 +23,6 @@ import {
 } from "./model.ts";
 import { convexToken, triplitUserToken } from "./bench-jwt.ts";
 import { triplitSchema } from "./triplit-schema.ts";
-import { instantSchema } from "./instant-schema.ts";
 
 const READY_MS = 180_000;
 
@@ -85,7 +84,6 @@ async function main(): Promise<void> {
   const closes: (() => void)[] = [];
   if (system === "triple") await triple(watches, closes);
   else if (system === "convex") await convex(watches, closes);
-  else if (system === "instant") await instant(watches, closes);
   else await triplit(watches, closes);
   process.stdout.write(`${JSON.stringify({ ready: true, worker, clients: mine.length })}\n`);
   await waitGo();
@@ -459,144 +457,6 @@ async function triplit(watches: Watch[], closes: (() => void)[]): Promise<void> 
   throw new Error(
     `worker ${worker} triplit watches not ready (${stuck.length} of ${watches.length}: ${stuck.join(", ")}, ${clients[0]?.connectionStatus ?? "no connection"}${syncErrors[0] ? `, ${syncErrors[0]}` : ""})`,
   );
-}
-
-/**
- * An in-memory store per client. Instant persists to IndexedDB by default,
- * and keys both the store and the client by app id, so 50 users in one
- * process would share one sign-in; each user gets its own store and its own
- * client (`__extraDedupeKey`), the way each user here has their own browser.
- */
-function memoryStore() {
-  return class {
-    #items = new Map<string, unknown>();
-    constructor(_appId: string, _storeName: string) {}
-    async getItem(key: string) {
-      return this.#items.get(key);
-    }
-    async removeItem(key: string) {
-      this.#items.delete(key);
-    }
-    async multiSet(pairs: [string, unknown][]) {
-      for (const [key, value] of pairs) this.#items.set(key, value);
-    }
-    async getAllKeys() {
-      return [...this.#items.keys()];
-    }
-  };
-}
-
-/**
- * Instant's client sets itself up only where it finds `window`. Each simulated
- * user is a browser tab, so the worker defines it. Storage, the network
- * listener and EventSource are `init`'s own arguments (as Instant's React
- * Native package passes them): memory, always online, and the `eventsource`
- * package, because a browser falls back to Server-Sent Events when a WebSocket
- * handshake fails and Node has no EventSource of its own. No `BroadcastChannel`: separate users are
- * separate browsers, and one shared channel would have every client re-read
- * its sign-in each time another one signs in.
- */
-function browserForInstant(): void {
-  const scope = globalThis as unknown as Record<string, unknown>;
-  scope.window = globalThis;
-  delete scope.BroadcastChannel;
-}
-
-const alwaysOnline = {
-  getIsOnline: async () => true,
-  listen: () => () => {},
-};
-
-async function instant(watches: Watch[], closes: (() => void)[]): Promise<void> {
-  browserForInstant();
-  const { EventSource } = await import("eventsource");
-  const { init, lookup } = await import("@instantdb/core");
-  const setup = JSON.parse(readFileSync(process.env.INSTANT_SETUP ?? "", "utf8")) as { appId: string; tokens: string[] };
-  const websocketURI = `${base.replace(/^http/, "ws")}/runtime/session`;
-  const errors: string[] = [];
-  let reloads = 0;
-  const open = async (key: string, token: string) => {
-    // A client left "connecting" with no socket and no reconnect scheduled
-    // (seen when 50 clients connect at once in one process) is replaced, as a
-    // user would reload the page after 30 s. Reloads are counted.
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const db = await connectOnce(`${key}:${attempt}`, token);
-      if (db) return db;
-      reloads++;
-    }
-    throw new Error(`instant client ${key} did not authenticate after 5 attempts`);
-  };
-  const connectOnce = async (key: string, token: string) => {
-    const db = init(
-      { appId: setup.appId, apiURI: base, websocketURI, schema: instantSchema, __extraDedupeKey: key } as Parameters<typeof init<typeof instantSchema>>[0],
-      memoryStore() as never,
-      alwaysOnline as never,
-      undefined,
-      EventSource as never,
-    );
-    await db.auth.signInWithToken(token);
-    // Signing in replaces the anonymous socket; subscribe once the user's own
-    // is authenticated, as a page does for a user who is already signed in.
-    const ok = await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => resolve(false), 30_000);
-      const stop = db.subscribeConnectionStatus((status) => {
-        if (status !== "authenticated") return;
-        void db.getAuth().then((user) => {
-          if (!user) return;
-          clearTimeout(timer);
-          stop();
-          resolve(true);
-        });
-      });
-    });
-    if (ok) return db;
-    db.shutdown();
-    return undefined;
-  };
-  const clients: { shutdown(): void }[] = [];
-  for (const index of mine) {
-    const team = `team_${teamOf(index)}`;
-    const db = await open(`user_${index}`, setup.tokens[index]!);
-    const kind = shapeOf(index);
-    let text = "";
-    const entry: Watch = { kind, seen: new Set(), baseline: Number.NaN, matched: 0, read: () => text };
-    const where = kind === "detail" ? { key: `issue_${teamOf(index)}_0` } : { "team.key": team };
-    // One query shape for the three watches: by key for the detail, by the team's key for count and list.
-    db.subscribeQuery({ issues: { $: { where: where as { key: string } } } }, (response) => {
-      if (response.error) {
-        errors.push(`user_${index} ${response.error.message}`);
-        return;
-      }
-      const rows = (response.data?.issues ?? []) as { key: string; title: string; status: string }[];
-      if (kind === "count") text = String(rows.filter((row) => row.status !== "done").length);
-      else if (kind === "detail") text = rows[0] ? JSON.stringify(rows[0]) : "";
-      else text = rows.map((row) => `${row.key}|${row.title}|${row.status}`).join("\n");
-      entry.notify?.();
-    });
-    watches.push(entry);
-    clients.push(db);
-  }
-  const writer = await open(`writer_${worker}`, setup.tokens[writerTeam]!);
-  write = async (key, token, counterKey, counterStatus) => {
-    await writer.transact([
-      writer.tx.issues[lookup("key", key)]!.update({ status: "open", title: token }),
-      writer.tx.issues[lookup("key", counterKey)]!.update({ status: counterStatus }),
-    ]);
-  };
-  closes.push(() => {
-    for (const client of clients) client.shutdown();
-    writer.shutdown();
-  });
-  const deadline = Date.now() + READY_MS;
-  while (Date.now() < deadline) {
-    if (watches.every((watch) => populated(watch.kind, watch.read()))) {
-      if (reloads > 0) process.stderr.write(`instant worker ${worker}: ${reloads} client reloads\n`);
-      return;
-    }
-    await sleep(50);
-  }
-  const stuck = watches.filter((watch) => !populated(watch.kind, watch.read())).map((watch) => `${watch.kind}:${watch.read().slice(0, 24)}`);
-  throw new Error(`worker ${worker} instant watches not ready (${stuck.length} of ${watches.length}: ${stuck.join(", ")}, ${reloads} reloads${errors[0] ? `, ${errors[0]}` : ""})`);
 }
 
 void TEAMS;

@@ -115,16 +115,15 @@ What neither gives you is the part in the example above. Convex checks actor in 
 
 ## Benchmark
 
-Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. InstantDB was run too. Each server runs in its own container, reached and measured the same way. The median of three runs, [run 49290578573](https://github.com/christianalfoni/triple-sdk/actions/runs/49290578573) on one GitHub runner (4 vCPU): 20 teams × 500 issues, 200 subscribers in 4 processes, four writers once every 500 ms. Visible is when another subscriber sees a write. Every read rule checks team membership, except Triplit's, which reads a team claim on the token.
+Convex stands in for the use case, an app backend with server functions. Triplit stands in for the approach, a triple store. Each server runs in its own container, reached and measured the same way. The median of three runs, [run 49290578573](https://github.com/christianalfoni/triple-sdk/actions/runs/49290578573) on one GitHub runner (4 vCPU): 20 teams × 500 issues, 200 subscribers in 4 processes, four writers once every 500 ms. Visible is when another subscriber sees a write. Every read rule checks team membership, except Triplit's, which reads a team claim on the token.
 
 | system | visible p50 | visible p99 | p50, ~30 ms network | writes confirmed, unpaced | server CPU peak | server memory peak |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | triple-sdk | 14.48 ms | 124.64 ms | 38.74 ms | 808 / 808 | 17% of a core | 292 MB |
 | Convex | 181.25 ms | 389.2 ms | 192.5 ms | 501 / 804 | 200% | 1,477 MB |
 | Triplit | 73.02 ms | 88.39 ms | 84.99 ms | 808 / 808 (local return) | 102% | 193 MB |
-| InstantDB | did not become ready | | | | | |
 
-InstantDB's 500-row queries under its membership rule timed out while the 200 users subscribed on the 4-core runner. The run before this one had the same order with different p99s (triple-sdk 17.74 ms, Triplit 78.26 ms, Convex 164.51 ms), so read the p99 column as one run on a shared runner. Durability differs: triple-sdk acks after its WAL is fsynced.
+The run before this one had the same order with different p99s (triple-sdk 17.74 ms, Triplit 78.26 ms, Convex 164.51 ms), so read the p99 column as one run on a shared runner. Durability differs: triple-sdk acks after its WAL is fsynced.
 
 Triplit's SQLite adapter uses `synchronous=NORMAL`, which fsyncs at checkpoint. Triplit's confirm is a local return. Details are in [Performance](docs/performance.md#sustained-load).
 

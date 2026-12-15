@@ -150,7 +150,7 @@ Two pieces of per-subscriber work were doing the same thing repeatedly. A follow
 
 ### Same runner, one-write herd
 
-This table is the earlier herd: one warmup write, then five writes, clients in one process, loopback, 25 issues per team. It is not the sustained comparison. The harness that measured it (`bench/compare/run.ts`) has since been removed; it is in the history at commit `d322f7c`. [Run 47054344072](https://github.com/christianalfoni/triple-sdk/actions/runs/47054344072) on `ubuntu-latest`, commit `2e024c2`, Node v22.23.5. The job succeeded. Systems ran one after another. The in-process row is a function call. The websocket row is a second Node process on `127.0.0.1`, and the write is a `transact` frame from a member of the team. Convex, Electric, Triplit, Zero, and Instant are containers. Electric and the Zero attempt also commit through Postgres. Heap is the client process after subscribe. Service is the server container, or the WebSocket server process RSS. A blank latency cell was not measured. Every measured row had all of its samples update. Electric, Zero, and Instant are no longer in the harness.
+This table is the earlier herd: one warmup write, then five writes, clients in one process, loopback, 25 issues per team. It is not the sustained comparison. The harness that measured it (`bench/compare/run.ts`) has since been removed; it is in the history at commit `d322f7c`. [Run 47054344072](https://github.com/christianalfoni/triple-sdk/actions/runs/47054344072) on `ubuntu-latest`, commit `2e024c2`, Node v22.23.5. The job succeeded. Systems ran one after another. The in-process row is a function call. The websocket row is a second Node process on `127.0.0.1`, and the write is a `transact` frame from a member of the team. Convex, Electric, Triplit, and Zero are containers. Electric and the Zero attempt also commit through Postgres. Heap is the client process after subscribe. Service is the server container, or the WebSocket server process RSS. A blank latency cell was not measured. Every measured row had all of its samples update. Electric and Zero are no longer in the harness.
 
 | system | subscribers | started | TTFR p50 | TTFR p99 | write p50 | write p99 | heap | service | samples |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -171,8 +171,6 @@ This table is the earlier herd: one warmup write, then five writes, clients in o
 | Triplit 1.0.50 | 5,000 | yes | 5,649.88 ms | 6,838.53 ms | 58.93 ms | 67.57 ms | 75.5 MB (RSS 468.3) | 262.5 MB | 1,250 / 1,250 |
 | Zero 1.12.0 | 100 | no | | | | | | | |
 | Zero 1.12.0 | 1,000 | no | | | | | | | |
-| InstantDB | 100 | no | | | | | | | |
-| InstantDB | 1,000 | no | | | | | | | |
 
 Encode-once against per-subscriber `JSON.stringify`, same in-process herd, same runner. Both paths still `JSON.parse` once per subscriber, so this is the server encode, not the whole fan-out. Encode-once was not faster here.
 
@@ -185,7 +183,6 @@ Encode-once against per-subscriber `JSON.stringify`, same in-process herd, same 
 - **Convex.** The backend started after `INSTANCE_SECRET` was set to 64 hex digits. The artifact names `ghcr.io/convex/convex-backend:latest` and does not record a digest. `APPLICATION_MAX_CONCURRENT_QUERIES` was 2048. The image default is 16. At 1,000 subscribers its write p50 was 11.06 ms, faster than the WebSocket row. At 5,000 the service was 2,676.7 MB and the write p99 was 1,485.32 ms.
 - **ElectricSQL.** `ELECTRIC_MAX_CONCURRENT_REQUESTS` was `{"initial":8000,"existing":20000}`. The image default initial cap is 300. 100 and 1,000 completed. 5,000 failed with `fetch failed` and no latency. Postgres stayed near 108 MB.
 - **Zero.** `rocicorp/zero:1.12.0` started. The query host reported no error, and one probe subscriber stayed at count 0 with connection state `error`. zero-cache logged `ProtocolError: shut down before initialization completed`. No latency at 100 or 1,000.
-- **InstantDB.** The official compose was requested (`ghcr.io/instantdb/server`, `ghcr.io/instantdb/postgresql`, MinIO). The pull stopped on `minio/minio:latest`: `pull access denied for minio/minio, repository does not exist or may require docker login`. The server image was interrupted with it. No container finished starting, and no latency was measured. [Self-hosting](https://www.instantdb.com/docs/self-hosting) is documented upstream.
 
 The workflow is `.github/workflows/bench-compare.yml`. `workflow_dispatch` is refused until that file is on the default branch. This run was the `bench-compare` label on pull request 5. The artifact is `bench-compare` on the run. `pnpm bench:compare` is the same harness locally when Docker is available. An earlier runner table, from [run 46977195967](https://github.com/christianalfoni/triple-sdk/actions/runs/46977195967), is superseded by this one.
 
@@ -193,7 +190,7 @@ The workflow is `.github/workflows/bench-compare.yml`. `workflow_dispatch` is re
 
 [Run 49290578573](https://github.com/christianalfoni/triple-sdk/actions/runs/49290578573) on `ubuntu-latest` (4 vCPU), commit `1dbc0f2`. Every server runs in its own container from `bench/compare/docker-compose.yml`, triple-sdk included (`triple.Dockerfile`, built from that commit). All of them are reached through the same Docker port forwarding, write to a container filesystem, have no CPU or memory limit, and are measured by the same `docker stats` samples, once a second. 20 teams × 500 issues. 200 subscribers in 4 processes, one connection each. Each subscriber watches its team's open count, its open list, or one issue. Four writers, one write every 500 ms, for 12 s after 4 s of warmup. Three runs. The median is the middle of the three runs' own percentiles; spread is the lowest and highest p50 of the three. The delayed profile starts a new container and database for each system, then goes through a proxy that adds about 15 ms ± 5 ms each way.
 
-The read rule is the same fact for triple-sdk, Convex and InstantDB: the user must be a member of the issue's team. triple-sdk checks the user's members row (the role `["team.members.user.actor", "=", "$actor"]`). Convex's functions look up `(user, team)` on `members.by_user_team` after verifying the RS256 JWT. InstantDB's rule is `auth.id in data.ref('team.members.id')`. Triplit's rule compares the issue's team with a team claim on the user's token, because its exists-join against members never finished the list subscription on a written team.
+The read rule is the same fact for triple-sdk and Convex: the user must be a member of the issue's team. triple-sdk checks the user's members row (the role `["team.members.user.actor", "=", "$actor"]`). Convex's functions look up `(user, team)` on `members.by_user_team` after verifying the RS256 JWT. Triplit's rule compares the issue's team with a team claim on the user's token, because its exists-join against members never finished the list subscription on a written team.
 
 | system | profile | runs | median p50 | p50 spread | median p95 | median p99 | median samples | server CPU peak | server memory peak |
 | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -203,14 +200,10 @@ The read rule is the same fact for triple-sdk, Convex and InstantDB: the user mu
 | Convex | netem | 3 | 192.5 ms | 192.12–199.85 | 282.79 ms | 332.33 ms | 662 | 176.3% | 1143.81 MB |
 | Triplit | loopback | 3 | 73.02 ms | 68.53–76.98 | 85.38 ms | 88.39 ms | 680 | 101.65% | 192.7 MB |
 | Triplit | netem | 3 | 84.99 ms | 84.37–95.11 | 112.2 ms | 121.23 ms | 686 | 97.73% | 179.1 MB |
-| InstantDB | loopback | 0 | | | | | | | did not become ready |
-| InstantDB | netem | 0 | | | | | | | did not become ready |
 
-CPU is the peak of `docker stats` as a percentage of one core: 100% is one core busy. Memory is the container's own figure, which includes its page cache. InstantDB's would be its server and its Postgres together.
+CPU is the peak of `docker stats` as a percentage of one core: 100% is one core busy. Memory is the container's own figure, which includes its page cache.
 
 **Runner noise.** The run before this one, [49280285249](https://github.com/christianalfoni/triple-sdk/actions/runs/49280285249) at the same setup, had triple-sdk at 6.44 ms p50 and 17.74 ms p99 on loopback, Convex at 108.05 and 164.51 ms, Triplit at 60.79 and 78.26 ms. Through the proxy: 35.68, 145.68 and 87.04 ms p50. The order is the same in both runs; a single run's p99 on a shared runner is not.
-
-**InstantDB did not become ready on this runner.** Its server and Postgres images are pinned by digest, without MinIO (file storage is not on this path, and MinIO no longer publishes images). The app, schema and rules are created through the self-hosted temporary-app endpoint, and each user signs in with an admin-created token. Its client runs in the workers as a browser tab would: `window` defined, in-memory storage, an `EventSource` for its Server-Sent Events fallback, and subscriptions sent once the signed-in socket is authenticated. Its connection pool is raised from 20 to 100, and its per-app message time cap from 5 s to 60 s through its own settings app. With those, no client needed replacing, and the connections were sound. The server then answered 30 of one worker's 50 list and count subscriptions with "The query took too long to complete" while the 200 users subscribed: each is a 500-row query with the membership rule, and the runner has 4 cores. On a 10-core laptop, where it did become ready, its server and Postgres peaked at about 11.7 cores, and a write reached other subscribers at 613 ms p50.
 
 #### Open-loop probe
 

@@ -1,6 +1,6 @@
 # Sustained-load comparison
 
-One issue tracker under steady writes, run against triple-sdk, Convex (self-hosted), Triplit and InstantDB (self-hosted). Every number is measured. A system that does not start is an error row. Nothing is estimated.
+One issue tracker under steady writes, run against triple-sdk, Convex (self-hosted) and Triplit. Every number is measured. A system that does not start is an error row. Nothing is estimated.
 
 ```
 pnpm bench:compare
@@ -27,7 +27,6 @@ That runs `load/drive.ts`. Every server starts from `docker-compose.yml`, each i
 - **triple-sdk**: `load/triple-serve.ts` in the `triple` container, built from the working tree by `triple.Dockerfile`. SQLite with WAL. A write is acked and shown only after its WAL is fsynced; the fsync runs off the main thread. The read rule checks the user's members row for the issue's team, as Convex's functions do.
 - **Convex**: the self-hosted image. The functions are `convex/issues.ts`, and each client presents an RS256 JWT.
 - **Triplit**: the server image pinned by digest in `docker-compose.yml`, with `@triplit/client` 1.0.50. The schema and permissions are `load/triplit-schema.ts`, and each client presents a user token.
-- **InstantDB**: its server and Postgres images, pinned by digest, without MinIO. The schema and rules are `load/instant-schema.ts`; the app is created through the self-hosted temporary-app endpoint, and each client (`@instantdb/core` 1.0.67, one per user, in memory) signs in with an admin-created token. CPU and memory are the server and Postgres together.
 
 The summary's "What is the same, and what is not" section lists what differs between the three: durability settings, Triplit's read rule (a team claim on the token, not a members lookup) and Convex's concurrency caps.
 
